@@ -224,8 +224,8 @@ AB 4.20 の ProjectEditor で作ったウィンドウのプロジェクトを、
 
 - プロジェクト名: 英字・数字・`_`（先頭は数字以外）で 64 文字まで。`<名前>_DestroyObjects` などの識別子になるためです
 - ディレクトリ: 既定はデスクトップ（2 回目からは前に作ったところ）。参照でフォルダーを選べます。ここに `<名前>` のフォルダーを作ります
-- アプリケーション タイプ: 6 種類を出しますが、いま作れるのは「EXE - ノーマル ウィンドウ ベース」「EXE - N88 プロンプト ベース」「EXE - DOS プロンプト ベース」「EXE - ベースなし」「DLL - プロシージャ ライブラリ」だけです。ほかを選ぶと説明に「まだ作れません」と出て、作成ボタンが灰色になります
-- "Hello world!" 表示: 入れると `MainWnd.sbp` に `MainWnd_Paint` を足し、窓に `Hello world!` を書きます。N88 / DOS プロンプト ベースでは `<名前>.abp` の最後に `Print "Hello World!"` を足します（AB 4.20 と同じく `W` は大文字）。ベースなし・DLL では選べません（灰色）
+- アプリケーション タイプ: 「EXE - ノーマル ウィンドウ ベース」「EXE - N88 プロンプト ベース」「EXE - DOS プロンプト ベース」「EXE - ベースなし」「EXE - DirectX11対応アプリケーション（actba64独自）」「DLL - プロシージャ ライブラリ」の 6 種類です
+- "Hello world!" 表示: 入れると `MainWnd.sbp` に `MainWnd_Paint` を足し、窓に `Hello world!` を書きます。N88 / DOS プロンプト ベースでは `<名前>.abp` の最後に `Print "Hello World!"` を足します（AB 4.20 と同じく `W` は大文字）。ベースなし・DirectX11・DLL では選べません（灰色）
 
 作成すると `ProjectCmd -createPj` を呼んで `<ディレクトリ>\<名前>\` に次を Shift_JIS・CRLF で書き、その `.pj` を開いて `MainWnd.sbp` を出します。`<名前>.pj` がもうあるときは作りません。
 
@@ -250,6 +250,23 @@ AB 4.20 の ProjectEditor で作ったウィンドウのプロジェクトを、
 
 中身は AB 4.20 で作ったノーマル ウィンドウ ベース・N88 / DOS プロンプト ベース・ベースなし・DLL のプロジェクトとバイト単位で同じです。
 
+#### EXE - DirectX11対応アプリケーション（actba64独自）
+
+AB 4.20 の「EXE - DirectX 対応アプリケーション」が作るプロジェクトの、DirectX 9 の名前を 11 に置き換えたものを作ります（`directx9\` → `directx11\`、`d3dx9` → `d3dx11`、`LPDIRECT3DDEVICE9` → `LPDIRECT3DDEVICE11`、`Direct3DCreate9` → `Direct3DCreate11`、`D3DLIGHT9` / `D3DMATERIAL9` / `LPDIRECT3DTEXTURE9` / `LPDIRECT3DVERTEXBUFFER9` / `IDirect3DBaseTexture9` など）。名前を置き換えただけなので、**まだコンパイルできません**（`Include` に `directx11\` は無く、Direct3D 11 には `Direct3DCreate11` も光源・マテリアル・D3DX もありません。actba64 の Direct3D 11 は `src/Include/d3d11/`）。作ったら `.pj` を開いて `<名前>.abp` を出します。
+
+| ファイル | 中身 |
+|---|---|
+| `<名前>.pj` | `#USEWINDOW=1`、`#OPTION=&H00010001`、`#SOURCE` に `<名前>.abp`・`MainWnd.sbp`・`dx_graphics.sbp`・`dx_input.sbp`・`dx_music.sbp` |
+| `<名前>.abp` | `<名前>.idx` を読み、`InitProc` / `QuitProc` / `InputActionProc` / `RenderProc` と `PeekMessage` で回すメイン ループ |
+| `<名前>.idx` | `api_mmsys.sbp`、`Callback.wbp`、`MainWnd.sbp`、`dx_*.sbp` の 3 つ、`MakeWindow.wbp` を `#include` |
+| `<名前>.wnd` | 480×360 の `MainWnd`（`STYLE = &H000c0000`） |
+| `MainWnd.sbp` | `MainWndProc`（引数は 4 つとも `DWord`）と `MainWnd_Destroy` |
+| `dx_graphics.sbp` / `dx_input.sbp` / `dx_music.sbp` | AB 4.20 のものの DirectX 9 の名前を 11 にしたもの |
+| `<名前>.wrk` | AB 4.20 の作業状態（`<名前>.abp` をテキストで開く） |
+| `Callback.wbp` / `MakeWindow.wbp` | ノーマル ウィンドウ ベースと同じ生成器で作ったもの |
+
+`dx_*.sbp` の 3 つと `<名前>.abp` の `#include` より後ろ（`main.abp`）は、ProjectCmd の隣の `templates\directx\` から読みます（リポジトリでは `src/projecteditor/templates/directx/`。UTF-8 で置き、書くときにほかのファイルと同じく Shift_JIS・CRLF にします）。読めなければ何も書かずに終了コード 2 です。AB 4.20 がプロジェクトに写す `dx9abm.dll`（DirectX 9 用）は写しません。名前を `dx` にすると、AB 4.20 で作った `dx` の DirectX 9 の名前を 11 にしたものとバイト単位で同じになります。
+
 #### 文字コードを Shift_JIS にする理由
 
 作ったプロジェクトを **AB 4.20 でもそのまま開いてビルドできるように** するためです。AB 4.20 はソース・`.pj`・`.wnd`・`.wrk` を Shift_JIS（CP932）として読みます。UTF-8 で書くと、`MainWnd.sbp` などのコメント（`'  イベント プロシージャ` など）や `.wnd` のフォント名 `ＭＳ Ｐゴシック` が AB 4.20 のエディタ・RAD ツールで文字化けし、フォント名が合わずに窓のフォントも変わります。
@@ -263,7 +280,7 @@ AB 4.20 の ProjectEditor で作ったウィンドウのプロジェクトを、
 同じものをコマンドラインで作るのが `ProjectCmd.exe`（`src/projecteditor/ProjectCmd.pj`）です。
 
 ```
-ProjectCmd -createPj <名前> [-normalWnd | -n88 | -dos | -noBase | -dll] [-dir <フォルダー>] [-hello]
+ProjectCmd -createPj <名前> [-normalWnd | -n88 | -dos | -noBase | -directX | -dll] [-dir <フォルダー>] [-hello]
 ProjectCmd -regen <プロジェクト.pj>
 ```
 
@@ -274,12 +291,13 @@ ProjectCmd -regen <プロジェクト.pj>
 | `-n88` | EXE - N88 プロンプト ベース |
 | `-dos` | EXE - DOS プロンプト ベース |
 | `-noBase` | EXE - ベースなし |
+| `-directX` | EXE - DirectX11対応アプリケーション（actba64独自。`templates\directx\` が要る） |
 | `-dll` | DLL - プロシージャ ライブラリ |
 | `-dir <フォルダー>` | 作る場所。既定は今のフォルダー |
-| `-hello` | 窓に `Hello world!` を書く（`-n88` / `-dos` では `Print "Hello World!"` を足す。`-noBase` / `-dll` では何もしない） |
+| `-hello` | 窓に `Hello world!` を書く（`-n88` / `-dos` では `Print "Hello World!"` を足す。`-noBase` / `-directX` / `-dll` では何もしない） |
 | `-regen <.pj>` | `<.pj の名前>.wnd` から `Callback.wbp` / `MakeWindow.wbp` を作り直す（[§7.1](#71-ab4-互換の-radusewindow1)）。`.wnd` が無ければ何もしない |
 
-終了コードは、成功で 0、引数の誤りで 1（使い方を出す）、作れないとき（名前・既にある・書けない・`.wnd` が読めない）で 2 です。リリースでは `ProjectEditor` の隣に置きます（`release_build.ps1` / `release_build.sh` が作ります）。Linux 版は CP932 の変換表を持たないので、Shift_JIS ではなく UTF-8 で書きます。
+終了コードは、成功で 0、引数の誤りで 1（使い方を出す）、作れないとき（名前・既にある・書けない・テンプレートが読めない・`.wnd` が読めない）で 2 です。リリースでは `ProjectEditor` の隣に `templates\` と一緒に置きます（`release_build.ps1` / `release_build.sh` が作ります）。Linux 版は CP932 の変換表を持たないので、Shift_JIS ではなく UTF-8 で書きます。
 
 ### 7.3 デバッグ実行
 
