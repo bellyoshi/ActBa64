@@ -46,7 +46,7 @@
 | `Inkey$` | `Inkey$()` — 非同期 1 文字 | **`#n88basic` / `#prompt` のみ**（`n88key.abp`）。窓の `WM_KEYDOWN`。無ければ `""` |
 | `Input$(Length)` | 同期、指定長読み取り | **`#n88basic` / `#prompt` のみ**。同じキーを `Length` 文字待つ |
 | `Color` / `Locate`（Prompt 窓） | `basic\prompt.sbp` の Prompt 窓の文字色・カーソル位置 | `#console` には `Color` が無い（`API / 関数 'Color' が見つかりません`。AB 4.24 も `#console` ではエラー）。`Locate` は `#console` ではコンソールのカーソル、`#n88basic` / `#prompt` では N88 の画面 |
-| `#console` と `#prompt` を両方書く | — | `Locate` が二度定義になりコンパイルエラー（`n88graph.abp(521): 'Locate' はすでに定義されています`）。どちらか一方にする |
+| `#console` と `#prompt` / `#n88basic` を両方書く | — | コンパイルエラー（`#console と #prompt は同時に定義できません`）。どちらか一方にする |
 | `Debug` | プログラムを止めてブレーク ポイント ダイアログを出す（IDE のデバッガー） | デバッガー（`abdbg.exe`）の下で動いているときだけ止まる（`IsDebuggerPresent` を見て `DebugBreak`）。デバッガー無しで動かしたときと `-linux` では何もしない（[debugger.md](./debugger.md#debug-文)） |
 | RAD / `#RESOURCE` | Project Editor・リソース | `#resource` 埋め込みは部分対応。RAD / `.pj` `#RESOURCE=` は未 |
 
