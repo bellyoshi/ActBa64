@@ -1,5 +1,37 @@
 # リリースノート
 
+## v0.2.2（v0.2.1 からの変更点）
+
+`Integer` を AB 4.24 と同じ 2 バイトにし、ProjectEditor の AB4 プロジェクト作成に DirectX11 対応アプリケーションを足した更新です。`Integer` の大きさが変わるので、下の **互換性** を見てください。
+
+### コンパイラ
+
+- `Integer` を AB 4.24 と同じ 2 バイトの符号つき整数（-32768〜32767）にしました（これまでは `Long` の別名の 4 バイト）。`SizeOf(Integer)` は 2 で、`Type` のメンバ・配列の並びも AB4 と同じ 2 バイトです。40000 を入れると -25536 になります。Win32 の `int` を受けていた `WSACleanup` の戻り値は `Long` にしました（[language.md §2](./language.md#2-型)）。
+- 変数に無いメンバーを付けると、コンパイルエラーにしました（`Dim s As String` の `s.aroha`、`Dim a As Integer` の `a.Len`、`Type` に無いフィールド、`With` の対象が Type でないときの `.x`）。これまではエラーにならず、でたらめな値を読んでいました。
+- `#console` と `#prompt`（または `#n88basic`）を両方書くと、「`#console と #prompt は同時に定義できません`」のエラーにしました。これまでは `Locate` の二重定義のエラーでした。
+- 式の中で見つけたエラー（Private のメンバーなど）の場所が `default.idx(1)` になっていたのを、その文の行にしました。
+
+**互換性**: `Integer` を 4 バイトとして当てにしていたコード（Win32 の `int` を `Integer` で受ける、32bit の値を入れるなど）は `Long` に直してください。
+
+### ProjectEditor
+
+- AB4 プロジェクトの作成に「EXE - DirectX11対応アプリケーション（actba64独自）」を足しました。AB 4.20 の DirectX 対応アプリケーションを D3D11 に置き換えたもので、作ってすぐコンパイルして動きます（`Include\d3d11\` を使う）。ProjectCmd に `-directX` を足しました（[projecteditor.md](./projecteditor.md)）。
+- ヘルプ メニューにバージョン情報を足しました。
+
+### Include
+
+- `Include\d3d11\dx_graphics.sbp` に `D3D_OK` と `dx_RestoreDevice` を足し、`dx_Present` を結果を返す `Function` にしました。
+
+### テスト
+
+- `Integer` のテスト `t_int16`（64bit・`-actba32`）と `lx_int16`（`-linux`）を足しました。
+- 無いメンバーと `#console` / `#prompt` のエラーを確かめるテストを足しました。
+
+### 内部の整理（動きは同じ）
+
+- ProjectEditor の `TextBuffer.sbp` を、行の計算と選択・カーソル移動の 2 つのファイルに分けました。
+- コンパイラの `LowFreeAstBufs` を表ごとの解放に分け、D3D11 の `dx_graphics.sbp` の解放と初期化の失敗の処理をまとめました。
+
 ## v0.2.1（v0.2.0 からの変更点）
 
 v0.2.0 で残っていた A 版の API を UTF-8 にそろえ、ProjectEditor の AB4 プロジェクト作成で作れる種類を増やした更新です。
@@ -20,25 +52,14 @@ v0.2.0 に続けて、日本語のパスや文字列が CP932 になっていた
 - ProjectEditor が自分で Declare していた W 版の API（メニュー・メッセージボックス・ダイアログ・フォルダーの選択・デザイナーのフォント）を、標準の UTF-8 のラッパーにしました。デザイナーのフォント名は UTF-8 で、31 バイトに入らないときは CP932 にします。
 - `IsChar*` は 1 バイトを受けるので A 版のままです（ASCII だけに使ってください）。
 
-### コンパイラ
-
-- 変数に無いメンバーを付けると、コンパイルエラーにしました（`Dim s As String` の `s.aroha`、`Dim a As Integer` の `a.Len`、`Type` に無いフィールド、`With` の対象が Type でないときの `.x`）。これまではエラーにならず、でたらめな値を読んでいました。
-- `#console` と `#prompt`（または `#n88basic`）を両方書くと、「`#console と #prompt は同時に定義できません`」のエラーにしました。これまでは `Locate` の二重定義のエラーでした。
-- 式の中で見つけたエラー（Private のメンバーなど）の場所が `default.idx(1)` になっていたのを、その文の行にしました。
-
 ### ProjectEditor
 
 - AB4 プロジェクトの作成で「EXE - ベースなし」と「DLL - プロシージャ ライブラリ」を作れるようにしました。どちらも AB 4.20 が作るものとバイト単位で同じです。ベースなし・DLL では「Hello world! を表示」は灰色になります。ProjectCmd に `-noBase` / `-dll` を足しました（[projecteditor.md](./projecteditor.md)）。
 - DLL のプロジェクトでは、デバッグのメニューとツールバーのデバッグのボタンを灰色にし、F5 / F10 / F11 でもデバッグ実行を始めません。
 - メッセージの窓を MDI の子にして下に置きました。デバッグの窓は、デバッグが終わったら隠します。
 
-### コンパイラ
-
-- `Integer` を AB 4.24 と同じ 2 バイトの符号つき整数（-32768〜32767）にしました（これまでは `Long` の別名の 4 バイト）。`SizeOf(Integer)` は 2 で、`Type` のメンバ・配列の並びも AB4 と同じ 2 バイトです。40000 を入れると -25536 になります。Win32 の `int` を受けていた `WSACleanup` の戻り値は `Long` にしました。4 バイトを当てにしていたコードは `Long` に直してください（[language.md §2](./language.md#2-型)）。
-
 ### テスト
 
-- `Integer` のテスト `t_int16`（64bit・`-actba32`）と `lx_int16`（`-linux`）を足しました。
 - UTF-8 の API のユニットテスト `PrintUtf8Test`・`FindTextUtf8Test`・`SpiUtf8Test`・`PropUtf8Test` を足しました。
 - 音の出力デバイスが無いとき（CI）は MCI のテストを、プリンターが無いときと同じく飛ばします。
 - CI（ANSI コードページ 1252・8.3 の短い名前の TEMP）で落ちていた `FileUtf8Test`・`ShellUtf8Test` を直しました。
