@@ -25,8 +25,8 @@
 
 ### P1 — 言語・相互運用
 
-- **`Integer` の大きさ**: ActBa64 は 4 バイト（`Long` の別名）、AB 4.24 は 2 バイト。2 バイトに合わせるか今のままにするかを決める（[different.md](./different.md#動作が異なるもの) に相違点として記載）
 - **Prompt 窓**: `basic\prompt.sbp` 相当（`Color`・Prompt 窓の `Locate` / `Cls` / `Inkey$` / `Input$`）。いまは `#n88basic` / `#prompt` の N88 画面だけ
+
 ### P2 — OOP・メディア・規模
 
 - **ネスト手続き**（AB 4.24 の BasicCompiler もネストした `Sub` で落ちるので、4.24 の互換のためには要らない）
