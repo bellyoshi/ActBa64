@@ -25,11 +25,13 @@
 
 ### P1 — 言語・相互運用
 
-（当面なし。次は P2）
-
+- **`Integer` の大きさ**: ActBa64 は 4 バイト（`Long` の別名）、AB 4.24 は 2 バイト。2 バイトに合わせるか今のままにするかを決める（[different.md](./different.md#動作が異なるもの) に相違点として記載）
+- **存在しないメンバーをエラーにする**: `Dim s As String` の `s.Length` や `s.Foo` がコンパイルを通り、でたらめな値（`1074019691` など）を返す。String や基本型の変数に `.名前` を付けたらエラーにする
+- **Prompt 窓**: `basic\prompt.sbp` 相当（`Color`・Prompt 窓の `Locate` / `Cls` / `Inkey$` / `Input$`）。いまは `#n88basic` / `#prompt` の N88 画面だけ
+- **`#console` と `#prompt` の同時指定**: `Locate` の二重定義でコンパイルエラーになる。後ろの指定を優先するか、分かりやすいエラーにする
 ### P2 — OOP・メディア・規模
 
-- **ネスト手続き**
+- **ネスト手続き**（AB 4.24 の BasicCompiler もネストした `Sub` で落ちるので、4.24 の互換のためには要らない）
 - **`Int64` / `QWord`** の `-actba32` の配列・Type のメンバ・Declare と関数ポインタの仮引数（スカラー・仮引数・戻り値・演算は済み）
 - **符号無し演算**の AB 4.20 ルール完全化
 - **DirectX 高レベル**: `CImage2D` / `CMeshModel` / `CRectPolygon`、`dx_input` / `dx_music` の D3D11・XAudio2 等への置き換え
@@ -39,7 +41,26 @@
 
 ### P3 — 保留・非推奨に近い
 
-- **`On Error` / `Resume`** — 現代コードでは優先低。デバッガ・明示チェックを推奨
+- **`On Error` / `Resume`** — 現代コードでは優先低。デバッガ・明示チェックを推奨。AB 4.24 の BasicHelp の目次に無く、AB 4.24 の BasicCompiler でもエラーになる
+
+---
+
+## AB 4.24 との突き合わせ（2026-11-29）
+
+AB 4.24 の BasicHelp.chm の目次と付属 Include（`basic\function.sbp` / `command.sbp` / `prompt.sbp`、`memory.sbp`、`system\string.sbp`）にある命令・関数を、小さなプログラムで ActBa64 と AB 4.24 の BasicCompiler の両方にかけた結果。
+
+- **通ったもの**: `Abs` `Atn` `Cos` `Exp` `Fix` `Int` `Log` `Rnd` / `Randomize` `Sgn` `Sin` `Sqr` `Tan`、`CDbl` `CInt` `CSng` `CDWord`、`HIBYTE` `LOBYTE` `HIWORD` `LOWORD` `MAKELONG` `MAKEWORD`、`Space$` `String$` `InStr` `Val`（`&H` `&O` 指数）`Hex$` `Oct$`、`_splitpath`、`malloc` `calloc` `realloc` `free`、`memcmp`、`GetBasicColor`、`pow` `ipow` `ldexp` `rand` `srand`、`Set*` / `Get*`、`Print Using`、`Write`、`Dim` の初期値、多次元配列、`With`、`Enum`、`TypeDef`、`Private`。BasicHelp の Win32API の章の 449 項目は、ヘルプ側の綴り違いと MCI の定数を除き、すべて Include にある
+- **ActBa64 に無いもの**: 上の P1 の項目、DirectX 9 の高レベル部品（下の表）、`Field` の変数割り当て形、`#resource` の MENU / DIALOG / VERSIONINFO、RAD の残り
+- **AB 4.24 にも無かったもの**（互換の対象外）: `On Error` / `Resume`、ネストした手続き、値を持つ `#define`、代入先の `Mid$`、`Swap`、`Static` 変数、`Enum名.メンバ`
+
+## AB 5.0 の言語機能
+
+[activebasic-versions.md](./activebasic-versions.md) のとおり 5.0 は対応しないが、予定していた機能は少しずつ取り込む。AB 5.0 の `ablib\src\Classes` で使われている書き方を ActBa64 にかけた結果（2026-11-29）。
+
+| 状態 | 項目 |
+|---|---|
+| 使える | `#require`、引数つきの `Const`（`Const SQ(x) = ...`）、`/* */` のコメント、`Protected`、`Dim x = 値`（型を推定）、`Dim c As C(引数)`（コンストラクタに渡す）、`Delete` しない `New` |
+| 使えない | `Namespace` / `Imports`、`Interface` / `Implements`、`Abstract`、`Delegate`、`Try` / `Catch` / `Finally` / `Throw`、`Foreach`、ジェネリクス（`Class List<T>`）、演算子の多重定義（`Function Operator +`）、`Static` のメンバーとメソッド、クラスの中の `Const`、`Nothing` / `Is`、`Return 値`、`AndAlso` / `OrElse`、`SByte` / `Boolean` 型、`For` での暗黙の変数宣言、`Object` / `String` クラスと `System.*` のクラス群（`Console.WriteLine` など） |
 
 ---
 
@@ -47,10 +68,10 @@
 
 | 項目 | メモ（AB 4.20 参照） |
 |---|---|
-| `On Error` / `Resume` | エラートラップ（4.20 制御命令） |
+| `On Error` / `Resume` | エラートラップ（4.20 制御命令とされるが、AB 4.24 の BasicCompiler はエラー） |
 | プリプロセス自動定義 | `_WIN64` / `_AB_VER4` 等は有。`_DEBUG` は `-debug` のときだけ定義。`-debug` は `.abdbg` も書く（デバッガー本体は [debugger.md](./debugger.md) の D1 から） |
 | `#resource` の MENU / DIALOG / VERSIONINFO | ICON / BITMAP は `src/rc` の `rc.exe`。その他の rc 文は未 |
-| ネスト手続き | 4.20 は Sub/Function 内定義可 |
+| ネスト手続き | 4.20 は Sub/Function 内定義可とされるが、AB 4.24 の BasicCompiler は落ちる |
 | 関数ポインタの厳密シグネチャ照合 | 引数型の照合は未 |
 | `Int64` / `QWord` | 4.20 基本型一覧。64bit 出力と `-linux` は済み。`-actba32`（edx:eax の組）はスカラー・仮引数・戻り値・演算が済み、配列・Type のメンバ・Declare と関数ポインタの仮引数は 32bit として読み警告を出す（`Char` は `Byte`） |
 

@@ -22,7 +22,8 @@
 |---|---|---|
 | `#ifdef` / `#ifndef` | 条件付きコンパイル（`_DEBUG`, `_WIN64`, `_AB_VER4` 等を自動定義） | 構文は [language.md §7.7](./language.md#77-条件付きコンパイル)。`.pj` の各ソースと `#include` にも適用する。自動定義は **`_WIN64`（64bit 時）、`_AB_VER4`、`_ACTBA64`**。`_DEBUG` は自動定義せず、`-debug` を付けたときだけ定義する（デバッグ情報 `.abdbg` も書く。デバッガーは作っているところ: [debugger.md](./debugger.md)）。`_ACTBA64` は AB 4.20 には無い |
 | `#include` の再取り込み | 同じパスを複数回 `#include` すると、都度展開される | **パス単位で一度だけ**（2 回目以降はスキップ。AB 4.20 の都度展開とは異なる） |
-| `On Error` / `Resume` | エラートラップ | 非対応 |
+| `On Error` / `Resume` | AB 4.24 の BasicHelp の目次には無く、AB 4.24 の BasicCompiler でもコンパイルエラー | 非対応（AB 4.24 と同じ） |
+| `#define` | `#ifdef` / `#ifndef` で調べるだけの名前を定義する（値は持てない） | 同じ。`#define N 5` の `N` を式で使うとエラー（AB 4.24 も同じ）。値の定数は `Const` |
 
 ### 言語機能
 
@@ -44,6 +45,9 @@
 | `Cls` | Prompt 窓のクリア | コンソール全面クリア（Prompt 窓ではない。引数は受け取るが常にテキスト画面） |
 | `Inkey$` | `Inkey$()` — 非同期 1 文字 | **`#n88basic` / `#prompt` のみ**（`n88key.abp`）。窓の `WM_KEYDOWN`。無ければ `""` |
 | `Input$(Length)` | 同期、指定長読み取り | **`#n88basic` / `#prompt` のみ**。同じキーを `Length` 文字待つ |
+| `Color` / `Locate`（Prompt 窓） | `basic\prompt.sbp` の Prompt 窓の文字色・カーソル位置 | `#console` には `Color` が無い（`API / 関数 'Color' が見つかりません`。AB 4.24 も `#console` ではエラー）。`Locate` は `#console` ではコンソールのカーソル、`#n88basic` / `#prompt` では N88 の画面 |
+| `#console` と `#prompt` を両方書く | — | `Locate` が二度定義になりコンパイルエラー（`n88graph.abp(521): 'Locate' はすでに定義されています`）。どちらか一方にする |
+| `Debug` | プログラムを止めてブレーク ポイント ダイアログを出す（IDE のデバッガー） | デバッガー（`abdbg.exe`）の下で動いているときだけ止まる（`IsDebuggerPresent` を見て `DebugBreak`）。デバッガー無しで動かしたときと `-linux` では何もしない（[debugger.md](./debugger.md#debug-文)） |
 | RAD / `#RESOURCE` | Project Editor・リソース | `#resource` 埋め込みは部分対応。RAD / `.pj` `#RESOURCE=` は未 |
 
 ---
@@ -63,6 +67,7 @@ BasicHelp どおりに書いても結果が一致しない、または別の経�
 | 組込 vs Include | `Left$` / `Len` / `InStr` / `Hex$` 等は `basic\function.sbp` 等 | **`Len` / `Asc` / `Chr$` / … / `ELM` / ビットマクロ等は組込**。`InStr` / `Hex$` / `Val` は **`StrUtils.abp`（`default.idx` 自動挿入）**。`GetByte` 等は **`Memory.abp`（同上）** |
 | 数学関数 | `Sin` / `Cos` / `Abs` / `Sqr` 等（浮動小数） | **`Math.abp` のマクローリン展開**。複雑な入れ子は一時変数経由が安全 |
 | `Int64` / `QWord` / `Char` | 基本型として定義 | 64bit 出力と `-linux` では 64bit の整数。変数・仮引数・Type メンバ（配列のメンバも）・配列・戻り値（Function / メソッド / Declare / 関数ポインタ）が 8 バイトで、算術・比較・`For`・`Select Case`・`Print` / `Str$`・`SizeOf` / `Len` も 64bit。Long は符号で、DWord と 4294967295 までの整数のリテラルは 0 で広げる。4294967295 を超える十進（`9223372036854775807` まで）と 9〜16 桁の `&H` は Int64 のリテラル。QWord は、両辺とも符号なし（QWord・DWord・非負のリテラル）の `\` `Mod` と比較が符号なし、`>>` は論理シフト、Double との変換は 2^63 以上も正しく（符号なしの規則は 64bit の式だけで、DWord どうしの 32bit の演算は従来どおり）。`Val` は Double を経るので 2^53 まで正確。**`-actba32`** も 64bit の整数で、値は `edx:eax` の組（変数・仮引数・ByRef・戻り値（Function / メソッド / Declare）・算術・比較・シフト・`For`・Double との変換・`Print` / `Str$`・リテラル）。`\` `Mod` は ntdll の `_alldiv` などを呼ぶ。**`-actba32` の配列・Type のメンバ・Declare と関数ポインタの仮引数はまだ 32bit** で、そこの `QWord` を `DWord`、`Int64` を `Long` として読み `64-bit integers are not supported` の警告を出す。`DWord` は Double への変換だけ符号なし（DWord の配列・ポインタ先・`Function As DWord` の戻り値は Long と同じ）。型の位置（`As` / `SizeOf(` の後ろ）の **`Char` は `Byte`**（変数名の `char` はそのまま） |
+| `Integer` | 2 バイトの符号つき整数（AB 4.24 の `SizeOf(Integer)` は 2） | **4 バイト**（`Long` の別名。`SizeOf(Integer)` は 4、40000 も入る）。`Integer` の配列や `Type` のメンバでバイト位置を前提にしたコード、2 バイトでのあふれを当てにしたコードは結果が変わる。2 バイトが要るところは `Word`（符号なし） |
 | DLL 再配置 | ロード時のベース再配置 | DLL は末尾に `.reloc` を出す。32bit は絶対アドレスの HIGHLOW。64bit は空の再配置表（コードは RIP 相対）。EXE は出さない。`DYNAMIC_BASE` は立てないので、優先ベースが空いていればそのまま、塞がっていればローダーが移動する |
 | 例外の巻き戻し情報（`.pdata`） | （AB4 は 32bit のみ） | 64bit の Windows の exe / DLL は `.pdata` を出す（`PeUnwind.abp`）。手続きはどれも `push rbp; mov rbp, rsp; sub rsp, N` で始まるので、rbp をフレーム レジスタにした UNWIND_INFO 1 つを全部の関数で共有する。これで OS が例外を配るときや `RtlCaptureStackBackTrace` で呼び出し履歴をたどれ、NULL の参照などはデバッガー無しでも c0000005 で終わる（以前は新しい Windows で c0000409 の fail fast になることがあった。`test/t_unwind_null.abp` / `t_unwind_walk.abp`）。`-actba32`（ebp の鎖）と `-linux` は出さない |
 | `Function` の `As` 省略 | 戻り値の型を省くと既定の型（Double） | 戻り値は **Double**。戻り値に代入しなければ 0。型を推定できないので `cannot infer the type of Function 'f'; treated as Double` の警告を出す（コンパイルは続ける）。クラスのメソッドで `As` を省いた `Function` は従来どおり Long |
