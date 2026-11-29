@@ -132,189 +132,167 @@ End Function
 
 Function LowExprVar(ctx As *LowerCtx, idx As Long) As Long
     Dim stackPad(LOW_STACK_PAD - 1) As Byte
-    Dim vOff As Long
-    Dim vTy As Long
-    Dim vTypeIdx As Long
-    Dim vByRef As Long
-    Dim vGlob As Long
-    Dim ast As *Ast
     Dim name(SYM_NAME_LEN - 1) As Byte
-    Dim list As *IrList
-
-    LowExprVar = 0
-    ast = ctx->ast
-    list = ctx->list
-
-    AstCopyName(ast, idx, VarPtr(name))
-    If LowExprVarConst(ctx, VarPtr(name)) Then
-        LowExprVar = 1
-        Exit Function
-    End If
-    If Not LowLookupVar(ctx, VarPtr(name), VarPtr(vOff), VarPtr(vTy), VarPtr(vTypeIdx), VarPtr(vByRef), VarPtr(vGlob)) Then
-        LowExprVar = LowAB2FuncAddr(ctx, VarPtr(name))
-        If LowExprVar <> 0 Then Exit Function
-        LowerDiagError(ctx, idx, LowUndefMsg$(VarPtr(name)))
-        Exit Function
-    End If
-    ' 配列名は値として使うと先頭アドレス（ofn.lpstrFile = b など）
-    If LowIsArrTy(vTy) Then
-        LowExprVar = LowAddr(ctx, idx)
-        Exit Function
-    End If
-    ' ByRef の整数は宣言の幅で読む（Long は 4 バイト。64bit でも隣の要素を読まない）
-    If vByRef <> 0 And LowByRefWidth(vTy, vTypeIdx) < 8 Then
-        LowEmitLoadOff(list, vOff, vGlob)
-        LowLoadSized(list, LowByRefWidth(vTy, vTypeIdx))
-        LowEmitSx16If(list, vTy, vTypeIdx)
-        LowExprVar = 1
-        Exit Function
-    End If
-    LowEmitLoadVarVal(list, vOff, LowMoveTy(vTy, vTypeIdx), vByRef, vGlob)
-    ' Integer の枠は下位 2 バイトだけが値（書くときは切り詰めない）
-    LowEmitSx16If(list, vTy, vTypeIdx)
     LowExprVar = 1
+    AstCopyName(ctx->ast, idx, VarPtr(name))
+    If LowExprVarConst(ctx, VarPtr(name)) Then Exit Function
+    LowExprVar = LowExprVarLookup(ctx, idx, VarPtr(name))
 End Function
 
+' 変数でなければ AB2 の関数のアドレス、それも無ければ未定義のエラー
+Function LowExprVarLookup(ctx As *LowerCtx, idx As Long, name As *Byte) As Long
+    Dim v As LowVarInfo
+    If LowLookupVarV(ctx, name, VarPtr(v)) Then
+        LowExprVarLookup = LowExprVarLoad(ctx, idx, VarPtr(v))
+        Exit Function
+    End If
+    LowExprVarLookup = LowAB2FuncAddr(ctx, name)
+    If LowExprVarLookup = 0 Then LowerDiagError(ctx, idx, LowUndefMsg$(name))
+End Function
+
+' 配列名は値として使うと先頭アドレス（ofn.lpstrFile = b など）。
+' Integer の枠は下位 2 バイトだけが値（書くときは切り詰めない）
+Function LowExprVarLoad(ctx As *LowerCtx, idx As Long, v As *LowVarInfo) As Long
+    LowExprVarLoad = 1
+    If LowIsArrTy(v->ty) Then
+        LowExprVarLoad = LowAddr(ctx, idx)
+        Exit Function
+    End If
+    If Not LowExprVarByRef(ctx->list, v) Then LowEmitLoadVarVal(ctx->list, v->off, LowMoveTy(v->ty, v->ti), v->br, v->gl)
+    LowEmitSx16If(ctx->list, v->ty, v->ti)
+End Function
+
+' ByRef の整数は宣言の幅で読む（Long は 4 バイト。64bit でも隣の要素を読まない）
+Function LowExprVarByRef(list As *IrList, v As *LowVarInfo) As boolean
+    LowExprVarByRef = false
+    If v->br = 0 Or LowByRefWidth(v->ty, v->ti) >= 8 Then Exit Function
+    LowEmitLoadOff(list, v->off, v->gl)
+    LowLoadSized(list, LowByRefWidth(v->ty, v->ti))
+    LowExprVarByRef = true
+End Function
+
+' 配列のフィールドは配列名と同じく先頭アドレスを値にする（lstrcpy(t.buf, ...) など）
 Function LowExprMember(ctx As *LowerCtx, idx As Long) As Long
     Dim stackPad(LOW_STACK_PAD - 1) As Byte
-    Dim vOff As Long
-    Dim vTy As Long
-    Dim vTypeIdx As Long
-    Dim vByRef As Long
-    Dim vGlob As Long
-    Dim ast As *Ast
-    Dim name(SYM_NAME_LEN - 1) As Byte
-    Dim buf(TEXT_LEN - 1) As Byte
-    Dim list As *IrList
-    Dim typeTable As *TypeTable
-    Dim fieldOff As Long
-    Dim fieldSize As Long
-    Dim fieldCount As Long
-    Dim typeIdx As Long
-
     LowExprMember = 0
-    ast = ctx->ast
-    list = ctx->list
-    typeTable = ast->types
-
     If LowAddr(ctx, idx) = 0 Then Exit Function
-    ' 配列のフィールドは配列名と同じく先頭アドレスを値にする（lstrcpy(t.buf, ...) など）
-    If LowMemberIsArr(ctx, idx) <> 0 Then
-        LowExprMember = 1
-        Exit Function
+    LowExprMember = 1
+    If LowMemberIsArr(ctx, idx) <> 0 Then Exit Function
+    LowExprMember = LowExprMemberLoad(ctx, idx)
+End Function
+
+Function LowExprMemberLoad(ctx As *LowerCtx, idx As Long) As Long
+    Dim buf(TEXT_LEN - 1) As Byte
+    If LowMemberBaseName(ctx, idx, VarPtr(buf)) Then
+        LowExprMemberLoad = LowExprMemberVar(ctx, idx, VarPtr(buf))
+    Else
+        LowExprMemberLoad = LowExprMemSized(ctx, idx, ctx->list)
     End If
-    AstCopyName(ast, idx, VarPtr(name))
-    If Not LowMemberBaseName(ctx, idx, VarPtr(buf)) Then
-        LowExprMember = LowExprMemSized(ctx, idx, list)
-        Exit Function
-    End If
-    If Not LowLookupVar(ctx, VarPtr(buf), VarPtr(vOff), VarPtr(vTy), VarPtr(vTypeIdx), VarPtr(vByRef), VarPtr(vGlob)) Then
+End Function
+
+' base はメンバの左の変数の名前
+Function LowExprMemberVar(ctx As *LowerCtx, idx As Long, base As *Byte) As Long
+    Dim v As LowVarInfo
+    LowExprMemberVar = 0
+    If Not LowLookupVarV(ctx, base, VarPtr(v)) Then
         ctx->err = 1
         Exit Function
     End If
-    typeIdx = vTypeIdx
-    If TyFindField(typeTable, typeIdx, VarPtr(name), fieldOff, fieldSize, fieldCount) = 0 Then
-        LowLoadSized(list, LowTyNbytes(vTy))
-        LowExprMember = 1
-        Exit Function
+    LowExprMemberField(ctx, idx, VarPtr(v))
+    LowExprMemberVar = 1
+End Function
+
+' フィールドが無ければ変数の型の大きさで読む
+Sub LowExprMemberField(ctx As *LowerCtx, idx As Long, v As *LowVarInfo)
+    Dim sz As Long
+    sz = LowMemberFieldSize(ctx, idx, v->ti)
+    If sz < 0 Then
+        LowLoadSized(ctx->list, LowTyNbytes(v->ty))
+        Exit Sub
     End If
-    LowLoadSized(list, fieldSize)
-    LowMemberSx16(ctx, idx, list, fieldSize)
-    LowExprMember = 1
+    LowLoadSized(ctx->list, sz)
+    LowMemberSx16(ctx, idx, ctx->list, sz)
+End Sub
+
+' Type の番号 ti にメンバ idx の名前のフィールドがあればその大きさ、無ければ -1
+Function LowMemberFieldSize(ctx As *LowerCtx, idx As Long, ti As Long) As Long
+    Dim name(SYM_NAME_LEN - 1) As Byte
+    Dim fieldOff As Long, fieldSize As Long, fieldCount As Long
+    Dim ast As *Ast
+    ast = ctx->ast
+    AstCopyName(ast, idx, VarPtr(name))
+    LowMemberFieldSize = -1
+    If TyFindField(ast->types, ti, VarPtr(name), fieldOff, fieldSize, fieldCount) <> 0 Then LowMemberFieldSize = fieldSize
 End Function
 
 ' base が AST_MEMBER の添字（UDT 配列フィールド / ポインタフィールド）
 Function LowExprIndexMember(ctx As *LowerCtx, idx As Long) As Long
-    Dim vOff As Long
-    Dim vTy As Long
-    Dim vTypeIdx As Long
-    Dim vByRef As Long
-    Dim vGlob As Long
-    Dim nodes As *AstNode
-    Dim ast As *Ast
-    Dim name(SYM_NAME_LEN - 1) As Byte
-    Dim buf(TEXT_LEN - 1) As Byte
-    Dim list As *IrList
-    Dim typeTable As *TypeTable
-    Dim fieldOff As Long
-    Dim fieldSize As Long
-    Dim fieldCount As Long
-    Dim fieldTy As Long
-    Dim typeIdx As Long
-    Dim base As Long
-
+    Dim fieldOff As Long, fieldSize As Long, fieldCount As Long, fieldTy As Long
     LowExprIndexMember = 0
-    ast = ctx->ast
-    list = ctx->list
-    nodes = ast->nodes
-    typeTable = ast->types
-    base = nodes[idx].left
     If LowAddr(ctx, idx) = 0 Then Exit Function
-    AstCopyName(ast, base, VarPtr(name))
     ' ネストしたメンバ（h.Raw.GameID[3]）や *T の -> もたどる
-    If Not LowResolveMemberField(ctx, base, fieldOff, fieldSize, fieldCount, fieldTy) Then
-        ctx->err = 1
-        Exit Function
+    If LowResolveMemberField(ctx, LowNodeLeft(ctx, idx), fieldOff, fieldSize, fieldCount, fieldTy) Then
+        LowExprIndexMember = LowLoadIndexField(ctx->list, fieldSize, fieldCount, fieldTy)
     End If
+    If LowExprIndexMember = 0 Then ctx->err = 1
+End Function
+
+' 配列のフィールドの要素、またはポインタのフィールドの指す先を読む。読めない形なら 0
+Function LowLoadIndexField(list As *IrList, fieldSize As Long, fieldCount As Long, fieldTy As Long) As Long
+    LowLoadIndexField = 1
     If fieldCount > 1 Then
         LowLoadSized(list, fieldSize)
         If fieldSize = 2 And fieldTy = FIELDTY_INT16 Then IrEmit(list, OP_MOVSX_EAX_AX, 0, 0)
-    ElseIf fieldSize = TyPtrSize() Then
-        LowLoadSized(list, LowPtrFieldElemSize(fieldTy))
-        If fieldTy = FIELDTY_PTR_INT16 Then IrEmit(list, OP_MOVSX_EAX_AX, 0, 0)
-    Else
-        ctx->err = 1
         Exit Function
     End If
-    LowExprIndexMember = 1
+    LowLoadIndexField = LowLoadPtrField(list, fieldSize, fieldTy)
+End Function
+
+Function LowLoadPtrField(list As *IrList, fieldSize As Long, fieldTy As Long) As Long
+    LowLoadPtrField = 0
+    If fieldSize <> TyPtrSize() Then Exit Function
+    LowLoadSized(list, LowPtrFieldElemSize(fieldTy))
+    If fieldTy = FIELDTY_PTR_INT16 Then IrEmit(list, OP_MOVSX_EAX_AX, 0, 0)
+    LowLoadPtrField = 1
 End Function
 
 ' base が単純変数／ポインタの添字
 Function LowExprIndexBase(ctx As *LowerCtx, idx As Long) As Long
-    Dim vOff As Long
-    Dim vTy As Long
-    Dim vTypeIdx As Long
-    Dim vByRef As Long
-    Dim vGlob As Long
-    Dim nodes As *AstNode
-    Dim ast As *Ast
     Dim buf(TEXT_LEN - 1) As Byte
-    Dim list As *IrList
-    Dim base As Long
-
+    Dim v As LowVarInfo
     LowExprIndexBase = 0
-    ast = ctx->ast
-    list = ctx->list
-    nodes = ast->nodes
-    base = nodes[idx].left
     If LowAddr(ctx, idx) = 0 Then Exit Function
-    AstCopyStr(ast, base, VarPtr(buf))
-    If LowLookupVar(ctx, VarPtr(buf), VarPtr(vOff), VarPtr(vTy), VarPtr(vTypeIdx), VarPtr(vByRef), VarPtr(vGlob)) Then
-        vTy = LowElemTyOf(vTy, vTypeIdx)
-        If vTy = TY_PTR_LONG Or vTy = TY_LONG_ARR Then
-            LowLoadSized(list, 4)
-        ElseIf vTy = TY_WORD_ARR Or vTy = TY_INT16_ARR Then
-            LowLoadSized(list, 2)
-            If vTy = TY_INT16_ARR Then IrEmit(list, OP_MOVSX_EAX_AX, 0, 0)
-        ElseIf vTy = TY_PTR_BYTE Then
-            IrEmit(list, OP_LOADZX_BYTE_RAX, 0, 0)
-        ElseIf LowIsPtrSlot(vTy) <> 0 Then
-            IrEmit(list, OP_LOAD_PTR, 0, 0)
-        ElseIf vTy = TY_DOUBLE_ARR Or LowIsWideArr(vTy) <> 0 Then
-            LowLoadWide(list)
-        ElseIf vTy = TY_SINGLE_ARR Then
-            LowLoadSized(list, 4)
-        ElseIf vTy = TY_UDT_ARR Then
-            ' 要素全体の値ロードはしない（メンバアクセス経由）
-            ctx->err = 1
-            Exit Function
-        Else
-            IrEmit(list, OP_LOADZX_BYTE_RAX, 0, 0)
-        End If
-    Else
-        IrEmit(list, OP_LOADZX_BYTE_RAX, 0, 0)
+    AstCopyStr(ctx->ast, LowNodeLeft(ctx, idx), VarPtr(buf))
+    ' 引けない名前は 1 バイトずつ読む
+    If Not LowLookupVarV(ctx, VarPtr(buf), VarPtr(v)) Then v.ty = TY_PTR_BYTE
+    LowExprIndexBase = LowLoadIndexElem(ctx, LowElemTyOf(v.ty, v.ti))
+End Function
+
+Function LowLoadIndexElem(ctx As *LowerCtx, vTy As Long) As Long
+    LowLoadIndexElem = 1
+    If vTy = TY_UDT_ARR Then
+        ' 要素全体の値ロードはしない（メンバアクセス経由）
+        ctx->err = 1
+        LowLoadIndexElem = 0
+        Exit Function
     End If
-    LowExprIndexBase = 1
+    LowLoadElemTy(ctx->list, vTy)
+End Function
+
+Sub LowLoadElemTy(list As *IrList, vTy As Long)
+    If vTy = TY_DOUBLE_ARR Or LowIsWideArr(vTy) <> 0 Then
+        LowLoadWide(list)
+        Exit Sub
+    End If
+    IrEmit(list, LowIndexLoadOp(vTy), 0, 0)
+    If vTy = TY_INT16_ARR Then IrEmit(list, OP_MOVSX_EAX_AX, 0, 0)
+End Sub
+
+' 添字で要素を読む命令。*Long は 4 バイト、分からない型は 1 バイト
+Function LowIndexLoadOp(vTy As Long) As Long
+    LowIndexLoadOp = LowArrLoadOp(vTy)
+    If vTy = TY_PTR_LONG Then LowIndexLoadOp = OP_LOAD_DWORD_RAX
+    If LowIndexLoadOp = OP_NOP Then LowIndexLoadOp = OP_LOADZX_BYTE_RAX
 End Function
 
 Function LowExprIndex(ctx As *LowerCtx, idx As Long) As Long
