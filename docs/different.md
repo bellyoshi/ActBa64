@@ -22,7 +22,8 @@
 |---|---|---|
 | `#ifdef` / `#ifndef` | 条件付きコンパイル（`_DEBUG`, `_WIN64`, `_AB_VER4` 等を自動定義） | 構文は [language.md §7.7](./language.md#77-条件付きコンパイル)。`.pj` の各ソースと `#include` にも適用する。自動定義は **`_WIN64`（64bit 時）、`_AB_VER4`、`_ACTBA64`**。`_DEBUG` は自動定義せず、`-debug` を付けたときだけ定義する（デバッグ情報 `.abdbg` も書く。デバッガーは作っているところ: [debugger.md](./debugger.md)）。`_ACTBA64` は AB 4.20 には無い |
 | `#include` の再取り込み | 同じパスを複数回 `#include` すると、都度展開される | **パス単位で一度だけ**（2 回目以降はスキップ。AB 4.20 の都度展開とは異なる） |
-| `On Error` / `Resume` | エラートラップ | 非対応 |
+| `On Error` / `Resume` | AB 4.24 の BasicHelp の目次には無く、AB 4.24 の BasicCompiler でもコンパイルエラー | 非対応（AB 4.24 と同じ） |
+| `#define` | `#ifdef` / `#ifndef` で調べるだけの名前を定義する（値は持てない） | 同じ。`#define N 5` の `N` を式で使うとエラー（AB 4.24 も同じ）。値の定数は `Const` |
 
 ### 言語機能
 
@@ -44,6 +45,9 @@
 | `Cls` | Prompt 窓のクリア | コンソール全面クリア（Prompt 窓ではない。引数は受け取るが常にテキスト画面） |
 | `Inkey$` | `Inkey$()` — 非同期 1 文字 | **`#n88basic` / `#prompt` のみ**（`n88key.abp`）。窓の `WM_KEYDOWN`。無ければ `""` |
 | `Input$(Length)` | 同期、指定長読み取り | **`#n88basic` / `#prompt` のみ**。同じキーを `Length` 文字待つ |
+| `Color` / `Locate`（Prompt 窓） | `basic\prompt.sbp` の Prompt 窓の文字色・カーソル位置 | `#console` には `Color` が無い（`API / 関数 'Color' が見つかりません`。AB 4.24 も `#console` ではエラー）。`Locate` は `#console` ではコンソールのカーソル、`#n88basic` / `#prompt` では N88 の画面 |
+| `#console` と `#prompt` / `#n88basic` を両方書く | — | コンパイルエラー（`#console と #prompt は同時に定義できません`）。どちらか一方にする |
+| `Debug` | プログラムを止めてブレーク ポイント ダイアログを出す（IDE のデバッガー） | デバッガー（`abdbg.exe`）の下で動いているときだけ止まる（`IsDebuggerPresent` を見て `DebugBreak`）。デバッガー無しで動かしたときと `-linux` では何もしない（[debugger.md](./debugger.md#debug-文)） |
 | RAD / `#RESOURCE` | Project Editor・リソース | `#resource` 埋め込みは部分対応。RAD / `.pj` `#RESOURCE=` は未 |
 
 ---

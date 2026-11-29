@@ -185,6 +185,7 @@ Remove-Item -LiteralPath $tmpRc -Force
 Copy-Item -LiteralPath (Join-Path $Actba64Dir "actba_lang_ja.csv") -Destination (Join-Path $ReleaseDir "actba_lang_ja.csv") -Force
 Copy-Item -LiteralPath $IncludeSrc -Destination (Join-Path $ReleaseDir "Include") -Recurse -Force
 Copy-Item -LiteralPath $HelpSrc -Destination (Join-Path $ReleaseDir "help") -Recurse -Force
+Copy-Item -LiteralPath (Join-Path $EditorDir "templates") -Destination (Join-Path $ReleaseDir "templates") -Recurse -Force
 Get-ChildItem -LiteralPath $EditorDir -Filter "ProjectEditor_lang_*.csv" | ForEach-Object {
     Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $ReleaseDir $_.Name) -Force
 }

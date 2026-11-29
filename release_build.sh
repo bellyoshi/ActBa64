@@ -172,6 +172,7 @@ rm -rf "$TMP"
 cp "$CC_DIR/actba_lang_ja.csv" "$RELEASE_DIR/"
 cp -R "$INCLUDE_SRC" "$RELEASE_DIR/Include"
 cp -R "$HELP_SRC" "$RELEASE_DIR/help"
+cp -R "$EDITOR_DIR/templates" "$RELEASE_DIR/templates"
 for f in "$EDITOR_DIR"/ProjectEditor_lang_*.csv; do
     [ -f "$f" ] && cp "$f" "$RELEASE_DIR/"
 done

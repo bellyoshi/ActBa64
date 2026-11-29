@@ -1,6 +1,8 @@
 ' dx_graphics.sbp - D3D11 共通 API（AB 4.20 dx_graphics.sbp の D3D11 最小相当）
 ' 使用前に #include "d3d11.sbp" すること。
 
+Const D3D_OK = 0               ' dx_Present / dx_RestoreDevice の成功（AB 4.20 と同じ名前）
+
 Dim g_pDevice As *ID3D11Device
 Dim g_pContext As *ID3D11DeviceContext
 Dim g_pRasterizer As *ID3D11RasterizerState
@@ -70,30 +72,34 @@ Function dx_InitSwapChain(hWnd As DWord, bWindowMode As Long, ByRef sd As DXGI_S
 	sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT
 	sd.BufferCount = 1
 	sd.OutputWindow = hWnd
-	If bWindowMode Then
-		sd.Windowed = TRUE
-	Else
-		sd.Windowed = FALSE
-	End If
+	sd.Windowed = FALSE
+	If bWindowMode Then sd.Windowed = TRUE
 	sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD
 	dx_InitSwapChain = 1
 End Function
 
-Function dx_InitDevice(hWnd As DWord, ByRef sd As DXGI_SWAP_CHAIN_DESC) As Long
+' driver の種類で D3D11 のデバイスとスワップ チェーンを作る。HRESULT（0 で成功）
+Function DxCreateDevice(driver As DWord, ByRef sd As DXGI_SWAP_CHAIN_DESC) As DWord
 	Dim fl[1] As DWord
-	Dim hr As DWord
 	fl[0] = D3D_FEATURE_LEVEL_11_0
 	fl[1] = D3D_FEATURE_LEVEL_10_0
-	hr = D3D11CreateDeviceAndSwapChain(0, D3D_DRIVER_TYPE_HARDWARE, 0, 0, VarPtr(fl[0]), 2, D3D11_SDK_VERSION, VarPtr(sd), g_pSwapChain, g_pDevice, 0, g_pContext)
-	If hr Then
-		hr = D3D11CreateDeviceAndSwapChain(0, D3D_DRIVER_TYPE_WARP, 0, 0, VarPtr(fl[0]), 2, D3D11_SDK_VERSION, VarPtr(sd), g_pSwapChain, g_pDevice, 0, g_pContext)
-	End If
-	If hr Then
-		MessageBox(hWnd, "D3D11CreateDeviceAndSwapChain failed.", "Error", MB_OK or MB_ICONSTOP)
-		dx_InitDevice = 0
-		Exit Function
-	End If
+	DxCreateDevice = D3D11CreateDeviceAndSwapChain(0, driver, 0, 0, VarPtr(fl[0]), 2, D3D11_SDK_VERSION, VarPtr(sd), g_pSwapChain, g_pDevice, 0, g_pContext)
+End Function
+
+' ハードウェアで作れなければ WARP（ソフトウェア）で作る
+Function dx_InitDevice(hWnd As DWord, ByRef sd As DXGI_SWAP_CHAIN_DESC) As Long
 	dx_InitDevice = 1
+	If DxCreateDevice(D3D_DRIVER_TYPE_HARDWARE, sd) = 0 Then Exit Function
+	If DxCreateDevice(D3D_DRIVER_TYPE_WARP, sd) = 0 Then Exit Function
+	MessageBox(hWnd, "D3D11CreateDeviceAndSwapChain failed.", "Error", MB_OK or MB_ICONSTOP)
+	dx_InitDevice = 0
+End Function
+
+' 初期化の失敗。msg を出し、作ったものを片づけて 0 を返す
+Function DxInitFail(hWnd As DWord, msg As String) As Long
+	MessageBox(hWnd, StrPtr(msg), "Error", MB_OK or MB_ICONSTOP)
+	dx_Quit()
+	DxInitFail = 0
 End Function
 
 Function dx_InitRtv(hWnd As DWord) As Long
@@ -102,20 +108,10 @@ Function dx_InitRtv(hWnd As DWord) As Long
 	pBackBuffer = 0
 	dx_SetupTexture2dIid()
 	hr = g_pSwapChain->GetBuffer(0, IID_ID3D11Texture2D, VarPtr(pBackBuffer))
-	If hr Then
-		MessageBox(hWnd, "IDXGISwapChain::GetBuffer failed.", "Error", MB_OK or MB_ICONSTOP)
-		dx_Quit()
-		dx_InitRtv = 0
-		Exit Function
-	End If
+	If hr Then dx_InitRtv = DxInitFail(hWnd, "IDXGISwapChain::GetBuffer failed.") : Exit Function
 	hr = g_pDevice->CreateRenderTargetView(pBackBuffer, 0, VarPtr(g_pRTV))
 	pBackBuffer->Release()
-	If hr Then
-		MessageBox(hWnd, "CreateRenderTargetView failed.", "Error", MB_OK or MB_ICONSTOP)
-		dx_Quit()
-		dx_InitRtv = 0
-		Exit Function
-	End If
+	If hr Then dx_InitRtv = DxInitFail(hWnd, "CreateRenderTargetView failed.") : Exit Function
 	dx_InitRtv = 1
 End Function
 
@@ -125,14 +121,9 @@ Function dx_Init(hWnd As DWord, ScreenX As Long, ScreenY As Long, bWindowMode As
 	g_dxHwnd = hWnd
 	dx_InitViewport(hWnd, ScreenX, ScreenY)
 	dx_InitSwapChain(hWnd, bWindowMode, sd)
-	If dx_InitDevice(hWnd, sd) = 0 Then
-		dx_Init = 0
-		Exit Function
-	End If
-	If dx_InitRtv(hWnd) = 0 Then
-		dx_Init = 0
-		Exit Function
-	End If
+	dx_Init = 0
+	If dx_InitDevice(hWnd, sd) = 0 Then Exit Function
+	If dx_InitRtv(hWnd) = 0 Then Exit Function
 	dx_Init = 1
 End Function
 
@@ -167,9 +158,20 @@ End Sub
 Sub dx_EndScene()
 End Sub
 
-Sub dx_Present()
-	If g_pSwapChain Then g_pSwapChain->Present(1, 0)
-End Sub
+' AB 4.20 と同じく、うまくいけば D3D_OK。失敗なら IDXGISwapChain::Present の HRESULT
+' （DXGI_STATUS_OCCLUDED などの成功の値も D3D_OK にする）
+Function dx_Present() As DWord
+	Dim hr As DWord
+	dx_Present = D3D_OK
+	If g_pSwapChain = 0 Then Exit Function
+	hr = g_pSwapChain->Present(1, 0)
+	If (hr And &H80000000) <> 0 Then dx_Present = hr
+End Function
+
+' AB 4.20 の dx_RestoreDevice の代わり。D3D11 は D3D9 のようにデバイスを失わないので、いつも D3D_OK
+Function dx_RestoreDevice() As DWord
+	dx_RestoreDevice = D3D_OK
+End Function
 
 Sub dx_DrawText(x As Long, y As Long, psz As BytePtr, d3dColor As DWord)
 	Dim hdc As HDC
@@ -211,21 +213,15 @@ Function DxMakeRast(mode As Long) As *ID3D11RasterizerState
 	DxMakeRast = pNew
 End Function
 
-Sub DxDropRast()
-	If g_pRasterizer = 0 Then Exit Sub
-	g_pRasterizer->Release()
-	g_pRasterizer = 0
-End Sub
-
 Sub DxApplyRast(pNew As *ID3D11RasterizerState)
 	g_pContext->RSSetState(pNew)
-	DxDropRast()
+	dx_ReleaseCom(g_pRasterizer)
 	g_pRasterizer = pNew
 End Sub
 
 Sub DxQuitRast()
 	If g_pContext <> 0 Then g_pContext->RSSetState(0)
-	DxDropRast()
+	dx_ReleaseCom(g_pRasterizer)
 End Sub
 
 Sub dx_SetCullMode(CullMode As Long)
@@ -237,36 +233,13 @@ Sub dx_SetCullMode(CullMode As Long)
 	DxApplyRast(pNew)
 End Sub
 
-Sub DxRelRtv()
-	If g_pRTV = 0 Then Exit Sub
-	g_pRTV->Release()
-	g_pRTV = 0
-End Sub
-
-Sub DxRelCtx()
-	If g_pContext = 0 Then Exit Sub
-	g_pContext->Release()
-	g_pContext = 0
-End Sub
-
-Sub DxRelSwap()
-	If g_pSwapChain = 0 Then Exit Sub
-	g_pSwapChain->Release()
-	g_pSwapChain = 0
-End Sub
-
-Sub DxRelDev()
-	If g_pDevice = 0 Then Exit Sub
-	g_pDevice->Release()
-	g_pDevice = 0
-End Sub
-
+' dx_ReleaseCom は dx_shader.sbp
 Sub dx_Quit()
 	DxQuitRast()
-	DxRelRtv()
-	DxRelCtx()
-	DxRelSwap()
-	DxRelDev()
+	dx_ReleaseCom(g_pRTV)
+	dx_ReleaseCom(g_pContext)
+	dx_ReleaseCom(g_pSwapChain)
+	dx_ReleaseCom(g_pDevice)
 	g_dxHwnd = 0
 	CoUninitialize()
 End Sub
