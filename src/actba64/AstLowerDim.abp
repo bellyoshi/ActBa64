@@ -181,64 +181,78 @@ End Function
 ' 2D non-UDT arrays store len0=(bound0+1) in typeIdx. Rank >= 3 stores a stride-pool id.
 ' 戻り値 true : 正常終了  false : エラーあり
 Function LowRegisterDimNode(ctx As *LowerCtx, dimIdx As Long, asGlob As Long) As boolean
-    Dim nodes As *AstNode
-    Dim ast As *Ast
     Dim namePtr(SYM_NAME_LEN - 1) As Byte
-    Dim typeKind As Long
-    Dim nbytes As Long
-    Dim typeIdx As Long
-    Dim arrLen0 As Long
-    Dim si As Long
-
+    Dim typeKind As Long, nbytes As Long, typeIdx As Long, si As Long
     LowRegisterDimNode = false
+    AstCopyName(ctx->ast, dimIdx, VarPtr(namePtr))
+    If Not LowDimSizeTi(ctx, dimIdx, VarPtr(namePtr), typeKind, nbytes, typeIdx) Then Exit Function
+    si = LowDimAddSym(ctx, VarPtr(namePtr), typeKind, nbytes, typeIdx, asGlob)
+    If si < 0 Then Exit Function
+    LowRegisterDimNode = LowDimNoteAll(ctx, dimIdx, si, asGlob)
+End Function
+
+' 型・大きさ・typeIdx（Type の番号・2 次元の len0・刻みの表・印）を求める
+Function LowDimSizeTi(ctx As *LowerCtx, dimIdx As Long, name As *Byte, ByRef typeKind As Long, ByRef nbytes As Long, ByRef typeIdx As Long) As boolean
+    Dim arrLen0 As Long
+    LowDimSizeTi = false
+    typeKind = LowDimInitKind(ctx, dimIdx, nbytes, typeIdx)
+    If Not LowDimArrBytes(ctx, dimIdx, typeKind, nbytes, arrLen0) Then Exit Function
+    If Not LowDimFixedBytes(ctx, dimIdx, typeKind, name, nbytes, typeIdx) Then Exit Function
+    typeIdx = LowDimTiFix(ctx, dimIdx, typeKind, typeIdx, arrLen0)
+    LowDimSizeTi = true
+End Function
+
+Function LowDimInitKind(ctx As *LowerCtx, dimIdx As Long, ByRef nbytes As Long, ByRef typeIdx As Long) As Long
+    Dim nodes As *AstNode
     g_dimPool = -1
-    ast = ctx->ast
-    nodes = ast->nodes
-    AstCopyName(ast, dimIdx, VarPtr(namePtr))
-    typeKind = nodes[dimIdx].num
     nbytes = 8
     typeIdx = -1
-    arrLen0 = -1
-    If Not LowDimArrBytes(ctx, dimIdx, typeKind, nbytes, arrLen0) Then Exit Function
-    If Not LowDimFixedBytes(ctx, dimIdx, typeKind, VarPtr(namePtr), nbytes, typeIdx) Then Exit Function
-    If arrLen0 > 0 Then
-        If typeKind <> TY_UDT_ARR And typeKind <> TY_UDT And typeKind <> TY_PTR_UDT And typeKind <> TY_PTR_FUNC Then
-            typeIdx = arrLen0
-        End If
-    End If
-    If g_dimPool >= 0 Then
-        If typeKind <> TY_UDT_ARR And typeKind <> TY_UDT And typeKind <> TY_PTR_UDT And typeKind <> TY_PTR_FUNC Then
-            typeIdx = g_dimPool + ARR_POOL_BIT
-        End If
-    End If
-    If typeKind = TY_LONG Then
-        If nodes[dimIdx].extra = LOW_PTI_VOID Then typeIdx = LOW_PTI_VOID
-        If nodes[dimIdx].extra = LOW_PTI_PW Then typeIdx = LOW_PTI_PW
-        If nodes[dimIdx].extra = LOW_PTI_U32 Then typeIdx = LOW_PTI_U32
-        If nodes[dimIdx].extra = LOW_PTI_S16 Then typeIdx = LOW_PTI_S16
-        If nodes[dimIdx].extra = LOW_PTI_I64 Then typeIdx = LOW_PTI_I64
-        If nodes[dimIdx].extra = LOW_PTI_U64 Then typeIdx = LOW_PTI_U64
-    End If
+    nodes = LowAstNodes(ctx)
+    LowDimInitKind = nodes[dimIdx].num
+End Function
+
+Function LowDimTiFix(ctx As *LowerCtx, dimIdx As Long, typeKind As Long, typeIdx As Long, arrLen0 As Long) As Long
+    Dim nodes As *AstNode
+    nodes = LowAstNodes(ctx)
+    LowDimTiFix = LowDimTiArr(typeKind, typeIdx, arrLen0)
+    If typeKind = TY_LONG Then LowDimTiFix = LowDimLongMark(LowDimTiFix, nodes[dimIdx].extra)
     ' *Double / *Word などの要素の型の印（AstLowerPtrElem）
-    If typeKind = TY_PTR_LONG And nodes[dimIdx].extra < -1 Then typeIdx = nodes[dimIdx].extra
+    If typeKind = TY_PTR_LONG And nodes[dimIdx].extra < -1 Then LowDimTiFix = nodes[dimIdx].extra
     If typeKind <> TY_UDT_ARR Then g_dimUdtPool = -1
+End Function
+
+' 2 次元の配列は len0（bound0+1）、3 次元以上は刻みの表の番号を持つ（Type・関数ポインタは除く）
+Function LowDimTiArr(typeKind As Long, typeIdx As Long, arrLen0 As Long) As Long
+    LowDimTiArr = typeIdx
+    If typeKind = TY_UDT_ARR Or typeKind = TY_UDT Or typeKind = TY_PTR_UDT Or typeKind = TY_PTR_FUNC Then Exit Function
+    If arrLen0 > 0 Then LowDimTiArr = arrLen0
+    If g_dimPool >= 0 Then LowDimTiArr = g_dimPool + ARR_POOL_BIT
+End Function
+
+' Long の変数の印（VoidPtr・ポインタ幅・DWord・Integer・Int64・QWord）
+Function LowDimLongMark(ti As Long, extra As Long) As Long
+    LowDimLongMark = ti
+    If extra = LOW_PTI_VOID Or extra = LOW_PTI_PW Or extra = LOW_PTI_U32 Then LowDimLongMark = extra
+    If extra = LOW_PTI_S16 Or extra = LOW_PTI_I64 Or extra = LOW_PTI_U64 Then LowDimLongMark = extra
+End Function
+
+Function LowDimAddSym(ctx As *LowerCtx, name As *Byte, typeKind As Long, nbytes As Long, typeIdx As Long, asGlob As Long) As Long
     If asGlob <> 0 Then
-        si = LowAddGlob(ctx, VarPtr(namePtr), typeKind, nbytes, typeIdx)
-        If si < 0 Then
-            LowPrintErr("error: " + Tr2$(1028, "register global '{0}' typeKind={1}", MakeStr(VarPtr(namePtr)), Str$(typeKind)))
-            Exit Function
-        End If
+        LowDimAddSym = LowAddGlob(ctx, name, typeKind, nbytes, typeIdx)
+        If LowDimAddSym < 0 Then LowPrintErr("error: " + Tr2$(1028, "register global '{0}' typeKind={1}", MakeStr(name), Str$(typeKind)))
     Else
-        si = LowAddSym(ctx, VarPtr(namePtr), typeKind, nbytes, typeIdx, 0)
-        If si < 0 Then
-            LowPrintErr("error: " + Tr2$(1029, "register local '{0}' typeKind={1}", MakeStr(VarPtr(namePtr)), Str$(typeKind)))
-            Exit Function
-        End If
+        LowDimAddSym = LowAddSym(ctx, name, typeKind, nbytes, typeIdx, 0)
+        If LowDimAddSym < 0 Then LowPrintErr("error: " + Tr2$(1029, "register local '{0}' typeKind={1}", MakeStr(name), Str$(typeKind)))
     End If
+End Function
+
+Function LowDimNoteAll(ctx As *LowerCtx, dimIdx As Long, si As Long, asGlob As Long) As boolean
+    Dim nodes As *AstNode
+    nodes = LowAstNodes(ctx)
+    LowDimNoteAll = false
     DbgNoteVarLine(si, asGlob, nodes[dimIdx].srcLine)
     If Not LowDimNoteUdt(ctx, dimIdx, si, asGlob) Then Exit Function
-    If Not LowDimNotePtee(ctx, dimIdx, si, asGlob) Then Exit Function
-    LowRegisterDimNode = true
+    LowDimNoteAll = LowDimNotePtee(ctx, dimIdx, si, asGlob)
 End Function
 
 ' Dim a[n] As *T の T を (大域か, オフセット) の表へ（ArrPtrNote）。a[i]->x で使う

@@ -147,57 +147,80 @@ End Function
 ' 戻り値 true : 正常終了  false : エラーあり
 Function LowExprCallEmit(ctx As *LowerCtx, idx As Long, lab As Long, isApi As Long, dllKind As Long, byBits As Long, apiName As *Byte) As boolean
     Dim stackPad(LOW_STACK_PAD - 1) As Byte
-    Dim nodes As *AstNode
-    Dim ast As *Ast
     Dim name(SYM_NAME_LEN - 1) As Byte
-    Dim list As *IrList
-    Dim nArgs As Long
-    Dim argIdx As Long
-    Dim callBytes As Long
-
+    Dim callBytes As Long, nArgs As Long
     LowExprCallEmit = false
-    ast = ctx->ast
-    list = ctx->list
-    nodes = ast->nodes
-    AstCopyName(ast, idx, VarPtr(name))
-    nArgs = nodes[idx].num
-    If nArgs > LOW_MAX_ARGS Then
-        LowPrintErr("error: " + Tr2$(1041, "too many call args ({0}) '{1}'", Str$(nArgs), MakeStr(VarPtr(name))))
-        ctx->err = 1
-        Exit Function
-    End If
-    argIdx = LowCountCallArgs(ctx, idx, 0)
-    If argIdx < 0 Or argIdx <> nArgs Then
-        ctx->err = 1
-        Exit Function
-    End If
-    LowAB2UniqArgs(ctx, idx, VarPtr(name), isApi)
-    callBytes = LowEmitCallBytes(ctx, idx, nArgs, byBits, isApi, VarPtr(name))
-    If callBytes > 1024 Then
-        LowPrintErr("error: " + Tr2$(1042, "call stack too large ({0}) '{1}'", Str$(callBytes), MakeStr(VarPtr(name))))
-        ctx->err = 1
-        Exit Function
-    End If
-    If callBytes > 0 Then
-        IrEmit(list, OP_SUB_RSP, callBytes, 0)
-    End If
-    If Not LowEmitCallArgHomes(ctx, idx, nArgs, byBits, isApi, VarPtr(name)) Then Exit Function
-    LowEmitPadArgs(ctx, idx, nArgs, byBits, isApi, VarPtr(name))
-    LowEmitLoadRegArgs(list, LowCallAllArgs(ctx, VarPtr(name), nArgs, isApi))
-    If isApi <> 0 Then
-        IrEmitStr(list, OP_CALL_API, dllKind, apiName)
-        ' Double / Single の戻り値は xmm0（Win64 も SysV も）。この言語では rax のビットで持つ
-        If LowDeclRetFloat(ctx, VarPtr(name)) = TY_DOUBLE Then IrEmit(list, OP_MOVQ_RAX_XMM0, 0, 0)
-        If LowDeclRetFloat(ctx, VarPtr(name)) = TY_SINGLE Then IrEmit(list, OP_MOVD_EAX_XMM0, 0, 0)
-        If LowDeclRetI16(ctx, VarPtr(name)) <> 0 Then IrEmit(list, OP_MOVSX_EAX_AX, 0, 0)
-        LowEmitCdeclFinish(list, callBytes, LowDeclIsCdecl(ctx, VarPtr(name)))
-    Else
-        IrEmit(list, OP_CALL_LAB, lab, 0)
-        LowEmitCdeclFinish(list, callBytes, LowFuncIsCdecl(ctx, VarPtr(name)))
-    End If
-    LowEmitCallFinish(list, callBytes)
-    LowExprCallEmit = true
+    AstCopyName(ctx->ast, idx, VarPtr(name))
+    callBytes = LowCallPrep(ctx, idx, byBits, isApi, VarPtr(name), nArgs)
+    If callBytes >= 0 Then LowExprCallEmit = LowCallEmitTail(ctx, idx, nArgs, byBits, isApi, VarPtr(name), lab, dllKind, apiName, callBytes)
 End Function
+
+' 引数を確かめ、スタックを取って引数を置く。答えは取ったバイト数、失敗なら -1
+Function LowCallPrep(ctx As *LowerCtx, idx As Long, byBits As Long, isApi As Long, name As *Byte, ByRef nArgs As Long) As Long
+    LowCallPrep = -1
+    nArgs = LowCallCheckArgs(ctx, idx, name)
+    If nArgs < 0 Then Exit Function
+    LowCallPrep = LowCallPrepStack(ctx, idx, nArgs, byBits, isApi, name)
+End Function
+
+' 引数の数。多すぎるか数え直しと合わなければ -1
+Function LowCallCheckArgs(ctx As *LowerCtx, idx As Long, name As *Byte) As Long
+    Dim nodes As *AstNode
+    nodes = LowAstNodes(ctx)
+    LowCallCheckArgs = nodes[idx].num
+    If LowCallCheckArgs > LOW_MAX_ARGS Then LowCallCheckArgs = LowCallTooMany(LowCallCheckArgs, name)
+    If LowCallCheckArgs >= 0 Then
+        If LowCountCallArgs(ctx, idx, 0) <> LowCallCheckArgs Then LowCallCheckArgs = -1
+    End If
+    If LowCallCheckArgs < 0 Then ctx->err = 1
+End Function
+
+Function LowCallTooMany(nArgs As Long, name As *Byte) As Long
+    LowPrintErr("error: " + Tr2$(1041, "too many call args ({0}) '{1}'", Str$(nArgs), MakeStr(name)))
+    LowCallTooMany = -1
+End Function
+
+Function LowCallPrepStack(ctx As *LowerCtx, idx As Long, nArgs As Long, byBits As Long, isApi As Long, name As *Byte) As Long
+    LowCallPrepStack = LowCallStackBytes(ctx, idx, nArgs, byBits, isApi, name)
+    If LowCallPrepStack < 0 Then Exit Function
+    If LowCallPrepStack > 0 Then IrEmit(ctx->list, OP_SUB_RSP, LowCallPrepStack, 0)
+    If Not LowEmitCallArgHomes(ctx, idx, nArgs, byBits, isApi, name) Then LowCallPrepStack = -1
+End Function
+
+' 呼び出しのスタックのバイト数。1024 を超えたらエラーで -1
+Function LowCallStackBytes(ctx As *LowerCtx, idx As Long, nArgs As Long, byBits As Long, isApi As Long, name As *Byte) As Long
+    LowAB2UniqArgs(ctx, idx, name, isApi)
+    LowCallStackBytes = LowEmitCallBytes(ctx, idx, nArgs, byBits, isApi, name)
+    If LowCallStackBytes <= 1024 Then Exit Function
+    LowPrintErr("error: " + Tr2$(1042, "call stack too large ({0}) '{1}'", Str$(LowCallStackBytes), MakeStr(name)))
+    ctx->err = 1
+    LowCallStackBytes = -1
+End Function
+
+Function LowCallEmitTail(ctx As *LowerCtx, idx As Long, nArgs As Long, byBits As Long, isApi As Long, name As *Byte, lab As Long, dllKind As Long, apiName As *Byte, callBytes As Long) As boolean
+    LowEmitPadArgs(ctx, idx, nArgs, byBits, isApi, name)
+    LowEmitLoadRegArgs(ctx->list, LowCallAllArgs(ctx, name, nArgs, isApi))
+    If isApi <> 0 Then LowCallApiEmit(ctx, name, dllKind, apiName, callBytes)
+    If isApi = 0 Then LowCallLabEmit(ctx, name, lab, callBytes)
+    LowEmitCallFinish(ctx->list, callBytes)
+    LowCallEmitTail = true
+End Function
+
+' Double / Single の戻り値は xmm0（Win64 も SysV も）。この言語では rax のビットで持つ
+Sub LowCallApiEmit(ctx As *LowerCtx, name As *Byte, dllKind As Long, apiName As *Byte, callBytes As Long)
+    Dim list As *IrList
+    list = ctx->list
+    IrEmitStr(list, OP_CALL_API, dllKind, apiName)
+    If LowDeclRetFloat(ctx, name) = TY_DOUBLE Then IrEmit(list, OP_MOVQ_RAX_XMM0, 0, 0)
+    If LowDeclRetFloat(ctx, name) = TY_SINGLE Then IrEmit(list, OP_MOVD_EAX_XMM0, 0, 0)
+    If LowDeclRetI16(ctx, name) <> 0 Then IrEmit(list, OP_MOVSX_EAX_AX, 0, 0)
+    LowEmitCdeclFinish(list, callBytes, LowDeclIsCdecl(ctx, name))
+End Sub
+
+Sub LowCallLabEmit(ctx As *LowerCtx, name As *Byte, lab As Long, callBytes As Long)
+    IrEmit(ctx->list, OP_CALL_LAB, lab, 0)
+    LowEmitCdeclFinish(ctx->list, callBytes, LowFuncIsCdecl(ctx, name))
+End Sub
 
 ' Decl 呼び出し用: "dll|api" を packed に組み立てる
 ' 戻り値 true : 正常終了  false : エラーあり
