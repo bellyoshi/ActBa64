@@ -252,20 +252,22 @@ AB 4.20 の ProjectEditor で作ったウィンドウのプロジェクトを、
 
 #### EXE - DirectX11対応アプリケーション（actba64独自）
 
-AB 4.20 の「EXE - DirectX 対応アプリケーション」が作るプロジェクトの、DirectX 9 の名前を 11 に置き換えたものを作ります（`directx9\` → `directx11\`、`d3dx9` → `d3dx11`、`LPDIRECT3DDEVICE9` → `LPDIRECT3DDEVICE11`、`Direct3DCreate9` → `Direct3DCreate11`、`D3DLIGHT9` / `D3DMATERIAL9` / `LPDIRECT3DTEXTURE9` / `LPDIRECT3DVERTEXBUFFER9` / `IDirect3DBaseTexture9` など）。名前を置き換えただけなので、**まだコンパイルできません**（`Include` に `directx11\` は無く、Direct3D 11 には `Direct3DCreate11` も光源・マテリアル・D3DX もありません。actba64 の Direct3D 11 は `src/Include/d3d11/`）。作ったら `.pj` を開いて `<名前>.abp` を出します。
+AB 4.20 の「EXE - DirectX 対応アプリケーション」と同じ形のプロジェクトを作り、描画は actba64 の Direct3D 11（`Include\d3d11\`）で行います。作ってすぐにコンパイルでき、480×360 のウィンドウに描きます。作ったら `.pj` を開いて `<名前>.abp` を出します。
 
 | ファイル | 中身 |
 |---|---|
 | `<名前>.pj` | `#USEWINDOW=1`、`#OPTION=&H00010001`、`#SOURCE` に `<名前>.abp`・`MainWnd.sbp`・`dx_graphics.sbp`・`dx_input.sbp`・`dx_music.sbp` |
-| `<名前>.abp` | `<名前>.idx` を読み、`InitProc` / `QuitProc` / `InputActionProc` / `RenderProc` と `PeekMessage` で回すメイン ループ |
+| `<名前>.abp` | `<名前>.idx` を読み、`InitProc` / `QuitProc` / `InputActionProc` / `RenderProc` と `PeekMessage` で回すメイン ループ。AB 4.20 との違いは、`dx_Init` の前に `ShowWindow` で窓を出すことと、`dx_Init` の最後の引数が `TRUE`（ウィンドウ）であること（D3D11 は DirectX 9 と違い、全画面にしても窓を自分では出さない） |
 | `<名前>.idx` | `api_mmsys.sbp`、`Callback.wbp`、`MainWnd.sbp`、`dx_*.sbp` の 3 つ、`MakeWindow.wbp` を `#include` |
 | `<名前>.wnd` | 480×360 の `MainWnd`（`STYLE = &H000c0000`） |
 | `MainWnd.sbp` | `MainWndProc`（引数は 4 つとも `DWord`）と `MainWnd_Destroy` |
-| `dx_graphics.sbp` / `dx_input.sbp` / `dx_music.sbp` | AB 4.20 のものの DirectX 9 の名前を 11 にしたもの |
+| `dx_graphics.sbp` | `Include\d3d11\d3d11.sbp` と `Include\d3d11\dx_graphics.sbp` を読む（`dx_Init` / `dx_BeginScene` / `dx_Clear` / `dx_EndScene` / `dx_Present` / `dx_RestoreDevice` / `dx_Quit` / `dx_DrawText` / `dx_SetCamera` など） |
+| `dx_input.sbp` | `Include\d3d11\dx_ui.sbp` を読む（`dx_KeyDown`）。AB 4.20 の DirectInput 版（`CInputKeyboard` など）はまだない |
+| `dx_music.sbp` | 説明だけ。AB 4.20 の DirectMusic / DirectSound 版（`CAudio` など）はまだない |
 | `<名前>.wrk` | AB 4.20 の作業状態（`<名前>.abp` をテキストで開く） |
 | `Callback.wbp` / `MakeWindow.wbp` | ノーマル ウィンドウ ベースと同じ生成器で作ったもの |
 
-`dx_*.sbp` の 3 つと `<名前>.abp` の `#include` より後ろ（`main.abp`）は、ProjectCmd の隣の `templates\directx\` から読みます（リポジトリでは `src/projecteditor/templates/directx/`。UTF-8 で置き、書くときにほかのファイルと同じく Shift_JIS・CRLF にします）。読めなければ何も書かずに終了コード 2 です。AB 4.20 がプロジェクトに写す `dx9abm.dll`（DirectX 9 用）は写しません。名前を `dx` にすると、AB 4.20 で作った `dx` の DirectX 9 の名前を 11 にしたものとバイト単位で同じになります。
+`dx_*.sbp` の 3 つと `<名前>.abp` の `#include` より後ろ（`main.abp`）は、ProjectCmd の隣の `templates\directx\` から読みます（リポジトリでは `src/projecteditor/templates/directx/`。UTF-8 で置き、書くときにほかのファイルと同じく Shift_JIS・CRLF にします）。読めなければ何も書かずに終了コード 2 です。AB 4.20 がプロジェクトに写す `dx9abm.dll`（DirectX 9 用）は写しません。AB 4.20 の `dx_graphics.sbp` にあった `CImage2D` / `CMeshModel` / 光源 / マテリアル（D3DX）はまだありません。
 
 #### 文字コードを Shift_JIS にする理由
 
