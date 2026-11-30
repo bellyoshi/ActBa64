@@ -1,6 +1,8 @@
 # リリースノート
 
-## 未リリース（v0.2.2 からの変更点）
+## v0.2.3（v0.2.2 からの変更点）
+
+AB 4.24 で書かれたプログラム（自分で作った vtable、`0x` を `&H` に置き換えたヘッダー、`Double` の `Const`、印刷ダイアログ など）を、そのままコンパイルして AB4 と同じに動かすための更新です。`-actba32` の宣言だけの `Virtual` の呼び出し方が変わるので、下の **互換性** を見てください。
 
 ### コンパイラ
 
@@ -18,6 +20,22 @@
 - `-actba32` で `Declare` の `Double` の仮引数を 8 バイトで積むようにしました（これまでは 4 バイト）。
 - 行番号で始まる行（`100 Print "Hello"`）が「`expected end of statement`」のエラーになっていたのを直しました。同じ行に `:` なしで文を続けたらエラーにしたときに、行頭の行番号の後ろの文まで拒んでいました。
 - 整数のリテラルだけの `-x`・`x + y`・`x - y`・`x * y` を 64bit で計算するようにしました。これまでは 4294967295 までのリテラルを 32bit のまま計算したので、`-3000000000` が 1294967296、`3000000000 * 2` が 1705032704 になっていました（64bit 出力と `-actba32` の両方）。また、`2147483648`〜`4294967295` のリテラルを `Double` へ入れると負の数になっていたのを、符号なしで読むようにしました（`d = 3000000000` が -1294967296 だった）。
+
+**互換性**: `-actba32` で、宣言だけの `Virtual` の vtable へ `AddressOf(obj->Method)` を入れて呼ぶプログラムは、AB4 と同じく `Method` の最初の引数に `This` が入ります。v0.2.2 向けに捨て引数を消していたなら、AB4 と同じく捨て引数（`dummy As Long` など）を戻してください。64bit 出力は今までどおり捨て引数なしです。
+
+### Include
+
+- `LCMapString`・`DOCINFO` と `StartDoc` などの印刷の API・ロケールの API を足し、`-actba32` の `PRINTDLG` を 66 バイトにしました（上のコンパイラの項）。`-pAB2` の `ab2print.abp` は、default の `DOCINFO` / `StartDoc` を使うようにしました。
+
+### テスト
+
+- AB4 互換: `t_class_iface_ab4`（自分で作った vtable・`-actba32`）、`t_amp_name`（名前の `&`）、`t_const_dbl_expr` / `t_const_dbl_shadow`（`Double` の `Const`）、`t_with_comment`、`t_printdlg_docinfo`、`t_lcmapstring`、`t_malloc_dbl` を足しました。`t_class_iface_impl`（捨て引数なしの形）は 64bit だけで動かします。
+- 64bit の整数: `t_int64_arrstore` / `t_int64_call` / `t_int64_member`（`-actba32` の `Int64`）、`t_int_lit_fold`（リテラルの畳み込み）、`t_lineno_stmt`（行番号の後ろの文）を足しました。
+
+### 内部の整理（動きは同じ）
+
+- `Integer` の 2 バイト化と `-actba32` の `Int64` で触った手続きを、10 行以内に分けました。
+- `todo.md` を優先度の一覧 1 つにまとめました。
 
 ## v0.2.2（v0.2.1 からの変更点）
 
