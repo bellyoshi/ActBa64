@@ -4,6 +4,8 @@
 
 ### コンパイラ
 
+- `Const DX_TWO_PHI = DX_PHI * 2.0` のように、`Double` のリテラルか `Double` の `Const` がある `Const` の式をコンパイルできるようにしました（AB 4.24 と同じく `Double` で計算します）。これまでは「`bad const expression`」のエラーで、`Const B = A * 2`（`A` が `Double`）はエラーにならずに 0 になっていました。
+- `Const B = 3.5` のような `Double` の `Const` があると、大文字小文字だけ違う引数・ローカル変数（`b`）まで `Double` として読んでいたのを直しました。`Include` の `StrD$` のローカル `b` / `q` も巻き込まれ、`Const B` / `Const Q` が `Double` だと `Print` が何も出さないか止まりませんでした。
 - AB 4.24 と同じく、`Const`・`Type`・`Type` のメンバの名前に `&` を書けるようにしました（`0x` を `&H` に置き換えたヘッダーの `Const POF_TRNSALP&HA = &H00040000`、`Type BITMAPINFO&HEADER`、`bi&Height As Long` など）。`&` の前後の空白は名前に入りません。`Const` の名前はほかの `Const` の式の中だけで使え（ふつうの文では AB4 と同じくエラー）、`Type` とメンバの名前はどこでも使えます。
 - `LCMapString`（と `LCMAP_*`、`GetUserDefaultLCID` などのロケールの API）を足しました。UTF-8 の文字列をワイド文字にして W 版で変換するので、ひらがな → カタカナなども化けません。
 - `With` の行の後ろにコメントがあると（`With RGB_DATA[0]'黒`）、中の `.x = …` の行がコメントとして読まれていたのを直しました。配列の要素では「`expected '='`」のエラーになり、変数ではエラーにならずに何も入りませんでした。

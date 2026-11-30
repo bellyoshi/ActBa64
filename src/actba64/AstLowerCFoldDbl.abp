@@ -1,0 +1,136 @@
+' AstLowerCFoldDbl - Double の Const 式を登録前に畳む（AB 4.24 互換）
+'
+' Const DX_TWO_PHI = DX_PHI * 2.0 のように、Double のリテラルか Double の Const がある式は
+' Double で計算して Double の Const にする（AB 4.24 と同じ。整数だけの式は LowCFold の整数のまま。
+' AB4 も Const D = 7 / 2 は 3）。
+' + - * / ^ と単項の -。\ と Mod は両方を 0 へ切り捨ててから整数で割る。
+' ビット演算・シフトは Double では畳まない（エラー）。
+
+Dim g_dfoldBad As Long
+
+Function LowDFoldBits(lo As Long, hi As Long) As Double
+    Dim d As Double
+    SetDWord(VarPtr(d), lo)
+    SetDWord(VarPtr(d) + 4, hi)
+    LowDFoldBits = d
+End Function
+
+' ---- 式に Double があるか ----
+
+Function LowDFoldConstIsDbl(ctx As *LowerCtx, idx As Long) As Long
+    Dim name(SYM_NAME_LEN - 1) As Byte
+    Dim ci As Long
+    LowDFoldConstIsDbl = 0
+    AstCopyName(ctx->ast, idx, VarPtr(name))
+    ci = LowFindConstVal(ctx, VarPtr(name))
+    If ci < 0 Then Exit Function
+    If g_constIsDbl[ci] = 1 Then LowDFoldConstIsDbl = 1
+End Function
+
+' 式 idx に Double のリテラルか Double の Const があれば 1
+Function LowDFoldHasDbl(ctx As *LowerCtx, idx As Long) As Long
+    Dim nodes As *AstNode, k As Long
+    LowDFoldHasDbl = 0
+    If idx < 0 Then Exit Function
+    nodes = AccCtxNodes(ctx)
+    k = nodes[idx].kind
+    If k = AST_NUM And nodes[idx].extra = AST_NUM_EXTRA_DOUBLE Then LowDFoldHasDbl = 1
+    If k = AST_VAR Then LowDFoldHasDbl = LowDFoldConstIsDbl(ctx, idx)
+    If k = AST_UNARY Or k = AST_CAST Then LowDFoldHasDbl = LowDFoldHasDbl(ctx, nodes[idx].left)
+    If k <> AST_BINOP Then Exit Function
+    If LowDFoldHasDbl(ctx, nodes[idx].left) <> 0 Then LowDFoldHasDbl = 1
+    If LowDFoldHasDbl(ctx, nodes[idx].right) <> 0 Then LowDFoldHasDbl = 1
+End Function
+
+' ---- Double で畳む ----
+
+Function LowDFoldNum(nodes As *AstNode, idx As Long) As Double
+    LowDFoldNum = nodes[idx].num
+    If nodes[idx].extra = AST_NUM_EXTRA_DOUBLE Then LowDFoldNum = LowDFoldBits(nodes[idx].num, nodes[idx].left)
+    ' 整数のリテラルは extra が 0 か -1（ParserLitFold）
+    If nodes[idx].extra > 0 And nodes[idx].extra <> AST_NUM_EXTRA_DOUBLE Then g_dfoldBad = 1
+End Function
+
+Function LowDFoldVar(ctx As *LowerCtx, idx As Long) As Double
+    Dim name(SYM_NAME_LEN - 1) As Byte
+    Dim ci As Long
+    Dim vals As *Long
+    LowDFoldVar = 0
+    AstCopyName(ctx->ast, idx, VarPtr(name))
+    ci = LowFindConstVal(ctx, VarPtr(name))
+    If ci < 0 Then g_dfoldBad = 1
+    If ci < 0 Then Exit Function
+    vals = ctx->constVals
+    LowDFoldVar = vals[ci]
+    If g_constIsDbl[ci] = 1 Then LowDFoldVar = LowDFoldBits(vals[ci], g_constHi[ci])
+    If g_constIsDbl[ci] = LOW_CONST_I64 Or g_constIsDbl[ci] = LOW_CONST_U64 Then g_dfoldBad = 1
+End Function
+
+Function LowDFoldUnary(ctx As *LowerCtx, nodes As *AstNode, idx As Long) As Double
+    LowDFoldUnary = 0 - LowDFold(ctx, nodes[idx].left)
+    If nodes[idx].num <> UOP_NEG Then g_dfoldBad = 1
+End Function
+
+' \ と Mod: 両方を 0 へ切り捨ててから整数で割る
+Function LowDFoldIntDiv(op As Long, lv As Double, rv As Double) As Double
+    Dim a As Long, b As Long
+    LowDFoldIntDiv = 0
+    a = Fix(lv)
+    b = Fix(rv)
+    If b = 0 Then g_dfoldBad = 1
+    If b = 0 Then Exit Function
+    LowDFoldIntDiv = a \ b
+    If op = BOP_MOD Then LowDFoldIntDiv = a - (a \ b) * b
+End Function
+
+Function LowDFoldOp(op As Long, lv As Double, rv As Double) As Double
+    LowDFoldOp = 0
+    If op = BOP_ADD Then LowDFoldOp = lv + rv
+    If op = BOP_SUB Then LowDFoldOp = lv - rv
+    If op = BOP_MUL Then LowDFoldOp = lv * rv
+    If op = BOP_DIV And rv <> 0 Then LowDFoldOp = lv / rv
+    If op = BOP_DIV And rv = 0 Then g_dfoldBad = 1
+    If op = BOP_POW Then LowDFoldOp = lv ^ rv
+    If op = BOP_IDIV Or op = BOP_MOD Then LowDFoldOp = LowDFoldIntDiv(op, lv, rv)
+    If LowDFoldOpOk(op) = 0 Then g_dfoldBad = 1
+End Function
+
+Function LowDFoldOpOk(op As Long) As Long
+    LowDFoldOpOk = 0
+    If op = BOP_ADD Or op = BOP_SUB Or op = BOP_MUL Or op = BOP_DIV Then LowDFoldOpOk = 1
+    If op = BOP_POW Or op = BOP_IDIV Or op = BOP_MOD Then LowDFoldOpOk = 1
+End Function
+
+Function LowDFoldBin(ctx As *LowerCtx, nodes As *AstNode, idx As Long) As Double
+    Dim lv As Double, rv As Double
+    LowDFoldBin = 0
+    lv = LowDFold(ctx, nodes[idx].left)
+    rv = LowDFold(ctx, nodes[idx].right)
+    If g_dfoldBad <> 0 Then Exit Function
+    LowDFoldBin = LowDFoldOp(nodes[idx].num, lv, rv)
+End Function
+
+Function LowDFold(ctx As *LowerCtx, idx As Long) As Double
+    Dim nodes As *AstNode, k As Long
+    LowDFold = 0
+    If idx < 0 Then g_dfoldBad = 1
+    If g_dfoldBad <> 0 Then Exit Function
+    nodes = AccCtxNodes(ctx)
+    k = nodes[idx].kind
+    If k = AST_NUM Then LowDFold = LowDFoldNum(nodes, idx)
+    If k = AST_VAR Then LowDFold = LowDFoldVar(ctx, idx)
+    If k = AST_UNARY Then LowDFold = LowDFoldUnary(ctx, nodes, idx)
+    If k = AST_BINOP Then LowDFold = LowDFoldBin(ctx, nodes, idx)
+    If k <> AST_NUM And k <> AST_VAR And k <> AST_UNARY And k <> AST_BINOP Then g_dfoldBad = 1
+End Function
+
+' Double の Const 式 e を畳んで name に登録する。1 = 登録した、0 = エラー
+Function LowRegConstDbl(ctx As *LowerCtx, e As Long, name As *Byte) As Long
+    Dim d As Double
+    LowRegConstDbl = 0
+    g_dfoldBad = 0
+    d = LowDFold(ctx, e)
+    If g_dfoldBad <> 0 Then LowRegConstDbl = LowCFoldFail(ctx, name)
+    If g_dfoldBad <> 0 Then Exit Function
+    If LowAddDblConst(ctx, name, GetDWord(VarPtr(d)), GetDWord(VarPtr(d) + 4)) Then LowRegConstDbl = 1
+End Function
