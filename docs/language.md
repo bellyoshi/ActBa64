@@ -261,7 +261,7 @@ actba64 old.bas -pAB2 -o old.exe
 | `Word` | 2 | 2 | |
 | `Integer` | 2 | 2 | AB4 と同じ 2 バイトの符号つき整数（-32768〜32767）。変数・仮引数（ByVal / ByRef）・`Type` / `Class` のメンバ・配列・`*Integer`・戻り値（Function / メソッド / Declare / 関数ポインタ）・`x As Integer` で、読むときは符号で広げ、書くときは下位 2 バイトに切り詰める（40000 は -25536）。演算は Long と同じ 32bit |
 | `Single` | 4 | 4 | 四則演算は Double で計算して Single に戻す。`Print` は有効 6 桁（`StrS$`） |
-| `Long` / `DWord` | 4 | 4 | 別名あり。スカラー変数・仮引数・`Type` メンバの `DWord` は、Double へ変換するとき符号なし（0〜4294967295）。整数の演算・比較・`Print` は Long と同じ符号つき |
+| `Long` / `DWord` | 4 | 4 | 別名あり。スカラー変数・仮引数・`Type` メンバの `DWord` は、Double へ変換するとき符号なし（0〜4294967295）。整数の演算・`Print` は Long と同じ符号つき。比較は AB 4.24 と同じく、両辺とも符号なし（`DWord` の式か 0 以上の整数のリテラル・`Const`）で片方が `DWord` なら符号なし（`d > 1056`、`d1 < d2`）、`Long` の変数や負の数と比べるときは符号つき。`Type` メンバの `*DWord` / `DWordPtr` の指す先（`m.p[i]`、`m.f[i][j]`）も `DWord`（`Dim p As DWordPtr` の変数の `p[i]` はまだ符号つき） |
 | `Double` | 8 | **8** | IEEE 倍精度。加減乗除・比較・`Function As Double` / Double 仮引数、配列要素、UDT フィールドは 64bit と `-actba32` の両方。32bit の値は `edx:eax` |
 | `Enum` 名 | 4 | 4 | 列挙。メンバは整数定数（[§3.4](#34-enum)） |
 | `HANDLE` / `HWND` 等 | 4 | **8** | 64bit は `VoidPtr` / `*T`（`HFILE` は 4 のまま） |
@@ -314,6 +314,7 @@ TypeDef PADD = *Function(a As Long, b As Long) As Long
 ```
 
 メンバ参照: `x.field` / `p->field` / `a(i).field` / `a(i, j).field` / `p[i]`（組み合わせ可）。  
+メンバのポインタの配列の要素の指す先は `m.f[i][j]` で読み書きできる（`Layer[2] As DWordPtr` の `MapData.Layer[il][MapCell]`。要素は指す先の型の大きさ）。メンバの `DWordPtr` / `BytePtr` などのポインタの `TypeDef` は `*DWord` / `*Byte` と書いたときと同じで、`*HANDLE` などポインタ幅の型の指す先はポインタ幅。  
 `Type` とメンバの名前には、AB 4.24 と同じく `&` を書ける（`Type BITMAPINFO&HEADER`、`bi&Height As Long`。`0x` を `&H` に置き換えたヘッダーに出てくる）。`&` の前後の空白は名前に入らない。その名前は `Dim v As T&X`、`SizeOf(T&X)` などどこでも使える。  
 関数ポインタ型（`*Function` / `*Sub`）は [§5.2.1](#521-関数ポインタ型)。
 
@@ -342,7 +343,7 @@ Dim board(7, 7) As Long   ' 2D（§2.1）
 Dim h As COFF_HEADER
 ```
 
-- `Const name = expr`: 整数式（リテラル、先に書いた `Const`、加減乗、整数除算、`Mod`、`And` / `Or` / `Xor` / `Not`、`<<` / `>>`、`^`、`As` の幅マスク）か文字列リテラル。式に `Double` のリテラルか `Double` の `Const` があれば、AB 4.24 と同じく `Double` で計算して `Double` の定数にする（`Const DX_TWO_PHI = DX_PHI * 2.0`。`+` `-` `*` `/` `^` と単項の `-`。`\` と `Mod` は 0 へ切り捨ててから整数で割る。ビット演算とシフトは不可）。整数だけの式は整数のまま（`Const D = 7 / 2` は 3。AB4 も同じ）
+- `Const name = expr`: 整数式（リテラル、先に書いた `Const`、加減乗、整数除算、`Mod`、`And` / `Or` / `Xor` / `Not`、`<<` / `>>`、`^`、`As` の幅マスク）か文字列リテラル。式に `Double` のリテラルか `Double` の `Const` があれば、AB 4.24 と同じく `Double` で計算して `Double` の定数にする（`Const DX_TWO_PHI = DX_PHI * 2.0`。`+` `-` `*` `/` `^` と単項の `-`。`\` と `Mod` は 0 へ切り捨ててから整数で割る。ビット演算とシフトは不可）。`(2.0 As Single)` や後ろの `As Single` は AB4 と同じく `Single` の精度へ丸める（`Const DX_PHI_F = 3.14159… As Single` は 3.14159274101257）。後ろの `As Byte` / `As Word` は下位を切り取る（`300 As Byte` は 44）。整数だけの式は整数のまま（`Const D = 7 / 2` は 3。AB4 も同じ）
 - `Const` の名前には、AB 4.24 と同じく `&` を書ける（`Const POF_TRNSALP&HA = &H00040000`。`&` の前後の空白は名前に入らない）。その名前を使えるのは、ほかの `Const` の式の中（`_` で続けた行も）だけ。ふつうの文の `a = AB&BA` は、AB 4.24 と同じく `&BA` を数として読むのでエラー
 - `Const name(仮引数) = expr`: 使うたびに仮引数へ実引数の式を埋め込んで展開する（64 個まで、入れ子 16 段まで）
 - `Dim` の `As` は省ける。スカラーも配列も `Double`（`#n88basic` は不要）
