@@ -250,6 +250,7 @@ Function LowExprCallMethod(ctx As *LowerCtx, idx As Long) As Long
     End If
     LowSetMethodSig(ctx, idx, typeIdx)
     callBytes = LowMethodCallBytes(ctx, idx, nArgs)
+    LowEmitVirtSave(ctx, idx, typeIdx)
     IrEmit(list, OP_SUB_RSP, callBytes, 0)
     ' user args 1..n-1 into home/stack; this (rcx) set last
     If Not LowEmitMethodArgs(ctx, idx, nArgs) Then Exit Function
@@ -506,6 +507,32 @@ Function LowMethodDefTi(typeIdx As Long, name As *Byte) As Long
     If LowMethodDefTi < 0 Then LowMethodDefTi = typeIdx
 End Function
 
+' -actba32 の Virtual の呼び出し: This を ecx にも入れる（AB4 式の入口のメソッドが受ける。AstLowerVt）。
+' 呼ばれた側が外す大きさは分からない（AB4 式の入口は This 1 個分残す）ので、esp は LowEmitFpSave / LowEmitFpRest で戻す
+Sub LowEmitVirtEcx(list As *IrList)
+    If TyIs32() = 0 Then Exit Sub
+    IrEmit(list, OP_LOAD_RSP_RAX, 0, 0)
+    IrEmit(list, OP_MOV_RCX_RAX, 0, 0)
+End Sub
+
+' 節 idx のメソッドがクラス typeIdx の Virtual なら 1
+Function LowMethIsVirt(ctx As *LowerCtx, idx As Long, typeIdx As Long) As Long
+    Dim name(SYM_NAME_LEN - 1) As Byte
+    Dim t As *TypeTable
+    Dim vals As *Long
+    LowMethIsVirt = 0
+    t = AccCtxTypes(ctx)
+    vals = t->typeVirtCount
+    If vals[typeIdx] <= 0 Then Exit Function
+    AstCopyName(ctx->ast, idx, VarPtr(name))
+    If TyFindVirt(t, typeIdx, VarPtr(name)) >= 0 Then LowMethIsVirt = 1
+End Function
+
+' Virtual の呼び出しの前（引数を積む前）に esp を取っておく（-actba32 だけ）
+Sub LowEmitVirtSave(ctx As *LowerCtx, idx As Long, typeIdx As Long)
+    If LowMethIsVirt(ctx, idx, typeIdx) <> 0 Then LowEmitFpSave(ctx->list)
+End Sub
+
 Function LowExprCallMethodInvoke(ctx As *LowerCtx, idx As Long, typeIdx As Long, nArgs As Long, callBytes As Long) As boolean
     Dim name(SYM_NAME_LEN - 1) As Byte
     Dim buf(TEXT_LEN - 1) As Byte
@@ -531,12 +558,14 @@ Function LowExprCallMethodInvoke(ctx As *LowerCtx, idx As Long, typeIdx As Long,
     End If
     If lab >= 0 Then
         ' COM / Virtual: call [ [*this] + slot*8 ]
+        LowEmitVirtEcx(list)
         IrEmit(list, OP_LOAD_PTR, 0, 0)
         If lab <> 0 Then
             IrEmit(list, OP_ADD_RAX_IMM, lab * TyPtrSize(), 0)
         End If
         IrEmit(list, OP_LOAD_PTR, 0, 0)
         IrEmit(list, OP_CALL_RAX, 0, 0)
+        LowEmitFpRest(list, 0)
     Else
         ' 継承元で定義したメソッドは、定義したクラスの名前で呼ぶ
         j = LowMethodDefTi(typeIdx, VarPtr(name)) * TYNAME_LEN

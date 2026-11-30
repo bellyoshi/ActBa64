@@ -419,7 +419,7 @@ Delete p                        ' dtor を逆順に呼び、塊を解放。Delet
 - メソッドはマングル名（例: `Counter_Add`）の通常 `Sub`/`Function` として生成（64bit は `RCX=This`、32bit は stdcall の第1引数）
 - `Inherits Parent` は親のフィールドを先頭に置き、`Virtual` スロットをコピーする。`Virtual` 呼び出しは vtable。`Class Child : Inherits Parent` と 1 行にも書ける
 - 中身の無い `Virtual Sub M(...)` / `Virtual Function M(...) As T`（宣言だけ）の Class は COM インターフェース。空の ctor/dtor を付けず、それを `Inherits` した Class も同じ
-  - ただし COM インターフェースを `Inherits` して、本体のある `Sub` / `Function`（ctor / dtor を含む）を書いた Class は実体の Class になる。先頭（オフセット 0）に隠しフィールド `__vptr` を持ち、空の ctor/dtor も付く。vtable はコンパイラが作らないので、プログラムが `AddressOf(obj->Method)` を並べた表を作り、先頭へ入れる（`test/t_class_iface_impl.abp`）。表の関数は `This` を第1引数で受ける（[相違点](./different.md#動作が異なるもの)）
+  - ただし COM インターフェースを `Inherits` して、本体のある `Sub` / `Function`（ctor / dtor を含む）を書いた Class は実体の Class になる。先頭（オフセット 0）に隠しフィールド `__vptr` を持ち、空の ctor/dtor も付く。vtable はコンパイラが作らないので、プログラムが `AddressOf(obj->Method)` を並べた表を作り、先頭へ入れる（`test/t_class_iface_impl.abp`）。表の関数は、64bit では `This` を第1引数で受ける。`-actba32` では AB4 と同じく、`This` の後ろの最初の引数（捨て引数）にも `This` が入る（[相違点](./different.md#動作が異なるもの)）
 - 中身のある `Virtual` / `Override`（ユーザーの vtable）:
 
 ```

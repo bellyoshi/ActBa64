@@ -6,7 +6,7 @@ ActiveBasic 4.20 / 4.24 では動いていても（あるいは動いている�
 
 | 書き方 | ActBa64 で起きること | 直し方 |
 |---|---|---|
-| 宣言だけの `Virtual` の vtable を自分で埋める | vtable が無い（NULL）ので書き込んだ時点で落ちる。埋めても引数が 1 つずれる | [中身のある `Virtual` と `Override`](#1-vtable-を自分で埋めるコード--virtual-と-override) |
+| 宣言だけの `Virtual` の vtable を自分で埋める | vtable が無い（NULL）ので書き込んだ時点で落ちる。埋めても 64bit では引数が 1 つずれる（`-actba32` はずれない） | [中身のある `Virtual` と `Override`](#1-vtable-を自分で埋めるコード--virtual-と-override) |
 | 引数の数が関数ポインタの型と合わないコールバック | `-actba32` でスタックの片付けがずれる。余分な引数にはごみが入る | [`cdecl` と、引数の数を合わせる](#2-引数の数が合わないコールバック--cdecl) |
 
 ---
@@ -60,7 +60,7 @@ End Function
 ### ActBa64 で起きること
 
 - ActBa64 では、vtable をプログラムが書き換えることを想定していません。宣言だけの `Virtual` の Class は COM インターフェースとして扱い、それを継承した Class の先頭（`__vptr`）は NULL のままです。`vtable->Init = ...` はアドレス 0 への書き込みになり、そこで落ちます。
-- `This` はメソッドの第 1 引数で 1 回だけ渡します（[different.md](./different.md) の「メソッドの `This` の渡し方」）。vtable を自分で用意して埋めても、`_this` に `Max` の値が入り、`Max` にはごみが入ります。
+- 64bit では `This` はメソッドの第 1 引数で 1 回だけ渡します（[different.md](./different.md) の「メソッドの `This` の渡し方」）。vtable を自分で用意して埋めても、`_this` に `Max` の値が入り、`Max` にはごみが入ります。`-actba32` では AB4 と同じく `_this` に `This` が入ります（`calloc` した vtable を `SetDWord` でオブジェクトの先頭へ入れる書き方なら、そのまま動きます）。
 
 ### 直し方
 
