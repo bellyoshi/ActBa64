@@ -6,8 +6,23 @@ ActiveBasic 4.20 / 4.24 では動いていても（あるいは動いている�
 
 | 書き方 | ActBa64 で起きること | 直し方 |
 |---|---|---|
-| 宣言だけの `Virtual` の vtable を自分で埋める | vtable が無い（NULL）ので書き込んだ時点で落ちる。埋めても引数が 1 つずれる | [中身のある `Virtual` と `Override`](#1-vtable-を自分で埋めるコード--virtual-と-override) |
+| 宣言だけの `Virtual` の、オブジェクトの先頭にある vtable（`GetDWord(obj)` の先）へ書き込む | vtable が無い（NULL）ので書き込んだ時点で落ちる | [中身のある `Virtual` と `Override`](#1-vtable-を自分で埋めるコード--virtual-と-override) |
+| `calloc` した vtable を `SetDWord(obj, vtable)` でオブジェクトの先頭へ入れる | `-actba32` は AB4 と同じに動く（捨て引数に `This` が入る）。64bit は捨て引数の分だけ引数がずれ、`DWord` で番地が切れる | `-actba32` ならそのまま。64bit も使うなら [§1](#1-vtable-を自分で埋めるコード--virtual-と-override) |
 | 引数の数が関数ポインタの型と合わないコールバック | `-actba32` でスタックの片付けがずれる。余分な引数にはごみが入る | [`cdecl` と、引数の数を合わせる](#2-引数の数が合わないコールバック--cdecl) |
+
+### v0.2.3 からそのまま動くもの
+
+次の AB4 の書き方は、以前の ActBa64 では直す必要がありましたが、v0.2.3 からは AB 4.24 と同じに動きます（[release-notes.md](./release-notes.md)）。直さなくてかまいません。
+
+| 書き方 | v0.2.2 までの ActBa64 | v0.2.3 |
+|---|---|---|
+| `calloc` した vtable に `AddressOf(obj->Method)` を並べ、`SetDWord(obj, vtable)` で入れて、宣言だけの `Virtual` から呼ぶ（メソッドの先頭に `This` を受ける捨て引数） | 捨て引数に 1 つ目の実引数が入り、引数が 1 つずつずれた | `-actba32` は AB4 と同じく、捨て引数に `This` が入る（64bit は捨て引数なし。[§1](#1-vtable-を自分で埋めるコード--virtual-と-override)） |
+| `Const POF_TRNSALP&HA = &H00040000`、`Type BITMAPINFO&HEADER`、`bi&Height As Long`（`0x` を `&H` に置き換えたヘッダー） | 構文エラー | 名前に `&` を書ける。`Const` の名前はほかの `Const` の式の中で、`Type` とメンバの名前はどこでも使える（[language.md §3.1](./language.md#31-const--dim)） |
+| `Const DX_TWO_PHI = DX_PHI * 2.0`（`Double` の `Const` の式） | 「`bad const expression`」のエラー | AB4 と同じく `Double` で計算する |
+| `With a[0]'コメント` | 中の `.x = …` がコメントとして消えた | `'` からはコメント |
+| `malloc(BufSize * 1.5)`（大きさが `Double`） | 0 バイトしか確保されず、書き込むとヒープが壊れて落ちた | `Long` へ切り捨てて確保する |
+| `PRINTDLG` の `lStructSize = 66`、`DOCINFO` と `StartDoc` | `-actba32` の `PRINTDLG` が 68 バイトで位置がずれた。`DOCINFO` が無く構文エラー | `-actba32` の `PRINTDLG` は 66 バイト。`DOCINFO` と `StartDoc` / `StartPage` / `EndPage` / `EndDoc` がある |
+| `LCMapString(GetUserDefaultLCID(), LCMAP_KATAKANA, ...)` | 宣言が無くエラー | UTF-8 の文字列のまま変換できる |
 
 ---
 
@@ -60,7 +75,27 @@ End Function
 ### ActBa64 で起きること
 
 - ActBa64 では、vtable をプログラムが書き換えることを想定していません。宣言だけの `Virtual` の Class は COM インターフェースとして扱い、それを継承した Class の先頭（`__vptr`）は NULL のままです。`vtable->Init = ...` はアドレス 0 への書き込みになり、そこで落ちます。
-- `This` はメソッドの第 1 引数で 1 回だけ渡します（[different.md](./different.md) の「メソッドの `This` の渡し方」）。vtable を自分で用意して埋めても、`_this` に `Max` の値が入り、`Max` にはごみが入ります。
+- 64bit では `This` はメソッドの第 1 引数で 1 回だけ渡します（[different.md](./different.md) の「メソッドの `This` の渡し方」）。vtable を自分で用意して埋めても、`_this` に `Max` の値が入り、`Max` にはごみが入ります。`DWord` で番地を扱うと 64bit では上の 4 バイトも切れます。
+- `-actba32` では、v0.2.3 から AB4.24 と同じく、メソッドが `This` を ECX で受け、宣言だけの `Virtual` の呼び出しは `This` を積んで ECX にも入れます。そのため `_this` に `This` が入り、`Max` も正しく届きます。
+
+### `-actba32` だけでよいとき
+
+vtable をオブジェクトの先頭から読んで書き込む所だけを、`calloc` した新しい vtable を `SetDWord` で入れる形に替えれば、捨て引数 `_this` はそのままで動きます（AB4 のサンプル class.abp と同じ形。`test/t_class_iface_ab4.abp`）。vtable は `Delete` の前に `free(GetDWord(obj))` で解放します。
+
+```basic
+Function new_DumpRomProgressCallBack() As *DumpRomProgressCallBack
+    Dim ret As *DumpRomProgressCallBack, vtable As *ProgressCallback_Vtable
+    ret = new DumpRomProgressCallBack
+    vtable = calloc(SizeOf(ProgressCallback_Vtable))   ' GetDWord(ret) の代わり
+    vtable->Init  = AddressOf(ret->Init)
+    vtable->Step  = AddressOf(ret->Step)
+    vtable->Final = AddressOf(ret->Final)
+    SetDWord(ret, vtable)
+    new_DumpRomProgressCallBack = ret
+End Function
+```
+
+64bit でも使うなら、次の「直し方」のとおり `Virtual` と `Override` に書き換えます。
 
 ### 直し方
 

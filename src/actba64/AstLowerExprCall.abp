@@ -250,6 +250,7 @@ Function LowExprCallMethod(ctx As *LowerCtx, idx As Long) As Long
     End If
     LowSetMethodSig(ctx, idx, typeIdx)
     callBytes = LowMethodCallBytes(ctx, idx, nArgs)
+    LowEmitVirtSave(ctx, idx, typeIdx)
     IrEmit(list, OP_SUB_RSP, callBytes, 0)
     ' user args 1..n-1 into home/stack; this (rcx) set last
     If Not LowEmitMethodArgs(ctx, idx, nArgs) Then Exit Function
@@ -334,6 +335,7 @@ Function LowExprIntrinArg1(ctx As *LowerCtx, idx As Long) As Long
         If nodes[argNode].kind = AST_ARG Then argNode = nodes[argNode].left
     End If
     LowExprIntrinArg1 = LowExpr(ctx, argNode)
+    If LowExprIntrinArg1 <> 0 Then LowEmitCvtFloatToInt(ctx, argNode)
 End Function
 
 Function LowExprCallIntrin(ctx As *LowerCtx, idx As Long) As Long
@@ -383,23 +385,29 @@ Function LowExprCallIntrin(ctx As *LowerCtx, idx As Long) As Long
 End Function
 
 
+' 実引数は変数の仮引数の鎖で変換する（AstLowerFnSig）。-actba32 の Double・Int64 の枠は 8 バイト
 Function LowExprCallFnPtrEmit(ctx As *LowerCtx, idx As Long, vOff As Long, vGlob As Long, nArgs As Long) As Long
     Dim name(SYM_NAME_LEN - 1) As Byte
-    Dim list As *IrList
     Dim callBytes As Long
-
     LowExprCallFnPtrEmit = 0
-    list = ctx->list
     AstCopyName(ctx->ast, idx, VarPtr(name))
-    callBytes = LowCallBytes(nArgs)
-    LowEmitFpSave(list)
-    If callBytes > 0 Then IrEmit(list, OP_SUB_RSP, callBytes, 0)
-    If Not LowEmitCallArgHomes(ctx, idx, nArgs, 0, 0, VarPtr(name)) Then Exit Function
+    callBytes = LowFnPtrCallBytes(ctx, idx, nArgs, VarPtr(name))
+    LowEmitFpSave(ctx->list)
+    If callBytes > 0 Then IrEmit(ctx->list, OP_SUB_RSP, callBytes, 0)
+    If LowEmitCallArgHomes(ctx, idx, nArgs, 0, 0, VarPtr(name)) Then LowExprCallFnPtrEmit = LowFnPtrCallRun(ctx->list, vOff, vGlob, nArgs, callBytes)
+End Function
+
+Function LowFnPtrCallBytes(ctx As *LowerCtx, idx As Long, nArgs As Long, name As *Byte) As Long
+    LowFnPtrCallBytes = LowCallBytes(nArgs)
+    If TyIs32() <> 0 Then LowFnPtrCallBytes = LowStackHomes(ctx, idx, nArgs, 0, name, 0)
+End Function
+
+Function LowFnPtrCallRun(list As *IrList, vOff As Long, vGlob As Long, nArgs As Long, callBytes As Long) As Long
     LowEmitLoadRegArgs(list, nArgs)
     LowEmitLoadOff(list, vOff, vGlob)
     IrEmit(list, OP_CALL_RAX, 0, 0)
     LowEmitFpRest(list, callBytes)
-    LowExprCallFnPtrEmit = 1
+    LowFnPtrCallRun = 1
 End Function
 
 Function LowExprCallFnPtr(ctx As *LowerCtx, idx As Long, vOff As Long, vGlob As Long) As Long
@@ -420,41 +428,39 @@ End Function
 
 Function LowExprCallArrLoad(ctx As *LowerCtx, idx As Long, vTy As Long) As Long
     Dim nodes As *AstNode
-    Dim ast As *Ast
-    Dim list As *IrList
-
     LowExprCallArrLoad = 0
-    ast = ctx->ast
-    nodes = ast->nodes
-    list = ctx->list
+    nodes = LowAstNodes(ctx)
     If nodes[idx].num < 1 Or nodes[idx].num > ARR_RANK_MAX Then Exit Function
-    If vTy = TY_BYTE_ARR Then
-        If LowAddr(ctx, idx) = 0 Then Exit Function
-        IrEmit(list, OP_LOADZX_BYTE_RAX, 0, 0)
-        LowExprCallArrLoad = 1
-    ElseIf vTy = TY_LONG_ARR Then
-        If LowAddr(ctx, idx) = 0 Then Exit Function
-        IrEmit(list, OP_LOAD_DWORD_RAX, 0, 0)
-        LowExprCallArrLoad = 1
-    ElseIf vTy = TY_WORD_ARR Or vTy = TY_INT16_ARR Then
-        If LowAddr(ctx, idx) = 0 Then Exit Function
-        IrEmit(list, OP_LOADZX_WORD_RAX, 0, 0)
-        If vTy = TY_INT16_ARR Then IrEmit(list, OP_MOVSX_EAX_AX, 0, 0)
-        LowExprCallArrLoad = 1
-    ElseIf vTy = TY_DOUBLE_ARR Or LowIsWideArr(vTy) <> 0 Then
-        If LowAddr(ctx, idx) = 0 Then Exit Function
-        LowLoadWide(list)
-        LowExprCallArrLoad = 1
-    ElseIf vTy = TY_SINGLE_ARR Then
-        If LowAddr(ctx, idx) = 0 Then Exit Function
-        IrEmit(list, OP_LOAD_DWORD_RAX, 0, 0)
-        LowExprCallArrLoad = 1
-    ElseIf LowIsPtrSlot(vTy) <> 0 Then
-        If LowAddr(ctx, idx) = 0 Then Exit Function
-        IrEmit(list, OP_LOAD_PTR, 0, 0)
-        LowExprCallArrLoad = 1
-    End If
+    If LowArrLoadOk(vTy) = 0 Then Exit Function
+    If LowAddr(ctx, idx) = 0 Then Exit Function
+    LowEmitArrLoad(ctx->list, vTy)
+    LowExprCallArrLoad = 1
 End Function
+
+' 要素を読む命令（Double・Int64 の配列は LowLoadWide なので OP_NOP）
+Function LowArrLoadOp(vTy As Long) As Long
+    LowArrLoadOp = OP_NOP
+    If vTy = TY_BYTE_ARR Then LowArrLoadOp = OP_LOADZX_BYTE_RAX
+    If vTy = TY_LONG_ARR Or vTy = TY_SINGLE_ARR Then LowArrLoadOp = OP_LOAD_DWORD_RAX
+    If vTy = TY_WORD_ARR Or vTy = TY_INT16_ARR Then LowArrLoadOp = OP_LOADZX_WORD_RAX
+    If LowArrLoadOp = OP_NOP And LowIsPtrSlot(vTy) <> 0 Then LowArrLoadOp = OP_LOAD_PTR
+End Function
+
+' 呼び出しの形の配列の読み出しを、この型で下ろせるなら 1
+Function LowArrLoadOk(vTy As Long) As Long
+    LowArrLoadOk = 1
+    If vTy = TY_DOUBLE_ARR Or LowIsWideArr(vTy) <> 0 Then Exit Function
+    If LowArrLoadOp(vTy) = OP_NOP Then LowArrLoadOk = 0
+End Function
+
+Sub LowEmitArrLoad(list As *IrList, vTy As Long)
+    If vTy = TY_DOUBLE_ARR Or LowIsWideArr(vTy) <> 0 Then
+        LowLoadWide(list)
+        Exit Sub
+    End If
+    IrEmit(list, LowArrLoadOp(vTy), 0, 0)
+    If vTy = TY_INT16_ARR Then IrEmit(list, OP_MOVSX_EAX_AX, 0, 0)
+End Sub
 
 Function LowExprCallArr(ctx As *LowerCtx, idx As Long) As Long
     Dim stackPad(LOW_STACK_PAD - 1) As Byte
@@ -502,6 +508,32 @@ Function LowMethodDefTi(typeIdx As Long, name As *Byte) As Long
     If LowMethodDefTi < 0 Then LowMethodDefTi = typeIdx
 End Function
 
+' -actba32 の Virtual の呼び出し: This を ecx にも入れる（AB4 式の入口のメソッドが受ける。AstLowerVt）。
+' 呼ばれた側が外す大きさは分からない（AB4 式の入口は This 1 個分残す）ので、esp は LowEmitFpSave / LowEmitFpRest で戻す
+Sub LowEmitVirtEcx(list As *IrList)
+    If TyIs32() = 0 Then Exit Sub
+    IrEmit(list, OP_LOAD_RSP_RAX, 0, 0)
+    IrEmit(list, OP_MOV_RCX_RAX, 0, 0)
+End Sub
+
+' 節 idx のメソッドがクラス typeIdx の Virtual なら 1
+Function LowMethIsVirt(ctx As *LowerCtx, idx As Long, typeIdx As Long) As Long
+    Dim name(SYM_NAME_LEN - 1) As Byte
+    Dim t As *TypeTable
+    Dim vals As *Long
+    LowMethIsVirt = 0
+    t = AccCtxTypes(ctx)
+    vals = t->typeVirtCount
+    If vals[typeIdx] <= 0 Then Exit Function
+    AstCopyName(ctx->ast, idx, VarPtr(name))
+    If TyFindVirt(t, typeIdx, VarPtr(name)) >= 0 Then LowMethIsVirt = 1
+End Function
+
+' Virtual の呼び出しの前（引数を積む前）に esp を取っておく（-actba32 だけ）
+Sub LowEmitVirtSave(ctx As *LowerCtx, idx As Long, typeIdx As Long)
+    If LowMethIsVirt(ctx, idx, typeIdx) <> 0 Then LowEmitFpSave(ctx->list)
+End Sub
+
 Function LowExprCallMethodInvoke(ctx As *LowerCtx, idx As Long, typeIdx As Long, nArgs As Long, callBytes As Long) As boolean
     Dim name(SYM_NAME_LEN - 1) As Byte
     Dim buf(TEXT_LEN - 1) As Byte
@@ -527,12 +559,14 @@ Function LowExprCallMethodInvoke(ctx As *LowerCtx, idx As Long, typeIdx As Long,
     End If
     If lab >= 0 Then
         ' COM / Virtual: call [ [*this] + slot*8 ]
+        LowEmitVirtEcx(list)
         IrEmit(list, OP_LOAD_PTR, 0, 0)
         If lab <> 0 Then
             IrEmit(list, OP_ADD_RAX_IMM, lab * TyPtrSize(), 0)
         End If
         IrEmit(list, OP_LOAD_PTR, 0, 0)
         IrEmit(list, OP_CALL_RAX, 0, 0)
+        LowEmitFpRest(list, 0)
     Else
         ' 継承元で定義したメソッドは、定義したクラスの名前で呼ぶ
         j = LowMethodDefTi(typeIdx, VarPtr(name)) * TYNAME_LEN

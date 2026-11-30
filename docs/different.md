@@ -30,7 +30,8 @@
 | 項目 | ActiveBasic 仕様 (BasicHelp) | ActBa64 |
 |---|---|---|
 | 省略できる引数 | `Function F(a)(ByRef e As Long)` の 2 つ目の括弧 | 対応。省いた引数は 0、`ByRef` は `VarPtr` が 0。2 つ目の括弧がない `Sub` / `Function` も、省いた残りは 0 |
-| 関数ポインタの引数型 | 引数型の一致検査 | 厳密照合は未（呼び出し自体は [language.md §5.2.1](./language.md#521-関数ポインタ型)） |
+| 名前の `&` | （BasicHelp に記載なし）AB 4.24 は `Const`・`Type`・`Type` のメンバの名前に `&` を書ける。`Const` の名前はほかの `Const` の式の中だけで使える | 同じ（[language.md §3.1](./language.md#31-const--dim)、[§2.2](./language.md#22-ユーザ定義型)）。`Type` とメンバの名前は `As T&X` / `SizeOf(T&X)` などで使える |
+| 関数ポインタの引数型 | 引数型の一致検査 | `Dim` した変数の関数ポインタは実引数を仮引数の型へ変換する。型が合わないときのエラーは未。`Type` のメンバと仮引数の関数ポインタは変換しない（[language.md §5.2.1](./language.md#521-関数ポインタ型)） |
 
 ### リソース
 
@@ -61,12 +62,12 @@ BasicHelp どおりに書いても結果が一致しない、または別の経�
 | `#strict` | 厳密型チェック。異なる基本型間代入・ポインタ不一致等を警告 | 変数代入に加え、`Long`→`Byte`（呼び出し結果を含む）と引数の `String`→`VoidPtr`・`VoidPtr`→`Long` を warning（`As` で抑制）。数値リテラルは対象外。`Include\default` は抑制 |
 | `Single` / `Double` | IEEE 浮動小数点演算 | **`Single`** の `+` `-` `*` `/` と符号反転は Double で計算して Single に戻す（Single どうしの `/` は Single）。`Print` の Single は `StrS$`（有効 6 桁。`4/3` は `1.33333`）。`Double` の配列要素と UDT フィールドは `-actba32` でも 8 バイト転送。`Print` の Double は 64bit と `-actba32` で `StrD$`（ActiveBasic と同じ有効 15 桁で、`Sqr(5)` は `2.23606797749979`。10^15 以上と 10^-4 未満は `1.5E+20` / `1.5E-5` の形。無限大は `inf`）。指数のリテラル（`1.5e10`）も読む |
 | `Class` | `Inherits`、`Virtual` / `Override`、`Super.Method`、`New`/`Delete`、アクセス制御 | `Inherits` は親フィールドを先頭に置く。`Virtual` 呼び出しは vtable。宣言だけの `Virtual` は COM、中身のある `Virtual` は先頭に隠しフィールド `__vptr` を置き、子は `Override` で差し替える（vtable は ctor より前に設定するので、基底の ctor からも子の `Override` が呼ばれる）。`Super` は親関数の直接呼び出し。基底 ctor/dtor は自動で呼ぶ（本体に `Super.Parent(...)` / `Super.~Parent()` があるときは呼ばない）。`New` / `Delete` は対応（ヒープ塊の先頭 24 バイトに要素の大きさ・Dtor・要素数。基底クラスのポインタで `Delete` しても実体の Dtor）。メソッドはマングル名 + 暗黙 `This`（次の行） |
-| メソッドの `This` の渡し方 | （BasicHelp に記載なし）AB4.24 は `This` を **ECX** で渡す。宣言だけの `Virtual`（COM）の呼び出しは、ECX に加えて `This` をスタックの第1引数にも積む | `This` は**第1引数**（64bit は RCX、`-actba32` は stdcall の第1引数）。COM の呼び出しも第1引数に `This` を渡すだけ。そのため AB4 で「COM インターフェースの vtable に `AddressOf(obj->Method)` を入れ、`Method` の先頭に `This` を受けるだけの捨て引数（`dummy As Long`）を置く」書き方は、ActBa64 では捨て引数を消す（残すと引数が 1 つずつずれ、`-actba32` ではスタックも壊れる）。vtable やオブジェクトの先頭を `DWord` / `SetDWord` で扱うと 64bit ではアドレスが切れるので、`*VoidPtr` と `SizeOf(*Function)` を使う（`test/t_class_iface_impl.abp`）。宣言だけの `Virtual` を継承した Class の `__vptr` は NULL のままで、`GetDWord(obj)` の先の vtable を書き換える書き方は想定しない。中身のある `Virtual` と `Override` に書き換える（[migrate-ab4.md §1](./migrate-ab4.md#1-vtable-を自分で埋めるコード--virtual-と-override)） |
+| メソッドの `This` の渡し方 | （BasicHelp に記載なし）AB4.24 は `This` を **ECX** で渡す。宣言だけの `Virtual`（COM）の呼び出しは、ECX に加えて `This` をスタックの第1引数にも積む | `This` は**第1引数**（64bit は RCX、`-actba32` は stdcall の第1引数）。COM の呼び出しも第1引数に `This` を渡す。`-actba32` は AB4.24 に合わせ、宣言だけの `Virtual` の呼び出しでは ECX にも `This` を入れ、`AddressOf(obj->Method)` は `This` を ECX で受ける入口を返す。そのため AB4 で「COM インターフェースの vtable に `AddressOf(obj->Method)` を入れ、`Method` の先頭に `This` を受けるだけの捨て引数（`dummy As Long`）を置く」書き方は、`-actba32` では AB4 と同じに動く（`test/t_class_iface_ab4.abp`。引数の無いメソッドを呼ぶと AB4 は `This` 1 個分 esp がずれたままだが、ActBa64 は呼んだ側で戻す）。64bit では捨て引数を消す（残すと引数が 1 つずつずれる）。vtable やオブジェクトの先頭を `DWord` / `SetDWord` で扱うと 64bit ではアドレスが切れるので、`*VoidPtr` と `SizeOf(*Function)` を使う（`test/t_class_iface_impl.abp`）。宣言だけの `Virtual` を継承した Class の `__vptr` は NULL のままで、`GetDWord(obj)` の先の vtable を書き換える書き方は想定しない。中身のある `Virtual` と `Override` に書き換える（[migrate-ab4.md §1](./migrate-ab4.md#1-vtable-を自分で埋めるコード--virtual-と-override)） |
 | 手続き・関数ポインタの `cdecl` | （AB4.24 は `Declare` だけ。`Function F cdecl(...)` と `*Function cdecl(...)` はコンパイルエラー） | `Function F cdecl(...)` / `Sub S cdecl(...)` / `*Function cdecl(...)` を書ける（ActBa64 だけ）。`-actba32` では cdecl の手続きは `ret` で戻り、呼んだ側が片付ける。関数ポインタの呼び出しは呼んだ後に `esp` を戻すので、引数の数が型と違うコールバックでもスタックはずれない（AB4.24 はずれる）。[language.md §3.2](./language.md#32-手続き)、[migrate-ab4.md §2](./migrate-ab4.md#2-引数の数が合わないコールバック--cdecl) |
 | N88 `CIRCLE` … `F` | タイルストリングによる塗りつぶし | `F` 塗りつぶしのみ（タイル未対応） |
 | 組込 vs Include | `Left$` / `Len` / `InStr` / `Hex$` 等は `basic\function.sbp` 等 | **`Len` / `Asc` / `Chr$` / … / `ELM` / ビットマクロ等は組込**。`InStr` / `Hex$` / `Val` は **`StrUtils.abp`（`default.idx` 自動挿入）**。`GetByte` 等は **`Memory.abp`（同上）** |
 | 数学関数 | `Sin` / `Cos` / `Abs` / `Sqr` 等（浮動小数） | **`Math.abp` のマクローリン展開**。複雑な入れ子は一時変数経由が安全 |
-| `Int64` / `QWord` / `Char` | 基本型として定義 | 64bit 出力と `-linux` では 64bit の整数。変数・仮引数・Type メンバ（配列のメンバも）・配列・戻り値（Function / メソッド / Declare / 関数ポインタ）が 8 バイトで、算術・比較・`For`・`Select Case`・`Print` / `Str$`・`SizeOf` / `Len` も 64bit。Long は符号で、DWord と 4294967295 までの整数のリテラルは 0 で広げる。4294967295 を超える十進（`9223372036854775807` まで）と 9〜16 桁の `&H` は Int64 のリテラル。QWord は、両辺とも符号なし（QWord・DWord・非負のリテラル）の `\` `Mod` と比較が符号なし、`>>` は論理シフト、Double との変換は 2^63 以上も正しく（符号なしの規則は 64bit の式だけで、DWord どうしの 32bit の演算は従来どおり）。`Val` は Double を経るので 2^53 まで正確。**`-actba32`** も 64bit の整数で、値は `edx:eax` の組（変数・仮引数・ByRef・戻り値（Function / メソッド / Declare）・算術・比較・シフト・`For`・Double との変換・`Print` / `Str$`・リテラル）。`\` `Mod` は ntdll の `_alldiv` などを呼ぶ。**`-actba32` の配列・Type のメンバ・Declare と関数ポインタの仮引数はまだ 32bit** で、そこの `QWord` を `DWord`、`Int64` を `Long` として読み `64-bit integers are not supported` の警告を出す。`DWord` は Double への変換だけ符号なし（DWord の配列・ポインタ先・`Function As DWord` の戻り値は Long と同じ）。型の位置（`As` / `SizeOf(` の後ろ）の **`Char` は `Byte`**（変数名の `char` はそのまま） |
+| `Int64` / `QWord` / `Char` | 基本型として定義 | 64bit 出力と `-linux` では 64bit の整数。変数・仮引数・Type メンバ（配列のメンバも）・配列・戻り値（Function / メソッド / Declare / 関数ポインタ）が 8 バイトで、算術・比較・`For`・`Select Case`・`Print` / `Str$`・`SizeOf` / `Len` も 64bit。Long は符号で、DWord と 4294967295 までの整数のリテラルは 0 で広げる。4294967295 を超える十進（`9223372036854775807` まで）と 9〜16 桁の `&H` は Int64 のリテラル。QWord は、両辺とも符号なし（QWord・DWord・非負のリテラル）の `\` `Mod` と比較が符号なし、`>>` は論理シフト、Double との変換は 2^63 以上も正しく（符号なしの規則は 64bit の式だけで、DWord どうしの 32bit の演算は従来どおり）。`Val` は Double を経るので 2^53 まで正確。**`-actba32`** も 64bit の整数で、値は `edx:eax` の組（変数・配列・`*Int64` / `*QWord`・Type のメンバ（配列のメンバも）・仮引数（Declare と関数ポインタも、8 バイトで積む）・ByRef・戻り値（Function / メソッド / Declare）・算術・比較・シフト・`For`・Double との変換・`Print` / `Str$`・リテラル）。整数のリテラルだけの `-x`・`+`・`-`・`*` は 64bit で畳むので、`-3000000000` は Int64 / Double のどちらへ入れても -3000000000（AB 4.24 は Int64 へは同じだが、Double へは `-3000000000` が 1294967296、`-2147483648` が 2147483648 になる）。`\` `Mod` は ntdll の `_alldiv` などを呼ぶ。`DWord` は Double への変換だけ符号なし（DWord の配列・ポインタ先・`Function As DWord` の戻り値は Long と同じ）。型の位置（`As` / `SizeOf(` の後ろ）の **`Char` は `Byte`**（変数名の `char` はそのまま） |
 | DLL 再配置 | ロード時のベース再配置 | DLL は末尾に `.reloc` を出す。32bit は絶対アドレスの HIGHLOW。64bit は空の再配置表（コードは RIP 相対）。EXE は出さない。`DYNAMIC_BASE` は立てないので、優先ベースが空いていればそのまま、塞がっていればローダーが移動する |
 | 例外の巻き戻し情報（`.pdata`） | （AB4 は 32bit のみ） | 64bit の Windows の exe / DLL は `.pdata` を出す（`PeUnwind.abp`）。手続きはどれも `push rbp; mov rbp, rsp; sub rsp, N` で始まるので、rbp をフレーム レジスタにした UNWIND_INFO 1 つを全部の関数で共有する。これで OS が例外を配るときや `RtlCaptureStackBackTrace` で呼び出し履歴をたどれ、NULL の参照などはデバッガー無しでも c0000005 で終わる（以前は新しい Windows で c0000409 の fail fast になることがあった。`test/t_unwind_null.abp` / `t_unwind_walk.abp`）。`-actba32`（ebp の鎖）と `-linux` は出さない |
 | `Function` の `As` 省略 | 戻り値の型を省くと既定の型（Double） | 戻り値は **Double**。戻り値に代入しなければ 0。型を推定できないので `cannot infer the type of Function 'f'; treated as Double` の警告を出す（コンパイルは続ける）。クラスのメソッドで `As` を省いた `Function` は従来どおり Long |
@@ -151,7 +152,7 @@ API 別の詳細（変換する API・戻り値の決まり・まだ A 版のま
 
 | 項目 | ActiveBasic 仕様 (BasicHelp) | メモ |
 |---|---|---|
-| 関数ポインタの厳密シグネチャ照合 | 引数型の一致検査 | `*Function` / 間接 call 自体は済 |
+| 関数ポインタの厳密シグネチャ照合 | 引数型の一致検査 | `*Function` / 間接 call と、`Dim` した変数の実引数の変換は済。型の不一致のエラーは未 |
 
 ### ファイル I/O
 
@@ -165,6 +166,6 @@ API 別の詳細（変換する API・戻り値の決まり・まだ A 版のま
 |---|---|---|
 | DirectX 9 Include | `Include\directx9\`（`d3d9` / `d3dx9*` / `dinput` / `dsound` / `dmusic*`） | **未移植**。D3D11 基盤はサンプルで動作。`dx_input`・`dx_music` 相当は未 |
 | RAD | Project Editor | 機能拡充予定 |
-| Prompt 窓 | `basic\prompt.sbp`（`PromptProc` / `DrawPromptBuffer`） | 未移植。`Print` / `Input` はコンソール。`Inkey$` / `Input$` は `#n88basic` のみ |
+| Prompt 窓 | `basic\prompt.sbp`（`PromptProc` / `DrawPromptBuffer`） | `#prompt`（`#n88basic` の別名）の N88 画面が受け持つ（`Color` / `Locate` / `Cls` / `Inkey$` / `Input$`）。`prompt.sbp` そのものは移植しない。`#console` では `Print` / `Input` はコンソールで、`Inkey$` / `Input$` は無い（AB 4.24 も同じ） |
 | デバッガランタイム | `system\debug.sbp` の `_DebugSys_*` | IDE デバッガ用。移植しない（ActBa64 のデバッガーは別プロセスの `abdbg.exe` と `.abdbg` を使う。[debugger.md](./debugger.md)） |
 

@@ -1,0 +1,139 @@
+' ParserLitFold - 整数リテラルだけの -x・x + y・x - y・x * y を 64bit で畳む（-3000000000 は Int64 のリテラル）
+' 値は lo / hi の 32bit の組（Int64 の変数は使わない）。2147483648 .. 4294967295 は 32bit のリテラルのまま
+' （DWord のビット列）、-2147483648 .. -1 は木のまま（32bit の演算で正しい）、ほかは AST_NUM_EXTRA_I64
+
+' 式 n の中の畳める部分木を AST_NUM にする
+Sub ParseLitFold(ast As *Ast, n As Long)
+    Dim nodes As *AstNode, lo As Long, hi As Long
+    nodes = ast->nodes
+    If n < 0 Then Exit Sub
+    If nodes[n].kind <> AST_UNARY And nodes[n].kind <> AST_BINOP Then Exit Sub
+    If LitEval(nodes, n, lo, hi) <> 0 Then LitSetNum(nodes, n, lo, hi)
+    If nodes[n].kind <> AST_NUM Then ParseLitFoldKids(ast, n)
+End Sub
+
+Sub ParseLitFoldKids(ast As *Ast, n As Long)
+    Dim nodes As *AstNode
+    nodes = ast->nodes
+    ParseLitFold(ast, nodes[n].left)
+    nodes = ast->nodes
+    If nodes[n].kind = AST_BINOP Then ParseLitFold(ast, nodes[n].right)
+End Sub
+
+' 畳んだ値を節 n に。-2147483648 .. -1 は木のまま
+Sub LitSetNum(nodes As *AstNode, n As Long, lo As Long, hi As Long)
+    If hi = -1 And lo < 0 Then Exit Sub
+    nodes[n].kind = AST_NUM
+    nodes[n].num = lo
+    nodes[n].extra = -1
+    nodes[n].left = -1
+    nodes[n].right = -1
+    If hi <> 0 Then nodes[n].extra = AST_NUM_EXTRA_I64
+    If hi <> 0 Then nodes[n].left = hi
+End Sub
+
+' 整数リテラルだけの式なら 1 と値（lo, hi）
+Function LitEval(nodes As *AstNode, n As Long, ByRef lo As Long, ByRef hi As Long) As Long
+    LitEval = 0
+    If n < 0 Then Exit Function
+    If nodes[n].kind = AST_NUM Then LitEval = LitEvalNum(nodes, n, lo, hi)
+    If nodes[n].kind = AST_UNARY Then LitEval = LitEvalNeg(nodes, n, lo, hi)
+    If nodes[n].kind = AST_BINOP Then LitEval = LitEvalBin(nodes, n, lo, hi)
+End Function
+
+' 32bit のリテラルは 0 .. 4294967295、Int64 のリテラルは lo / hi。Single・Double・QWord は畳まない
+Function LitEvalNum(nodes As *AstNode, n As Long, ByRef lo As Long, ByRef hi As Long) As Long
+    Dim x As Long
+    x = nodes[n].extra
+    lo = nodes[n].num
+    hi = 0
+    If x = AST_NUM_EXTRA_I64 Then hi = nodes[n].left
+    LitEvalNum = 1
+    If x = AST_NUM_EXTRA_SINGLE Or x = AST_NUM_EXTRA_DOUBLE Or x = AST_NUM_EXTRA_U64 Then LitEvalNum = 0
+End Function
+
+Function LitEvalNeg(nodes As *AstNode, n As Long, ByRef lo As Long, ByRef hi As Long) As Long
+    LitEvalNeg = 0
+    If nodes[n].num <> UOP_NEG Then Exit Function
+    If LitEval(nodes, nodes[n].left, lo, hi) = 0 Then Exit Function
+    LitNeg(lo, hi)
+    LitEvalNeg = 1
+End Function
+
+Function LitEvalBin(nodes As *AstNode, n As Long, ByRef lo As Long, ByRef hi As Long) As Long
+    Dim op As Long, blo As Long, bhi As Long
+    LitEvalBin = 0
+    op = nodes[n].num
+    If op <> BOP_ADD And op <> BOP_SUB And op <> BOP_MUL Then Exit Function
+    If LitEval(nodes, nodes[n].left, lo, hi) = 0 Then Exit Function
+    If LitEval(nodes, nodes[n].right, blo, bhi) = 0 Then Exit Function
+    LitEvalBin = LitApply(op, lo, hi, blo, bhi)
+End Function
+
+Function LitApply(op As Long, ByRef lo As Long, ByRef hi As Long, blo As Long, bhi As Long) As Long
+    LitApply = 1
+    If op = BOP_SUB Then LitNeg(blo, bhi)
+    If op = BOP_MUL Then LitMul(lo, hi, blo, bhi)
+    If op <> BOP_MUL Then LitAdd(lo, hi, blo, bhi)
+End Function
+
+' 符号なしで a < b なら 1
+Function LitULt(a As Long, b As Long) As Long
+    LitULt = 0
+    If (a Xor &H80000000) < (b Xor &H80000000) Then LitULt = 1
+End Function
+
+' (lo, hi) += (blo, bhi)
+Sub LitAdd(ByRef lo As Long, ByRef hi As Long, blo As Long, bhi As Long)
+    Dim s As Long
+    s = lo + blo
+    hi = hi + bhi + LitULt(s, lo)
+    lo = s
+End Sub
+
+Sub LitNeg(ByRef lo As Long, ByRef hi As Long)
+    lo = Not lo
+    hi = Not hi
+    LitAdd(lo, hi, 1, 0)
+End Sub
+
+' (lo, hi) *= (blo, bhi) の下位 64bit。16bit ずつの桁で掛ける
+Sub LitMul(ByRef lo As Long, ByRef hi As Long, blo As Long, bhi As Long)
+    Dim a(3) As Long, b(3) As Long, r(3) As Long, i As Long
+    LitLimbs(lo, hi, VarPtr(a))
+    LitLimbs(blo, bhi, VarPtr(b))
+    LitLimbs(0, 0, VarPtr(r))
+    For i = 0 To 3
+        LitMulRow(VarPtr(r), i, a(i), VarPtr(b))
+    Next
+    LitFromLimbs(VarPtr(r), lo, hi)
+End Sub
+
+' a の i 桁目 × b を r の i 桁目から足す（桁あふれは LitFromLimbs で）
+Sub LitMulRow(r As *Long, i As Long, ai As Long, b As *Long)
+    Dim j As Long, p As Long
+    For j = 0 To 3 - i
+        p = ai * b[j]
+        r[i + j] = r[i + j] + (p And &HFFFF)
+        If i + j < 3 Then r[i + j + 1] = r[i + j + 1] + ((p >> 16) And &HFFFF)
+    Next
+End Sub
+
+' (lo, hi) を 16bit ずつの 4 桁 w に（下の桁から）
+Sub LitLimbs(lo As Long, hi As Long, w As *Long)
+    w[0] = lo And &HFFFF
+    w[1] = (lo >> 16) And &HFFFF
+    w[2] = hi And &HFFFF
+    w[3] = (hi >> 16) And &HFFFF
+End Sub
+
+' 4 桁 r の桁上がりを送って (lo, hi) に
+Sub LitFromLimbs(r As *Long, ByRef lo As Long, ByRef hi As Long)
+    Dim k As Long
+    For k = 0 To 2
+        r[k + 1] = r[k + 1] + (r[k] >> 16)
+        r[k] = r[k] And &HFFFF
+    Next
+    lo = r[0] Or (r[1] << 16)
+    hi = r[2] Or (r[3] << 16)
+End Sub

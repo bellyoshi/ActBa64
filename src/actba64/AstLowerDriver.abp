@@ -4,50 +4,76 @@
 
 ' 戻り値 true : 正常終了  false : エラーあり
 Function AstToIrEmitFuncFinish(ctx As *LowerCtx, stmt As Long, retBuf As *Byte, leaveArgCount As Long) As boolean
-    Dim nodes As *AstNode
-    Dim ast As *Ast
-    Dim list As *IrList
-    Dim namePtr(SYM_NAME_LEN - 1) As Byte
-    Dim offs As *Long
-    Dim pi As Long
-    Dim savedErr As Long
-
     AstToIrEmitFuncFinish = false
-    ast = ctx->ast
-    list = ctx->list
-    nodes = ast->nodes
-    offs = ctx->offs
-    savedErr = ctx->err
-    ctx->err = 0
-    If LnPrepare(ctx, nodes[stmt].right) = 0 Then Exit Function
-    If AstToIrEmitFuncBody(ctx, stmt) = 0 Then
-        If ctx->err = 0 Then
-            AstCopyName(ast, stmt, VarPtr(namePtr))
-            LowerDiagError(ctx, stmt, Tr1$(1034, "codegen in function '{0}'", MakeStr(VarPtr(namePtr))))
-        End If
-    End If
-    If ctx->err <> 0 Then savedErr = 1
-    ctx->err = savedErr
-    IrEmit(list, OP_LABEL, g_funcEndLab, 0)
+    If Not LowFuncBodyRun(ctx, stmt) Then Exit Function
+    IrEmit(ctx->list, OP_LABEL, g_funcEndLab, 0)
     LowEmitLocalClassDtors(ctx)
-    ' エピローグでは Collect しない。入れ子の Mid$ / Lower$ 終了時に
-    ' 呼び出し元の String が conservative 漏れで解放されるのを防ぐ。
-    If retBuf[0] <> 0 Then
-        pi = LowFindSym(ctx, retBuf)
-        If pi < 0 Then Exit Function
-        LowEmitFuncRet(list, offs[pi], LowFuncRetMoveTy(nodes[stmt].extra, nodes[stmt].num))
-        ' Function ... As Integer は下位 2 バイトを符号で広げて返す
-        If (nodes[stmt].num And AST_FUNC_RET_I16) <> 0 Then IrEmit(list, OP_MOVSX_EAX_AX, 0, 0)
-    End If
-    ' Function 名前 cdecl(...) は呼んだ側が引数を片付ける（-actba32 は ret だけ）
-    If (nodes[stmt].num And AST_DECL_CDECL) <> 0 Then leaveArgCount = 0
-    LowEmitLeaveBytes(list, leaveArgCount)
-    DbgFuncEnd(ctx)
-    ctx->inFunc = 0
-    g_funcEndLab = -1
+    If Not LowFuncRetEmit(ctx, stmt, retBuf) Then Exit Function
+    LowFuncLeave(ctx, stmt, leaveArgCount)
     retBuf[0] = 0
     AstToIrEmitFuncFinish = true
 End Function
+
+' 本体を下ろす。前からのエラーは残し、本体のエラーは足す。LnPrepare に失敗したら false
+Function LowFuncBodyRun(ctx As *LowerCtx, stmt As Long) As boolean
+    Dim savedErr As Long
+    LowFuncBodyRun = false
+    savedErr = ctx->err
+    ctx->err = 0
+    If LnPrepare(ctx, LowNodeRight(ctx, stmt)) = 0 Then Exit Function
+    If AstToIrEmitFuncBody(ctx, stmt) = 0 Then LowFuncCodegenErr(ctx, stmt)
+    LowErrMerge(ctx, savedErr)
+    LowFuncBodyRun = true
+End Function
+
+' 本体が失敗したのにエラーを出していなければ、関数の名前でエラーにする
+Sub LowFuncCodegenErr(ctx As *LowerCtx, stmt As Long)
+    Dim namePtr(SYM_NAME_LEN - 1) As Byte
+    If ctx->err <> 0 Then Exit Sub
+    AstCopyName(ctx->ast, stmt, VarPtr(namePtr))
+    LowerDiagError(ctx, stmt, Tr1$(1034, "codegen in function '{0}'", MakeStr(VarPtr(namePtr))))
+End Sub
+
+' 今のエラーがあれば 1、無ければ前の savedErr に戻す
+Sub LowErrMerge(ctx As *LowerCtx, savedErr As Long)
+    If ctx->err <> 0 Then ctx->err = 1
+    If ctx->err = 0 Then ctx->err = savedErr
+End Sub
+
+' エピローグでは Collect しない。入れ子の Mid$ / Lower$ 終了時に
+' 呼び出し元の String が conservative 漏れで解放されるのを防ぐ。
+Function LowFuncRetEmit(ctx As *LowerCtx, stmt As Long, retBuf As *Byte) As boolean
+    Dim pi As Long
+    LowFuncRetEmit = true
+    If retBuf[0] = 0 Then Exit Function
+    pi = LowFindSym(ctx, retBuf)
+    LowFuncRetEmit = false
+    If pi < 0 Then Exit Function
+    LowFuncRetLoad(ctx, stmt, pi)
+    LowFuncRetEmit = true
+End Function
+
+' Function ... As Integer は下位 2 バイトを符号で広げて返す
+Sub LowFuncRetLoad(ctx As *LowerCtx, stmt As Long, pi As Long)
+    Dim offs As *Long
+    Dim nodes As *AstNode
+    offs = ctx->offs
+    nodes = LowAstNodes(ctx)
+    LowEmitFuncRet(ctx->list, offs[pi], LowFuncRetMoveTy(nodes[stmt].extra, nodes[stmt].num))
+    If (nodes[stmt].num And AST_FUNC_RET_I16) <> 0 Then IrEmit(ctx->list, OP_MOVSX_EAX_AX, 0, 0)
+End Sub
+
+' Function 名前 cdecl(...) は呼んだ側が引数を片付ける（-actba32 は ret だけ）
+Sub LowFuncLeave(ctx As *LowerCtx, stmt As Long, leaveArgCount As Long)
+    Dim nodes As *AstNode
+    nodes = LowAstNodes(ctx)
+    If (nodes[stmt].num And AST_DECL_CDECL) <> 0 Then leaveArgCount = 0
+    LowEmitLeaveBytes(ctx->list, leaveArgCount)
+    LowEmitThisCallEntry(ctx)
+    DbgFuncEnd(ctx)
+    ctx->inFunc = 0
+    g_funcEndLab = -1
+End Sub
 
 ' 戻り値 true : 正常終了  false : エラーあり
 Function AstToIrEmitFuncs(ctx As *LowerCtx, prog As Long) As boolean
@@ -229,6 +255,7 @@ Function AstToIrAlloc() As boolean
     g_symCap = DYN_INIT
     g_globCap = DYN_INIT
     g_funcCap = DYN_INIT
+    LowTcReset()
     g_constCap = DYN_INIT
     g_constHi = g_freeConstHi As *Long
     g_constIsDbl = g_freeConstIsDbl As *Long

@@ -1,5 +1,42 @@
 # リリースノート
 
+## v0.2.3（v0.2.2 からの変更点）
+
+AB 4.24 で書かれたプログラム（自分で作った vtable、`0x` を `&H` に置き換えたヘッダー、`Double` の `Const`、印刷ダイアログ など）を、そのままコンパイルして AB4 と同じに動かすための更新です。`-actba32` の宣言だけの `Virtual` の呼び出し方が変わるので、下の **互換性** を見てください。
+
+### コンパイラ
+
+- `-actba32` の `PRINTDLG` を、Windows（commdlg.h）と AB 4.24 と同じバイト詰めの 66 バイトにしました。これまでは `nCopies` の後ろに詰め物が入った 68 バイトで、`hInstance` から後ろの位置がずれ、`lStructSize = 66` と書いた AB4 のプログラムは正しく渡せませんでした。
+- `DOCINFO` と `StartDoc` / `StartPage` / `EndPage` / `EndDoc` / `AbortDoc` を足しました（これまでは `-pAB2` だけ）。`StartDoc` は文書名などの UTF-8 をワイド文字にして W 版へ渡します。
+- `Const DX_TWO_PHI = DX_PHI * 2.0` のように、`Double` のリテラルか `Double` の `Const` がある `Const` の式をコンパイルできるようにしました（AB 4.24 と同じく `Double` で計算します）。これまでは「`bad const expression`」のエラーで、`Const B = A * 2`（`A` が `Double`）はエラーにならずに 0 になっていました。
+- `Const B = 3.5` のような `Double` の `Const` があると、大文字小文字だけ違う引数・ローカル変数（`b`）まで `Double` として読んでいたのを直しました。`Include` の `StrD$` のローカル `b` / `q` も巻き込まれ、`Const B` / `Const Q` が `Double` だと `Print` が何も出さないか止まりませんでした。
+- AB 4.24 と同じく、`Const`・`Type`・`Type` のメンバの名前に `&` を書けるようにしました（`0x` を `&H` に置き換えたヘッダーの `Const POF_TRNSALP&HA = &H00040000`、`Type BITMAPINFO&HEADER`、`bi&Height As Long` など）。`&` の前後の空白は名前に入りません。`Const` の名前はほかの `Const` の式の中だけで使え（ふつうの文では AB4 と同じくエラー）、`Type` とメンバの名前はどこでも使えます。
+- `LCMapString`（と `LCMAP_*`、`GetUserDefaultLCID` などのロケールの API）を足しました。UTF-8 の文字列をワイド文字にして W 版で変換するので、ひらがな → カタカナなども化けません。
+- `With` の行の後ろにコメントがあると（`With RGB_DATA[0]'黒`）、中の `.x = …` の行がコメントとして読まれていたのを直しました。配列の要素では「`expected '='`」のエラーになり、変数ではエラーにならずに何も入りませんでした。
+- `malloc` / `calloc` / `realloc` の大きさが `Double` / `Single` の式（`malloc(BufSize*1.5)` など）のとき、整数へ切り捨てて確保するようにしました。これまでは `Double` のビットをそのまま大きさとして渡したので、`-actba32` では 0 バイトしか確保されず、そこへ書き込むとヒープが壊れて落ちていました（64bit 出力でも落ちていました）。
+- `-actba32` で、宣言だけの `Virtual` を自分で作った vtable から呼ぶ動きを AB 4.24 に合わせました。AB4 と同じく、`AddressOf(obj->Method)` で入れたメソッドは `This` を ECX で受け、`This` の後ろの最初の引数（捨て引数）にも `This` が入ります。これまでは `This` を 1 回だけ渡したので、捨て引数に 1 つ目の実引数が入り、引数が 1 つずつずれていました。AB4 と違い、引数の無いメソッドを呼んでも esp はずれません。64bit は今までどおりです。
+- `-actba32` でも、配列・`*Int64` / `*QWord`・`Type` のメンバ（配列のメンバも）・`Declare` と関数ポインタの仮引数の `Int64` / `QWord` を 64bit の整数として扱うようにしました。これまではそこだけ 32bit として読み、警告 1102（`64-bit integers are not supported`）を出していました。`Type` の並びと `SizeOf` は 64bit 出力と同じです。
+- `Dim` した変数の関数ポインタを呼ぶとき、実引数を仮引数の型へ変換するようにしました。これまでは変換せずに渡していたので、`*Function(d As Double)` へ整数を渡すと 0 になり、`-actba32` では `Double` の引数が 4 バイトしか積まれず、でたらめな値になっていました。
+- `-actba32` で `Declare` の `Double` の仮引数を 8 バイトで積むようにしました（これまでは 4 バイト）。
+- 行番号で始まる行（`100 Print "Hello"`）が「`expected end of statement`」のエラーになっていたのを直しました。同じ行に `:` なしで文を続けたらエラーにしたときに、行頭の行番号の後ろの文まで拒んでいました。
+- 整数のリテラルだけの `-x`・`x + y`・`x - y`・`x * y` を 64bit で計算するようにしました。これまでは 4294967295 までのリテラルを 32bit のまま計算したので、`-3000000000` が 1294967296、`3000000000 * 2` が 1705032704 になっていました（64bit 出力と `-actba32` の両方）。また、`2147483648`〜`4294967295` のリテラルを `Double` へ入れると負の数になっていたのを、符号なしで読むようにしました（`d = 3000000000` が -1294967296 だった）。
+
+**互換性**: `-actba32` で、宣言だけの `Virtual` の vtable へ `AddressOf(obj->Method)` を入れて呼ぶプログラムは、AB4 と同じく `Method` の最初の引数に `This` が入ります。v0.2.2 向けに捨て引数を消していたなら、AB4 と同じく捨て引数（`dummy As Long` など）を戻してください。64bit 出力は今までどおり捨て引数なしです。
+
+### Include
+
+- `LCMapString`・`DOCINFO` と `StartDoc` などの印刷の API・ロケールの API を足し、`-actba32` の `PRINTDLG` を 66 バイトにしました（上のコンパイラの項）。`-pAB2` の `ab2print.abp` は、default の `DOCINFO` / `StartDoc` を使うようにしました。
+
+### テスト
+
+- AB4 互換: `t_class_iface_ab4`（自分で作った vtable・`-actba32`）、`t_amp_name`（名前の `&`）、`t_const_dbl_expr` / `t_const_dbl_shadow`（`Double` の `Const`）、`t_with_comment`、`t_printdlg_docinfo`、`t_lcmapstring`、`t_malloc_dbl` を足しました。`t_class_iface_impl`（捨て引数なしの形）は 64bit だけで動かします。
+- 64bit の整数: `t_int64_arrstore` / `t_int64_call` / `t_int64_member`（`-actba32` の `Int64`）、`t_int_lit_fold`（リテラルの畳み込み）、`t_lineno_stmt`（行番号の後ろの文）を足しました。
+
+### 内部の整理（動きは同じ）
+
+- `Integer` の 2 バイト化と `-actba32` の `Int64` で触った手続きを、10 行以内に分けました。
+- `todo.md` を優先度の一覧 1 つにまとめました。
+
 ## v0.2.2（v0.2.1 からの変更点）
 
 `Integer` を AB 4.24 と同じ 2 バイトにし、ProjectEditor の AB4 プロジェクト作成に DirectX11 対応アプリケーションを足した更新です。`Integer` の大きさが変わるので、下の **互換性** を見てください。

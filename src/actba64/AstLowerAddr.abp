@@ -107,55 +107,60 @@ Function LowAddrMemberVarBase(ctx As *LowerCtx, idx As Long, base As Long, ByRef
 End Function
 
 Function LowAddrMember(ctx As *LowerCtx, idx As Long) As Long
-    Dim nodes As *AstNode
-    Dim ast As *Ast
-    Dim list As *IrList
     Dim fname(SYM_NAME_LEN - 1) As Byte
-    Dim base As Long
-    Dim typeTable As *TypeTable
-    Dim fieldOff As Long
-    Dim fieldSize As Long
-    Dim fieldCount As Long
     Dim typeIdx As Long
-
     LowAddrMember = 0
+    AstCopyName(ctx->ast, idx, VarPtr(fname))
+    If Not LowAddrMemberBase(ctx, idx, typeIdx) Then Exit Function
+    LowAddrMember = LowAddrMemberField(ctx, idx, typeIdx, VarPtr(fname))
+End Function
+
+' メンバの左のアドレスを rax に置き、その Type の番号を typeIdx に入れる
+Function LowAddrMemberBase(ctx As *LowerCtx, idx As Long, ByRef typeIdx As Long) As boolean
+    Dim base As Long, k As Long
+    LowAddrMemberBase = false
+    base = LowNodeLeft(ctx, idx)
+    k = LowNodeKind(ctx, base)
+    If k = AST_MEMBER Then LowAddrMemberBase = LowAddrMemberNested(ctx, base, typeIdx)
+    If k = AST_INDEX Or k = AST_CALL Then LowAddrMemberBase = LowAddrMemberIdxBase(ctx, base, typeIdx)
+    If k = AST_VAR Then LowAddrMemberBase = LowAddrMemberVarBase(ctx, idx, base, typeIdx)
+    If k <> AST_MEMBER And k <> AST_INDEX And k <> AST_CALL And k <> AST_VAR Then ctx->err = 1
+End Function
+
+' nested: a.b.c — address of a.b then + offset(c)
+Function LowAddrMemberNested(ctx As *LowerCtx, base As Long, ByRef typeIdx As Long) As boolean
+    LowAddrMemberNested = false
+    If LowAddr(ctx, base) = 0 Then Exit Function
+    typeIdx = LowMemberFieldType(ctx, base)
+    If typeIdx < 0 Then typeIdx = LowAddrMemberPtrTi(ctx, base)
+    If typeIdx < 0 Then ctx->err = 1
+    If typeIdx >= 0 Then LowAddrMemberNested = true
+End Function
+
+' *T のフィールドの先（h.tbl->x）: フィールドのポインタを読む
+Function LowAddrMemberPtrTi(ctx As *LowerCtx, base As Long) As Long
+    LowAddrMemberPtrTi = LowFieldPtrUdtTi(ctx, base)
+    If LowAddrMemberPtrTi >= 0 Then LowLoadSized(ctx->list, TyPtrSize())
+End Function
+
+Function LowAddrMemberField(ctx As *LowerCtx, idx As Long, typeIdx As Long, fname As *Byte) As Long
+    Dim fieldOff As Long
+    LowAddrMemberField = 0
+    If Not LowAddrMemberOff(ctx, idx, typeIdx, fname, fieldOff) Then Exit Function
+    If AccCheckField(ctx, idx, typeIdx, fname) = 0 Then Exit Function
+    If fieldOff <> 0 Then IrEmit(ctx->list, OP_ADD_RAX_IMM, fieldOff, 0)
+    LowAddrMemberField = 1
+End Function
+
+' String や Long の変数、Type に無い名前（s.Foo / a.Len / t.y）はエラー
+Function LowAddrMemberOff(ctx As *LowerCtx, idx As Long, typeIdx As Long, fname As *Byte, ByRef fieldOff As Long) As boolean
+    Dim fieldSize As Long, fieldCount As Long
+    Dim ast As *Ast
     ast = ctx->ast
-    list = ctx->list
-    nodes = ast->nodes
-    typeTable = ast->types
-    base = nodes[idx].left
-    AstCopyName(ast, idx, VarPtr(fname))
-    If nodes[base].kind = AST_MEMBER Then
-        ' nested: a.b.c — address of a.b then + offset(c)
-        If LowAddr(ctx, base) = 0 Then Exit Function
-        typeIdx = LowMemberFieldType(ctx, base)
-        ' *T のフィールドの先（h.tbl->x）: フィールドのポインタを読む
-        If typeIdx < 0 Then
-            typeIdx = LowFieldPtrUdtTi(ctx, base)
-            If typeIdx >= 0 Then LowLoadSized(list, TyPtrSize())
-        End If
-        If typeIdx < 0 Then
-            ctx->err = 1
-            Exit Function
-        End If
-    ElseIf nodes[base].kind = AST_INDEX Or nodes[base].kind = AST_CALL Then
-        If Not LowAddrMemberIdxBase(ctx, base, typeIdx) Then Exit Function
-    ElseIf nodes[base].kind = AST_VAR Then
-        If Not LowAddrMemberVarBase(ctx, idx, base, typeIdx) Then Exit Function
-    Else
-        ctx->err = 1
-        Exit Function
-    End If
-    If TyFindField(typeTable, typeIdx, VarPtr(fname), fieldOff, fieldSize, fieldCount) = 0 Then
-        ' String や Long の変数、Type に無い名前（s.Foo / a.Len / t.y）
-        LowerDiagError(ctx, idx, Tr1$(1177, "no member '{0}'", MakeStr(VarPtr(fname))))
-        Exit Function
-    End If
-    If AccCheckField(ctx, idx, typeIdx, VarPtr(fname)) = 0 Then Exit Function
-    If fieldOff <> 0 Then
-        IrEmit(list, OP_ADD_RAX_IMM, fieldOff, 0)
-    End If
-    LowAddrMember = 1
+    LowAddrMemberOff = true
+    If TyFindField(ast->types, typeIdx, fname, fieldOff, fieldSize, fieldCount) <> 0 Then Exit Function
+    LowerDiagError(ctx, idx, Tr1$(1177, "no member '{0}'", MakeStr(fname)))
+    LowAddrMemberOff = false
 End Function
 
 ' rax = 先頭, rcx = 添字 → rax = 先頭 + 添字 * 2（Word 配列）
@@ -178,49 +183,45 @@ End Function
 
 ' rax = 配列先頭, rcx = 添字 → rax = 要素アドレス
 Function LowAddrArrayCallScale(ctx As *LowerCtx, list As *IrList, typeTable As *TypeTable, vTy As Long, vTypeIdx As Long) As Long
-    Dim typeIdx As Long
-    Dim esz As Long
-    Dim tsizes As *Long
-
-    LowAddrArrayCallScale = 0
-    If LowIsPtrSlot(vTy) <> 0 Then
-        LowEmitScalePtr(list)
-        IrEmit(list, OP_ADD_RAX_RCX, 0, 0)
-    ElseIf vTy = TY_DOUBLE_ARR Or LowIsWideArr(vTy) <> 0 Then
-        IrEmit(list, OP_SHL_ECX_3, 0, 0)
-        IrEmit(list, OP_ADD_RAX_RCX, 0, 0)
-    ElseIf vTy = TY_WORD_ARR Or vTy = TY_INT16_ARR Then
-        LowEmitAddIdx2(list)
-    ElseIf vTy = TY_LONG_ARR Or vTy = TY_SINGLE_ARR Then
-        ' Long/DWord/Single = 4 bytes（WinAPI の UINT* 等と互換）
-        IrEmit(list, OP_PUSH_RAX, 0, 0)
-        IrEmit(list, OP_XCHG_RAX_RCX, 0, 0)
-        IrEmit(list, OP_MOV_ECX, 4, 0)
-        IrEmit(list, OP_IMUL_EAX_ECX, 0, 0)
-        IrEmit(list, OP_POP_RCX, 0, 0)
-        IrEmit(list, OP_ADD_RAX_RCX, 0, 0)
-    ElseIf vTy = TY_UDT_ARR Then
-        typeIdx = vTypeIdx
-        tsizes = typeTable->typeSizes
-        esz = tsizes[typeIdx]
-        If esz <= 0 Then
-            ctx->err = 1
-            Exit Function
-        End If
-        If esz = 1 Then
-            IrEmit(list, OP_ADD_RAX_RCX, 0, 0)
-        Else
-            IrEmit(list, OP_PUSH_RAX, 0, 0)
-            IrEmit(list, OP_XCHG_RAX_RCX, 0, 0)
-            IrEmit(list, OP_MOV_ECX, esz, 0)
-            IrEmit(list, OP_IMUL_EAX_ECX, 0, 0)
-            IrEmit(list, OP_POP_RCX, 0, 0)
-            IrEmit(list, OP_ADD_RAX_RCX, 0, 0)
-        End If
-    Else
-        IrEmit(list, OP_ADD_RAX_RCX, 0, 0)
-    End If
     LowAddrArrayCallScale = 1
+    If vTy <> TY_UDT_ARR Then
+        LowEmitIdxScale(list, vTy)
+        Exit Function
+    End If
+    LowAddrArrayCallScale = LowEmitUdtScale(ctx, list, TySizeOfIdx(typeTable, vTypeIdx))
+End Function
+
+' rax = 配列先頭, rcx = 添字 → rax = 要素アドレス（Type の配列でないもの。Byte などは 1 バイト）
+Sub LowEmitIdxScale(list As *IrList, vTy As Long)
+    If vTy = TY_WORD_ARR Or vTy = TY_INT16_ARR Then
+        LowEmitAddIdx2(list)
+        Exit Sub
+    End If
+    If LowIsPtrSlot(vTy) <> 0 Then LowEmitScalePtr(list)
+    If vTy = TY_DOUBLE_ARR Or LowIsWideArr(vTy) <> 0 Then IrEmit(list, OP_SHL_ECX_3, 0, 0)
+    If vTy = TY_LONG_ARR Or vTy = TY_SINGLE_ARR Then LowEmitMulIdx(list, 4)
+    IrEmit(list, OP_ADD_RAX_RCX, 0, 0)
+End Sub
+
+' rcx = rcx * k（rax はそのまま）。Long/DWord/Single = 4 bytes（WinAPI の UINT* 等と互換）
+Sub LowEmitMulIdx(list As *IrList, k As Long)
+    IrEmit(list, OP_PUSH_RAX, 0, 0)
+    IrEmit(list, OP_XCHG_RAX_RCX, 0, 0)
+    IrEmit(list, OP_MOV_ECX, k, 0)
+    IrEmit(list, OP_IMUL_EAX_ECX, 0, 0)
+    IrEmit(list, OP_POP_RCX, 0, 0)
+End Sub
+
+' Type の配列: 要素の大きさ esz を掛けて足す
+Function LowEmitUdtScale(ctx As *LowerCtx, list As *IrList, esz As Long) As Long
+    LowEmitUdtScale = 0
+    If esz <= 0 Then
+        ctx->err = 1
+        Exit Function
+    End If
+    If esz <> 1 Then LowEmitMulIdx(list, esz)
+    IrEmit(list, OP_ADD_RAX_RCX, 0, 0)
+    LowEmitUdtScale = 1
 End Function
 
 ' flat = i0 * len1 + i1 into rax（最後の添字が連続。ActiveBasic と同じ）。len1 は記号の typeIdx

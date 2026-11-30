@@ -30,7 +30,7 @@ ActiveBasic 互換の **サブセット** 仕様です。完全互換ではあ�
 - `#` 指令はコメントと `"..."` の外だけを見る。行コメント、ブロックコメント、文字列の中の `#console` などは指令にならない
 - 識別子: `[A-Za-z_][A-Za-z0-9_]*`、末尾 `$` 可（例: `Left$`）
 - 整数: 十進 / `&H` 十六進
-- 小数リテラル: `1.5` / `1.12345` など（符号・小数点付き十進）。字句テキストを保持し、**AST 上で IEEE 754 Double ビット**（`num`=下位32 / `left`=上位32）に変換する。指数（`1.5e10` / `2.5E-3` / `1E+3`）も Double。`4294967295` を超える十進の整数リテラル（`4294967296` など）は `9223372036854775807` まで Int64、`18446744073709551615` まで QWord、それより大きいものは Double として読む（`4294967295` までは従来どおり 32bit のビット列。`-actba32` も同じ）。9〜16 桁の `&H` も Int64。コード生成は 64bit が `movabs rax, imm64`、`-actba32` は `edx:eax`
+- 小数リテラル: `1.5` / `1.12345` など（符号・小数点付き十進）。字句テキストを保持し、**AST 上で IEEE 754 Double ビット**（`num`=下位32 / `left`=上位32）に変換する。指数（`1.5e10` / `2.5E-3` / `1E+3`）も Double。`4294967295` を超える十進の整数リテラル（`4294967296` など）は `9223372036854775807` まで Int64、`18446744073709551615` まで QWord、それより大きいものは Double として読む（`4294967295` までは従来どおり 32bit のビット列で、`2147483648` 以上を Double へ入れるときは符号なしで読む。`-actba32` も同じ）。整数のリテラルだけの `-x`・`x + y`・`x - y`・`x * y` は 64bit で計算してから 1 つのリテラルにする（`-3000000000` と `3000000000 * 2` は Int64 のリテラル、`2147483647 + 1` は 32bit の `2147483648`。`-2147483648`〜`-1` になるものは 32bit の式のまま）。`Const` の名前を含む式は畳まない（`-BIG` は 32bit で符号を反転する）。9〜16 桁の `&H` も Int64。コード生成は 64bit が `movabs rax, imm64`、`-actba32` は `edx:eax`
 - 文字列リテラル: `"..."`（`""` で `"`）。`Ex"..."` はエスケープが効く（AB 4.20 と同じ）: `\\` `\0` `\n` `\r` `\t` `\q`（`"`）`\xhh`（16 進 2 桁の文字コード。1 桁なら 1 桁、無ければ `x`）。`\"` も `"`
 - 識別子の大小文字: **定数・変数・Sub/Function・Type/Class 名は区別する**（AB 4.20 同様。`Foo` と `foo` は別）。**言語キーワード**（`If` / `Then` / `Dim` 等）と **組み込みランタイム名**（`FillMemory` / `malloc` 等）の認識のみ大小無視
 - 未定義の名前はコンパイルエラー。メッセージは `"名前" is not a valid identifier`（`actba_lang_ja.csv` があれば AB 4.20 と同じ `"名前" 無効な識別子です。`。[build.md](./build.md#メッセージの言語)）
@@ -314,6 +314,7 @@ TypeDef PADD = *Function(a As Long, b As Long) As Long
 ```
 
 メンバ参照: `x.field` / `p->field` / `a(i).field` / `a(i, j).field` / `p[i]`（組み合わせ可）。  
+`Type` とメンバの名前には、AB 4.24 と同じく `&` を書ける（`Type BITMAPINFO&HEADER`、`bi&Height As Long`。`0x` を `&H` に置き換えたヘッダーに出てくる）。`&` の前後の空白は名前に入らない。その名前は `Dim v As T&X`、`SizeOf(T&X)` などどこでも使える。  
 関数ポインタ型（`*Function` / `*Sub`）は [§5.2.1](#521-関数ポインタ型)。
 
 ---
@@ -341,7 +342,8 @@ Dim board(7, 7) As Long   ' 2D（§2.1）
 Dim h As COFF_HEADER
 ```
 
-- `Const name = expr`: 整数式（リテラル、先に書いた `Const`、加減乗、整数除算、`Mod`、`And` / `Or` / `Xor` / `Not`、`<<` / `>>`、`^`、`As` の幅マスク）か文字列リテラル。`Double` は置けない
+- `Const name = expr`: 整数式（リテラル、先に書いた `Const`、加減乗、整数除算、`Mod`、`And` / `Or` / `Xor` / `Not`、`<<` / `>>`、`^`、`As` の幅マスク）か文字列リテラル。式に `Double` のリテラルか `Double` の `Const` があれば、AB 4.24 と同じく `Double` で計算して `Double` の定数にする（`Const DX_TWO_PHI = DX_PHI * 2.0`。`+` `-` `*` `/` `^` と単項の `-`。`\` と `Mod` は 0 へ切り捨ててから整数で割る。ビット演算とシフトは不可）。整数だけの式は整数のまま（`Const D = 7 / 2` は 3。AB4 も同じ）
+- `Const` の名前には、AB 4.24 と同じく `&` を書ける（`Const POF_TRNSALP&HA = &H00040000`。`&` の前後の空白は名前に入らない）。その名前を使えるのは、ほかの `Const` の式の中（`_` で続けた行も）だけ。ふつうの文の `a = AB&BA` は、AB 4.24 と同じく `&BA` を数として読むのでエラー
 - `Const name(仮引数) = expr`: 使うたびに仮引数へ実引数の式を埋め込んで展開する（64 個まで、入れ子 16 段まで）
 - `Dim` の `As` は省ける。スカラーも配列も `Double`（`#n88basic` は不要）
 - 末尾 `$` は `String`（`Dim name$`、`Dim name$(n)`）。配列の添字は 0 始まり
@@ -419,7 +421,7 @@ Delete p                        ' dtor を逆順に呼び、塊を解放。Delet
 - メソッドはマングル名（例: `Counter_Add`）の通常 `Sub`/`Function` として生成（64bit は `RCX=This`、32bit は stdcall の第1引数）
 - `Inherits Parent` は親のフィールドを先頭に置き、`Virtual` スロットをコピーする。`Virtual` 呼び出しは vtable。`Class Child : Inherits Parent` と 1 行にも書ける
 - 中身の無い `Virtual Sub M(...)` / `Virtual Function M(...) As T`（宣言だけ）の Class は COM インターフェース。空の ctor/dtor を付けず、それを `Inherits` した Class も同じ
-  - ただし COM インターフェースを `Inherits` して、本体のある `Sub` / `Function`（ctor / dtor を含む）を書いた Class は実体の Class になる。先頭（オフセット 0）に隠しフィールド `__vptr` を持ち、空の ctor/dtor も付く。vtable はコンパイラが作らないので、プログラムが `AddressOf(obj->Method)` を並べた表を作り、先頭へ入れる（`test/t_class_iface_impl.abp`）。表の関数は `This` を第1引数で受ける（[相違点](./different.md#動作が異なるもの)）
+  - ただし COM インターフェースを `Inherits` して、本体のある `Sub` / `Function`（ctor / dtor を含む）を書いた Class は実体の Class になる。先頭（オフセット 0）に隠しフィールド `__vptr` を持ち、空の ctor/dtor も付く。vtable はコンパイラが作らないので、プログラムが `AddressOf(obj->Method)` を並べた表を作り、先頭へ入れる（`test/t_class_iface_impl.abp`）。表の関数は、64bit では `This` を第1引数で受ける。`-actba32` では AB4 と同じく、`This` の後ろの最初の引数（捨て引数）にも `This` が入る（[相違点](./different.md#動作が異なるもの)）
 - 中身のある `Virtual` / `Override`（ユーザーの vtable）:
 
 ```
@@ -517,7 +519,7 @@ Loop [While 式 | Until 式]
 
 Continue For | Continue While | Continue Do
 
-With 式
+With 式          ' 式の後ろの ' からはコメント（式に含めない）
     .field = ...
 End With
 
@@ -656,7 +658,7 @@ s(r)
 ```
 
 - `AddressOf` で手続きアドレスを取得し、`*Function` / `*Sub`（またはその `TypeDef`）へ代入
-- 呼び出しは通常の関数呼び出しと同じ構文。引数型の厳密照合は未（個数・ABI は通常の call と同じ）
+- 呼び出しは通常の関数呼び出しと同じ構文。`Dim` した変数（グローバル・ローカル。`TypeDef` の型も）の関数ポインタは、実引数を仮引数の型へ変換して渡す（整数を `Double` へ、`Long` を `Int64` へなど。`-actba32` は `Double`・`Int64`・`QWord` の引数を 8 バイトで積む）。型が合わないときのエラーはまだ無い。`Type` のメンバと仮引数の関数ポインタは変換しない（個数・ABI は通常の call と同じ）
 - 戻り型はシグネチャの `As`（`Sub` は戻り値なし）。`*Function(...)` の `As` を省くと `Function` と同じく `Double`
 - `Type` / `Class` のフィールドの関数ポインタも呼べる: `p->rom.init_cb(h)`、`obj->fp(x)`（同じ名前のメソッドがあればメソッド）。戻り値は `Long` 幅として読む
 - `TypeDef F = *Function(...)` を後ろに書いても、前の手続きの仮引数 `f As F` を `f(...)` と呼べる
@@ -686,6 +688,7 @@ SetByte(p, n) / SetWord(p, n) / SetDWord(p, n) / SetSingle(p, sng) / SetDouble(p
 ```
 
 （`memcpy` は `RtlMoveMemory`、`FillMemory` は `RtlFillMemory` へマップ）  
+`malloc` / `calloc` / `realloc` の大きさが `Double` / `Single` の式（`malloc(BufSize * 1.5)`）なら、`Long` へ切り捨てて確保する。  
 `realloc(p, n)` は `HeapReAlloc(GetProcessHeap(), 0, p, n)`。戻り値は新しい先頭ポインタ。失敗時は 0 で、元のブロックはそのまま残る。  
 `Get*` / `Set*` は `Memory.abp`。ポインタが 0 のとき `Get` は 0、`Set` は何もしない。`GetSingle` / `SetSingle` は 4 バイト、`GetDouble` / `SetDouble` は 8 バイトの IEEE ビットをそのまま読む／書く。
 
