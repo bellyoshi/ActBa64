@@ -165,6 +165,6 @@ API 別の詳細（変換する API・戻り値の決まり・まだ A 版のま
 |---|---|---|
 | DirectX 9 Include | `Include\directx9\`（`d3d9` / `d3dx9*` / `dinput` / `dsound` / `dmusic*`） | **未移植**。D3D11 基盤はサンプルで動作。`dx_input`・`dx_music` 相当は未 |
 | RAD | Project Editor | 機能拡充予定 |
-| Prompt 窓 | `basic\prompt.sbp`（`PromptProc` / `DrawPromptBuffer`） | 未移植。`Print` / `Input` はコンソール。`Inkey$` / `Input$` は `#n88basic` のみ |
+| Prompt 窓 | `basic\prompt.sbp`（`PromptProc` / `DrawPromptBuffer`） | `#prompt`（`#n88basic` の別名）の N88 画面が受け持つ（`Color` / `Locate` / `Cls` / `Inkey$` / `Input$`）。`prompt.sbp` そのものは移植しない。`#console` では `Print` / `Input` はコンソールで、`Inkey$` / `Input$` は無い（AB 4.24 も同じ） |
 | デバッガランタイム | `system\debug.sbp` の `_DebugSys_*` | IDE デバッガ用。移植しない（ActBa64 のデバッガーは別プロセスの `abdbg.exe` と `.abdbg` を使う。[debugger.md](./debugger.md)） |
 

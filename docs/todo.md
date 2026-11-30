@@ -22,11 +22,11 @@
 
 ### P0 — 移植・基盤
 
-（当面なし。次は P1）
+（当面なし）
 
 ### P1 — 言語・相互運用
 
-- **Prompt 窓**: `basic\prompt.sbp` 相当（`Color`・Prompt 窓の `Locate` / `Cls` / `Inkey$` / `Input$`）。いまは `#n88basic` / `#prompt` の N88 画面だけ
+（当面なし。次は P2）
 
 ### P2 — 言語・型
 
@@ -73,7 +73,7 @@ AB4 プロジェクト作成の「DirectX11対応アプリケーション」（`
 AB 4.24 の BasicHelp.chm の目次と付属 Include（`basic\function.sbp` / `command.sbp` / `prompt.sbp`、`memory.sbp`、`system\string.sbp`）にある命令・関数を、小さなプログラムで ActBa64 と AB 4.24 の BasicCompiler の両方にかけた結果。
 
 - **通ったもの**: `Abs` `Atn` `Cos` `Exp` `Fix` `Int` `Log` `Rnd` / `Randomize` `Sgn` `Sin` `Sqr` `Tan`、`CDbl` `CInt` `CSng` `CDWord`、`HIBYTE` `LOBYTE` `HIWORD` `LOWORD` `MAKELONG` `MAKEWORD`、`Space$` `String$` `InStr` `Val`（`&H` `&O` 指数）`Hex$` `Oct$`、`_splitpath`、`malloc` `calloc` `realloc` `free`、`memcmp`、`GetBasicColor`、`pow` `ipow` `ldexp` `rand` `srand`、`Set*` / `Get*`、`Print Using`、`Write`、`Dim` の初期値、多次元配列、`With`、`Enum`、`TypeDef`、`Private`。BasicHelp の Win32API の章の 449 項目は、ヘルプ側の綴り違いと MCI の定数を除き、すべて Include にある
-- **ActBa64 に無いもの**: 上の P1 の Prompt 窓、P2 の DirectX 高レベル部品・`Field` の変数割り当て形・`#resource` の MENU / DIALOG / VERSIONINFO・RAD の残り
+- **ActBa64 に無いもの**: 上の P2 の DirectX 高レベル部品・`Field` の変数割り当て形・`#resource` の MENU / DIALOG / VERSIONINFO・RAD の残り
 - **AB 4.24 にも無かったもの**: 上の「意図的に対応しない」に入れた
 
 ## AB 5.0 の言語機能
