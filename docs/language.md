@@ -519,7 +519,7 @@ Loop [While 式 | Until 式]
 
 Continue For | Continue While | Continue Do
 
-With 式
+With 式          ' 式の後ろの ' からはコメント（式に含めない）
     .field = ...
 End With
 
@@ -688,6 +688,7 @@ SetByte(p, n) / SetWord(p, n) / SetDWord(p, n) / SetSingle(p, sng) / SetDouble(p
 ```
 
 （`memcpy` は `RtlMoveMemory`、`FillMemory` は `RtlFillMemory` へマップ）  
+`malloc` / `calloc` / `realloc` の大きさが `Double` / `Single` の式（`malloc(BufSize * 1.5)`）なら、`Long` へ切り捨てて確保する。  
 `realloc(p, n)` は `HeapReAlloc(GetProcessHeap(), 0, p, n)`。戻り値は新しい先頭ポインタ。失敗時は 0 で、元のブロックはそのまま残る。  
 `Get*` / `Set*` は `Memory.abp`。ポインタが 0 のとき `Get` は 0、`Set` は何もしない。`GetSingle` / `SetSingle` は 4 バイト、`GetDouble` / `SetDouble` は 8 バイトの IEEE ビットをそのまま読む／書く。
 
