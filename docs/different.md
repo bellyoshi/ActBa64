@@ -30,7 +30,7 @@
 | 項目 | ActiveBasic 仕様 (BasicHelp) | ActBa64 |
 |---|---|---|
 | 省略できる引数 | `Function F(a)(ByRef e As Long)` の 2 つ目の括弧 | 対応。省いた引数は 0、`ByRef` は `VarPtr` が 0。2 つ目の括弧がない `Sub` / `Function` も、省いた残りは 0 |
-| 関数ポインタの引数型 | 引数型の一致検査 | 厳密照合は未（呼び出し自体は [language.md §5.2.1](./language.md#521-関数ポインタ型)） |
+| 関数ポインタの引数型 | 引数型の一致検査 | `Dim` した変数の関数ポインタは実引数を仮引数の型へ変換する。型が合わないときのエラーは未。`Type` のメンバと仮引数の関数ポインタは変換しない（[language.md §5.2.1](./language.md#521-関数ポインタ型)） |
 
 ### リソース
 
@@ -66,7 +66,7 @@ BasicHelp どおりに書いても結果が一致しない、または別の経�
 | N88 `CIRCLE` … `F` | タイルストリングによる塗りつぶし | `F` 塗りつぶしのみ（タイル未対応） |
 | 組込 vs Include | `Left$` / `Len` / `InStr` / `Hex$` 等は `basic\function.sbp` 等 | **`Len` / `Asc` / `Chr$` / … / `ELM` / ビットマクロ等は組込**。`InStr` / `Hex$` / `Val` は **`StrUtils.abp`（`default.idx` 自動挿入）**。`GetByte` 等は **`Memory.abp`（同上）** |
 | 数学関数 | `Sin` / `Cos` / `Abs` / `Sqr` 等（浮動小数） | **`Math.abp` のマクローリン展開**。複雑な入れ子は一時変数経由が安全 |
-| `Int64` / `QWord` / `Char` | 基本型として定義 | 64bit 出力と `-linux` では 64bit の整数。変数・仮引数・Type メンバ（配列のメンバも）・配列・戻り値（Function / メソッド / Declare / 関数ポインタ）が 8 バイトで、算術・比較・`For`・`Select Case`・`Print` / `Str$`・`SizeOf` / `Len` も 64bit。Long は符号で、DWord と 4294967295 までの整数のリテラルは 0 で広げる。4294967295 を超える十進（`9223372036854775807` まで）と 9〜16 桁の `&H` は Int64 のリテラル。QWord は、両辺とも符号なし（QWord・DWord・非負のリテラル）の `\` `Mod` と比較が符号なし、`>>` は論理シフト、Double との変換は 2^63 以上も正しく（符号なしの規則は 64bit の式だけで、DWord どうしの 32bit の演算は従来どおり）。`Val` は Double を経るので 2^53 まで正確。**`-actba32`** も 64bit の整数で、値は `edx:eax` の組（変数・仮引数・ByRef・戻り値（Function / メソッド / Declare）・算術・比較・シフト・`For`・Double との変換・`Print` / `Str$`・リテラル）。`\` `Mod` は ntdll の `_alldiv` などを呼ぶ。**`-actba32` の配列・Type のメンバ・Declare と関数ポインタの仮引数はまだ 32bit** で、そこの `QWord` を `DWord`、`Int64` を `Long` として読み `64-bit integers are not supported` の警告を出す。`DWord` は Double への変換だけ符号なし（DWord の配列・ポインタ先・`Function As DWord` の戻り値は Long と同じ）。型の位置（`As` / `SizeOf(` の後ろ）の **`Char` は `Byte`**（変数名の `char` はそのまま） |
+| `Int64` / `QWord` / `Char` | 基本型として定義 | 64bit 出力と `-linux` では 64bit の整数。変数・仮引数・Type メンバ（配列のメンバも）・配列・戻り値（Function / メソッド / Declare / 関数ポインタ）が 8 バイトで、算術・比較・`For`・`Select Case`・`Print` / `Str$`・`SizeOf` / `Len` も 64bit。Long は符号で、DWord と 4294967295 までの整数のリテラルは 0 で広げる。4294967295 を超える十進（`9223372036854775807` まで）と 9〜16 桁の `&H` は Int64 のリテラル。QWord は、両辺とも符号なし（QWord・DWord・非負のリテラル）の `\` `Mod` と比較が符号なし、`>>` は論理シフト、Double との変換は 2^63 以上も正しく（符号なしの規則は 64bit の式だけで、DWord どうしの 32bit の演算は従来どおり）。`Val` は Double を経るので 2^53 まで正確。**`-actba32`** も 64bit の整数で、値は `edx:eax` の組（変数・配列・`*Int64` / `*QWord`・Type のメンバ（配列のメンバも）・仮引数（Declare と関数ポインタも、8 バイトで積む）・ByRef・戻り値（Function / メソッド / Declare）・算術・比較・シフト・`For`・Double との変換・`Print` / `Str$`・リテラル）。`\` `Mod` は ntdll の `_alldiv` などを呼ぶ。`DWord` は Double への変換だけ符号なし（DWord の配列・ポインタ先・`Function As DWord` の戻り値は Long と同じ）。型の位置（`As` / `SizeOf(` の後ろ）の **`Char` は `Byte`**（変数名の `char` はそのまま） |
 | DLL 再配置 | ロード時のベース再配置 | DLL は末尾に `.reloc` を出す。32bit は絶対アドレスの HIGHLOW。64bit は空の再配置表（コードは RIP 相対）。EXE は出さない。`DYNAMIC_BASE` は立てないので、優先ベースが空いていればそのまま、塞がっていればローダーが移動する |
 | 例外の巻き戻し情報（`.pdata`） | （AB4 は 32bit のみ） | 64bit の Windows の exe / DLL は `.pdata` を出す（`PeUnwind.abp`）。手続きはどれも `push rbp; mov rbp, rsp; sub rsp, N` で始まるので、rbp をフレーム レジスタにした UNWIND_INFO 1 つを全部の関数で共有する。これで OS が例外を配るときや `RtlCaptureStackBackTrace` で呼び出し履歴をたどれ、NULL の参照などはデバッガー無しでも c0000005 で終わる（以前は新しい Windows で c0000409 の fail fast になることがあった。`test/t_unwind_null.abp` / `t_unwind_walk.abp`）。`-actba32`（ebp の鎖）と `-linux` は出さない |
 | `Function` の `As` 省略 | 戻り値の型を省くと既定の型（Double） | 戻り値は **Double**。戻り値に代入しなければ 0。型を推定できないので `cannot infer the type of Function 'f'; treated as Double` の警告を出す（コンパイルは続ける）。クラスのメソッドで `As` を省いた `Function` は従来どおり Long |
@@ -151,7 +151,7 @@ API 別の詳細（変換する API・戻り値の決まり・まだ A 版のま
 
 | 項目 | ActiveBasic 仕様 (BasicHelp) | メモ |
 |---|---|---|
-| 関数ポインタの厳密シグネチャ照合 | 引数型の一致検査 | `*Function` / 間接 call 自体は済 |
+| 関数ポインタの厳密シグネチャ照合 | 引数型の一致検査 | `*Function` / 間接 call と、`Dim` した変数の実引数の変換は済。型の不一致のエラーは未 |
 
 ### ファイル I/O
 
