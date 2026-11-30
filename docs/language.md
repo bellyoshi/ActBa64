@@ -314,6 +314,7 @@ TypeDef PADD = *Function(a As Long, b As Long) As Long
 ```
 
 メンバ参照: `x.field` / `p->field` / `a(i).field` / `a(i, j).field` / `p[i]`（組み合わせ可）。  
+`Type` とメンバの名前には、AB 4.24 と同じく `&` を書ける（`Type BITMAPINFO&HEADER`、`bi&Height As Long`。`0x` を `&H` に置き換えたヘッダーに出てくる）。`&` の前後の空白は名前に入らない。その名前は `Dim v As T&X`、`SizeOf(T&X)` などどこでも使える。  
 関数ポインタ型（`*Function` / `*Sub`）は [§5.2.1](#521-関数ポインタ型)。
 
 ---
@@ -342,6 +343,7 @@ Dim h As COFF_HEADER
 ```
 
 - `Const name = expr`: 整数式（リテラル、先に書いた `Const`、加減乗、整数除算、`Mod`、`And` / `Or` / `Xor` / `Not`、`<<` / `>>`、`^`、`As` の幅マスク）か文字列リテラル。`Double` は置けない
+- `Const` の名前には、AB 4.24 と同じく `&` を書ける（`Const POF_TRNSALP&HA = &H00040000`。`&` の前後の空白は名前に入らない）。その名前を使えるのは、ほかの `Const` の式の中（`_` で続けた行も）だけ。ふつうの文の `a = AB&BA` は、AB 4.24 と同じく `&BA` を数として読むのでエラー
 - `Const name(仮引数) = expr`: 使うたびに仮引数へ実引数の式を埋め込んで展開する（64 個まで、入れ子 16 段まで）
 - `Dim` の `As` は省ける。スカラーも配列も `Double`（`#n88basic` は不要）
 - 末尾 `$` は `String`（`Dim name$`、`Dim name$(n)`）。配列の添字は 0 始まり

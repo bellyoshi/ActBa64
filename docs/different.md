@@ -30,6 +30,7 @@
 | 項目 | ActiveBasic 仕様 (BasicHelp) | ActBa64 |
 |---|---|---|
 | 省略できる引数 | `Function F(a)(ByRef e As Long)` の 2 つ目の括弧 | 対応。省いた引数は 0、`ByRef` は `VarPtr` が 0。2 つ目の括弧がない `Sub` / `Function` も、省いた残りは 0 |
+| 名前の `&` | （BasicHelp に記載なし）AB 4.24 は `Const`・`Type`・`Type` のメンバの名前に `&` を書ける。`Const` の名前はほかの `Const` の式の中だけで使える | 同じ（[language.md §3.1](./language.md#31-const--dim)、[§2.2](./language.md#22-ユーザ定義型)）。`Type` とメンバの名前は `As T&X` / `SizeOf(T&X)` などで使える |
 | 関数ポインタの引数型 | 引数型の一致検査 | `Dim` した変数の関数ポインタは実引数を仮引数の型へ変換する。型が合わないときのエラーは未。`Type` のメンバと仮引数の関数ポインタは変換しない（[language.md §5.2.1](./language.md#521-関数ポインタ型)） |
 
 ### リソース
