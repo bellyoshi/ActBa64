@@ -4,6 +4,8 @@
 
 ### コンパイラ
 
+- `-actba32` の `PRINTDLG` を、Windows（commdlg.h）と AB 4.24 と同じバイト詰めの 66 バイトにしました。これまでは `nCopies` の後ろに詰め物が入った 68 バイトで、`hInstance` から後ろの位置がずれ、`lStructSize = 66` と書いた AB4 のプログラムは正しく渡せませんでした。
+- `DOCINFO` と `StartDoc` / `StartPage` / `EndPage` / `EndDoc` / `AbortDoc` を足しました（これまでは `-pAB2` だけ）。`StartDoc` は文書名などの UTF-8 をワイド文字にして W 版へ渡します。
 - `Const DX_TWO_PHI = DX_PHI * 2.0` のように、`Double` のリテラルか `Double` の `Const` がある `Const` の式をコンパイルできるようにしました（AB 4.24 と同じく `Double` で計算します）。これまでは「`bad const expression`」のエラーで、`Const B = A * 2`（`A` が `Double`）はエラーにならずに 0 になっていました。
 - `Const B = 3.5` のような `Double` の `Const` があると、大文字小文字だけ違う引数・ローカル変数（`b`）まで `Double` として読んでいたのを直しました。`Include` の `StrD$` のローカル `b` / `q` も巻き込まれ、`Const B` / `Const Q` が `Double` だと `Print` が何も出さないか止まりませんでした。
 - AB 4.24 と同じく、`Const`・`Type`・`Type` のメンバの名前に `&` を書けるようにしました（`0x` を `&H` に置き換えたヘッダーの `Const POF_TRNSALP&HA = &H00040000`、`Type BITMAPINFO&HEADER`、`bi&Height As Long` など）。`&` の前後の空白は名前に入りません。`Const` の名前はほかの `Const` の式の中だけで使え（ふつうの文では AB4 と同じくエラー）、`Type` とメンバの名前はどこでも使えます。
