@@ -30,6 +30,15 @@ AB 4.24 で書かれたプログラムの互換性を上げるアップデート
 - 64bit 出力で、DLL の関数へ渡す `Double` / `Single` の引数を xmm レジスタにも入れるようにしました（Win64 の呼び出し規約）。これまでは `sqrt(2.25)` が 0 になるなど、DLL が正しい値を受け取れませんでした。
 - 64bit 出力で、メインのループが 1 周ごとに文字列の GC を丸ごと動かしていたのを直しました。ループで文字列を作るかどうかの判定が、数のリテラルや名前の節の値を子の節の番号として読み、関係ない文をたどっていました。本体に文が 1 つでもあるループが 1 周 3.6 マイクロ秒かかっていました（100 万回で約 4 秒 → 約 30 ミリ秒）。
 - `Sleep(-1)`（`INFINITE`）が AB4 と同じくずっと待つようにしました。これまではすぐ戻っていました。待つ間もウインドウのメッセージは処理します。
+- AB 4.24 の次の書き方をコンパイルできるようにしました（sPlayer で使っていたもの）。
+  - `Case "MP3", "MP2"` のように、`Case` に値を `,` で並べる。
+  - `x As *Function(n As Long) As Long` と括弧なしの `x As *Function` へのキャスト、仮引数の `cb As *Function(...)` / `*Sub(...)`（メソッドの仮引数も）。関数ポインタの仮引数の `**T`（ポインタの値のまま渡す）と、`*Sub(...) As DWord`（`As` は読んで捨てる）。
+  - `Class 8BitAudio` のように数字で始まる名前（`1e5` などの指数は数のまま）。
+  - `Type` のメンバの大きさの `ELM(n)` と `[n, m]`（2 次元は大きさだけ）、後ろの手続きの中で書いた `Const`。
+  - `Const F(x) = …` のマクロを、書いた場所（後ろのファイル・手続きの中）より前でも使う。実引数に `p->idx` や `a.b` のメンバも渡せる。
+  - `Def 名前(仮引数) = 式`（1 行の `Function`。戻り値は `Long`）。
+  - `a[i].f(...)` の関数ポインタのメンバの呼び出し、単項の `+`、`Function` の中の `名前() = 値`、`Write.ch = 5` のように文の語（`Write` / `Get` / `Put` / `Field`）と同じ名前の変数。
+- `With` … `End With` があると、そこより後ろのエラーの行番号が 1 ブロックにつき 2 行ずれていたのを直しました。
 
 **互換性**: `-actba32` で、宣言だけの `Virtual` の vtable へ `AddressOf(obj->Method)` を入れて呼ぶプログラムは、AB4 と同じく `Method` の最初の引数に `This` が入ります。v0.2.2 向けに捨て引数を消していたなら、AB4 と同じく捨て引数（`dummy As Long` など）を戻してください。64bit 出力は今までどおり捨て引数なしです。
 
@@ -40,7 +49,7 @@ AB 4.24 で書かれたプログラムの互換性を上げるアップデート
 ### テスト
 
 - AB4 互換: `t_class_iface_ab4`（自分で作った vtable・`-actba32`）、`t_amp_name`（名前の `&`）、`t_const_dbl_expr` / `t_const_dbl_shadow`（`Double` の `Const`）、`t_with_comment`、`t_printdlg_docinfo`、`t_lcmapstring`、`t_malloc_dbl` を足しました。`t_class_iface_impl`（捨て引数なしの形）は 64bit だけで動かします。
-- `t_as_prec`（`As` の優先順位）、`t_vararg_dbl`（`...` の実数）、`t_decl_dbl_ret`（DLL の `Double` の引数と戻り値）を足しました。
+- `t_ab4_syntax2`（sPlayer の書き方）、`t_as_prec`（`As` の優先順位）、`t_vararg_dbl`（`...` の実数）、`t_decl_dbl_ret`（DLL の `Double` の引数と戻り値）を足しました。
 - 64bit の整数: `t_int64_arrstore` / `t_int64_call` / `t_int64_member`（`-actba32` の `Int64`）、`t_int_lit_fold`（リテラルの畳み込み）、`t_lineno_stmt`（行番号の後ろの文）を足しました。
 
 ### 内部の整理（動きは同じ）
