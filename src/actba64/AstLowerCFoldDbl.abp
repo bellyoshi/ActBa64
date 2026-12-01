@@ -34,14 +34,23 @@ Function LowDFoldHasDbl(ctx As *LowerCtx, idx As Long) As Long
     If idx < 0 Then Exit Function
     nodes = AccCtxNodes(ctx)
     k = nodes[idx].kind
-    If k = AST_NUM And nodes[idx].extra = AST_NUM_EXTRA_DOUBLE Then LowDFoldHasDbl = 1
-    If k = AST_VAR Then LowDFoldHasDbl = LowDFoldConstIsDbl(ctx, idx)
-    If k = AST_UNARY Or k = AST_CAST Then LowDFoldHasDbl = LowDFoldHasDbl(ctx, nodes[idx].left)
-    ' X As Single / X As Double も Double の式（AB4 は Single へ丸めた値の定数）
-    If k = AST_CAST And (nodes[idx].extra = TY_SINGLE Or nodes[idx].extra = TY_DOUBLE) Then LowDFoldHasDbl = 1
+    LowDFoldHasDbl = LowDFoldLeafDbl(ctx, nodes, idx, k)
+    If k = AST_UNARY Or k = AST_CAST Or k = AST_BINOP Then LowDFoldHasDbl = LowDFoldKidsDbl(ctx, nodes, idx, k)
+End Function
+
+' リテラル・名前が Double なら 1
+Function LowDFoldLeafDbl(ctx As *LowerCtx, nodes As *AstNode, idx As Long, k As Long) As Long
+    LowDFoldLeafDbl = 0
+    If k = AST_NUM And nodes[idx].extra = AST_NUM_EXTRA_DOUBLE Then LowDFoldLeafDbl = 1
+    If k = AST_VAR Then LowDFoldLeafDbl = LowDFoldConstIsDbl(ctx, idx)
+End Function
+
+' 単項・キャスト・二項の子に Double があれば 1。X As Single / X As Double も Double の式（AB4 は Single へ丸めた値の定数）
+Function LowDFoldKidsDbl(ctx As *LowerCtx, nodes As *AstNode, idx As Long, k As Long) As Long
+    LowDFoldKidsDbl = LowDFoldHasDbl(ctx, nodes[idx].left)
+    If k = AST_CAST And (nodes[idx].extra = TY_SINGLE Or nodes[idx].extra = TY_DOUBLE) Then LowDFoldKidsDbl = 1
     If k <> AST_BINOP Then Exit Function
-    If LowDFoldHasDbl(ctx, nodes[idx].left) <> 0 Then LowDFoldHasDbl = 1
-    If LowDFoldHasDbl(ctx, nodes[idx].right) <> 0 Then LowDFoldHasDbl = 1
+    If LowDFoldHasDbl(ctx, nodes[idx].right) <> 0 Then LowDFoldKidsDbl = 1
 End Function
 
 ' ---- Double で畳む ----
@@ -56,15 +65,19 @@ End Function
 Function LowDFoldVar(ctx As *LowerCtx, idx As Long) As Double
     Dim name(SYM_NAME_LEN - 1) As Byte
     Dim ci As Long
-    Dim vals As *Long
     LowDFoldVar = 0
     AstCopyName(ctx->ast, idx, VarPtr(name))
     ci = LowFindConstVal(ctx, VarPtr(name))
     If ci < 0 Then g_dfoldBad = 1
-    If ci < 0 Then Exit Function
+    If ci >= 0 Then LowDFoldVar = LowDFoldConstAt(ctx, ci)
+End Function
+
+' Const ci の値（Int64 / QWord の Const は畳まない）
+Function LowDFoldConstAt(ctx As *LowerCtx, ci As Long) As Double
+    Dim vals As *Long
     vals = ctx->constVals
-    LowDFoldVar = vals[ci]
-    If g_constIsDbl[ci] = 1 Then LowDFoldVar = LowDFoldBits(vals[ci], g_constHi[ci])
+    LowDFoldConstAt = vals[ci]
+    If g_constIsDbl[ci] = 1 Then LowDFoldConstAt = LowDFoldBits(vals[ci], g_constHi[ci])
     If g_constIsDbl[ci] = LOW_CONST_I64 Or g_constIsDbl[ci] = LOW_CONST_U64 Then g_dfoldBad = 1
 End Function
 
@@ -86,15 +99,19 @@ Function LowDFoldIntDiv(op As Long, lv As Double, rv As Double) As Double
 End Function
 
 Function LowDFoldOp(op As Long, lv As Double, rv As Double) As Double
-    LowDFoldOp = 0
-    If op = BOP_ADD Then LowDFoldOp = lv + rv
-    If op = BOP_SUB Then LowDFoldOp = lv - rv
-    If op = BOP_MUL Then LowDFoldOp = lv * rv
+    LowDFoldOp = LowDFoldArith(op, lv, rv)
     If op = BOP_DIV And rv <> 0 Then LowDFoldOp = lv / rv
     If op = BOP_DIV And rv = 0 Then g_dfoldBad = 1
     If op = BOP_POW Then LowDFoldOp = lv ^ rv
     If op = BOP_IDIV Or op = BOP_MOD Then LowDFoldOp = LowDFoldIntDiv(op, lv, rv)
     If LowDFoldOpOk(op) = 0 Then g_dfoldBad = 1
+End Function
+
+Function LowDFoldArith(op As Long, lv As Double, rv As Double) As Double
+    LowDFoldArith = 0
+    If op = BOP_ADD Then LowDFoldArith = lv + rv
+    If op = BOP_SUB Then LowDFoldArith = lv - rv
+    If op = BOP_MUL Then LowDFoldArith = lv * rv
 End Function
 
 Function LowDFoldOpOk(op As Long) As Long
@@ -125,17 +142,21 @@ Function LowDFoldBin(ctx As *LowerCtx, nodes As *AstNode, idx As Long) As Double
 End Function
 
 Function LowDFold(ctx As *LowerCtx, idx As Long) As Double
-    Dim nodes As *AstNode, k As Long
+    Dim nodes As *AstNode
     LowDFold = 0
     If idx < 0 Then g_dfoldBad = 1
     If g_dfoldBad <> 0 Then Exit Function
     nodes = AccCtxNodes(ctx)
-    k = nodes[idx].kind
-    If k = AST_NUM Then LowDFold = LowDFoldNum(nodes, idx)
-    If k = AST_VAR Then LowDFold = LowDFoldVar(ctx, idx)
-    If k = AST_UNARY Then LowDFold = LowDFoldUnary(ctx, nodes, idx)
-    If k = AST_BINOP Then LowDFold = LowDFoldBin(ctx, nodes, idx)
-    If k = AST_CAST Then LowDFold = LowDFoldCast(ctx, nodes, idx)
+    LowDFold = LowDFoldKind(ctx, nodes, idx, nodes[idx].kind)
+End Function
+
+Function LowDFoldKind(ctx As *LowerCtx, nodes As *AstNode, idx As Long, k As Long) As Double
+    LowDFoldKind = 0
+    If k = AST_NUM Then LowDFoldKind = LowDFoldNum(nodes, idx)
+    If k = AST_VAR Then LowDFoldKind = LowDFoldVar(ctx, idx)
+    If k = AST_UNARY Then LowDFoldKind = LowDFoldUnary(ctx, nodes, idx)
+    If k = AST_BINOP Then LowDFoldKind = LowDFoldBin(ctx, nodes, idx)
+    If k = AST_CAST Then LowDFoldKind = LowDFoldCast(ctx, nodes, idx)
     If k <> AST_NUM And k <> AST_VAR And k <> AST_UNARY And k <> AST_BINOP And k <> AST_CAST Then g_dfoldBad = 1
 End Function
 

@@ -340,97 +340,89 @@ Function PpExpandIncludeLine(dst As *Byte, ByRef dstLen As Long, dstCap As Long,
 End Function
 
 ' 戻り値 true : 正常終了  false : エラーあり
+' Const / Type / メンバの名前の & （AB 4.24 互換。PreprocAmpName）と With を書き換えて 1 行出す
 Function PpExpandNormalLine(dst As *Byte, ByRef dstLen As Long, dstCap As Long, line As *Byte, n As Long) As boolean
-    Dim wOut(PP_LINE_MAX - 1) As Byte
-    Dim wN As Long
-    Dim wSt As Long
     Dim aOut(PP_LINE_MAX - 1) As Byte
-    Dim aN As Long
-    Dim src As *Byte
+    Dim aN As Long, src As *Byte
     PpExpandNormalLine = false
-    ' Const / Type / メンバの名前の & （AB 4.24 互換。PreprocAmpName）
     aN = PpAmpRewrite(line, n, VarPtr(aOut))
-    If aN < 0 Then
-        If g_ppDidPrintErr = 0 Then Print "error: " + Tr1$(1156, "too long line after With rewrite (>{0})", Str$(PP_LINE_MAX))
-        g_ppDidPrintErr = 1
-        Exit Function
-    End If
+    If aN < 0 Then PpErrorTooLongWith() : Exit Function
     src = line
-    If aN > 0 Then
-        src = VarPtr(aOut)
-        n = aN
-    End If
-    wN = 0
+    If aN > 0 Then src = VarPtr(aOut) : n = aN
+    PpExpandNormalLine = PpExpandWithLine(dst, dstLen, dstCap, src, n)
+End Function
+
+Sub PpErrorTooLongWith()
+    If g_ppDidPrintErr = 0 Then Print "error: " + Tr1$(1156, "too long line after With rewrite (>{0})", Str$(PP_LINE_MAX))
+    g_ppDidPrintErr = 1
+End Sub
+
+' With の書き換えをして 1 行出す（With / End With の行は出力しない）
+Function PpExpandWithLine(dst As *Byte, ByRef dstLen As Long, dstCap As Long, src As *Byte, n As Long) As boolean
+    Dim wOut(PP_LINE_MAX - 1) As Byte
+    Dim wN As Long, wSt As Long
     wSt = PpRewriteWithLine(src, n, VarPtr(wOut), wN)
-    If wSt = 0 Then
-        If g_ppDidPrintErr = 0 Then
-            Print "error: " + Tr1$(1156, "too long line after With rewrite (>{0})", Str$(PP_LINE_MAX))
-            g_ppDidPrintErr = 1
-        End If
-        Exit Function
-    End If
-    If wSt = 2 Then
-        ' With / End With 行は出力しない
-        PpExpandNormalLine = true
-        Exit Function
-    End If
-    If wSt = 1 And wN > 0 Then
-        If Not PpEmitLineCrlf(dst, dstLen, dstCap, VarPtr(wOut), wN) Then Exit Function
-    Else
-        If Not PpEmitLineCrlf(dst, dstLen, dstCap, src, n) Then Exit Function
-    End If
-    PpExpandNormalLine = true
+    If wSt = 0 Then PpErrorTooLongWith() : PpExpandWithLine = false : Exit Function
+    PpExpandWithLine = true
+    If wSt = 1 And wN > 0 Then src = VarPtr(wOut) : n = wN
+    If wSt <> 2 Then PpExpandWithLine = PpEmitLineCrlf(dst, dstLen, dstCap, src, n)
 End Function
 
 ' 戻り値 true : 正常終了  false : エラーあり
 Function PpExpandInto(dst As *Byte, ByRef dstLen As Long, dstCap As Long, src As *Byte, srcSize As Long, curFile As *Byte, depth As Long) As boolean
-    Dim i As Long
-    Dim start As Long
-    Dim n As Long
-    Dim c As Long
-    Dim line(PP_LINE_MAX - 1) As Byte
-    Dim j As Long
-    Dim lineNo As Long
-
+    Dim i As Long, lineNo As Long
     PpExpandInto = false
-    If depth >= PP_MAX_DEPTH Then Exit Function
-    If depth = 0 Then PpWithReset()
-    If depth = 0 Then PpAmpReset()
-    If Not PpEmitFileMark(dst, dstLen, dstCap, curFile) Then Exit Function
-    i = 0
-    lineNo = 1
+    If Not PpExpandBegin(dst, dstLen, dstCap, curFile, depth) Then Exit Function
+    i = 0 : lineNo = 1
     While i < srcSize
-        start = i
-        While i < srcSize
-            c = src[i]
-            If c = CH_NL Or c = CH_CR Then Exit While
-            i = i + 1
-        Wend
-        n = i - start
-        If n >= PP_LINE_MAX Then
-            PpErrorTooLongLine(curFile, lineNo, n)
-            Exit Function
-        End If
-        j = 0
-        While j < n
-            line[j] = src[start + j]
-            j = j + 1
-        Wend
-        line[n] = CH_NUL
-        If PpTryResourceLine(VarPtr(line), n, curFile) Then
-            ' #resource 行は出力しない
-        ElseIf PpIsIncludeLine(VarPtr(line), n) Then
-            g_ppIncLine = lineNo
-            If Not PpExpandIncludeLine(dst, dstLen, dstCap, VarPtr(line), n, curFile, depth) Then Exit Function
-        Else
-            If Not PpExpandNormalLine(dst, dstLen, dstCap, VarPtr(line), n) Then Exit Function
-        End If
-        If i < srcSize And src[i] = CH_CR Then i = i + 1
-        If i < srcSize And src[i] = CH_NL Then i = i + 1
-        lineNo = lineNo + 1
+        If Not PpExpandOneLine(dst, dstLen, dstCap, src, srcSize, curFile, depth, i, lineNo) Then Exit Function
     Wend
-    If Not PpEmitFileEnd(dst, dstLen, dstCap) Then Exit Function
-    PpExpandInto = true
+    PpExpandInto = PpEmitFileEnd(dst, dstLen, dstCap)
+End Function
+
+Function PpExpandBegin(dst As *Byte, ByRef dstLen As Long, dstCap As Long, curFile As *Byte, depth As Long) As boolean
+    PpExpandBegin = false
+    If depth >= PP_MAX_DEPTH Then Exit Function
+    If depth = 0 Then PpWithReset() : PpAmpReset()
+    PpExpandBegin = PpEmitFileMark(dst, dstLen, dstCap, curFile)
+End Function
+
+' src[i] から 1 行を読んで展開し、i を次の行の頭へ進める
+Function PpExpandOneLine(dst As *Byte, ByRef dstLen As Long, dstCap As Long, src As *Byte, srcSize As Long, curFile As *Byte, depth As Long, ByRef i As Long, ByRef lineNo As Long) As boolean
+    Dim line(PP_LINE_MAX - 1) As Byte
+    Dim n As Long
+    PpExpandOneLine = false
+    n = PpExpandTakeLine(src, srcSize, i, VarPtr(line))
+    If n >= PP_LINE_MAX Then PpErrorTooLongLine(curFile, lineNo, n) : Exit Function
+    If Not PpExpandLineBody(dst, dstLen, dstCap, VarPtr(line), n, curFile, depth, lineNo) Then Exit Function
+    PpSkipEol(src, srcSize, i) : lineNo = lineNo + 1
+    PpExpandOneLine = true
+End Function
+
+' src[i] から行の終わりの手前までを line へ写し（PP_LINE_MAX に入る分だけ）、長さを返す。i は行の終わりへ
+Function PpExpandTakeLine(src As *Byte, srcSize As Long, ByRef i As Long, line As *Byte) As Long
+    Dim start As Long
+    start = i
+    While i < srcSize
+        If src[i] = CH_NL Or src[i] = CH_CR Then Exit While
+        i = i + 1
+    Wend
+    PpExpandTakeLine = i - start
+    If i - start < PP_LINE_MAX Then memcpy(line, src + start, i - start) : line[i - start] = CH_NUL
+End Function
+
+' 行の終わりの CR と LF を 1 つずつ飛ばす（CR CR LF は 2 行）
+Sub PpSkipEol(src As *Byte, srcSize As Long, ByRef i As Long)
+    If i < srcSize And src[i] = CH_CR Then i = i + 1
+    If i < srcSize And src[i] = CH_NL Then i = i + 1
+End Sub
+
+' 1 行: #resource（出力しない）/ #include / ふつうの行
+Function PpExpandLineBody(dst As *Byte, ByRef dstLen As Long, dstCap As Long, line As *Byte, n As Long, curFile As *Byte, depth As Long, lineNo As Long) As boolean
+    PpExpandLineBody = true
+    If PpTryResourceLine(line, n, curFile) Then Exit Function
+    If PpIsIncludeLine(line, n) Then g_ppIncLine = lineNo : PpExpandLineBody = PpExpandIncludeLine(dst, dstLen, dstCap, line, n, curFile, depth) : Exit Function
+    PpExpandLineBody = PpExpandNormalLine(dst, dstLen, dstCap, line, n)
 End Function
 
 Function PpExpandCond(dst As *Byte, ByRef dstLen As Long, dstCap As Long, src As *Byte, srcSize As Long, curFile As *Byte, depth As Long) As boolean
