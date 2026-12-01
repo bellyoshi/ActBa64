@@ -38,18 +38,27 @@ AB 4.24 で書かれたプログラムの互換性を上げるアップデート
   - `Const F(x) = …` のマクロを、書いた場所（後ろのファイル・手続きの中）より前でも使う。実引数に `p->idx` や `a.b` のメンバも渡せる。
   - `Def 名前(仮引数) = 式`（1 行の `Function`。戻り値は `Long`）。
   - `a[i].f(...)` の関数ポインタのメンバの呼び出し、単項の `+`、`Function` の中の `名前() = 値`、`Write.ch = 5` のように文の語（`Write` / `Get` / `Put` / `Field`）と同じ名前の変数。
+  - `Type` の配列のメンバの要素のメンバ（`h.e[i].ID`、メソッドの中の `engine[i].ID` / `reg.ch[7].x`）。
+  - メソッドの中で、クラスのフィールドを `For` の変数にする（`For index = 1 To n`）。
+  - 関数ポインタのメンバを、配列の要素から（`engine[i].stop()`）や `*T` のフィールドから（`kpi->Close(h)`）文として呼ぶ。`TypeDef H = *T` で宣言したフィールドの `h->x`。
+  - `Class` の配列の要素のメソッドを呼ぶ（`btn[i].Move(...)`）。
+  - メソッドより後ろで書いたフィールドをメソッドの中で使う（同じ名前の仮引数とローカル変数はそちらが先）。
+  - 17 個以上の引数の呼び出し（上限を 16 から 32 にしました。`wsprintf` に 20 個渡すなど）。
+  - `AddressOf(free)` / `AddressOf(calloc)` / `AddressOf(realloc)`。組み込みの代わりに、Include の `Memory.abp` の `AbRtFree` などを指します。
+- リソースコンパイラ（rc.exe）の `ICON` の行を 4 個から 32 個まで、アイコンの画像を 16 枚から 128 枚までにしました。
 - `With` … `End With` があると、そこより後ろのエラーの行番号が 1 ブロックにつき 2 行ずれていたのを直しました。
 
 **互換性**: `-actba32` で、宣言だけの `Virtual` の vtable へ `AddressOf(obj->Method)` を入れて呼ぶプログラムは、AB4 と同じく `Method` の最初の引数に `This` が入ります。v0.2.2 向けに捨て引数を消していたなら、AB4 と同じく捨て引数（`dummy As Long` など）を戻してください。64bit 出力は今までどおり捨て引数なしです。
 
 ### Include
 
+- `Memory.abp` に `AbRtFree` / `AbRtCalloc` / `AbRtRealloc`（`AddressOf(free)` などの行き先）を足しました。
 - `LCMapString`・`DOCINFO` と `StartDoc` などの印刷の API・ロケールの API を足し、`-actba32` の `PRINTDLG` を 66 バイトにしました（上のコンパイラの項）。`-pAB2` の `ab2print.abp` は、default の `DOCINFO` / `StartDoc` を使うようにしました。
 
 ### テスト
 
 - AB4 互換: `t_class_iface_ab4`（自分で作った vtable・`-actba32`）、`t_amp_name`（名前の `&`）、`t_const_dbl_expr` / `t_const_dbl_shadow`（`Double` の `Const`）、`t_with_comment`、`t_printdlg_docinfo`、`t_lcmapstring`、`t_malloc_dbl` を足しました。`t_class_iface_impl`（捨て引数なしの形）は 64bit だけで動かします。
-- `t_ab4_syntax2`（sPlayer の書き方）、`t_as_prec`（`As` の優先順位）、`t_vararg_dbl`（`...` の実数）、`t_decl_dbl_ret`（DLL の `Double` の引数と戻り値）を足しました。
+- `t_ab4_syntax2` / `t_ab4_syntax3`（sPlayer の書き方）、`t_as_prec`（`As` の優先順位）、`t_vararg_dbl`（`...` の実数）、`t_decl_dbl_ret`（DLL の `Double` の引数と戻り値）を足しました。
 - 64bit の整数: `t_int64_arrstore` / `t_int64_call` / `t_int64_member`（`-actba32` の `Int64`）、`t_int_lit_fold`（リテラルの畳み込み）、`t_lineno_stmt`（行番号の後ろの文）を足しました。
 
 ### 内部の整理（動きは同じ）
