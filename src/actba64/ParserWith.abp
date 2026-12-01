@@ -205,3 +205,96 @@ Function ParseWithLval(p As *Parser) As Long
     If Not ParseWithCall(p, ast, cur) Then Exit Function
     ParseWithLval = cur
 End Function
+
+' == メソッドより後ろで書いたフィールド ==
+' AB 4.24 はクラスの中のどこに書いたフィールドもメソッドから使える。メソッドを読むときにまだ無いフィールドは
+' ただの変数（AST_VAR）になるので、End Class の後でメソッドの本体の範囲をたどって This.field に直す。
+
+Const LATE_METH_MAX = 512
+
+' このクラスのメソッドの本体のノードの範囲 [S, E) と仮引数の鎖の先頭
+Dim g_cmN As Long
+Dim g_cmBodyS(LATE_METH_MAX) As Long
+Dim g_cmBodyE(LATE_METH_MAX) As Long
+Dim g_cmParams(LATE_METH_MAX) As Long
+
+Sub ParseLateReset()
+    g_cmN = 0
+End Sub
+
+Sub ParseLateNoteMeth(bodyS As Long, bodyE As Long, params As Long)
+    If g_cmN >= LATE_METH_MAX Then Exit Sub
+    g_cmBodyS[g_cmN] = bodyS
+    g_cmBodyE[g_cmN] = bodyE
+    g_cmParams[g_cmN] = params
+    g_cmN = g_cmN + 1
+End Sub
+
+' 仮引数の鎖 params に name があれば 1
+Function ParseLateIsParam(ast As *Ast, params As Long, name As *Byte) As Long
+    Dim nodes As *AstNode
+    Dim cur As Long
+    Dim pname(SYM_NAME_LEN - 1) As Byte
+    ParseLateIsParam = 1
+    cur = params
+    While cur >= 0
+        AstCopyName(ast, cur, VarPtr(pname))
+        If TyNameEq(VarPtr(pname), name) <> 0 Then Exit Function
+        nodes = ast->nodes
+        cur = nodes[cur].nxt
+    Wend
+    ParseLateIsParam = 0
+End Function
+
+' m 番目のメソッドの本体で Dim した名前なら 1
+Function ParseLateIsLocal(ast As *Ast, m As Long, name As *Byte) As Long
+    Dim nodes As *AstNode
+    Dim k As Long
+    Dim dname(SYM_NAME_LEN - 1) As Byte
+    ParseLateIsLocal = 1
+    For k = g_cmBodyS[m] To g_cmBodyE[m] - 1
+        nodes = ast->nodes
+        If nodes[k].kind = AST_DIM Then
+            AstCopyName(ast, k, VarPtr(dname))
+            If TyNameEq(VarPtr(dname), name) <> 0 Then Exit Function
+        End If
+    Next
+    ParseLateIsLocal = 0
+End Function
+
+' ノード k がクラス ti のフィールドの名前の AST_VAR なら This.field にする
+' 戻り値 true : 正常終了  false : エラーあり
+Function ParseLateFieldNode(ast As *Ast, ti As Long, m As Long, k As Long) As boolean
+    Dim nodes As *AstNode
+    Dim name(SYM_NAME_LEN - 1) As Byte
+    Dim off As Long, sz As Long, cnt As Long, nMe As Long
+    ParseLateFieldNode = true
+    nodes = ast->nodes
+    If nodes[k].kind <> AST_VAR Then Exit Function
+    AstCopyName(ast, k, VarPtr(name))
+    If TyFindField(ast->types, ti, VarPtr(name), off, sz, cnt) = 0 Then Exit Function
+    If ParseLateIsParam(ast, g_cmParams[m], VarPtr(name)) <> 0 Then Exit Function
+    If ParseLateIsLocal(ast, m, VarPtr(name)) <> 0 Then Exit Function
+    ParseLateFieldNode = false
+    nMe = AstAddNode(ast, AST_VAR)
+    If nMe < 0 Then Exit Function
+    AstSetStr(ast, nMe, "This")
+    nodes = ast->nodes
+    nodes[k].kind = AST_MEMBER
+    nodes[k].left = nMe
+    nodes[k].num = 1
+    ParseLateFieldNode = true
+End Function
+
+' 戻り値 true : 正常終了  false : エラーあり
+Function ParseLateFieldsFix(p As *Parser, ti As Long) As boolean
+    Dim m As Long, k As Long
+    ParseLateFieldsFix = false
+    For m = 0 To g_cmN - 1
+        For k = g_cmBodyS[m] To g_cmBodyE[m] - 1
+            If Not ParseLateFieldNode(p->ast, ti, m, k) Then p->err = 1 : Exit Function
+        Next
+    Next
+    g_cmN = 0
+    ParseLateFieldsFix = true
+End Function
