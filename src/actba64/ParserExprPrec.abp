@@ -1,64 +1,64 @@
 ' ParserExprPrec - 演算子の優先順位
 
-' ^ は単項 - より高優先（-2^2 = -(2^2)）。右結合。As は primary 直後
+' ^ は単項 - より高優先（-2^2 = -(2^2)）。右結合
 Function ParsePower(p As *Parser) As Long
-    Dim ast As *Ast
-    Dim nodes As *AstNode
     Dim left As Long
-    Dim right As Long
-    Dim n As Long
-
-    ParsePower = -1
     left = ParseFactor(p)
-    If left < 0 Then Exit Function
-    If ParseTokKind(p) <> TK_CARET Then
-        ParsePower = left
-        Exit Function
-    End If
+    ParsePower = left
+    If left < 0 Or ParseTokKind(p) <> TK_CARET Then Exit Function
     p->pos = p->pos + 1
-    right = ParsePower(p)
-    If right < 0 Then Exit Function
-    ast = p->ast
-    n = AstAddNode(ast, AST_BINOP)
-    If n < 0 Then Exit Function
-    nodes = ast->nodes
-    nodes[n].num = BOP_POW
-    nodes[n].left = left
-    nodes[n].right = right
-    ParsePower = n
+    ParsePower = ParseBinNode(p, BOP_POW, left, ParsePower(p))
 End Function
 
+' 項と後ろの As 型。AB 4.24 と同じく As は ^ と単項 - より低く、* / Mod / + / Not より高い
+' （0.5 * 3.5 As Long = 1.5、-12 As Byte = 244、2 ^ 9 As Byte = 0、Not 1.5 As Long = -2）
 Function ParseUnary(p As *Parser) As Long
-    Dim ast As *Ast
-    Dim nodes As *AstNode
-    Dim e As Long
-    Dim n As Long
-    Dim bits As Long
+    ParseUnary = ParseOperandAs(p, ParseUnaryCore(p))
+End Function
 
-    ParseUnary = -1
-    If ParseTokKind(p) = TK_MINUS Then
-        ' -1.5 → IEEE Double ビット（符号付き）
-        If ParseTokKindAt(p, p->pos + 1) = TK_FLOAT Then
-            p->pos = p->pos + 1
-            n = ParseMakeFloatAst(p, 1)
-            If n < 0 Then Exit Function
-            p->pos = p->pos + 1
-            ParseUnary = n
-            Exit Function
-        End If
-        p->pos = p->pos + 1
-        e = ParseUnary(p)
-        If e < 0 Then Exit Function
-        ast = p->ast
-        n = AstAddNode(ast, AST_UNARY)
-        If n < 0 Then Exit Function
-        nodes = ast->nodes
-        nodes[n].num = UOP_NEG
-        nodes[n].left = e
-        ParseUnary = n
-        Exit Function
-    End If
-    ParseUnary = ParsePower(p)
+Function ParseUnaryCore(p As *Parser) As Long
+    If ParseTokKind(p) <> TK_MINUS Then ParseUnaryCore = ParsePower(p) : Exit Function
+    p->pos = p->pos + 1
+    ' -1.5 → IEEE Double ビット（符号付き）
+    If ParseTokKind(p) = TK_FLOAT Then ParseUnaryCore = ParseNegFloat(p) : Exit Function
+    ParseUnaryCore = ParseUnaryNeg(p, ParseUnaryCore(p))
+End Function
+
+Function ParseNegFloat(p As *Parser) As Long
+    ParseNegFloat = ParseMakeFloatAst(p, 1)
+    If ParseNegFloat >= 0 Then p->pos = p->pos + 1
+End Function
+
+' -e の AST_UNARY。e が -1 なら -1
+Function ParseUnaryNeg(p As *Parser, e As Long) As Long
+    Dim ast As *Ast, nodes As *AstNode
+    ParseUnaryNeg = -1
+    ast = p->ast
+    If e >= 0 Then ParseUnaryNeg = AstAddNode(ast, AST_UNARY)
+    If ParseUnaryNeg < 0 Then Exit Function
+    nodes = ast->nodes
+    nodes[ParseUnaryNeg].num = UOP_NEG
+    nodes[ParseUnaryNeg].left = e
+End Function
+
+' 項 e の直後の As 型（g_parseNoAs: 0 = 掛ける、1 = 掛けない、2 = Const。値の変わる型だけ掛ける）
+Function ParseOperandAs(p As *Parser, e As Long) As Long
+    ParseOperandAs = e
+    If g_parseNoAs = 1 Or e < 0 Then Exit Function
+    If ParseTokKind(p) <> TK_IDENT Then Exit Function
+    If g_parseNoAs = 2 Then ParseOperandAs = ParseConstOperandAs(p, e) : Exit Function
+    ParseOperandAs = ParseApplyAs(p, e)
+End Function
+
+' Const の項の As。Single / Double / Byte / Word / Char は掛け、ほかの型（As DWord など）は読み飛ばす
+Function ParseConstOperandAs(p As *Parser, e As Long) As Long
+    Dim c As Long, save As Long, ast As *Ast
+    save = p->pos
+    c = ParseApplyAs(p, e)
+    ParseConstOperandAs = e
+    If c < 0 Then p->pos = save : p->err = 0 : Exit Function
+    ast = p->ast
+    If c <> e And ParseConstCastKeeps(ast->nodes, c) <> 0 Then ParseConstOperandAs = c
 End Function
 
 Function ParseTerm(p As *Parser) As Long
@@ -281,10 +281,19 @@ Function ParseOrExpr(p As *Parser) As Long
     ParseOrExpr = left
 End Function
 
-' 式（末尾の As キャストなし）。Dim 初期化など As が宣言に属する場合用。整数リテラルだけの部分は畳む
+' 式（As キャストなし）。Dim 初期化など As が宣言に属する場合用。整数リテラルだけの部分は畳む
 Function ParseExprNoAs(p As *Parser) As Long
-    ParseExprNoAs = ParseXorExpr(p)
-    If ParseExprNoAs >= 0 Then ParseLitFold(p->ast, ParseExprNoAs)
+    ParseExprNoAs = ParseExprMode(p, 1)
+End Function
+
+' g_parseNoAs を mode にして式を読む（括弧の中は ParseExpr が 0 に戻す）
+Function ParseExprMode(p As *Parser, mode As Long) As Long
+    Dim save As Long
+    save = g_parseNoAs
+    g_parseNoAs = mode
+    ParseExprMode = ParseXorExpr(p)
+    If ParseExprMode >= 0 Then ParseLitFold(p->ast, ParseExprMode)
+    g_parseNoAs = save
 End Function
 
 Function ParseXorExpr(p As *Parser) As Long
@@ -309,21 +318,7 @@ Function ParseBinNode(p As *Parser, op As Long, left As Long, right As Long) As 
 End Function
 
 Function ParseExpr(p As *Parser) As Long
-    Dim e As Long
-    Dim c As Long
-
-    ParseExpr = -1
-    e = ParseExprNoAs(p)
-    If e < 0 Then Exit Function
-    c = ParseApplyAs(p, e)
-    ParseExpr = c
-    If c < 0 Or c = e Then Exit Function
-    ' (h As QWord) << 32 と同じく、x As Long >> 24 の As は x だけに掛かる
-    If ParseIsBinOpNext(p) = 0 Then Exit Function
-    g_parseCastLeft = c + 1
-    c = ParseExpr(p)
-    g_parseCastLeft = 0
-    ParseExpr = c
+    ParseExpr = ParseApplyAs(p, ParseExprMode(p, 0))
 End Function
 
 ' Parse expr then optional "As Type" cast (call args only)
