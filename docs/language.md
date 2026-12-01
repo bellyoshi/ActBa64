@@ -496,7 +496,7 @@ End If
 If 式 Then 文[: 文...] [Else 文[: 文...]]   ' 単行 If。: の続きは Then / Else の一部
 
 Select Case 式
-    Case 定数
+    Case 定数[, 定数...]
         ...
     Case Else
         ...

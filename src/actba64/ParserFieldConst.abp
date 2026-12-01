@@ -1,7 +1,9 @@
 ' ParserFieldConst - Type のフィールド要素数 Title[NUS_TITLE_LEN-1] を読むときに整数の定数式を畳む
-' 配置は構文解析の時点で決めるので、それより前の Const だけを見る（演算は AstLowerCFold と同じ）
+' 配置は構文解析の時点で決める。まだ読んでいない後ろの Const は字句から探して読む（演算は AstLowerCFold と同じ）
 Dim g_pcevBad As Long
 Dim g_pcevDepth As Long
+' 後ろの Const を探すときの構文解析器（ParseConstIntExpr の間だけ）
+Dim g_pcevP As *Parser
 
 ' 名前が一致する最後の Const 文。無ければ -1
 Function ParseCEvalFindConst(ast As *Ast, name As *Byte) As Long
@@ -23,15 +25,46 @@ End Function
 
 Function ParseCEvalVar(ast As *Ast, idx As Long) As Long
     Dim name(SYM_NAME_LEN - 1) As Byte
-    Dim nodes As *AstNode
-    Dim ci As Long
+    Dim e As Long
     ParseCEvalVar = 0
     AstCopyName(ast, idx, VarPtr(name))
-    ci = ParseCEvalFindConst(ast, VarPtr(name))
-    If ci < 0 Or g_pcevDepth > 32 Then g_pcevBad = 1
+    e = ParseCEvalConstExpr(ast, VarPtr(name))
+    If e < 0 Or g_pcevDepth > 32 Then g_pcevBad = 1
     If g_pcevBad <> 0 Then Exit Function
+    ParseCEvalVar = ParseCEval(ast, e)
+End Function
+
+' Const name の式。前に読んだ Const か、後ろの Const 文（AB 4.24 は Const の場所を問わない）。無ければ -1
+Function ParseCEvalConstExpr(ast As *Ast, name As *Byte) As Long
+    Dim ci As Long, nodes As *AstNode
+    ci = ParseCEvalFindConst(ast, name)
     nodes = ast->nodes
-    ParseCEvalVar = ParseCEval(ast, nodes[ci].left)
+    If ci >= 0 Then ParseCEvalConstExpr = nodes[ci].left : Exit Function
+    ParseCEvalConstExpr = ParseCEvalFwdConst(name)
+End Function
+
+' 今より後ろの Const name = 式 の式を読む（p->pos と p->err は戻す）
+Function ParseCEvalFwdConst(name As *Byte) As Long
+    Dim p As *Parser, k As Long, savePos As Long, saveErr As Long
+    ParseCEvalFwdConst = -1
+    p = g_pcevP
+    If p = NULL Then Exit Function
+    k = ParseFindConstTok(p, name)
+    If k < 0 Then Exit Function
+    savePos = p->pos : saveErr = p->err : p->pos = k
+    ParseCEvalFwdConst = ParseExprNoAs(p)
+    p->pos = savePos : p->err = saveErr
+End Function
+
+' 今より後ろの Const name = の = の次の字句の番号。無ければ -1
+Function ParseFindConstTok(p As *Parser, name As *Byte) As Long
+    Dim k As Long, kc(KW_SHORT_LEN - 1) As Byte
+    ParseFindConstTok = -1
+    k = p->pos : lstrcpy(VarPtr(kc), "const")
+    While ParseTokKindAt(p, k) <> TK_EOF
+        If ParseIdentIsAt(p, k, VarPtr(kc)) <> 0 And ParseIdentIsAt(p, k + 1, name) <> 0 And ParseTokKindAt(p, k + 2) = TK_EQ Then ParseFindConstTok = k + 3 : Exit Function
+        k = k + 1
+    Wend
 End Function
 
 Function ParseCEvalOp(ast As *Ast, nodes As *AstNode, idx As Long, k As Long) As Long
@@ -46,13 +79,20 @@ End Function
 
 Function ParseCEvalNode(ast As *Ast, nodes As *AstNode, idx As Long) As Long
     Dim k As Long
-    k = nodes[idx].kind
-    ParseCEvalNode = 0
+    k = nodes[idx].kind : ParseCEvalNode = 0
     If k = AST_NUM And nodes[idx].extra > 0 Then g_pcevBad = 1
     If k = AST_NUM Then ParseCEvalNode = nodes[idx].num
     If k = AST_VAR Then ParseCEvalNode = ParseCEvalVar(ast, idx)
     If k = AST_UNARY Or k = AST_BINOP Then ParseCEvalNode = ParseCEvalOp(ast, nodes, idx, k)
-    If k <> AST_NUM And k <> AST_VAR And k <> AST_UNARY And k <> AST_BINOP Then g_pcevBad = 1
+    If k = AST_BUILTIN Then ParseCEvalNode = ParseCEvalBuiltin(ast, nodes, idx)
+    If k <> AST_NUM And k <> AST_VAR And k <> AST_UNARY And k <> AST_BINOP And k <> AST_BUILTIN Then g_pcevBad = 1
+End Function
+
+' 定数式の組み込み関数。ELM(n) = n - 1（a[ELM(4)] As Byte）のほかは畳めない
+Function ParseCEvalBuiltin(ast As *Ast, nodes As *AstNode, idx As Long) As Long
+    ParseCEvalBuiltin = 0
+    If nodes[idx].num <> BIK_ELM Then g_pcevBad = 1 : Exit Function
+    ParseCEvalBuiltin = ParseCEval(ast, nodes[idx].left) - 1
 End Function
 
 Function ParseCEval(ast As *Ast, idx As Long) As Long
@@ -73,7 +113,9 @@ Function ParseConstIntExpr(p As *Parser, ByRef v As Long) As boolean
     g_pcevBad = 0
     g_pcevDepth = 0
     LowCFoldTakeBad()
+    g_pcevP = p
     v = ParseCEval(p->ast, e)
+    g_pcevP = NULL
     If LowCFoldTakeBad() <> 0 Then g_pcevBad = 1
     If g_pcevBad = 0 Then ParseConstIntExpr = true
     If g_pcevBad <> 0 Then p->err = 1
