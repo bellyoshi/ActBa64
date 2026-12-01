@@ -10,6 +10,9 @@ Dim g_ppDefCount As Long
 Dim g_ppIfActive(PP_IF_MAX) As Long
 Dim g_ppIfElseFlip(PP_IF_MAX) As Long
 Dim g_ppIfDepth As Long
+' 今の行がブロックコメント（/* */）の中から始まるなら 1。中の #else / #endif は指令にしない
+' （AB 4.24 と同じ。DxLib.sbp の /*#ifdef _AB_VER4 ... #else ... #endif*/）
+Dim g_ppCondInBlk As Long
 
 Sub PpCondReset()
     g_ppDefCount = 0
@@ -269,11 +272,13 @@ Sub PpCondHandleElse()
 End Sub
 
 Sub PpCondHandleLine(line As *Byte, n As Long, dst As *Byte, ByRef dstLen As Long, dstCap As Long)
-    If PpCondTookDir(line, n) = 0 Then
-        PpCondEmitLine(dst, dstLen, dstCap, line, n)
-        Exit Sub
+    Dim wasIn As Long
+    wasIn = g_ppCondInBlk
+    PpCmtScanLine(line, n, g_ppCondInBlk)
+    If wasIn = 0 Then
+        If PpCondTookDir(line, n) <> 0 Then PpCondEmitBlank(dst, dstLen, dstCap) : Exit Sub
     End If
-    PpCondEmitBlank(dst, dstLen, dstCap)
+    PpCondEmitLine(dst, dstLen, dstCap, line, n)
 End Sub
 
 Function PpBufLen(p As *Byte) As Long
@@ -299,62 +304,64 @@ Function PpCondCopyLine(line As *Byte, src As *Byte, lineStart As Long, cnt As L
 End Function
 
 Function PpApplyConditionals(src As *Byte, srcSize As Long) As *Byte
-    Dim dst As *Byte
-    Dim dstLen As Long
-    Dim dstCap As Long
-    Dim i As Long
-    Dim lineStart As Long
-    Dim line(PP_LINE_MAX - 1) As Byte
-    Dim ln As Long
-    Dim c As Long
-    Dim lineNo As Long
-    Dim rawLen As Long
-
+    Dim dst As *Byte, dstLen As Long, dstCap As Long
     PpApplyConditionals = NULL
-    PpCondReset()
-    PpCondSeedBuiltins()
-
-    dstCap = srcSize + PP_COND_EXTRA
-    If dstCap < PP_COND_MIN Then dstCap = PP_COND_MIN
-    dst = malloc(dstCap + 1)
+    PpCondBegin()
+    dst = PpCondAllocDst(srcSize, dstLen, dstCap)
     If dst = NULL Then Exit Function
-    dstLen = 0
-    dst[0] = CH_NUL
-
-    i = 0
-    lineStart = 0
-    lineNo = 1
-    While i < srcSize
-        c = src[i]
-        If c = CH_NL Or c = CH_CR Then
-            rawLen = i - lineStart
-            If rawLen >= PP_LINE_MAX Then
-                PpErrorTooLongLine(NULL, lineNo, rawLen)
-                free(dst)
-                Exit Function
-            End If
-            ln = PpCondCopyLine(VarPtr(line), src, lineStart, rawLen)
-            PpCondHandleLine(VarPtr(line), ln, dst, dstLen, dstCap)
-            If c = CH_CR And i + 1 < srcSize And src[i + 1] = CH_NL Then
-                i = i + 1
-            End If
-            i = i + 1
-            lineStart = i
-            lineNo = lineNo + 1
-        Else
-            i = i + 1
-        End If
-    Wend
-    If lineStart < srcSize Then
-        rawLen = srcSize - lineStart
-        If rawLen >= PP_LINE_MAX Then
-            PpErrorTooLongLine(NULL, lineNo, rawLen)
-            free(dst)
-            Exit Function
-        End If
-        ln = PpCondCopyLine(VarPtr(line), src, lineStart, rawLen)
-        PpCondHandleLine(VarPtr(line), ln, dst, dstLen, dstCap)
-    End If
+    If PpCondAllLines(src, srcSize, dst, dstLen, dstCap) = 0 Then free(dst) : Exit Function
     dst[dstLen] = CH_NUL
     PpApplyConditionals = dst
+End Function
+
+Sub PpCondBegin()
+    PpCondReset()
+    g_ppCondInBlk = 0
+    PpCondSeedBuiltins()
+End Sub
+
+' 出力の置き場（srcSize より少し大きく。空の文字列）
+Function PpCondAllocDst(srcSize As Long, ByRef dstLen As Long, ByRef dstCap As Long) As *Byte
+    Dim p As *Byte
+    dstCap = srcSize + PP_COND_EXTRA
+    If dstCap < PP_COND_MIN Then dstCap = PP_COND_MIN
+    dstLen = 0
+    p = malloc(dstCap + 1)
+    If p <> NULL Then p[0] = CH_NUL
+    PpCondAllocDst = p
+End Function
+
+' 行ごとに条件付きコンパイルを掛けて dst へ。長すぎる行があれば 0
+Function PpCondAllLines(src As *Byte, srcSize As Long, dst As *Byte, ByRef dstLen As Long, dstCap As Long) As Long
+    Dim i As Long, lineStart As Long, lineNo As Long
+    PpCondAllLines = 0
+    i = 0 : lineStart = 0 : lineNo = 1
+    While i < srcSize
+        If PpCondStep(src, srcSize, dst, dstLen, dstCap, i, lineStart, lineNo) = 0 Then Exit Function
+    Wend
+    PpCondAllLines = 1
+    If lineStart < srcSize Then PpCondAllLines = PpCondOneLine(src, lineStart, srcSize - lineStart, lineNo, dst, dstLen, dstCap)
+End Function
+
+' src[i] を 1 文字進める。行の終わり（CR / LF / CR LF）ならその行を処理する。長すぎる行なら 0
+Function PpCondStep(src As *Byte, srcSize As Long, dst As *Byte, ByRef dstLen As Long, dstCap As Long, ByRef i As Long, ByRef lineStart As Long, ByRef lineNo As Long) As Long
+    Dim c As Long
+    PpCondStep = 1
+    c = src[i]
+    i = i + 1
+    If c <> CH_NL And c <> CH_CR Then Exit Function
+    PpCondStep = PpCondOneLine(src, lineStart, i - 1 - lineStart, lineNo, dst, dstLen, dstCap)
+    If c = CH_CR And i < srcSize And src[i] = CH_NL Then i = i + 1
+    lineStart = i : lineNo = lineNo + 1
+End Function
+
+' 1 行（src[lineStart] から rawLen バイト）を処理する。長すぎれば 0
+Function PpCondOneLine(src As *Byte, lineStart As Long, rawLen As Long, lineNo As Long, dst As *Byte, ByRef dstLen As Long, dstCap As Long) As Long
+    Dim line(PP_LINE_MAX - 1) As Byte
+    Dim ln As Long
+    PpCondOneLine = 0
+    If rawLen >= PP_LINE_MAX Then PpErrorTooLongLine(NULL, lineNo, rawLen) : Exit Function
+    ln = PpCondCopyLine(VarPtr(line), src, lineStart, rawLen)
+    PpCondHandleLine(VarPtr(line), ln, dst, dstLen, dstCap)
+    PpCondOneLine = 1
 End Function

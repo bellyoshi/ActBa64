@@ -2,17 +2,21 @@
 
 ## v0.2.3（v0.2.2 からの変更点）
 
-AB 4.24 で書かれたプログラム（自分で作った vtable、`0x` を `&H` に置き換えたヘッダー、`Double` の `Const`、印刷ダイアログ など）を、そのままコンパイルして AB4 と同じに動かすための更新です。`-actba32` の宣言だけの `Virtual` の呼び出し方が変わるので、下の **互換性** を見てください。
+AB 4.24 で書かれたプログラムの互換性を上げるアップデートです。
 
 ### コンパイラ
 
+- AB 4.24 と同じく、`DWord` どうし（と `DWord` と 0 以上の整数）の比較を符号なしにしました（`&HBAADF00D > 1056` が真）。これまではいつも符号つきで比べていました。`Long` の変数や負の数と比べるときは、AB4 と同じく符号つきのままです。
+- `Type` のメンバのポインタの配列の指す先を `m.f[i][j]` で読み書きできるようにしました（`Layer[2] As DWordPtr` の `MapData.Layer[il][MapCell]`）。これまではコード生成のエラーでした。メンバの `DWordPtr` / `BytePtr` などは `*DWord` / `*Byte` と同じ大きさの要素になり、`*HANDLE` のメンバの添字はポインタ幅にしました（これまでは 1 バイトずつでした）。
+- `Const DX_PHI_F = 3.14159… As Single`・`Const X = A * (2.0 As Single)` を AB4 と同じく `Single` の精度へ丸めて計算するようにしました（これまでは後ろの `As Single` を無視し、式の中の `As Single` はエラー）。後ろの `As Byte` / `As Word` も効きます（`300 As Byte` は 44）。
+- ブロックコメント（`/* … */`）の中の `#ifdef` / `#else` / `#endif` を指令として読まないようにしました（AB4 と同じ。DxLib.sbp の `/*#ifdef _AB_VER4 … #endif*/` が「`lex failed`」になっていました）。
 - `-actba32` の `PRINTDLG` を、Windows（commdlg.h）と AB 4.24 と同じバイト詰めの 66 バイトにしました。これまでは `nCopies` の後ろに詰め物が入った 68 バイトで、`hInstance` から後ろの位置がずれ、`lStructSize = 66` と書いた AB4 のプログラムは正しく渡せませんでした。
 - `DOCINFO` と `StartDoc` / `StartPage` / `EndPage` / `EndDoc` / `AbortDoc` を足しました（これまでは `-pAB2` だけ）。`StartDoc` は文書名などの UTF-8 をワイド文字にして W 版へ渡します。
 - `Const DX_TWO_PHI = DX_PHI * 2.0` のように、`Double` のリテラルか `Double` の `Const` がある `Const` の式をコンパイルできるようにしました（AB 4.24 と同じく `Double` で計算します）。これまでは「`bad const expression`」のエラーで、`Const B = A * 2`（`A` が `Double`）はエラーにならずに 0 になっていました。
 - `Const B = 3.5` のような `Double` の `Const` があると、大文字小文字だけ違う引数・ローカル変数（`b`）まで `Double` として読んでいたのを直しました。`Include` の `StrD$` のローカル `b` / `q` も巻き込まれ、`Const B` / `Const Q` が `Double` だと `Print` が何も出さないか止まりませんでした。
 - AB 4.24 と同じく、`Const`・`Type`・`Type` のメンバの名前に `&` を書けるようにしました（`0x` を `&H` に置き換えたヘッダーの `Const POF_TRNSALP&HA = &H00040000`、`Type BITMAPINFO&HEADER`、`bi&Height As Long` など）。`&` の前後の空白は名前に入りません。`Const` の名前はほかの `Const` の式の中だけで使え（ふつうの文では AB4 と同じくエラー）、`Type` とメンバの名前はどこでも使えます。
 - `LCMapString`（と `LCMAP_*`、`GetUserDefaultLCID` などのロケールの API）を足しました。UTF-8 の文字列をワイド文字にして W 版で変換するので、ひらがな → カタカナなども化けません。
-- `With` の行の後ろにコメントがあると（`With RGB_DATA[0]'黒`）、中の `.x = …` の行がコメントとして読まれていたのを直しました。配列の要素では「`expected '='`」のエラーになり、変数ではエラーにならずに何も入りませんでした。
+- `With` の行の後ろにコメントがあると、中の `.x = …` の行がコメントとして読まれていたのを直しました。配列の要素では「`expected '='`」のエラーになり、変数ではエラーにならずに何も入りませんでした。
 - `malloc` / `calloc` / `realloc` の大きさが `Double` / `Single` の式（`malloc(BufSize*1.5)` など）のとき、整数へ切り捨てて確保するようにしました。これまでは `Double` のビットをそのまま大きさとして渡したので、`-actba32` では 0 バイトしか確保されず、そこへ書き込むとヒープが壊れて落ちていました（64bit 出力でも落ちていました）。
 - `-actba32` で、宣言だけの `Virtual` を自分で作った vtable から呼ぶ動きを AB 4.24 に合わせました。AB4 と同じく、`AddressOf(obj->Method)` で入れたメソッドは `This` を ECX で受け、`This` の後ろの最初の引数（捨て引数）にも `This` が入ります。これまでは `This` を 1 回だけ渡したので、捨て引数に 1 つ目の実引数が入り、引数が 1 つずつずれていました。AB4 と違い、引数の無いメソッドを呼んでも esp はずれません。64bit は今までどおりです。
 - `-actba32` でも、配列・`*Int64` / `*QWord`・`Type` のメンバ（配列のメンバも）・`Declare` と関数ポインタの仮引数の `Int64` / `QWord` を 64bit の整数として扱うようにしました。これまではそこだけ 32bit として読み、警告 1102（`64-bit integers are not supported`）を出していました。`Type` の並びと `SizeOf` は 64bit 出力と同じです。
@@ -35,7 +39,7 @@ AB 4.24 で書かれたプログラム（自分で作った vtable、`0x` を `&
 ### 内部の整理（動きは同じ）
 
 - `Integer` の 2 バイト化と `-actba32` の `Int64` で触った手続きを、10 行以内に分けました。
-- `todo.md` を優先度の一覧 1 つにまとめました。
+
 
 ## v0.2.2（v0.2.1 からの変更点）
 

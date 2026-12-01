@@ -40,19 +40,23 @@ End Function
 
 ' line[s] から e の手前の名前に & があれば覚える（空白は除く）
 Sub PpAmpAdd(line As *Byte, s As Long, e As Long, isConst As Long)
-    Dim dst As *Byte, j As Long
     If PpAmpHasAmp(line, s, e) = 0 Then Exit Sub
     If PpAmpAlloc() = 0 Or g_ppAmpCount >= PP_AMP_MAX Then Exit Sub
-    dst = PpAmpName(g_ppAmpCount)
+    g_ppAmpIsConst[g_ppAmpCount] = isConst
+    If PpAmpCopyName(line, s, e, PpAmpName(g_ppAmpCount)) > 0 Then g_ppAmpCount = g_ppAmpCount + 1
+End Sub
+
+' line[s] から e の手前を空白を除いて dst へ写し、長さを返す
+Function PpAmpCopyName(line As *Byte, s As Long, e As Long, dst As *Byte) As Long
+    Dim j As Long
     j = 0
     While s < e And j < PP_AMP_LEN - 1
         If Not IsHSpace(line[s]) Then dst[j] = line[s] : j = j + 1
         s = s + 1
     Wend
     dst[j] = CH_NUL
-    g_ppAmpIsConst[g_ppAmpCount] = isConst
-    If j > 0 Then g_ppAmpCount = g_ppAmpCount + 1
-End Sub
+    PpAmpCopyName = j
+End Function
 
 Function PpAmpHasAmp(line As *Byte, s As Long, e As Long) As Long
     PpAmpHasAmp = 0
@@ -85,16 +89,21 @@ End Function
 ' 覚えた名前 i を、& を _amp_ にして out へ
 Function PpAmpPutName(out As *Byte, j As Long, i As Long) As Long
     Dim nm As *Byte, k As Long
-    Dim rep(7) As Byte
     nm = PpAmpName(i)
-    lstrcpy(VarPtr(rep), "_amp_")
     k = 0
     While nm[k] <> CH_NUL
-        If nm[k] = CH_AMP Then j = PpAmpPutStr(out, j, VarPtr(rep))
-        If nm[k] <> CH_AMP Then j = PpAmpPut(out, j, nm[k])
+        j = PpAmpPutCh(out, j, nm[k])
         k = k + 1
     Wend
     PpAmpPutName = j
+End Function
+
+' 名前の 1 文字を out へ。& は _amp_
+Function PpAmpPutCh(out As *Byte, j As Long, c As Long) As Long
+    Dim rep(7) As Byte
+    lstrcpy(VarPtr(rep), "_amp_")
+    If c <> CH_AMP Then PpAmpPutCh = PpAmpPut(out, j, c)
+    If c = CH_AMP Then PpAmpPutCh = PpAmpPutStr(out, j, VarPtr(rep))
 End Function
 
 ' ---- 名前を探す ----
@@ -111,31 +120,45 @@ Function PpAmpMatchAt(line As *Byte, n As Long, i As Long, nm As *Byte) As Long
     Dim k As Long
     PpAmpMatchAt = -1
     k = 0
-    While nm[k] <> CH_NUL
-        If nm[k] = CH_AMP Then i = PpAmpSkipSp(line, n, i)
-        If i >= n Then Exit Function
-        If ToLowerChar(line[i]) <> ToLowerChar(nm[k]) Then Exit Function
-        i = i + 1
-        If nm[k] = CH_AMP Then i = PpAmpSkipSp(line, n, i)
+    While nm[k] <> CH_NUL And i >= 0
+        i = PpAmpMatchCh(line, n, i, nm[k])
         k = k + 1
     Wend
-    If i < n Then
-        If IsIdentCont(line[i]) Or line[i] = CH_AMP Then Exit Function
-    End If
-    PpAmpMatchAt = i
+    If i >= 0 Then PpAmpMatchAt = PpAmpMatchEnd(line, n, i)
+End Function
+
+' line[i] が名前の 1 文字 c と合えば、その後ろの位置（& の前後の空白は飛ばす）。合わなければ -1
+Function PpAmpMatchCh(line As *Byte, n As Long, i As Long, c As Long) As Long
+    PpAmpMatchCh = -1
+    If c = CH_AMP Then i = PpAmpSkipSp(line, n, i)
+    If i >= n Then Exit Function
+    If ToLowerChar(line[i]) <> ToLowerChar(c) Then Exit Function
+    PpAmpMatchCh = i + 1
+    If c = CH_AMP Then PpAmpMatchCh = PpAmpSkipSp(line, n, i + 1)
+End Function
+
+' 名前の後ろが識別子の続きや & でなければ i、続いていれば -1
+Function PpAmpMatchEnd(line As *Byte, n As Long, i As Long) As Long
+    PpAmpMatchEnd = i
+    If i >= n Then Exit Function
+    If IsIdentCont(line[i]) Or line[i] = CH_AMP Then PpAmpMatchEnd = -1
 End Function
 
 ' line[i] で始まる覚えた名前の番号（長く合うものを先に）。無ければ -1。e に後ろの位置
 Function PpAmpFind(line As *Byte, n As Long, i As Long, inConst As Long, ByRef e As Long) As Long
-    Dim k As Long, best As Long, r As Long
+    Dim k As Long, r As Long
     PpAmpFind = -1
-    best = -1
+    e = -1
     For k = 0 To g_ppAmpCount - 1
-        r = -1
-        If inConst <> 0 Or g_ppAmpIsConst[k] = 0 Then r = PpAmpMatchAt(line, n, i, PpAmpName(k))
-        If r > best Then best = r : PpAmpFind = k
+        r = PpAmpTry(line, n, i, inConst, k)
+        If r > e Then e = r : PpAmpFind = k
     Next
-    e = best
+End Function
+
+' 覚えた名前 k が line[i] から合えば後ろの位置。Const の名前は Const の式の中だけ。合わなければ -1
+Function PpAmpTry(line As *Byte, n As Long, i As Long, inConst As Long, k As Long) As Long
+    PpAmpTry = -1
+    If inConst <> 0 Or g_ppAmpIsConst[k] = 0 Then PpAmpTry = PpAmpMatchAt(line, n, i, PpAmpName(k))
 End Function
 
 ' line[i] が識別子の始まりなら 1
@@ -150,25 +173,32 @@ End Function
 
 ' 行を写し、覚えた名前を置き換える（文字列の中とコメントはそのまま）。置き換えた数を hits に
 Function PpAmpSubst(line As *Byte, n As Long, inConst As Long, out As *Byte, ByRef hits As Long) As Long
-    Dim i As Long, j As Long, k As Long, e As Long, inStr As Long
+    Dim i As Long, j As Long, inStr As Long
     i = 0 : j = 0 : inStr = 0 : hits = 0
     While i < n And j >= 0
-        k = -1
-        If inStr = 0 Then
-            If PpAmpIdentStart(line, i) <> 0 Then k = PpAmpFind(line, n, i, inConst, e)
-        End If
-        If k >= 0 Then
-            j = PpAmpPutName(out, j, k)
-            i = e
-            hits = hits + 1
-        Else
-            If line[i] = CH_DQUOTE And inStr < 2 Then inStr = 1 - inStr
-            If line[i] = CH_SQUOTE And inStr = 0 Then inStr = 2
-            j = PpAmpPut(out, j, line[i])
-            i = i + 1
-        End If
+        If PpAmpSubstName(line, n, inConst, inStr, out, i, j) <> 0 Then hits = hits + 1 Else j = PpAmpSubstCh(line, inStr, out, i, j)
     Wend
     PpAmpSubst = j
+End Function
+
+' line[i] から覚えた名前を置き換えたら 1（i / j を進める）。文字列とコメントの中は置き換えない
+Function PpAmpSubstName(line As *Byte, n As Long, inConst As Long, inStr As Long, out As *Byte, ByRef i As Long, ByRef j As Long) As Long
+    Dim k As Long, e As Long
+    PpAmpSubstName = 0
+    If inStr <> 0 Or PpAmpIdentStart(line, i) = 0 Then Exit Function
+    k = PpAmpFind(line, n, i, inConst, e)
+    If k < 0 Then Exit Function
+    j = PpAmpPutName(out, j, k)
+    i = e
+    PpAmpSubstName = 1
+End Function
+
+' 1 文字写す（文字列とコメントの中かを inStr にたどる。1 = 文字列、2 = コメント）
+Function PpAmpSubstCh(line As *Byte, ByRef inStr As Long, out As *Byte, ByRef i As Long, j As Long) As Long
+    If line[i] = CH_DQUOTE And inStr < 2 Then inStr = 1 - inStr
+    If line[i] = CH_SQUOTE And inStr = 0 Then inStr = 2
+    PpAmpSubstCh = PpAmpPut(out, j, line[i])
+    i = i + 1
 End Function
 
 ' ---- 行の種類 ----
@@ -177,24 +207,39 @@ End Function
 Function PpAmpKwAt(line As *Byte, n As Long, off As Long, kw As *Byte, eolOk As Long) As Long
     Dim i As Long
     PpAmpKwAt = -1
-    i = 0
-    While kw[i] <> CH_NUL
+    i = PpAmpKwLen(line, n, off, kw)
+    If i < 0 Then Exit Function
+    If off + i >= n And eolOk <> 0 Then PpAmpKwAt = n
+    If off + i >= n Then Exit Function
+    PpAmpKwAt = PpAmpKwTail(line, off + i, eolOk)
+End Function
+
+' line[off] から kw（小文字）と大小無視で合えば kw の長さ、合わなければ -1
+Function PpAmpKwLen(line As *Byte, n As Long, off As Long, kw As *Byte) As Long
+    Dim i As Long
+    PpAmpKwLen = -1
+    For i = 0 To lstrlen(kw) - 1
         If off + i >= n Then Exit Function
         If ToLowerChar(line[off + i]) <> kw[i] Then Exit Function
-        i = i + 1
-    Wend
-    If off + i >= n Then
-        If eolOk <> 0 Then PpAmpKwAt = n
-        Exit Function
-    End If
-    If IsHSpace(line[off + i]) Then PpAmpKwAt = off + i + 1
-    If eolOk <> 0 And line[off + i] = CH_SQUOTE Then PpAmpKwAt = off + i
+    Next
+    PpAmpKwLen = lstrlen(kw)
+End Function
+
+' 語の後ろ line[p] が空白なら p + 1、eolOk でコメントの ' なら p。違えば -1
+Function PpAmpKwTail(line As *Byte, p As Long, eolOk As Long) As Long
+    PpAmpKwTail = -1
+    If IsHSpace(line[p]) Then PpAmpKwTail = p + 1
+    If eolOk <> 0 And line[p] = CH_SQUOTE Then PpAmpKwTail = p
 End Function
 
 Function PpAmpKw(line As *Byte, n As Long, kwText As String, eolOk As Long) As Long
+    PpAmpKw = PpAmpKwStr(line, n, PpLineTrimOff(line, n), kwText, eolOk)
+End Function
+
+Function PpAmpKwStr(line As *Byte, n As Long, off As Long, kwText As String, eolOk As Long) As Long
     Dim kw(15) As Byte
     lstrcpy(VarPtr(kw), StrPtr(kwText))
-    PpAmpKw = PpAmpKwAt(line, n, PpLineTrimOff(line, n), VarPtr(kw), eolOk)
+    PpAmpKwStr = PpAmpKwAt(line, n, off, VarPtr(kw), eolOk)
 End Function
 
 ' 行の終わりが " _"（行の続き）なら 1
@@ -220,43 +265,41 @@ End Function
 Function PpAmpAsPos(line As *Byte, n As Long, i As Long) As Long
     PpAmpAsPos = -1
     While i + 3 < n
-        If IsHSpace(line[i]) And ToLowerChar(line[i + 1]) = &H61 And ToLowerChar(line[i + 2]) = &H73 And IsHSpace(line[i + 3]) Then
-            PpAmpAsPos = i
-            Exit Function
-        End If
+        If PpAmpIsAsAt(line, i) <> 0 Then PpAmpAsPos = i : Exit Function
         If line[i] = CH_SQUOTE Or line[i] = CH_LBRACK Or line[i] = CH_LPAREN Then Exit Function
         i = i + 1
     Wend
+End Function
+
+' line[i] から " As "（大小無視）なら 1
+Function PpAmpIsAsAt(line As *Byte, i As Long) As Long
+    PpAmpIsAsAt = 0
+    If Not IsHSpace(line[i]) Then Exit Function
+    If Not IsHSpace(line[i + 3]) Then Exit Function
+    If ToLowerChar(line[i + 1]) = &H61 And ToLowerChar(line[i + 2]) = &H73 Then PpAmpIsAsAt = 1
 End Function
 
 ' Const / Type / メンバの行なら、& のある名前を覚える。Const の式の中なら 1 を返す
 Function PpAmpNote(line As *Byte, n As Long) As Long
     Dim p As Long, cont As Long
     cont = g_ppConstCont
-    g_ppConstCont = 0
     p = PpAmpKw(line, n, "const", 0)
     If p >= 0 Then PpAmpAdd(line, p, PpAmpUntil(line, n, p, CH_EQ), 1)
-    If p >= 0 Or cont <> 0 Then g_ppConstCont = PpAmpEndsCont(line, n)
     PpAmpNote = 0
     If p >= 0 Or cont <> 0 Then PpAmpNote = 1
+    g_ppConstCont = PpAmpEndsCont(line, n) And PpAmpNote
     If PpAmpNoteType(line, n) <> 0 Then PpAmpNote = 0
 End Function
 
 ' End Type（End と Type の間の空白は無くてもよい）の行なら 1
 Function PpAmpIsEndType(line As *Byte, n As Long) As Long
-    Dim kw(7) As Byte, p As Long
-    PpAmpIsEndType = 0
-    lstrcpy(VarPtr(kw), "end")
+    Dim p As Long, q As Long
     p = PpLineTrimOff(line, n)
-    If PpAmpKwAt(line, n, p, VarPtr(kw), 0) < 0 And n - p >= 7 Then
-        lstrcpy(VarPtr(kw), "endtype")
-        If PpAmpKwAt(line, n, p, VarPtr(kw), 1) >= 0 Then PpAmpIsEndType = 1
-        Exit Function
-    End If
-    p = PpAmpKwAt(line, n, p, VarPtr(kw), 0)
-    If p < 0 Then Exit Function
-    lstrcpy(VarPtr(kw), "type")
-    If PpAmpKwAt(line, n, PpAmpSkipSp(line, n, p), VarPtr(kw), 1) >= 0 Then PpAmpIsEndType = 1
+    PpAmpIsEndType = 0
+    If PpAmpKwStr(line, n, p, "endtype", 1) >= 0 Then PpAmpIsEndType = 1
+    q = PpAmpKwStr(line, n, p, "end", 0)
+    If q < 0 Then Exit Function
+    If PpAmpKwStr(line, n, PpAmpSkipSp(line, n, q), "type", 1) >= 0 Then PpAmpIsEndType = 1
 End Function
 
 ' Type / End Type と、Type の中のメンバ。Type の行なら 1
@@ -264,15 +307,17 @@ Function PpAmpNoteType(line As *Byte, n As Long) As Long
     Dim p As Long
     PpAmpNoteType = 0
     p = PpAmpKw(line, n, "type", 0)
-    If p >= 0 And g_ppInType = 0 Then
-        PpAmpAdd(line, p, PpAmpUntil(line, n, p, CH_SQUOTE), 0)
-        g_ppInType = 1
-        PpAmpNoteType = 1
-        Exit Function
-    End If
+    If p >= 0 And g_ppInType = 0 Then PpAmpNoteType = PpAmpNoteTypeHead(line, n, p) : Exit Function
     If PpAmpIsEndType(line, n) <> 0 Then g_ppInType = 0
     p = PpLineTrimOff(line, n)
     If g_ppInType <> 0 And PpAmpAsPos(line, n, p) > p Then PpAmpAdd(line, p, PpAmpAsPos(line, n, p), 0)
+End Function
+
+' Type の行: 名前を覚え、Type の中に入る
+Function PpAmpNoteTypeHead(line As *Byte, n As Long, p As Long) As Long
+    PpAmpAdd(line, p, PpAmpUntil(line, n, p, CH_SQUOTE), 0)
+    g_ppInType = 1
+    PpAmpNoteTypeHead = 1
 End Function
 
 ' 戻り値: 0 は書き換えなし、out の長さ（> 0）、長すぎれば -1

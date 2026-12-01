@@ -27,6 +27,29 @@ End If
 
 比較結果そのものを扱うときは **`-1` / `0` リテラル**や中間変数を使う。回帰: `test/t_true_chain.abp`。
 
+### `As` の無い `Dim` に文字列を入れると数が表示される
+
+`As` を書かない `Dim` は、初期値が文字列でも `String` 型にならない（`As` を省いた `Dim` は `Double`。[language.md §3.1](./language.md#31-const--dim)）。変数には文字列の中身ではなく番地が入り、`Print` すると数が表示される。AB 4.24 も同じ（`47497632` のような数を表示する）。
+
+```basic
+#console
+Dim a = "hello world"
+Print a              ' 4400915 のような数（AB 4.24 も数）
+Print "hello world"  ' hello world
+```
+
+#### 解決策
+
+`String` 型で宣言してから入れる。
+
+```basic
+Dim a As String
+a = "hello world"
+Print a              ' hello world（AB 4.24 / ActBa64 とも）
+```
+
+`Dim a = "hello world" As String` と `Dim a$ = "hello world"` は、ActBa64 では `hello world` を表示するが、AB 4.24 では空の行になる。AB4 と両方で使うソースでは、上の形（宣言してから代入）にする。
+
 ### 小文字 `true` / `false`
 
 AB 4.20 では **`true` / `false` は識別子として無効**。ActBa64 も **`TRUE` / `FALSE`（大文字）のみ**組み込み。小文字は未定義変数としてエラーになる。

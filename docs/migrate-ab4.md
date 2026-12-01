@@ -23,6 +23,9 @@ ActiveBasic 4.20 / 4.24 では動いていても（あるいは動いている�
 | `malloc(BufSize * 1.5)`（大きさが `Double`） | 0 バイトしか確保されず、書き込むとヒープが壊れて落ちた | `Long` へ切り捨てて確保する |
 | `PRINTDLG` の `lStructSize = 66`、`DOCINFO` と `StartDoc` | `-actba32` の `PRINTDLG` が 68 バイトで位置がずれた。`DOCINFO` が無く構文エラー | `-actba32` の `PRINTDLG` は 66 バイト。`DOCINFO` と `StartDoc` / `StartPage` / `EndPage` / `EndDoc` がある |
 | `LCMapString(GetUserDefaultLCID(), LCMAP_KATAKANA, ...)` | 宣言が無くエラー | UTF-8 の文字列のまま変換できる |
+| `If d1 > d2 Then`（`DWord` どうしの比較） | いつも符号つきで比べた（`&HBAADF00D > 1056` が偽） | AB4 と同じく符号なし |
+| `MapData.Layer[i][j]`（メンバのポインタの配列の指す先）、`mapChip[n]`（`*HANDLE` のメンバ） | コード生成のエラー。`*HANDLE` の添字は 1 バイトずつ | 指す先の型の大きさで読み書きする |
+| `Const DX_PHI_F = 3.14159… As Single`、`/*#ifdef … #endif*/`（DxLib.sbp） | エラー | AB4 と同じに読む |
 
 ---
 
