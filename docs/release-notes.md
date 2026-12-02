@@ -51,6 +51,12 @@ AB 4.24 で書かれたプログラムの互換性を上げるアップデート
 
 **互換性**: `-actba32` で、宣言だけの `Virtual` の vtable へ `AddressOf(obj->Method)` を入れて呼ぶプログラムは、AB4 と同じく `Method` の最初の引数に `This` が入ります。v0.2.2 向けに捨て引数を消していたなら、AB4 と同じく捨て引数（`dummy As Long` など）を戻してください。64bit 出力は今までどおり捨て引数なしです。
 
+### ProjectEditor
+
+- 語をダブルクリックすると、その語を選びます。
+- Ctrl+Z（元に戻す）とやり直しで、カーソルがファイルの先頭へ飛ばなくなりました。変わった所にカーソルを置き、見える所までスクロールします。
+- Home キーで行頭へ、End キーで行末へカーソルを動かします（Shift を押していれば選択を広げます）。
+
 ### Include
 
 - `Memory.abp` に `AbRtFree` / `AbRtCalloc` / `AbRtRealloc`（`AddressOf(free)` などの行き先）を足しました。
