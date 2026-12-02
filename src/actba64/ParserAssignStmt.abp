@@ -49,7 +49,7 @@ End Function
 Function ParseConstExpr(p As *Parser, name As *Byte) As Long
     Dim e As Long
     ParseConstExpr = -1
-    e = ParseExprNoAs(p)
+    e = ParseExprMode(p, 2)
     If e < 0 Then Exit Function
     ParseConstExpr = ParseConstExprNode(p, name, e)
 End Function
@@ -86,40 +86,27 @@ Function ParseConstEq(p As *Parser, name As *Byte) As Long
     ParseConstEq = -1
     If Not ParseExpect(p, TK_EQ) Then Exit Function
     ParseConstEq = ParseConstRhs(p, name)
-    If ParseConstEq >= 0 Then ParseConstTailAs(p, ParseConstEq)
+    If ParseConstEq >= 0 Then ParseConstSkipAs(p)
 End Function
 
-' Const X = 式 As 型 の後ろの As 型。値の変わる Single / Double と Byte / Word / Char は
-' AB 4.24 と同じく式に掛ける（3.14159... As Single は Single へ丸め、300 As Byte は 44）。
-' ほかの型（Const X = 32 As DWord、5000000000 As QWord など）は今までどおり読み飛ばす
-Sub ParseConstTailAs(p As *Parser, nConst As Long)
-    Dim ast As *Ast, nodes As *AstNode
-    ast = p->ast
-    nodes = ast->nodes
-    If nodes[nConst].extra = AST_CONST_EXTRA_EXPR Then
-        If ParseConstTryCast(p, nConst, nodes[nConst].left) <> 0 Then Exit Sub
-    End If
-    ParseConstSkipAs(p)
-End Sub
-
-' 後ろの As 型を式 left に掛けたら 1。掛けない型なら読む前に戻して 0
-Function ParseConstTryCast(p As *Parser, nConst As Long, left As Long) As Long
-    Dim ast As *Ast, nodes As *AstNode, e As Long, save As Long
-    ast = p->ast
-    save = p->pos
-    e = ParseApplyAs(p, left)
-    nodes = ast->nodes
-    ParseConstTryCast = 0
-    If e >= 0 And e <> left And ParseConstCastKeeps(nodes, e) <> 0 Then nodes[nConst].left = e : ParseConstTryCast = 1 : Exit Function
-    p->pos = save : p->err = 0
-End Function
-
-' Const の後ろの As で値が変わるキャストなら 1
+' Const の項の As で値が変わるキャスト（Single / Double、Byte / Word / Char のマスク）なら 1（ParseConstOperandAs）
 Function ParseConstCastKeeps(nodes As *AstNode, e As Long) As Long
     ParseConstCastKeeps = 0
     If nodes[e].kind <> AST_CAST Then Exit Function
     If nodes[e].extra = TY_SINGLE Or nodes[e].extra = TY_DOUBLE Then ParseConstCastKeeps = 1
     If nodes[e].num <> 0 Then ParseConstCastKeeps = 1
+    If (nodes[e].extra = TY_LONG Or nodes[e].extra = LOW_PTI_S16) And ParseConstMayFloat(nodes, nodes[e].left) <> 0 Then ParseConstCastKeeps = 1
+End Function
+
+' 式 i に実数のリテラルか名前（Double の Const かもしれない）があれば 1（As Long で値が変わりうる）
+Function ParseConstMayFloat(nodes As *AstNode, i As Long) As Long
+    Dim k As Long
+    ParseConstMayFloat = 0
+    If i < 0 Then Exit Function
+    k = nodes[i].kind
+    If k = AST_VAR Then ParseConstMayFloat = 1
+    If k = AST_NUM And (nodes[i].extra = AST_NUM_EXTRA_DOUBLE Or nodes[i].extra = AST_NUM_EXTRA_SINGLE) Then ParseConstMayFloat = 1
+    If k = AST_UNARY Or k = AST_CAST Or k = AST_BINOP Then ParseConstMayFloat = ParseConstMayFloat(nodes, nodes[i].left) Or ParseConstMayFloat(nodes, nodes[i].right)
 End Function
 
 Function ParseConstStmt(p As *Parser) As Long
@@ -267,6 +254,18 @@ Function ParseAssignParenMem(p As *Parser, name As *Byte, arg0 As Long, nArgs As
     ParseAssignParenMem = ParseAssignOpRhs(p, n)
 End Function
 
+' f() = 式 は名前だけの f への代入。Function の中の GetFileHandle() = hFile は戻り値へ入れる（AB 4.24 と同じ）
+Function ParseAssignNamed(p As *Parser, name As *Byte, idLine As Long) As Long
+    Dim ast As *Ast, nVar As Long
+    ParseAssignNamed = -1
+    ast = p->ast
+    nVar = AstAddNode(ast, AST_VAR)
+    If nVar < 0 Then Exit Function
+    AstSetStr(ast, nVar, name)
+    AstSetSrcLine(ast, nVar, idLine)
+    ParseAssignNamed = ParseAssignOpRhs(p, nVar)
+End Function
+
 Function ParseAssignParen(p As *Parser, name As *Byte) As Long
     Dim ast As *Ast
     Dim nodes As *AstNode
@@ -287,6 +286,10 @@ Function ParseAssignParen(p As *Parser, name As *Byte) As Long
         Exit Function
     End If
     If ParseIsAssignOpAhead(p) Then
+        If nArgs = 0 Then
+            ParseAssignParen = ParseAssignNamed(p, name, idLine)
+            Exit Function
+        End If
         If nArgs < 1 Or nArgs > ARR_RANK_MAX Then
             If nArgs > ARR_RANK_MAX Then
                 ParseFail(p, Tr1$(1001, "array rank exceeds {0}", Str$(ARR_RANK_MAX)))

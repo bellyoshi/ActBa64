@@ -24,20 +24,47 @@ AB 4.24 で書かれたプログラムの互換性を上げるアップデート
 - `-actba32` で `Declare` の `Double` の仮引数を 8 バイトで積むようにしました（これまでは 4 バイト）。
 - 行番号で始まる行（`100 Print "Hello"`）が「`expected end of statement`」のエラーになっていたのを直しました。同じ行に `:` なしで文を続けたらエラーにしたときに、行頭の行番号の後ろの文まで拒んでいました。
 - 整数のリテラルだけの `-x`・`x + y`・`x - y`・`x * y` を 64bit で計算するようにしました。これまでは 4294967295 までのリテラルを 32bit のまま計算したので、`-3000000000` が 1294967296、`3000000000 * 2` が 1705032704 になっていました（64bit 出力と `-actba32` の両方）。また、`2147483648`〜`4294967295` のリテラルを `Double` へ入れると負の数になっていたのを、符号なしで読むようにしました（`d = 3000000000` が -1294967296 だった）。
+- AB 4.24 と同じく、`As` 型を直前の項だけに掛けるようにしました（`^` と単項 `-` より低く、`*` / `+` / `Not` などより高い）。これまでは左側の式全体に掛けていたので、`(iy + cx) + (cy + ix) As Long * (h)` が `((iy + cx) + (cy + ix)) As Long * h` になり、マップの描画がずれていました（MPS_Draw）。`Const` の式と関数の引数の中も同じです（`Const C = 1.5 + 1.5 As Long` は 2.5）。
+- `Declare` の `...`（可変長引数）に渡す `Double` / `Single` を C の `double` として渡すようにしました。`-actba32` では 8 バイト積み（AB4 と同じ。これまでは 4 バイトで、`printf` の `%f` が 0 になっていました）、`Single` は両方の出力で `Double` にします。
+- `-actba32` で、DLL の関数の `Double` / `Single` の戻り値を x87 の `st0` から取り出すようにしました。これまでは取り出さず、`x = sin(1)` の値が違い、結果を捨てる呼び出しを 8 回より多くすると FPU のスタックがあふれて、そのあとの浮動小数の計算が 0 になっていました。
+- 64bit 出力で、DLL の関数へ渡す `Double` / `Single` の引数を xmm レジスタにも入れるようにしました（Win64 の呼び出し規約）。これまでは `sqrt(2.25)` が 0 になるなど、DLL が正しい値を受け取れませんでした。
+- 64bit 出力で、メインのループが 1 周ごとに文字列の GC を丸ごと動かしていたのを直しました。ループで文字列を作るかどうかの判定が、数のリテラルや名前の節の値を子の節の番号として読み、関係ない文をたどっていました。本体に文が 1 つでもあるループが 1 周 3.6 マイクロ秒かかっていました（100 万回で約 4 秒 → 約 30 ミリ秒）。
+- `Sleep(-1)`（`INFINITE`）が AB4 と同じくずっと待つようにしました。これまではすぐ戻っていました。待つ間もウインドウのメッセージは処理します。
+- AB 4.24 の次の書き方をコンパイルできるようにしました（sPlayer で使っていたもの）。
+  - `Case "MP3", "MP2"` のように、`Case` に値を `,` で並べる。
+  - `x As *Function(n As Long) As Long` と括弧なしの `x As *Function` へのキャスト、仮引数の `cb As *Function(...)` / `*Sub(...)`（メソッドの仮引数も）。関数ポインタの仮引数の `**T`（ポインタの値のまま渡す）と、`*Sub(...) As DWord`（`As` は読んで捨てる）。
+  - `Class 8BitAudio` のように数字で始まる名前（`1e5` などの指数は数のまま）。
+  - `Type` のメンバの大きさの `ELM(n)` と `[n, m]`（2 次元は大きさだけ）、後ろの手続きの中で書いた `Const`。
+  - `Const F(x) = …` のマクロを、書いた場所（後ろのファイル・手続きの中）より前でも使う。実引数に `p->idx` や `a.b` のメンバも渡せる。
+  - `Def 名前(仮引数) = 式`（1 行の `Function`。戻り値は `Long`）。
+  - `a[i].f(...)` の関数ポインタのメンバの呼び出し、単項の `+`、`Function` の中の `名前() = 値`、`Write.ch = 5` のように文の語（`Write` / `Get` / `Put` / `Field`）と同じ名前の変数。
+  - `Type` の配列のメンバの要素のメンバ（`h.e[i].ID`、メソッドの中の `engine[i].ID` / `reg.ch[7].x`）。
+  - メソッドの中で、クラスのフィールドを `For` の変数にする（`For index = 1 To n`）。
+  - 関数ポインタのメンバを、配列の要素から（`engine[i].stop()`）や `*T` のフィールドから（`kpi->Close(h)`）文として呼ぶ。`TypeDef H = *T` で宣言したフィールドの `h->x`。
+  - `Class` の配列の要素のメソッドを呼ぶ（`btn[i].Move(...)`）。
+  - メソッドより後ろで書いたフィールドをメソッドの中で使う（同じ名前の仮引数とローカル変数はそちらが先）。
+  - 17 個以上の引数の呼び出し（上限を 16 から 32 にしました。`wsprintf` に 20 個渡すなど）。
+  - `AddressOf(free)` / `AddressOf(calloc)` / `AddressOf(realloc)`。組み込みの代わりに、Include の `Memory.abp` の `AbRtFree` などを指します。
+  - 関数ポインタの呼び出しで、実引数が Type の名前だけのとき（regdump_NES の `calloc2(size)`。`size` は Type `SIZE` を指します）。AB 4.24 と同じく 0 を渡し、警告を出します。式の中の Type の名前（`n = size`）は今までどおりエラーです。
+- リソースコンパイラ（rc.exe）の `ICON` の行を 4 個から 32 個まで、アイコンの画像を 16 枚から 128 枚までにしました。
+- `With` … `End With` があると、そこより後ろのエラーの行番号が 1 ブロックにつき 2 行ずれていたのを直しました。
 
 **互換性**: `-actba32` で、宣言だけの `Virtual` の vtable へ `AddressOf(obj->Method)` を入れて呼ぶプログラムは、AB4 と同じく `Method` の最初の引数に `This` が入ります。v0.2.2 向けに捨て引数を消していたなら、AB4 と同じく捨て引数（`dummy As Long` など）を戻してください。64bit 出力は今までどおり捨て引数なしです。
 
 ### Include
 
+- `Memory.abp` に `AbRtFree` / `AbRtCalloc` / `AbRtRealloc`（`AddressOf(free)` などの行き先）を足しました。
 - `LCMapString`・`DOCINFO` と `StartDoc` などの印刷の API・ロケールの API を足し、`-actba32` の `PRINTDLG` を 66 バイトにしました（上のコンパイラの項）。`-pAB2` の `ab2print.abp` は、default の `DOCINFO` / `StartDoc` を使うようにしました。
 
 ### テスト
 
 - AB4 互換: `t_class_iface_ab4`（自分で作った vtable・`-actba32`）、`t_amp_name`（名前の `&`）、`t_const_dbl_expr` / `t_const_dbl_shadow`（`Double` の `Const`）、`t_with_comment`、`t_printdlg_docinfo`、`t_lcmapstring`、`t_malloc_dbl` を足しました。`t_class_iface_impl`（捨て引数なしの形）は 64bit だけで動かします。
+- `t_ab4_syntax2` / `t_ab4_syntax3`（sPlayer の書き方）、`t_as_prec`（`As` の優先順位）、`t_vararg_dbl`（`...` の実数）、`t_decl_dbl_ret`（DLL の `Double` の引数と戻り値）を足しました。
 - 64bit の整数: `t_int64_arrstore` / `t_int64_call` / `t_int64_member`（`-actba32` の `Int64`）、`t_int_lit_fold`（リテラルの畳み込み）、`t_lineno_stmt`（行番号の後ろの文）を足しました。
 
 ### 内部の整理（動きは同じ）
 
+- ソースの改行を CRLF にそろえ、`.gitattributes` でチェックアウト時に CRLF にしました（`.abp` `.sbp` `.pj` `.idx` `.ps1` `.rc`）。`actba64.pj` に 2 回書いてあったファイルを 1 回にしました。
 - `Integer` の 2 バイト化と `-actba32` の `Int64` で触った手続きを、10 行以内に分けました。
 
 
