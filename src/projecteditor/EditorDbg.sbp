@@ -39,7 +39,7 @@ Dim g_dbgPi As PROCESS_INFORMATION
 Function EditorDbg_CanTarget() As Long
     EditorDbg_CanTarget = 0
     If g_buildLinux <> 0 Then
-        MessageWnd_Append(UiText$(UI_DBG_NOTARGET) + Chr$(13) + Chr$(10))
+        EditorDbg_Msg(UiText$(UI_DBG_NOTARGET))
         Exit Function
     End If
     EditorDbg_CanTarget = 1
@@ -97,37 +97,48 @@ End Sub
 ' そうでなければ実行で動いているプログラムを落とす
 Sub EditorDbg_Stop()
     If g_dbgOn = 0 Then
-        If EditorRun_Stop() <> 0 Then MessageWnd_Append(UiText$(UI_RUN_STOPPED) + Chr$(13) + Chr$(10))
+        If EditorRun_Stop() <> 0 Then EditorDbg_Msg(UiText$(UI_RUN_STOPPED))
         Exit Sub
     End If
     EditorDbg_Send("q")
     EditorDbg_Kill()
     EditorDbg_End()
-    MessageWnd_Append(UiText$(UI_DBG_ENDED) + Chr$(13) + Chr$(10))
+    EditorDbg_Msg(UiText$(UI_DBG_ENDED))
 End Sub
 
-' 動いている間にブレークポイントを足した・消した
 ' 動いている間にブレークポイントを足した・消した
 Sub EditorDbg_BpChanged(path As String, ByVal lineNo As Long)
     Dim i As Long
     If g_dbgOn = 0 Then Exit Sub
     i = EditorBp_Find(path, lineNo)
     If i >= 0 Then EditorDbg_Send(EditorDbg_BpCmd$(i))
-    If i < 0 Then EditorDbg_Send("d " + EditorDbg_OutPath$(path) + ":" + EditorGutter_Num$(lineNo))
+    If i < 0 Then EditorDbg_Send("d " + EditorDbg_Loc$(path, lineNo))
 End Sub
 
 ' 動いている間に条件を変えた: 消して置き直す
 Sub EditorDbg_BpRedo(ByVal i As Long)
     If g_dbgOn = 0 Then Exit Sub
-    EditorDbg_Send("d " + EditorDbg_OutPath$(g_bpPath[i]) + ":" + EditorGutter_Num$(g_bpLine[i]))
+    EditorDbg_Send("d " + EditorDbg_Loc$(g_bpPath[i], g_bpLine[i]))
     EditorDbg_Send(EditorDbg_BpCmd$(i))
 End Sub
 
+' <パス>:<行>（b / d に渡す場所）
+Function EditorDbg_Loc$(path As String, ByVal lineNo As Long) As String
+    EditorDbg_Loc$ = EditorDbg_OutPath$(path) + ":" + EditorGutter_Num$(lineNo)
+End Function
+
 ' b <パス>:<行>[ if <条件>]
 Function EditorDbg_BpCmd$(ByVal i As Long) As String
-    EditorDbg_BpCmd$ = "b " + EditorDbg_OutPath$(g_bpPath[i]) + ":" + EditorGutter_Num$(g_bpLine[i])
+    EditorDbg_BpCmd$ = "b " + EditorDbg_Loc$(g_bpPath[i], g_bpLine[i])
     If Len(g_bpCond[i]) > 0 Then EditorDbg_BpCmd$ = EditorDbg_BpCmd$ + " if " + g_bpCond[i]
 End Function
+
+' デバッグしていない・動いている状態の印を戻す（始めるとき・終わるとき）
+Sub EditorDbg_ClearState()
+    g_dbgOn = 0
+    g_dbgStopped = 0
+    g_dbgStopLine = 0
+End Sub
 
 #ifdef _LINUX
 Sub EditorDbg_Launch(exe As String)
@@ -141,9 +152,7 @@ Sub EditorDbg_Send(cmd As String)
 End Sub
 
 Sub EditorDbg_End()
-    g_dbgOn = 0
-    g_dbgStopped = 0
-    g_dbgStopLine = 0
+    EditorDbg_ClearState()
 End Sub
 
 Sub EditorDbg_OnTimer()
@@ -174,9 +183,8 @@ Function EditorDbg_Cmd$(exe As String) As String
 End Function
 
 Sub EditorDbg_Begin()
+    EditorDbg_ClearState()
     g_dbgOn = 1
-    g_dbgStopped = 0
-    g_dbgStopLine = 0
     g_dbgPend = ""
     g_dbgTimer = EditorDbg_SetTimer(0, 0, 50, 0)
     EditorDbgPane_Open()
@@ -206,16 +214,23 @@ Sub EditorDbg_ArmSi(inR As HANDLE, outW As HANDLE)
     g_dbgSi.hStdError = outW
 End Sub
 
-' 作業ディレクトリは exe のあるフォルダ（実行と同じ）
+' 作業ディレクトリは exe のあるフォルダ（実行と同じ）。子の側のパイプは子に継がせたら閉じる。
+' 起こせなければ（パイプを作る途中で失敗しても）こちらの側も閉じる
 Function EditorDbg_Spawn(cmd As String, dir As String) As Long
     Dim inR As HANDLE, outW As HANDLE
+    inR = 0
+    outW = 0
     EditorDbg_Spawn = 0
-    If EditorDbg_Pipes(inR, outW) = 0 Then Exit Function
-    EditorDbg_ArmSi(inR, outW)
-    EditorDbg_Spawn = EditorDbg_CreateProc(cmd, dir)
-    CloseHandle(inR)
-    CloseHandle(outW)
+    If EditorDbg_Pipes(inR, outW) <> 0 Then
+        EditorDbg_ArmSi(inR, outW)
+        EditorDbg_Spawn = EditorDbg_CreateProc(cmd, dir)
+    End If
+    If inR <> 0 Then CloseHandle(inR)
+    If outW <> 0 Then CloseHandle(outW)
     If EditorDbg_Spawn = 0 Then EditorDbg_CloseAll()
+    If EditorDbg_Spawn = 0 Then Exit Function
+    CloseHandle(g_dbgPi.hThread)
+    g_dbgHProc = g_dbgPi.hProcess
 End Function
 
 ' コマンドラインとフォルダの UTF-8 をワイドにして CreateProcessW へ（abdbg は GetCommandLine を UTF-8 で読む）
@@ -227,8 +242,6 @@ Function EditorDbg_CreateProc(cmd As String, dir As String) As Long
     If a = 0 Or d = 0 Then EditorDbg_CreateProc = EditorDbg_CreateAnsi(cmd, dir)
     If a <> 0 Then free(a)
     If d <> 0 Then free(d)
-    If EditorDbg_CreateProc <> 0 Then CloseHandle(g_dbgPi.hThread)
-    If EditorDbg_CreateProc <> 0 Then g_dbgHProc = g_dbgPi.hProcess
 End Function
 
 ' 妥当な UTF-8 でないときは、これまでどおり CP932 にして A 版へ
@@ -262,9 +275,7 @@ Sub EditorDbg_End()
     If g_dbgTimer <> 0 Then EditorDbg_KillTimer(0, g_dbgTimer)
     g_dbgTimer = 0
     EditorDbg_CloseAll()
-    g_dbgOn = 0
-    g_dbgStopped = 0
-    g_dbgStopLine = 0
+    EditorDbg_ClearState()
     EditorDbgPane_Hide()
     If g_activeChild <> 0 Then InvalidateRect(g_activeChild, ByVal 0, FALSE)
 End Sub
