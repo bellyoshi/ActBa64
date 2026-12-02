@@ -47,6 +47,7 @@ AB 4.24 で書かれたプログラムの互換性を上げるアップデート
   - `AddressOf(free)` / `AddressOf(calloc)` / `AddressOf(realloc)`。組み込みの代わりに、Include の `Memory.abp` の `AbRtFree` などを指します。
   - 関数ポインタの呼び出しで、実引数が Type の名前だけのとき（regdump_NES の `calloc2(size)`。`size` は Type `SIZE` を指します）。AB 4.24 と同じく 0 を渡し、警告を出します。式の中の Type の名前（`n = size`）は今までどおりエラーです。
 - リソースコンパイラ（rc.exe）の `ICON` の行を 4 個から 32 個まで、アイコンの画像を 16 枚から 128 枚までにしました。
+- `Function` / `Sub` のポインタの仮引数（`VoidPtr`・`BytePtr`・`*T`）へ `Type` の変数を渡すと、AB 4.24 と同じくその変数のアドレスを渡すようにしました。これまでは最初のメンバの値を渡していたため、`GetObject(hImg, Len(bm), bm)` で `bm` に何も書かれず（幅と高さが 0 のまま `BitBlt` が何も描かない）、`*T` の仮引数では落ちていました。`Declare` とメソッドは前からアドレスです。
 - `With` … `End With` があると、そこより後ろのエラーの行番号が 1 ブロックにつき 2 行ずれていたのを直しました。
 
 **互換性**: `-actba32` で、宣言だけの `Virtual` の vtable へ `AddressOf(obj->Method)` を入れて呼ぶプログラムは、AB4 と同じく `Method` の最初の引数に `This` が入ります。v0.2.2 向けに捨て引数を消していたなら、AB4 と同じく捨て引数（`dummy As Long` など）を戻してください。64bit 出力は今までどおり捨て引数なしです。
@@ -70,7 +71,7 @@ AB 4.24 で書かれたプログラムの互換性を上げるアップデート
 ### テスト
 
 - AB4 互換: `t_class_iface_ab4`（自分で作った vtable・`-actba32`）、`t_amp_name`（名前の `&`）、`t_const_dbl_expr` / `t_const_dbl_shadow`（`Double` の `Const`）、`t_with_comment`、`t_printdlg_docinfo`、`t_lcmapstring`、`t_malloc_dbl` を足しました。`t_class_iface_impl`（捨て引数なしの形）は 64bit だけで動かします。
-- `t_ab4_syntax2` / `t_ab4_syntax3`（sPlayer の書き方）、`t_as_prec`（`As` の優先順位）、`t_vararg_dbl`（`...` の実数）、`t_decl_dbl_ret`（DLL の `Double` の引数と戻り値）を足しました。
+- `t_ab4_syntax2` / `t_ab4_syntax3`（sPlayer の書き方）、`t_udt_ptr_arg`（ポインタの仮引数へ Type の変数）、`t_as_prec`（`As` の優先順位）、`t_vararg_dbl`（`...` の実数）、`t_decl_dbl_ret`（DLL の `Double` の引数と戻り値）を足しました。
 - 64bit の整数: `t_int64_arrstore` / `t_int64_call` / `t_int64_member`（`-actba32` の `Int64`）、`t_int_lit_fold`（リテラルの畳み込み）、`t_lineno_stmt`（行番号の後ろの文）を足しました。
 
 ### 内部の整理（動きは同じ）
