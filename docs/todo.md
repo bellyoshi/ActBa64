@@ -47,7 +47,7 @@ AB4 プロジェクト作成の「DirectX11対応アプリケーション」（`
 | 4.20（D3D9 系） | メモ |
 |---|---|
 | `dx_SetDefaultLight` / `dx_SetLightOff` | ライト |
-| `CImage2D` / `CMeshModel` / `CRectPolygon` | 高レベル描画 |
+| `CMeshModel` / `CRectPolygon` | 高レベル描画（`CImage2D` は `Include\d3d11\dx_image2d.sbp` で済み。BMP だけ） |
 | `CInputKeyboard` / `CInputMouse` | `dx_input.sbp`（DirectInput）。いまはテンプレートの `dx_input.sbp` が `dx_KeyDown` だけ |
 | `CAudio` / `CAudio3D` / `CListener` | `dx_music.sbp`（XAudio2 などに置き換え）。いまはテンプレートの `dx_music.sbp` は説明だけ |
 | `dx_ui.sbp` の UI ラッパ | キー・TextOut より上 |

@@ -24,6 +24,13 @@ AB 4.24 で書かれたプログラム（RGBA-CRT様が提供していただい�
 - ProjectEditor を閉じるとき、デバッグ・実行しているプログラムを停止ボタンと同じく止めるようにしました。これまでは閉じた後もプログラム（デバッグ中なら abdbg も）が動いたまま残っていました。
 - ファイル メニューの「新しいフォーム」を、「ActBa独自PJ作成」の下のメニューに移しました。
 
+### Include
+
+- AB 4.20 の DirectX の `CImage2D`（2D の画像を描くクラス）を D3D11 で作り、`Include\d3d11\dx_graphics.sbp` から読むようにしました（`dx_image2d.sbp`）。`SetTexture`（BMP と透明色）・`SetColor`・`Draw`・`DrawStretch` が AB 4.20 と同じ書き方で使え、半透明の色も合成します。ProjectEditor で作る DirectX11 対応アプリケーションからもそのまま使えます。
+  - 画像は BMP だけです（AB 4.20 も BMP 以外は `SetTexture` が 0 でした）。
+  - 色は `D3DCOLOR_XRGB` と同じく赤が下位バイトです。`D3DCOLOR_ARGB` / `D3DCOLOR_RGBA` も足しました。
+- `d3d11.sbp` にテクスチャ・シェーダー リソース ビュー・サンプラー・ブレンドの構造体と `ID3D11Device` / `ID3D11DeviceContext` のメソッドを足しました。
+
 ### テスト
 
 - `t_func_ret_ptr_udt`（`*T` の戻り値の変数のメンバ）、`t_ab4_syntax4`（Type の配列の初期化子・配列の大きさの `SizeOf`・配列の仮引数・`VarPtr(s.m())`）、`t_vararg_intdiv`（`...` に渡す整数どうしの `/`）を足しました。`t_vararg_dbl` の `640 / w` は AB 4.24 と同じく整数として確かめるように直しました。
