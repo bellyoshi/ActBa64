@@ -14,21 +14,22 @@ End Function
 
 ' 32bit は Double の引数を 8 バイトで積む。This を含めた積む大きさ（argNode から nArgs - 1 個）
 Function LowMethodCallBytesFrom(ctx As *LowerCtx, argNode As Long, nArgs As Long) As Long
-    Dim nodes As *AstNode
-    Dim argIdx As Long
-    Dim byBits As Long
-    Dim nAll As Long
+    Dim nAll As Long, byBits As Long
     nAll = LowCallAllArgs(ctx, VarPtr(g_methSig), nArgs, 0)
     LowMethodCallBytesFrom = LowCallBytes(nAll)
     If TyIs32() = 0 Then Exit Function
-    nodes = LowAstNodes(ctx)
     byBits = LowFindFuncByRefs(ctx, VarPtr(g_methSig))
-    LowMethodCallBytesFrom = TyPtrSize()
+    LowMethodCallBytesFrom = TyPtrSize() + LowMethArgBytes32(ctx, argNode, nArgs, byBits) + LowPadBytes(ctx, VarPtr(g_methSig), nArgs, nAll, byBits)
+End Function
+
+' 32bit: This の後ろの実引数（argNode から nArgs - 1 個）を積む大きさ
+Function LowMethArgBytes32(ctx As *LowerCtx, argNode As Long, nArgs As Long, byBits As Long) As Long
+    Dim argIdx As Long
+    LowMethArgBytes32 = 0
     For argIdx = 1 To nArgs - 1
-        LowMethodCallBytesFrom = LowMethodCallBytesFrom + LowNextArgBytes(ctx, VarPtr(g_methSig), argIdx, LowCallArgNeedsAddr(ctx, argNode, byBits, LowArgBit(argIdx), 1), 0)
-        argNode = nodes[argNode].nxt
+        LowMethArgBytes32 = LowMethArgBytes32 + LowNextArgBytes(ctx, VarPtr(g_methSig), argIdx, LowCallArgNeedsAddr(ctx, argNode, byBits, LowArgBit(argIdx), 1), 0)
+        argNode = LowArgNext(ctx, argNode)
     Next
-    LowMethodCallBytesFrom = LowMethodCallBytesFrom + LowPadBytes(ctx, VarPtr(g_methSig), nArgs, nAll, byBits)
 End Function
 
 ' 仮引数の型へ変換する（整数 → Double / Single、Double → Long は 0 方向へ切り捨て、Long → Int64）
@@ -76,57 +77,64 @@ End Function
 ' argNode から nArgs - 1 個の実引数を This の後ろへ積む（仮引数の型は g_methSig の定義）
 Function LowEmitMethodArgsFrom(ctx As *LowerCtx, argNode As Long, nArgs As Long) As boolean
     Dim sig(MANGLED_LEN - 1) As Byte
-    Dim nodes As *AstNode
-    Dim argIdx As Long
     Dim home As Long
-
     LowEmitMethodArgsFrom = false
     lstrcpy(VarPtr(sig), VarPtr(g_methSig))
-    nodes = LowAstNodes(ctx)
-    argIdx = 1
     home = TyPtrSize()
-    While argIdx < nArgs
-        If Not LowEmitMethodArg(ctx, argNode, VarPtr(sig), argIdx, home) Then Exit Function
-        argIdx = argIdx + 1
-        argNode = nodes[argNode].nxt
-    Wend
+    If Not LowEmitMethodArgList(ctx, argNode, VarPtr(sig), nArgs, home) Then Exit Function
     LowEmitMethodPads(ctx, VarPtr(sig), nArgs, home)
     LowEmitMethodArgsFrom = true
 End Function
 
+Function LowEmitMethodArgList(ctx As *LowerCtx, argNode As Long, sig As *Byte, nArgs As Long, ByRef home As Long) As boolean
+    Dim argIdx As Long
+    LowEmitMethodArgList = false
+    For argIdx = 1 To nArgs - 1
+        If Not LowEmitMethodArg(ctx, argNode, sig, argIdx, home) Then Exit Function
+        argNode = LowArgNext(ctx, argNode)
+    Next
+    LowEmitMethodArgList = true
+End Function
+
 ' 省いた仮引数の場所に 0（ByRef なら NULL）
 Sub LowEmitMethodPads(ctx As *LowerCtx, sig As *Byte, nArgs As Long, home As Long)
-    Dim k As Long, nAll As Long, slot As Long, byBits As Long
-    nAll = LowCallAllArgs(ctx, sig, nArgs, 0)
-    g_methPadAll = nAll
+    Dim k As Long, byBits As Long
+    g_methPadAll = LowCallAllArgs(ctx, sig, nArgs, 0)
     byBits = LowFindFuncByRefs(ctx, sig)
-    For k = nArgs To nAll - 1
-        slot = LowPadSlot(ctx, sig, k, byBits)
+    For k = nArgs To g_methPadAll - 1
         If TyIs32() = 0 Then home = k * TyPtrSize()
-        LowEmitPadZero(ctx->list, home, slot)
-        home = home + slot
+        home = home + LowEmitPadAt(ctx, sig, k, byBits, home)
     Next
 End Sub
 
+' 省いた仮引数 k の枠 home に 0 を置き、枠の大きさを返す
+Function LowEmitPadAt(ctx As *LowerCtx, sig As *Byte, k As Long, byBits As Long, home As Long) As Long
+    Dim slot As Long
+    slot = LowPadSlot(ctx, sig, k, byBits)
+    LowEmitPadZero(ctx->list, home, slot)
+    LowEmitPadAt = slot
+End Function
+
 Sub LowEmitMethodRegArgs(list As *IrList, nArgs As Long)
-    Dim ps As Long
-    If g_methPadAll > nArgs Then nArgs = g_methPadAll
-    g_methPadAll = 0
+    nArgs = LowTakePadAll(nArgs)
     If TyIs32() <> 0 Then Exit Sub
-    ps = ABI_SLOT
-    If nArgs >= 4 Then
-        IrEmit(list, OP_LOAD_RSP_RAX, 3 * ps, 0)
-        IrEmit(list, OP_MOV_R9_RAX, 0, 0)
-    End If
-    If nArgs >= 3 Then
-        IrEmit(list, OP_LOAD_RSP_RAX, 2 * ps, 0)
-        IrEmit(list, OP_MOV_R8_RAX, 0, 0)
-    End If
-    If nArgs >= 2 Then
-        IrEmit(list, OP_LOAD_RSP_RAX, 1 * ps, 0)
-        IrEmit(list, OP_MOV_RDX_RAX, 0, 0)
-    End If
+    If nArgs >= 4 Then LowEmitRegFromHome(list, 3, OP_MOV_R9_RAX)
+    If nArgs >= 3 Then LowEmitRegFromHome(list, 2, OP_MOV_R8_RAX)
+    If nArgs >= 2 Then LowEmitRegFromHome(list, 1, OP_MOV_RDX_RAX)
 End Sub
+
+' 枠 slotNo を rax へ読み、movOp でレジスタへ移す
+Sub LowEmitRegFromHome(list As *IrList, slotNo As Long, movOp As Long)
+    IrEmit(list, OP_LOAD_RSP_RAX, slotNo * ABI_SLOT, 0)
+    IrEmit(list, movOp, 0, 0)
+End Sub
+
+' 省いた仮引数の 0 も含めた数（LowEmitMethodArgsFrom が積んだ数）。読んだら 0 に戻す
+Function LowTakePadAll(nArgs As Long) As Long
+    LowTakePadAll = nArgs
+    If g_methPadAll > nArgs Then LowTakePadAll = g_methPadAll
+    g_methPadAll = 0
+End Function
 
 ' 戻り値 true : 正常終了  false : エラーあり
 Function LowEmitMethodThis(ctx As *LowerCtx, idx As Long) As boolean
