@@ -26,7 +26,7 @@ AB 4.24 で書かれたプログラム（RGBA-CRT様が提供していただい�
 
 ### Include
 
-- AB 4.20 の DirectX の `CImage2D`（2D の画像を描くクラス）を D3D11 で作り、`Include\d3d11\dx_graphics.sbp` から読むようにしました（`dx_image2d.sbp`）。`SetTexture`（BMP と透明色）・`SetColor`・`Draw`・`DrawStretch` が AB 4.20 と同じ書き方で使え、半透明の色も合成します。ProjectEditor で作る DirectX11 対応アプリケーションからもそのまま使えます。
+- AB 4.20 の DirectX の `CImage2D`（2D の画像を描くクラス）を D3D11 で作り、`Include\d3d11\dx_graphics.sbp` から読むようにしました（`dx_image2d.sbp`）。`SetTexture`（BMP と透明色）・`SetColor`・`Draw`・`DrawStretch` が AB 4.20 と同じ書き方で使え、半透明の色も合成します。ProjectEditor で作る DirectX11 対応アプリケーションからもそのまま使えます（[language.md §7.6.1](./language.md#761-2d-の画像cimage2d)）。
   - 画像は BMP だけです（AB 4.20 も BMP 以外は `SetTexture` が 0 でした）。
   - 色は `D3DCOLOR_XRGB` と同じく赤が下位バイトです。`D3DCOLOR_ARGB` / `D3DCOLOR_RGBA` も足しました。
 - `d3d11.sbp` にテクスチャ・シェーダー リソース ビュー・サンプラー・ブレンドの構造体と `ID3D11Device` / `ID3D11DeviceContext` のメソッドを足しました。
