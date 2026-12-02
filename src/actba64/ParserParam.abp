@@ -1,58 +1,37 @@
 ' ParserParam - 仮引数と戻り値の型
 
+' **T: Declare（allowDblStar = 1）は ByRef。関数ポインタ（2）はポインタの値のまま（VarPtr(p) を渡す）
 Function ParseParamStarType(p As *Parser, ByRef pty As Long, ByRef pti As Long, ByRef isByRef As Long, allowDblStar As Long) As Long
-    Dim kw(KW_LEN - 1) As Byte
-    Dim typeName(SYM_NAME_LEN - 1) As Byte
-    Dim types As *TypeTable
-    Dim ast As *Ast
-
-    ParseParamStarType = 0
-    ast = p->ast
-    types = ast->types
     p->pos = p->pos + 1
-    ' **T: Declare（allowDblStar = 1）は ByRef。関数ポインタ（2）はポインタの値のまま（VarPtr(p) を渡す）
-    If allowDblStar <> 0 Then
-        If ParseTokKind(p) = TK_STAR Then
-            p->pos = p->pos + 1
-            If allowDblStar = 1 Then isByRef = 1
-        End If
-    End If
-    If ParseParamStarFn(p, pty, pti) Then
-        ParseParamStarType = 1
-        Exit Function
-    End If
-    lstrcpy(VarPtr(kw), "byte")
-    If ParseIdentIs(p, VarPtr(kw)) <> 0 Then
+    If allowDblStar <> 0 And ParseTokKind(p) = TK_STAR Then
         p->pos = p->pos + 1
-        pty = TY_PTR_BYTE
-        ParseParamStarType = 1
-        Exit Function
+        If allowDblStar = 1 Then isByRef = 1
     End If
-    lstrcpy(VarPtr(kw), "long")
-    If ParseIdentIs(p, VarPtr(kw)) <> 0 Then
-        p->pos = p->pos + 1
-        pty = TY_PTR_LONG
-        ParseParamStarType = 1
-        Exit Function
-    End If
-    If ParseEatStarElem(p, pti) <> 0 Then
-        pty = TY_PTR_LONG
-        ParseParamStarType = 1
-        Exit Function
-    End If
-    If ParseEatLongAlias(p) Then
-        pty = TY_PTR_LONG
-        ParseParamStarType = 1
-        Exit Function
-    End If
-    If Not ParseCopyIdent(p, VarPtr(typeName)) Then Exit Function
-    pti = TyFind(types, VarPtr(typeName))
-    If pti < 0 Then
-        p->err = 1
-        Exit Function
-    End If
-    pty = TY_PTR_UDT
     ParseParamStarType = 1
+    If ParseParamStarFn(p, pty, pti) Then Exit Function
+    ParseParamStarType = ParseStarTarget(p, pty, pti)
+End Function
+
+' * の後ろの型（*Byte・*Long・*Word などの要素・Long の別名・*型名）。1 = 読んだ、0 = エラー
+Function ParseStarTarget(p As *Parser, ByRef ty As Long, ByRef ti As Long) As Long
+    ParseStarTarget = 1
+    If ParseIsKw(p, "byte") <> 0 Then p->pos = p->pos + 1 : ty = TY_PTR_BYTE : Exit Function
+    If ParseIsKw(p, "long") <> 0 Then p->pos = p->pos + 1 : ty = TY_PTR_LONG : Exit Function
+    If ParseEatStarElem(p, ti) <> 0 Then ty = TY_PTR_LONG : Exit Function
+    If ParseEatLongAlias(p) Then ty = TY_PTR_LONG : Exit Function
+    ParseStarTarget = ParseStarUdt(p, ty, ti)
+End Function
+
+' *型名（Type / Class）。知らない型ならエラーで 0
+Function ParseStarUdt(p As *Parser, ByRef ty As Long, ByRef ti As Long) As Long
+    Dim typeName(SYM_NAME_LEN - 1) As Byte
+    Dim ast As *Ast
+    ParseStarUdt = 0
+    If Not ParseCopyIdent(p, VarPtr(typeName)) Then Exit Function
+    ast = p->ast
+    ti = TyFind(ast->types, VarPtr(typeName))
+    If ti < 0 Then p->err = 1 : Exit Function
+    ty = TY_PTR_UDT : ParseStarUdt = 1
 End Function
 
 ' 仮引数の *Function(...) / *Sub(...) は関数ポインタ（TypeDef の別名と同じく TY_PTR_FUNC、pti は戻り型）
@@ -239,79 +218,69 @@ End Function
 
 ' 仮引数の名前の後ろの [ ... ] を対の ] まで読み飛ばす。戻り値 true : 正常終了  false : エラーあり
 Function ParseParamSkipDims(p As *Parser) As boolean
-    Dim depth As Long, lx As *Lexer
-    ParseParamSkipDims = false
-    lx = p->lx
-    depth = 0
-    Do
-        If p->pos >= lx->count Then p->err = 1 : Exit Function
-        If ParseTokKind(p) = TK_LBRACK Then depth = depth + 1
-        If ParseTokKind(p) = TK_RBRACK Then depth = depth - 1
-        p->pos = p->pos + 1
-        If depth = 0 Then Exit Do
-    Loop
+    Dim depth As Long
     ParseParamSkipDims = true
+    depth = 1 : p->pos = p->pos + 1
+    While depth > 0
+        If ParseTokKind(p) = TK_EOF Then p->err = 1 : ParseParamSkipDims = false : Exit Function
+        depth = depth + ParseBracketDelta(ParseTokKind(p))
+        p->pos = p->pos + 1
+    Wend
 End Function
 
 ' 戻り値 true : 正常終了  false : エラーあり
 Function ParseParamOne(p As *Parser, ast As *Ast, ByRef nFirst As Long, ByRef nPrev As Long, ByRef nParams As Long, allowDblStar As Long, allowDouble As Long) As boolean
-    Dim nodes As *AstNode
-    Dim kw(KW_LEN - 1) As Byte
     Dim pname(SYM_NAME_LEN - 1) As Byte
-    Dim nParam As Long
-    Dim isByRef As Long
-    Dim pty As Long
-    Dim pti As Long
-    Dim isArr As Long
-
+    Dim isByRef As Long, isArr As Long, pty As Long, pti As Long
     ParseParamOne = false
-    isByRef = 0
-    isArr = 0
-    lstrcpy(VarPtr(kw), "byref")
-    If ParseIdentIs(p, VarPtr(kw)) <> 0 Then
-        p->pos = p->pos + 1
-        isByRef = 1
-    Else
-        lstrcpy(VarPtr(kw), "byval")
-        If ParseIdentIs(p, VarPtr(kw)) <> 0 Then
-            p->pos = p->pos + 1
-        Else
-            isByRef = ParseAB2DefaultByRef(p)
-        End If
-    End If
+    isByRef = ParseParamByRefKw(p)
     If Not ParseCopyIdent(p, VarPtr(pname)) Then Exit Function
-    ' ByRef buf[n] As Byte（AB 4.24）: 大きさは読み捨て、呼ぶ側の配列を ByRef で受ける配列（buf・buf[i]・VarPtr(buf)）
-    If ParseTokKind(p) = TK_LBRACK Then
-        If Not ParseParamSkipDims(p) Then Exit Function
-        isByRef = 1
-        isArr = 1
-    End If
-    lstrcpy(VarPtr(kw), "as")
-    If ParseIdentIs(p, VarPtr(kw)) = 0 Then
-        p->err = 1
-        Exit Function
-    End If
+    If Not ParseParamArrDims(p, isByRef, isArr) Then Exit Function
+    If Not ParseParamAsType(p, pty, pti, isByRef, isArr, allowDblStar, allowDouble) Then Exit Function
+    ParseParamOne = ParseParamLink(ast, VarPtr(pname), isByRef, pty, pti, nFirst, nPrev, nParams)
+End Function
+
+' ByRef なら 1、ByVal なら 0（読み進める）。どちらも無ければ AB2 の既定
+Function ParseParamByRefKw(p As *Parser) As Long
+    ParseParamByRefKw = 1
+    If ParseIsKw(p, "byref") <> 0 Then p->pos = p->pos + 1 : Exit Function
+    ParseParamByRefKw = 0
+    If ParseIsKw(p, "byval") <> 0 Then p->pos = p->pos + 1 : Exit Function
+    ParseParamByRefKw = ParseAB2DefaultByRef(p)
+End Function
+
+' ByRef buf[n] As Byte（AB 4.24）: 大きさは読み捨て、呼ぶ側の配列を ByRef で受ける配列（buf・buf[i]・VarPtr(buf)）
+Function ParseParamArrDims(p As *Parser, ByRef isByRef As Long, ByRef isArr As Long) As boolean
+    isArr = 0
+    ParseParamArrDims = true
+    If ParseTokKind(p) <> TK_LBRACK Then Exit Function
+    ParseParamArrDims = ParseParamSkipDims(p)
+    isByRef = 1
+    isArr = 1
+End Function
+
+' As 型。Type を値で受ける仮引数はエラー
+Function ParseParamAsType(p As *Parser, ByRef pty As Long, ByRef pti As Long, ByRef isByRef As Long, isArr As Long, allowDblStar As Long, allowDouble As Long) As boolean
+    ParseParamAsType = false
+    If ParseIsKw(p, "as") = 0 Then p->err = 1 : Exit Function
     p->pos = p->pos + 1
     If ParseParamType(p, pty, pti, isByRef, allowDblStar, allowDouble) = 0 Then Exit Function
     ParseParamFnPtrAlias(p, pty, pti)
     If isArr <> 0 Then pty = ParseParamArrTy(pty, pti)
-    If ParseUdtNeedsByRef(p, pty, isByRef, pti) <> 0 Then ParseFail(p, Tr$(1145, "pass a structure parameter by pointer (ByRef)"))
-    If ParseUdtNeedsByRef(p, pty, isByRef, pti) <> 0 Then Exit Function
-    nParam = AstAddNode(ast, AST_VAR)
+    If ParseUdtNeedsByRef(p, pty, isByRef, pti) <> 0 Then ParseFail(p, Tr$(1145, "pass a structure parameter by pointer (ByRef)")) : Exit Function
+    ParseParamAsType = true
+End Function
+
+' 仮引数の AST_VAR を作って鎖へつなぐ
+Function ParseParamLink(ast As *Ast, pname As *Byte, isByRef As Long, pty As Long, pti As Long, ByRef nFirst As Long, ByRef nPrev As Long, ByRef nParams As Long) As boolean
+    Dim nodes As *AstNode, nParam As Long
+    ParseParamLink = false
+    nParam = ParseVarNode(ast, pname)
     If nParam < 0 Then Exit Function
-    AstSetStr(ast, nParam, VarPtr(pname))
     nodes = ast->nodes
-    nodes[nParam].num = isByRef
-    nodes[nParam].extra = pty
-    nodes[nParam].right = pti
-    If nFirst < 0 Then
-        nFirst = nParam
-    Else
-        nodes[nPrev].nxt = nParam
-    End If
-    nPrev = nParam
-    nParams = nParams + 1
-    ParseParamOne = true
+    nodes[nParam].num = isByRef : nodes[nParam].extra = pty : nodes[nParam].right = pti
+    If nFirst < 0 Then nFirst = nParam Else nodes[nPrev].nxt = nParam
+    nPrev = nParam : nParams = nParams + 1 : ParseParamLink = true
 End Function
 
 ' 戻り値 true : 正常終了  false : エラーあり
@@ -396,49 +365,11 @@ Function ParseSetRetUdt(ast As *Ast, nFunc As Long, ti As Long) As Long
 End Function
 
 Function ParseFuncRetStar(p As *Parser, ByRef retTy As Long) As Long
-    Dim kw(KW_LEN - 1) As Byte
-    Dim typeName(SYM_NAME_LEN - 1) As Byte
     Dim pti As Long
-    Dim types As *TypeTable
-    Dim ast As *Ast
-
-    ParseFuncRetStar = 0
-    ast = p->ast
-    types = ast->types
     p->pos = p->pos + 1
-    lstrcpy(VarPtr(kw), "byte")
-    If ParseIdentIs(p, VarPtr(kw)) <> 0 Then
-        p->pos = p->pos + 1
-        retTy = TY_PTR_BYTE
-        ParseFuncRetStar = 1
-        Exit Function
-    End If
-    lstrcpy(VarPtr(kw), "long")
-    If ParseIdentIs(p, VarPtr(kw)) <> 0 Then
-        p->pos = p->pos + 1
-        retTy = TY_PTR_LONG
-        ParseFuncRetStar = 1
-        Exit Function
-    End If
-    If ParseEatStarElem(p, pti) <> 0 Then
-        retTy = TY_PTR_LONG
-        ParseFuncRetStar = 1
-        Exit Function
-    End If
-    If ParseEatLongAlias(p) Then
-        retTy = TY_PTR_LONG
-        ParseFuncRetStar = 1
-        Exit Function
-    End If
-    If Not ParseCopyIdent(p, VarPtr(typeName)) Then Exit Function
-    pti = TyFind(types, VarPtr(typeName))
-    If pti < 0 Then
-        p->err = 1
-        Exit Function
-    End If
-    retTy = TY_PTR_UDT
-    g_parseRetUdtTi = pti
-    ParseFuncRetStar = 1
+    pti = -1
+    ParseFuncRetStar = ParseStarTarget(p, retTy, pti)
+    If ParseFuncRetStar = 1 And retTy = TY_PTR_UDT Then g_parseRetUdtTi = pti
 End Function
 
 Function ParseFuncRetOne(p As *Parser, lit As *Byte, ty As Long, ByRef retTy As Long) As Long
@@ -511,30 +442,29 @@ Dim g_parseRetWide As Long
 
 Function ParseFuncRetType(p As *Parser, ByRef retTy As Long) As Long
     Dim r As Long
-    Dim w As Long
-
-    ParseFuncRetType = 0
     retTy = TY_LONG
-    g_parseRetWide = 0
-    g_parseRetUdtTi = -1
-    w = ParseTakeWide(p)
-    If w <> 0 Then
-        p->pos = p->pos + 1
-        g_parseRetWide = AST_FUNC_RET_I64
-        If w = LEX_WIDE_U64 Then g_parseRetWide = AST_FUNC_RET_U64
-        ParseFuncRetType = 1
-        Exit Function
-    End If
+    ParseFuncRetType = ParseFuncRetWide(p)
+    If ParseFuncRetType <> 0 Then Exit Function
     r = ParseFuncRetLongStr(p, retTy)
-    If r <> -2 Then
-        ParseFuncRetType = r
-        Exit Function
-    End If
-    If ParseTokKind(p) = TK_STAR Then
-        ParseFuncRetType = ParseFuncRetStar(p, retTy)
-        Exit Function
-    End If
-    ParseFuncRetType = ParseFuncRetTail(p, retTy)
+    If r <> -2 Then ParseFuncRetType = r : Exit Function
+    ParseFuncRetType = ParseFuncRetPtrOrTail(p, retTy)
+End Function
+
+' 印を戻す。As Int64 / QWord なら読み進めて 1（印は g_parseRetWide）、ほかは 0
+Function ParseFuncRetWide(p As *Parser) As Long
+    Dim w As Long
+    g_parseRetWide = 0 : g_parseRetUdtTi = -1
+    ParseFuncRetWide = 0
+    w = ParseTakeWide(p)
+    If w = 0 Then Exit Function
+    p->pos = p->pos + 1
+    If w = LEX_WIDE_U64 Then g_parseRetWide = AST_FUNC_RET_U64 Else g_parseRetWide = AST_FUNC_RET_I64
+    ParseFuncRetWide = 1
+End Function
+
+Function ParseFuncRetPtrOrTail(p As *Parser, ByRef retTy As Long) As Long
+    If ParseTokKind(p) = TK_STAR Then ParseFuncRetPtrOrTail = ParseFuncRetStar(p, retTy) : Exit Function
+    ParseFuncRetPtrOrTail = ParseFuncRetTail(p, retTy)
 End Function
 
 Function ParseUdtFirst(p As *Parser, pti As Long) As Long

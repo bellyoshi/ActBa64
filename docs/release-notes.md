@@ -26,6 +26,7 @@ AB 4.24 で書かれたプログラム（RGBA-CRT様が提供していただい�
 ### 内部の整理（動きは同じ）
 
 - ProjectEditor の `EditorDbg.sbp` を整理しました（`b` / `d` に渡す場所の文字列・状態の戻し・メッセージの出し方をまとめた）。
+- AB 4.24 互換のために v0.2.4 と v0.2.5 で直したコンパイラの手続きを 10 行以内に分けました。節を作る手続きを `ParserNodeMake.abp`、AddressOf を `AstLowerAddrOf.abp`、呼び出しの実引数を `AstLowerArgEmit.abp`、メンバの表を引く手続きを `TypesFieldAt.abp` に分けました。
 
 ## v0.2.4（v0.2.3 からの変更点）
 

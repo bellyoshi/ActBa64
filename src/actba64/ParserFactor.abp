@@ -256,44 +256,49 @@ Function ParseVarPtrIndex(p As *Parser, ast As *Ast, ByRef arg0 As Long, numFlag
 End Function
 
 Function ParseFactorVarPtr(p As *Parser) As Long
-    Dim ast As *Ast
-    Dim nodes As *AstNode
-    Dim n As Long
-    Dim name(SYM_NAME_LEN - 1) As Byte
     Dim arg0 As Long
-
     ParseFactorVarPtr = -1
-    ast = p->ast
+    arg0 = ParseVarPtrHead(p)
+    If arg0 < 0 Then Exit Function
+    If Not ParseVarPtrChain(p, arg0) Then Exit Function
+    If Not ParseExpect(p, TK_RPAREN) Then Exit Function
+    ParseFactorVarPtr = ParseBuiltinNode(p->ast, BIK_VARPTR, arg0)
+End Function
+
+' VarPtr( 名前。メソッドの中の VarPtr(戻り値) / VarPtr(フィールド) も読む（ParseClassIdentExpr）。失敗は -1
+Function ParseVarPtrHead(p As *Parser) As Long
+    Dim name(SYM_NAME_LEN - 1) As Byte
+    ParseVarPtrHead = -1
     p->pos = p->pos + 1
     If Not ParseExpect(p, TK_LPAREN) Then Exit Function
     If Not ParseCopyIdent(p, VarPtr(name)) Then Exit Function
-    ' メソッドの中の VarPtr(戻り値) / VarPtr(フィールド) も読む（ParseClassIdentExpr）
-    n = ParseClassIdentExpr(p, VarPtr(name))
-    If n < 0 Then Exit Function
-    arg0 = n
-    Do
-        If ParseTokKind(p) = TK_DOT Then
-            If Not ParseVarPtrMem(p, ast, arg0, 0) Then Exit Function
-        ElseIf ParseTokKind(p) = TK_ARROW Then
-            If Not ParseVarPtrMem(p, ast, arg0, 1) Then Exit Function
-        ElseIf ParseTokKind(p) = TK_LPAREN And ParseTokKindAt(p, p->pos + 1) = TK_RPAREN Then
-            ' VarPtr(s.member()) の空の () はその物（AB 4.24）
-            p->pos = p->pos + 2
-        ElseIf ParseTokKind(p) = TK_LPAREN Then
-            If Not ParseVarPtrIndex(p, ast, arg0, 0, TK_RPAREN) Then Exit Function
-        ElseIf ParseTokKind(p) = TK_LBRACK Then
-            If Not ParseVarPtrIndex(p, ast, arg0, 1, TK_RBRACK) Then Exit Function
-        Else
-            Exit Do
-        End If
-    Loop
-    If Not ParseExpect(p, TK_RPAREN) Then Exit Function
-    n = AstAddNode(ast, AST_BUILTIN)
-    If n < 0 Then Exit Function
-    nodes = ast->nodes
-    nodes[n].num = BIK_VARPTR
-    nodes[n].left = arg0
-    ParseFactorVarPtr = n
+    ParseVarPtrHead = ParseClassIdentExpr(p, VarPtr(name))
+End Function
+
+' 名前の後ろの . -> (...) [...] の並び
+Function ParseVarPtrChain(p As *Parser, ByRef arg0 As Long) As boolean
+    Dim r As Long
+    r = 1
+    While r = 1
+        r = ParseVarPtrStep(p, arg0)
+    Wend
+    ParseVarPtrChain = (r = 0)
+End Function
+
+' 1 = 読んだ、0 = もう無い、-1 = エラー。VarPtr(s.member()) の空の () はその物（AB 4.24）
+Function ParseVarPtrStep(p As *Parser, ByRef arg0 As Long) As Long
+    ParseVarPtrStep = 1
+    If ParseTokKind(p) = TK_DOT Then ParseVarPtrStep = ParseVarPtrOk(ParseVarPtrMem(p, p->ast, arg0, 0)) : Exit Function
+    If ParseTokKind(p) = TK_ARROW Then ParseVarPtrStep = ParseVarPtrOk(ParseVarPtrMem(p, p->ast, arg0, 1)) : Exit Function
+    If ParseTokKind(p) = TK_LPAREN And ParseTokKindAt(p, p->pos + 1) = TK_RPAREN Then p->pos = p->pos + 2 : Exit Function
+    If ParseTokKind(p) = TK_LPAREN Then ParseVarPtrStep = ParseVarPtrOk(ParseVarPtrIndex(p, p->ast, arg0, 0, TK_RPAREN)) : Exit Function
+    If ParseTokKind(p) = TK_LBRACK Then ParseVarPtrStep = ParseVarPtrOk(ParseVarPtrIndex(p, p->ast, arg0, 1, TK_RBRACK)) : Exit Function
+    ParseVarPtrStep = 0
+End Function
+
+Function ParseVarPtrOk(ok As boolean) As Long
+    ParseVarPtrOk = -1
+    If ok Then ParseVarPtrOk = 1
 End Function
 
 Function ParseFactorBuiltinCall(p As *Parser, bi As Long) As Long
@@ -333,43 +338,42 @@ Function ParseFactorBuiltinCall(p As *Parser, bi As Long) As Long
     ParseFactorBuiltinCall = n
 End Function
 
+' 添字の診断は a[...] の行で出す（後ろに .x が付くと外側はメンバのノード）
 Function ParseFactorIdentIndex(p As *Parser, name As *Byte) As Long
-    Dim ast As *Ast
-    Dim nodes As *AstNode
-    Dim n As Long
-    Dim head As Long
-    Dim nArgs As Long
-    Dim arg0 As Long
-    Dim idLine As Long
-
+    Dim head As Long, nArgs As Long, idLine As Long, n As Long
     ParseFactorIdentIndex = -1
-    ast = p->ast
-    ' 添字の診断は a[...] の行で出す（後ろに .x が付くと外側はメンバのノード）
     idLine = ParseTokLine(p)
+    head = ParseIdxBracket(p, nArgs)
+    If head < 0 Then Exit Function
+    n = ParseIdxNodeFor(p->ast, name, head, nArgs, idLine)
+    If n >= 0 Then ParseFactorIdentIndex = ParseIdxMemCall(p, ParsePostfixMemIdx(p, n))
+End Function
+
+' [ 添字, ... ] を読む。添字の並びの先頭、失敗は -1
+Function ParseIdxBracket(p As *Parser, ByRef nArgs As Long) As Long
+    Dim head As Long
+    ParseIdxBracket = -1
     p->pos = p->pos + 1
     head = ParseIdxExprs(p, nArgs)
     If head < 0 Then Exit Function
-    If Not ParseExpect(p, TK_RBRACK) Then Exit Function
-    If nArgs >= 3 Then
-        n = ParseIdxCall(ast, name, head, nArgs)
-        If n < 0 Then Exit Function
-        AstSetSrcLine(ast, n, idLine)
-        ParseFactorIdentIndex = ParseIdxMemCall(p, ParsePostfixMemIdx(p, n))
-        Exit Function
-    End If
-    arg0 = AstAddNode(ast, AST_VAR)
-    If arg0 < 0 Then Exit Function
-    AstSetStr(ast, arg0, name)
-    n = AstAddNode(ast, AST_INDEX)
+    If ParseExpect(p, TK_RBRACK) Then ParseIdxBracket = head
+End Function
+
+' a[i] / a[i, j] は AST_INDEX、3 次元からは AST_CALL
+Function ParseIdxNodeFor(ast As *Ast, name As *Byte, head As Long, nArgs As Long, idLine As Long) As Long
+    Dim n As Long
+    If nArgs >= 3 Then n = ParseIdxCall(ast, name, head, nArgs) Else n = ParseIdxNode2(ast, name, head, nArgs)
+    If n >= 0 Then AstSetSrcLine(ast, n, idLine)
+    ParseIdxNodeFor = n
+End Function
+
+Function ParseIdxNode2(ast As *Ast, name As *Byte, head As Long, nArgs As Long) As Long
+    Dim nodes As *AstNode, n As Long
+    n = ParseIdxNodeNew(ast, name)
+    ParseIdxNode2 = n
     If n < 0 Then Exit Function
-    nodes = ast->nodes
-    nodes[n].left = arg0
-    nodes[n].right = nodes[head].left
-    nodes[n].extra = -1
+    nodes = ast->nodes : nodes[n].right = nodes[head].left : nodes[n].num = 1
     If nArgs = 2 Then nodes[n].extra = ParseIdxSecond(ast, head)
-    nodes[n].num = 1
-    AstSetSrcLine(ast, n, idLine)
-    ParseFactorIdentIndex = ParseIdxMemCall(p, ParsePostfixMemIdx(p, n))
 End Function
 
 ' a[i].f(...) の関数ポインタのメンバを呼ぶ（名前だけの a.f(...) と同じく ParseMemberCall）
