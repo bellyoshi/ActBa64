@@ -36,6 +36,7 @@ AB 4.24 で書かれたプログラム（RGBA-CRT様が提供していただい�
 - `Function` / `Sub` のポインタの仮引数（`VoidPtr`・`BytePtr`・`*T`）へ `Type` の変数を渡すと、AB 4.24 と同じくその変数のアドレスを渡すようにしました。
 - 省ける仮引数（`Sub F()(x As Long)` の後ろの括弧）をメソッド・コンストラクタ（`Dim x As C`・`New C`）の呼び出しで省いたとき、0 を渡すようにしました。これまでは 64bit でレジスタの残りが入り、RGBALib の `CommandLine`（`Sub CommandLine()(text As BytePtr)`）がコマンドラインを読めませんでした（関数の呼び出しは前から 0）。
 - `Type` / `Class` の `*BytePtr` のメンバ（`table As *BytePtr`）の `table[i]` を、要素をポインタ幅として読み書きするようにしました。これまでは 1 バイトずつで、`CommandLine.GetCmd()` が空の文字列を返していました（`Dim` の `*BytePtr` は前から正しい）。
+- 戻り値が `*T`（`Type` / `Class` へのポインタ）の `Function` とメソッドの中で、戻り値の変数（関数名）から `Func->x` でメンバを読み書きできるようにしました（AB 4.24 と同じ）。これまでは「`'x' というメンバーはありません`」のエラーでした（HongKongArduinoClone の `BSM_getHeader->raw`）。
 - `With` … `End With` があると、そこより後ろのエラーの行番号が 1 ブロックにつき 2 行ずれていたのを直しました。
 
 **互換性**: `X As T` は AB 4.24 と同じく直前の項だけに掛かります（`a + b As Long` は `a + (b As Long)`）。式全体に掛けたいときは `(a + b) As Long` と括弧で囲んでください。また `DWord` どうしの比較は符号なしになりました（`&HFFFFFFFF > 0` が真）。
@@ -62,7 +63,7 @@ AB 4.24 で書かれたプログラム（RGBA-CRT様が提供していただい�
 
 ### テスト
 
-- `t_ab4_syntax2` / `t_ab4_syntax3`、`t_udt_ptr_arg`（ポインタの仮引数へ Type の変数）、`t_opt_param_meth`（メソッドの省いた仮引数と `*BytePtr` のメンバ）、`t_as_prec`（`As` の優先順位）、`t_vararg_dbl`（`...` の実数）、`t_decl_dbl_ret`（DLL の `Double` の引数と戻り値）を足しました。
+- `t_ab4_syntax2` / `t_ab4_syntax3`、`t_udt_ptr_arg`（ポインタの仮引数へ Type の変数）、`t_opt_param_meth`（メソッドの省いた仮引数と `*BytePtr` のメンバ）、`t_func_ret_ptr_udt`（`*T` の戻り値の変数のメンバ）、`t_as_prec`（`As` の優先順位）、`t_vararg_dbl`（`...` の実数）、`t_decl_dbl_ret`（DLL の `Double` の引数と戻り値）を足しました。
 
 ### 内部の整理（動きは同じ）
 
