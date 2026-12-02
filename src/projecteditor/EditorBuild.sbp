@@ -431,10 +431,81 @@ Function EditorBuild_WantConsole(exePath As String) As Long
     EditorBuild_WantConsole = EditorBuild_DocHasConsole()
 End Function
 
+#ifdef _LINUX
 Function EditorBuild_Shell(hWnd As HWND, target As String, params As String, runDir As String) As Long
     EditorBuild_Shell = 0
     If ShellExecute(hWnd, "open", target, params, runDir, SW_SHOWNORMAL) > 32 Then EditorBuild_Shell = 1
 End Function
+
+Function EditorRun_Stop() As Long
+    EditorRun_Stop = 0
+End Function
+#else
+' 実行したプログラムは Job に入れて動かす。停止ボタンで Job ごと（cmd.exe /k の中のプログラムも）落とす
+Declare Function EditorRun_CreateJob Lib "kernel32.dll" Alias "CreateJobObjectW" (ByVal sa As VoidPtr, ByVal name As VoidPtr) As HANDLE
+Declare Function EditorRun_AssignJob Lib "kernel32.dll" Alias "AssignProcessToJobObject" (ByVal job As HANDLE, ByVal proc As HANDLE) As Long
+Declare Function EditorRun_KillJob Lib "kernel32.dll" Alias "TerminateJobObject" (ByVal job As HANDLE, ByVal code As DWord) As Long
+
+Dim g_runJob As HANDLE
+Dim g_runProc As HANDLE
+
+' 動いていれば 1（g_runProc がまだ終わっていない）
+Function EditorRun_Alive() As Long
+    EditorRun_Alive = 0
+    If g_runProc = 0 Then Exit Function
+    If WaitForSingleObject(g_runProc, 0) = WAIT_TIMEOUT Then EditorRun_Alive = 1
+End Function
+
+Sub EditorRun_Forget()
+    If g_runJob <> 0 Then CloseHandle(g_runJob)
+    If g_runProc <> 0 Then CloseHandle(g_runProc)
+    g_runJob = 0
+    g_runProc = 0
+End Sub
+
+' 実行で動いているプログラムを落とす。落としたら 1
+Function EditorRun_Stop() As Long
+    EditorRun_Stop = 0
+    If g_runJob = 0 Then Exit Function
+    If EditorRun_Alive() <> 0 Then EditorRun_Stop = 1
+    EditorRun_KillJob(g_runJob, 1)
+    EditorRun_Forget()
+End Function
+
+' 止めた形で作って Job に入れてから動かす（入れる前に子を作られないように）
+Function EditorRun_Spawn(cmd As String, runDir As String) As Long
+    Dim si As STARTUPINFO, pi As PROCESS_INFORMATION
+    Dim a As *Byte, d As *Byte
+    EditorRun_Spawn = 0
+    FillMemory(VarPtr(si), Len(si), 0)
+    FillMemory(VarPtr(pi), Len(pi), 0)
+    si.cb = Len(si)
+    a = BasicPathWide(StrPtr(cmd))
+    d = 0
+    If Len(runDir) > 0 Then d = BasicPathWide(StrPtr(runDir))
+    If a <> 0 Then EditorRun_Spawn = CreateProcessW(0, a, 0, 0, 0, CREATE_SUSPENDED Or CREATE_NEW_CONSOLE, 0, d, si, pi)
+    If a <> 0 Then free(a)
+    If d <> 0 Then free(d)
+    If EditorRun_Spawn = 0 Then Exit Function
+    EditorRun_Forget()
+    g_runJob = EditorRun_CreateJob(0, 0)
+    If g_runJob <> 0 Then EditorRun_AssignJob(g_runJob, pi.hProcess)
+    ResumeThread(pi.hThread)
+    CloseHandle(pi.hThread)
+    g_runProc = pi.hProcess
+End Function
+
+Function EditorBuild_Shell(hWnd As HWND, target As String, params As String, runDir As String) As Long
+    Dim cmd As String
+    EditorBuild_Shell = 1
+    cmd = Chr$(34) + target + Chr$(34)
+    If Len(params) > 0 Then cmd = cmd + " " + params
+    If EditorRun_Spawn(cmd, runDir) <> 0 Then Exit Function
+    ' 作れなければ前と同じ ShellExecute（停止ボタンでは落とせない）
+    EditorBuild_Shell = 0
+    If ShellExecute(hWnd, "open", target, params, runDir, SW_SHOWNORMAL) > 32 Then EditorBuild_Shell = 1
+End Function
+#endif
 
 ' コンソールのプログラムを端末の窓で動かす（終わっても窓は残す）。
 ' Windows は cmd.exe /k。Linux は一時フォルダーに書いたスクリプトが端末を選んで（$TERMINAL、
