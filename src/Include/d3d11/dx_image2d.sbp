@@ -38,197 +38,47 @@ Dim g_img2dSampler As *ID3D11SamplerState
 Dim g_img2dBlend As *ID3D11BlendState
 Dim g_img2dWhite As *ID3D11ShaderResourceView
 
-'--------------------------------------
-' 共通の D3D11 オブジェクト
-'--------------------------------------
-
-' 頂点は NDC に直してから渡す。色はテクスチャ × 頂点色
-Function DxImg2dHlsl$() As String
-	Dim u As String
-	Dim h As String
-	u = Chr$(95)
-	h = "struct VI{float2 pos:POSITION;float4 col:COLOR;float2 uv:TEXCOORD;};"
-	h = h + "struct VO{float4 pos:SV" + u + "POSITION;float4 col:COLOR;float2 uv:TEXCOORD;};"
-	h = h + "Texture2D tx:register(t0);SamplerState sm:register(s0);"
-	h = h + "VO VS(VI i){VO o;o.pos=float4(i.pos,0,1);o.col=i.col;o.uv=i.uv;return o;}"
-	h = h + "float4 PS(VO i):SV" + u + "Target{return tx.Sample(sm,i.uv)*i.col;}"
-	DxImg2dHlsl$ = h
-End Function
-
-Sub DxImg2dSetElem(ByRef e As D3D11_INPUT_ELEMENT_DESC, pName As BytePtr, fmt As DWord, offset As DWord)
-	e.SemanticName = pName
-	e.Format = fmt
-	e.AlignedByteOffset = offset
-	e.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA
-End Sub
-
-' POSITION（x, y）・COLOR（dwColor）・TEXCOORD（tu, tv）。pVSBlob は成否にかかわらず Release する
-Function DxImg2dLayout(pVSBlob As *ID3DBlob) As Long
-	Dim namePos As String
-	Dim nameCol As String
-	Dim nameTex As String
-	Dim layout[2] As D3D11_INPUT_ELEMENT_DESC
-	Dim hr As DWord
-	namePos = "POSITION"
-	nameCol = "COLOR"
-	nameTex = "TEXCOORD"
-	ZeroMemory(VarPtr(layout[0]), Len(layout[0]) * 3)
-	DxImg2dSetElem(layout[0], StrPtr(namePos), DXGI_FORMAT_R32G32_FLOAT, 0)
-	DxImg2dSetElem(layout[1], StrPtr(nameCol), DXGI_FORMAT_R8G8B8A8_UNORM, 16)
-	DxImg2dSetElem(layout[2], StrPtr(nameTex), DXGI_FORMAT_R32G32_FLOAT, 20)
-	hr = g_pDevice->CreateInputLayout(VarPtr(layout[0]), 3, pVSBlob->GetBufferPointer(), pVSBlob->GetBufferSize(), VarPtr(g_img2dLayout))
-	dx_ReleaseCom(pVSBlob)
-	DxImg2dLayout = 1
-	If hr Then dx_FailStep("CreateInputLayout(CImage2D)", hr) : DxImg2dLayout = 0
-End Function
-
-' D3D9 の既定と同じく点で拾う（拡大してもぼかさない）
-Function DxImg2dSampler() As Long
-	Dim sd As D3D11_SAMPLER_DESC
-	Dim hr As DWord
-	ZeroMemory(VarPtr(sd), Len(sd))
-	sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT
-	sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP
-	sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP
-	sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP
-	sd.MaxAnisotropy = 1
-	sd.ComparisonFunc = D3D11_COMPARISON_NEVER
-	sd.MaxLOD = 1000.0
-	hr = g_pDevice->CreateSamplerState(VarPtr(sd), VarPtr(g_img2dSampler))
-	DxImg2dSampler = 1
-	If hr Then dx_FailStep("CreateSamplerState", hr) : DxImg2dSampler = 0
-End Function
-
-' AB 4.20 の D3DBLEND_SRCALPHA / D3DBLEND_INVSRCALPHA と同じ半透明合成
-Function DxImg2dBlend() As Long
-	Dim bd As D3D11_BLEND_DESC
-	Dim rt As *D3D11_RENDER_TARGET_BLEND_DESC
-	Dim hr As DWord
-	ZeroMemory(VarPtr(bd), Len(bd))
-	rt = VarPtr(bd) + 8
-	rt->BlendEnable = 1
-	rt->SrcBlend = D3D11_BLEND_SRC_ALPHA
-	rt->DestBlend = D3D11_BLEND_INV_SRC_ALPHA
-	rt->BlendOp = D3D11_BLEND_OP_ADD
-	rt->SrcBlendAlpha = D3D11_BLEND_ONE
-	rt->DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA
-	rt->BlendOpAlpha = D3D11_BLEND_OP_ADD
-	rt->RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL
-	hr = g_pDevice->CreateBlendState(VarPtr(bd), VarPtr(g_img2dBlend))
-	DxImg2dBlend = 1
-	If hr Then dx_FailStep("CreateBlendState", hr) : DxImg2dBlend = 0
-End Function
-
-' RGBA（赤が下位バイト）の画素 w × h から、シェーダーで読むテクスチャを作る。成功すると 1
-Function DxImg2dMakeSrv(pPixels As VoidPtr, w As Long, h As Long, ByRef pSRV As *ID3D11ShaderResourceView) As Long
-	Dim td As D3D11_TEXTURE2D_DESC
-	Dim srd As D3D11_SUBRESOURCE_DATA
-	Dim pTex As *ID3D11Texture2D
-	Dim hr As DWord
-	DxImg2dMakeSrv = 0
-	ZeroMemory(VarPtr(td), Len(td))
-	ZeroMemory(VarPtr(srd), Len(srd))
-	td.Width = w
-	td.Height = h
-	td.MipLevels = 1
-	td.ArraySize = 1
-	td.Format = DXGI_FORMAT_R8G8B8A8_UNORM
-	td.SampleDesc.Count = 1
-	td.Usage = D3D11_USAGE_DEFAULT
-	td.BindFlags = D3D11_BIND_SHADER_RESOURCE
-	srd.pSysMem = pPixels
-	srd.SysMemPitch = w * 4
-	pTex = 0
-	hr = g_pDevice->CreateTexture2D(VarPtr(td), VarPtr(srd), VarPtr(pTex))
-	If hr Then dx_FailStep("CreateTexture2D", hr) : Exit Function
-	pSRV = 0
-	hr = g_pDevice->CreateShaderResourceView(pTex, 0, VarPtr(pSRV))
-	dx_ReleaseCom(pTex)
-	If hr Then dx_FailStep("CreateShaderResourceView", hr) : Exit Function
-	DxImg2dMakeSrv = 1
-End Function
-
-' テクスチャのない CImage2D は白の 1 × 1 で描く（AB 4.20 と同じく SetColor の色だけが出る）
-Function DxImg2dWhiteTex() As Long
-	Dim white As DWord
-	white = &HFFFFFFFF
-	DxImg2dWhiteTex = DxImg2dMakeSrv(VarPtr(white), 1, 1, g_img2dWhite)
-End Function
-
-Function DxImg2dVB() As Long
-	Dim q[3] As DEFAULTVERTEX2D
-	ZeroMemory(VarPtr(q[0]), DX_IMG2D_STRIDE * 4)
-	DxImg2dVB = dx_CreateBuffer(DX_IMG2D_STRIDE * 4, D3D11_BIND_VERTEX_BUFFER, VarPtr(q[0]), g_img2dVB)
-End Function
-
-Function DxImg2dInit() As Long
-	Dim pVSBlob As *ID3DBlob
-	DxImg2dInit = -1
-	If dx_CreateShaders(DxImg2dHlsl$(), g_img2dVS, g_img2dPS, pVSBlob) = 0 Then Exit Function
-	If DxImg2dLayout(pVSBlob) = 0 Then Exit Function
-	If DxImg2dVB() = 0 Then Exit Function
-	If DxImg2dSampler() = 0 Then Exit Function
-	If DxImg2dBlend() = 0 Then Exit Function
-	If DxImg2dWhiteTex() = 0 Then Exit Function
-	DxImg2dInit = 1
-End Function
-
-' 初めて使うときに作る。作れなければ 2 回目からは何もしない
-Function DxImg2dReady() As Long
-	DxImg2dReady = 0
-	If g_pDevice = 0 Then Exit Function
-	If g_pContext = 0 Then Exit Function
-	If g_img2dState = 0 Then g_img2dState = DxImg2dInit()
-	If g_img2dState = 1 Then DxImg2dReady = 1
-End Function
-
-' dx_Quit から呼ぶ
-Sub DxImg2dQuit()
-	dx_ReleaseCom(g_img2dWhite)
-	dx_ReleaseCom(g_img2dBlend)
-	dx_ReleaseCom(g_img2dSampler)
-	dx_ReleaseCom(g_img2dVB)
-	dx_ReleaseCom(g_img2dLayout)
-	dx_ReleaseCom(g_img2dPS)
-	dx_ReleaseCom(g_img2dVS)
-	g_img2dState = 0
-End Sub
+#include "dx_img2d_res.sbp"
+#include "dx_img2d_bmp.sbp"
 
 '--------------------------------------
 ' 描画
 '--------------------------------------
 
-' 画面のピクセル座標の頂点（AB 4.20 の TRIANGLEFAN の順: 左上・右上・右下・左下）を、
-' NDC の TRIANGLESTRIP の順（左上・右上・左下・右下）に直す
+' 画面のピクセル座標の頂点 pv[j] を NDC にして pq[i] に入れる
+Sub DxImg2dVtxNdc(pv As *DEFAULTVERTEX2D, j As Long, pq As *DEFAULTVERTEX2D, i As Long)
+	pq[i].x = pv[j].x * 2 / g_vpW - 1
+	pq[i].y = 1 - pv[j].y * 2 / g_vpH
+	pq[i].dwColor = pv[j].dwColor
+	pq[i].tu = pv[j].tu
+	pq[i].tv = pv[j].tv
+End Sub
+
+' AB 4.20 の TRIANGLEFAN の順（左上・右上・右下・左下）を TRIANGLESTRIP の順（左上・右上・左下・右下）に直す。
+' i Xor (i >> 1) で 0, 1, 3, 2 になる
 Sub DxImg2dToNdc(pv As *DEFAULTVERTEX2D, pq As *DEFAULTVERTEX2D)
 	Dim i As Long
-	Dim j As Long
 	For i = 0 To 3
-		j = i
-		If i = 2 Then j = 3
-		If i = 3 Then j = 2
-		pq[i].x = pv[j].x * 2 / g_vpW - 1
-		pq[i].y = 1 - pv[j].y * 2 / g_vpH
-		pq[i].dwColor = pv[j].dwColor
-		pq[i].tu = pv[j].tu
-		pq[i].tv = pv[j].tv
+		DxImg2dVtxNdc(pv, i Xor (i >> 1), pq, i)
 	Next
 End Sub
 
-Sub DxImg2dBind(pSRV As *ID3D11ShaderResourceView)
-	Dim stride As DWord
-	Dim offset As DWord
-	stride = DX_IMG2D_STRIDE
-	offset = 0
+Sub DxImg2dBindPs(pSRV As *ID3D11ShaderResourceView)
 	If pSRV = 0 Then pSRV = g_img2dWhite
-	g_pContext->IASetInputLayout(g_img2dLayout)
-	g_pContext->IASetVertexBuffers(0, 1, VarPtr(g_img2dVB), VarPtr(stride), VarPtr(offset))
-	g_pContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)
-	g_pContext->VSSetShader(g_img2dVS, 0, 0)
 	g_pContext->PSSetShader(g_img2dPS, 0, 0)
 	g_pContext->PSSetShaderResources(0, 1, VarPtr(pSRV))
 	g_pContext->PSSetSamplers(0, 1, VarPtr(g_img2dSampler))
 	g_pContext->OMSetBlendState(g_img2dBlend, 0, &HFFFFFFFF)
+End Sub
+
+Sub DxImg2dBind(pSRV As *ID3D11ShaderResourceView)
+	Dim stride As DWord, offset As DWord
+	stride = DX_IMG2D_STRIDE : offset = 0
+	g_pContext->IASetInputLayout(g_img2dLayout)
+	g_pContext->IASetVertexBuffers(0, 1, VarPtr(g_img2dVB), VarPtr(stride), VarPtr(offset))
+	g_pContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)
+	g_pContext->VSSetShader(g_img2dVS, 0, 0)
+	DxImg2dBindPs(pSRV)
 End Sub
 
 ' 4 頂点の四角形を描き、AB 4.20 と同じく描き終えたら半透明合成を止める
@@ -241,65 +91,6 @@ Sub DxImg2dDraw(pSRV As *ID3D11ShaderResourceView, pv As *DEFAULTVERTEX2D)
 	g_pContext->Draw(4, 0)
 	g_pContext->OMSetBlendState(0, 0, &HFFFFFFFF)
 End Sub
-
-'--------------------------------------
-' BMP の読み込み
-'--------------------------------------
-
-' hBmp を上から下へ 32 ビット（B, G, R, X の順）の画素で取り出す。malloc した領域（失敗は 0）
-Function DxImg2dDibBits(hBmp As HBITMAP, w As Long, h As Long) As *DWord
-	Dim bi As BITMAPINFO
-	Dim p As *DWord
-	Dim hdc As HDC
-	Dim n As Long
-	ZeroMemory(VarPtr(bi), Len(bi))
-	bi.bmiHeader.biSize = 40
-	bi.bmiHeader.biWidth = w
-	bi.bmiHeader.biHeight = 0 - h
-	bi.bmiHeader.biPlanes = 1
-	bi.bmiHeader.biBitCount = 32
-	bi.bmiHeader.biCompression = BI_RGB
-	p = malloc(w * h * 4)
-	hdc = GetDC(0)
-	n = GetDIBits(hdc, hBmp, 0, h, p, bi, DIB_RGB_COLORS)
-	ReleaseDC(0, hdc)
-	If n = 0 Then free(p) : p = 0
-	DxImg2dDibBits = p
-End Function
-
-' B, G, R, X を R, G, B, A（不透明）に並べ替え、透明色 key と同じ画素は透明な黒にする（key = 0 なら透明色なし）
-Sub DxImg2dToRgba(p As *DWord, n As Long, key As DWord)
-	Dim i As Long
-	Dim c As DWord
-	For i = 0 To n - 1
-		c = p[i]
-		c = ((c >> 16) And &HFF) Or (c And &HFF00) Or ((c And &HFF) << 16) Or &HFF000000
-		If key <> 0 Then
-			If c = key Then c = 0
-		End If
-		p[i] = c
-	Next
-End Sub
-
-' BMP を読み、RGBA の画素（malloc した領域）と幅・高さを返す。読めなければ 0
-Function DxImg2dLoadBmp(pFileName As BytePtr, key As DWord, ByRef w As Long, ByRef h As Long) As *DWord
-	Dim hBmp As HBITMAP
-	Dim bm As BITMAP
-	Dim p As *DWord
-	DxImg2dLoadBmp = 0
-	hBmp = LoadImage(0, pFileName, IMAGE_BITMAP, 0, 0, LR_LOADFROMFILE Or LR_CREATEDIBSECTION)
-	If hBmp = 0 Then Exit Function
-	GetObject(hBmp, Len(bm), VarPtr(bm))
-	w = bm.bmWidth
-	h = bm.bmHeight
-	If h < 0 Then h = 0 - h
-	p = 0
-	If w > 0 And h > 0 Then p = DxImg2dDibBits(hBmp, w, h)
-	DeleteObject(hBmp)
-	If p = 0 Then Exit Function
-	DxImg2dToRgba(p, w * h, key)
-	DxImg2dLoadBmp = p
-End Function
 
 '--------------------------------------
 ' 頂点バッファ2Dポリゴンモデルのクラス
@@ -315,11 +106,10 @@ Public
 		For i = 0 To 3
 			vertices[i].z = 0
 			vertices[i].rhw = 1
-			vertices[i].dwColor = &HFFFFFFFF
 		Next
+		SetColor(&HFFFFFFFF)
 		pTexView = 0
-		TextureSize.cx = 0
-		TextureSize.cy = 0
+		TextureSize.cx = 0 : TextureSize.cy = 0
 	End Sub
 
 	Sub ~CImage2D()
@@ -336,16 +126,12 @@ Public
 	' BMP を読んでテクスチャにする。TransparentColor と同じ色の画素は透明（0 なら透明色なし）。成功すると 1
 	Function SetTexture(pFileName As BytePtr, TransparentColor As D3DCOLOR) As Long
 		Dim p As *DWord
-		Dim w As Long
-		Dim h As Long
 		SetTexture = 0
 		dx_ReleaseCom(pTexView)
 		If DxImg2dReady() = 0 Then Exit Function
-		p = DxImg2dLoadBmp(pFileName, TransparentColor, w, h)
+		p = DxImg2dLoadBmp(pFileName, TransparentColor, TextureSize.cx, TextureSize.cy)
 		If p = 0 Then Exit Function
-		TextureSize.cx = w
-		TextureSize.cy = h
-		SetTexture = DxImg2dMakeSrv(p, w, h, pTexView)
+		SetTexture = DxImg2dMakeSrv(p, TextureSize.cx, TextureSize.cy, pTexView)
 		free(p)
 	End Function
 
@@ -378,10 +164,8 @@ Public
 	End Sub
 
 	Sub DrawStretch(x As Single, y As Single, width As Single, height As Single, ImageX As Single, ImageY As Single, ImageWidth As Single, ImageHeight As Single)
-		Dim cx As Single
-		Dim cy As Single
-		cx = TextureSize.cx
-		cy = TextureSize.cy
+		Dim cx As Single, cy As Single
+		cx = TextureSize.cx : cy = TextureSize.cy
 		If cx <= 0 Then cx = 1
 		If cy <= 0 Then cy = 1
 		Img2dRect(x, y, width, height)
