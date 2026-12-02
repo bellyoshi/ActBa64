@@ -1,0 +1,135 @@
+' AstLowerArgEmit - 関数・Declare の呼び出しの実引数を枠へ置く（ByRef・Type のアドレス・Type の名前だけの実引数）
+
+' 実引数を rsp+0.. のホーム領域へ格納（ByRef ビット / 仮引数型変換つき）
+' 戻り値 true : 正常終了  false : エラーあり
+Function LowEmitCallArgHomes(ctx As *LowerCtx, idx As Long, nArgs As Long, byBits As Long, isApi As Long, name As *Byte) As boolean
+    Dim argIdx As Long, argNode As Long, home As Long
+    LowEmitCallArgHomes = false
+    argNode = LowNodeLeft(ctx, idx)
+    home = 0
+    For argIdx = 0 To nArgs - 1
+        If Not LowEmitCallArgHome(ctx, idx, argIdx, argNode, byBits, isApi, name, home) Then Exit Function
+    Next
+    LowEmitCallArgHomes = true
+End Function
+
+' 1 つの実引数を枠 home へ置き、home と argNode を次へ進める
+Function LowEmitCallArgHome(ctx As *LowerCtx, idx As Long, argIdx As Long, ByRef argNode As Long, byBits As Long, isApi As Long, name As *Byte, ByRef home As Long) As boolean
+    Dim useAddr As Long
+    LowEmitCallArgHome = false
+    useAddr = LowCallArgNeedsAddr(ctx, argNode, byBits, LowArgBit(argIdx), isApi)
+    If useAddr = 0 Then useAddr = LowUdtToPtrParam(ctx, name, argIdx, argNode, isApi)
+    If Not LowEmitCallArgVal(ctx, idx, argIdx, LowNodeLeft(ctx, argNode), useAddr, isApi, name) Then Exit Function
+    home = home + LowArgHomePut(ctx, name, argIdx, useAddr, isApi, LowNodeLeft(ctx, argNode), home)
+    argNode = LowArgNext(ctx, argNode)
+    LowEmitCallArgHome = true
+End Function
+
+' rax を枠 home へ書き、枠の大きさを返す
+Function LowArgHomePut(ctx As *LowerCtx, name As *Byte, argIdx As Long, useAddr As Long, isApi As Long, e As Long, home As Long) As Long
+    Dim slot As Long
+    slot = LowArgSlot(ctx, name, argIdx, useAddr, isApi, e)
+    LowEmitHomeStore(ctx->list, home, slot)
+    LowArgHomePut = slot
+End Function
+
+Function LowEmitCallArgVal(ctx As *LowerCtx, idx As Long, argIdx As Long, e As Long, useAddr As Long, isApi As Long, name As *Byte) As boolean
+    If useAddr <> 0 Then LowEmitCallArgVal = LowEmitCallArgRef(ctx, idx, argIdx, e, isApi, name) : Exit Function
+    LowEmitCallArgVal = LowEmitCallArgByVal(ctx, argIdx, e, isApi, name)
+End Function
+
+' アドレスで渡す（ByRef・Declare の Type・ポインタの仮引数への Type）
+Function LowEmitCallArgRef(ctx As *LowerCtx, idx As Long, argIdx As Long, e As Long, isApi As Long, name As *Byte) As boolean
+    LowEmitCallArgRef = false
+    If Not LowByRefArgOk(ctx, e, idx, name) Then Exit Function
+    If Not LowByRefWideOk(ctx, e, idx, name, LowArgParamTi(ctx, name, argIdx, isApi)) Then Exit Function
+    LowEmitCallArgRef = (LowAddr(ctx, e) <> 0)
+End Function
+
+' 値で渡す。Declare のコールバック（-linux の踏み台）と、f(SIZE) のように Type の名前だけの実引数（AB 4.24 は 0）
+Function LowEmitCallArgByVal(ctx As *LowerCtx, argIdx As Long, e As Long, isApi As Long, name As *Byte) As boolean
+    Dim cb As Long
+    LowEmitCallArgByVal = false
+    If isApi <> 0 Then cb = LxEmitCbArg(ctx, e, name) Else cb = 0
+    If cb < 0 Then Exit Function
+    LowEmitCallArgByVal = true
+    If cb <> 0 Then Exit Function
+    If LowArgIsTypeName(ctx, e) Then IrEmit(ctx->list, OP_MOV_EAX_IMM, 0, 0) : Exit Function
+    LowEmitCallArgByVal = LowEmitCallArgExpr(ctx, argIdx, e, isApi, name)
+End Function
+
+' 式を評価し、仮引数の型へ変換する
+Function LowEmitCallArgExpr(ctx As *LowerCtx, argIdx As Long, e As Long, isApi As Long, name As *Byte) As boolean
+    LowEmitCallArgExpr = false
+    If LowExprArg(ctx, e) = 0 Then Exit Function
+    If isApi = 0 Then LowEmitArgCvt(ctx, e, name, argIdx)
+    If isApi <> 0 Then LowEmitApiArgCvt(ctx, e, name, argIdx)
+    If isApi <> 0 Then LowEmitVarArgDbl(ctx, e, name, argIdx)
+    LowEmitCallArgExpr = true
+End Function
+
+' Function / Sub のポインタの仮引数（VoidPtr・BytePtr・*T など）へ Type の変数を渡すときは、その変数のアドレス
+' （AB 4.24 と同じ。Declare とメソッドは前からアドレス。GetObject(h, Len(bm), bm) で bm に書かれる）。ならば 1
+Function LowUdtToPtrParam(ctx As *LowerCtx, name As *Byte, argIdx As Long, argNode As Long, isApi As Long) As Long
+    Dim fi As Long
+    LowUdtToPtrParam = 0
+    If isApi <> 0 Or argNode < 0 Then Exit Function
+    If LowArgIsUdtVar(ctx, LowNodeLeft(ctx, argNode)) = 0 Then Exit Function
+    fi = LowFuncIndex(ctx, name)
+    If fi >= 0 Then LowUdtToPtrParam = LowSigIsPtr(fi, argIdx)
+End Function
+
+' 関数 fi の仮引数 argIdx がポインタ（*Byte・*Long・*T・VoidPtr）なら 1
+Function LowSigIsPtr(fi As Long, argIdx As Long) As Long
+    Dim ty As Long, pti As Long
+    LowSigIsPtr = 0
+    pti = -1
+    ty = LowStrictFuncAt(fi, argIdx, pti)
+    If ty = TY_PTR_BYTE Or ty = TY_PTR_LONG Or ty = TY_PTR_UDT Then LowSigIsPtr = 1
+    If ty = TY_LONG And (pti = LOW_PTI_VOID Or pti = LOW_PTI_PTRV) Then LowSigIsPtr = 1
+End Function
+
+' 実引数が、変数でも定数でもない Type の名前だけなら警告して true
+' （AB 4.24 は関数ポインタの呼び出し calloc2(size) で size が Type SIZE を指し、0 を渡す）
+Function LowArgIsTypeName(ctx As *LowerCtx, e As Long) As boolean
+    Dim name(SYM_NAME_LEN - 1) As Byte
+    LowArgIsTypeName = false
+    If LowNodeKind(ctx, e) <> AST_VAR Then Exit Function
+    AstCopyName(ctx->ast, e, VarPtr(name))
+    If LowNameIsValue(ctx, VarPtr(name)) Then Exit Function
+    If TyFind(AccCtxTypes(ctx), VarPtr(name)) < 0 Then Exit Function
+    LowerDiagWarn(ctx, e, Tr1$(1179, "'{0}' is a type name, not a value; passing 0 (as AB 4.24 does)", MakeStr(VarPtr(name))))
+    LowArgIsTypeName = true
+End Function
+
+' 変数か Const の名前なら true
+Function LowNameIsValue(ctx As *LowerCtx, name As *Byte) As boolean
+    Dim v As LowVarInfo
+    LowNameIsValue = true
+    If LowLookupVarV(ctx, name, VarPtr(v)) Then Exit Function
+    If LowFindConstVal(ctx, name) >= 0 Then Exit Function
+    LowNameIsValue = false
+End Function
+' ... に渡す式が、整数どうしの / だけで実数になっているなら true。AB 4.24 は 0 方向へ切り捨てた整数で渡す
+'（wsprintf(buf, "%4d.%03d", t / 1000, t Mod 1000) の t / 1000。実数の変数・リテラルを含む式は double のまま）
+Function LowIsVarArgIntDiv(ctx As *LowerCtx, name As *Byte, argIdx As Long, expr As Long) As boolean
+    Dim pti As Long, ty As Long
+    LowIsVarArgIntDiv = false
+    If LowDeclIndex(ctx, name) < 0 Then Exit Function
+    If LowStrictDeclScan(ctx, name, argIdx, pti) <> -1 Then Exit Function
+    ty = LowExprType(ctx, expr)
+    If ty <> TY_DOUBLE And ty <> TY_SINGLE Then Exit Function
+    LowIsVarArgIntDiv = (LowExprHasFloatLeaf(ctx, expr) = false)
+End Function
+
+' 式の中に実数の値（変数・リテラル・関数・キャスト）があれば true。演算子（/ を含む）はたどるだけ
+Function LowExprHasFloatLeaf(ctx As *LowerCtx, e As Long) As boolean
+    Dim nodes As *AstNode, ty As Long
+    LowExprHasFloatLeaf = false
+    If e < 0 Then Exit Function
+    nodes = LowAstNodes(ctx)
+    If nodes[e].kind = AST_BINOP Then LowExprHasFloatLeaf = (LowExprHasFloatLeaf(ctx, nodes[e].left) Or LowExprHasFloatLeaf(ctx, nodes[e].right)) : Exit Function
+    If nodes[e].kind = AST_UNARY Then LowExprHasFloatLeaf = LowExprHasFloatLeaf(ctx, nodes[e].left) : Exit Function
+    ty = LowExprType(ctx, e)
+    LowExprHasFloatLeaf = (ty = TY_DOUBLE Or ty = TY_SINGLE)
+End Function

@@ -250,50 +250,68 @@ Function AstToIrCaptureParams(ctx As *LowerCtx, stmt As Long) As Long
 End Function
 
 ' 戻り値 true : 正常終了  false : エラーあり
+' 仮引数・戻り値の変数・本体の Dim（入れ子の If / Select / ループの中も）を記号表へ
 Function AstToIrBindFuncSyms(ctx As *LowerCtx, stmt As Long, retBuf As *Byte) As boolean
     Dim nodes As *AstNode
-    Dim ast As *Ast
-    Dim param As Long
-    Dim namePtr(SYM_NAME_LEN - 1) As Byte
-    Dim nFlags As Long
-    Dim typeKind As Long
-    Dim nbytes As Long
-    Dim typeIdx As Long
-    Dim isByRef As Long
-
     AstToIrBindFuncSyms = false
-    ast = ctx->ast
-    nodes = ast->nodes
-    nFlags = nodes[stmt].num
-    If (nFlags And AST_FUNC_SUB) <> 0 Then
-        retBuf[0] = 0
-    Else
-        AstCopyStr(ast, stmt, retBuf)
-        OvlStripSuffix(retBuf)
-    End If
-    param = nodes[stmt].left
-    While param >= 0
-        AstCopyName(ast, param, VarPtr(namePtr))
-        isByRef = nodes[param].num
-        typeKind = nodes[param].extra
-        If typeKind < 0 Then typeKind = TY_LONG
-        typeIdx = nodes[param].right
-        nbytes = TyPtrSize()
-        If LowAddSym(ctx, VarPtr(namePtr), typeKind, nbytes, typeIdx, isByRef) < 0 Then Exit Function
-        param = nodes[param].nxt
-    Wend
-    If retBuf[0] <> 0 Then
-        typeKind = nodes[stmt].extra
-        If typeKind <> TY_STRING And typeKind <> TY_DOUBLE And typeKind <> TY_SINGLE Then
-            If typeKind <> TY_PTR_BYTE And typeKind <> TY_PTR_LONG And typeKind <> TY_PTR_UDT Then
-                typeKind = TY_LONG
-            End If
-        End If
-        If LowAddSym(ctx, retBuf, typeKind, 8, LowFuncRetTi(nodes[stmt].num), 0) < 0 Then Exit Function
-    End If
-    ' locals: all Dims in body including nested If/Select/loops
+    nodes = LowAstNodes(ctx)
+    LowBindRetName(ctx, stmt, retBuf)
+    If Not LowBindParams(ctx, nodes[stmt].left) Then Exit Function
+    If Not LowBindRetVar(ctx, stmt, retBuf) Then Exit Function
     If Not LowCollectDimsInList(ctx, nodes[stmt].right, 0) Then Exit Function
     AstToIrBindFuncSyms = true
+End Function
+
+' 戻り値の変数の名前（Sub なら空）
+Sub LowBindRetName(ctx As *LowerCtx, stmt As Long, retBuf As *Byte)
+    Dim nodes As *AstNode
+    nodes = LowAstNodes(ctx)
+    retBuf[0] = 0
+    If (nodes[stmt].num And AST_FUNC_SUB) <> 0 Then Exit Sub
+    AstCopyStr(ctx->ast, stmt, retBuf)
+    OvlStripSuffix(retBuf)
+End Sub
+
+Function LowBindParams(ctx As *LowerCtx, param As Long) As boolean
+    LowBindParams = false
+    While param >= 0
+        If Not LowBindOneParam(ctx, param) Then Exit Function
+        param = LowArgNext(ctx, param)
+    Wend
+    LowBindParams = true
+End Function
+
+Function LowBindOneParam(ctx As *LowerCtx, param As Long) As boolean
+    Dim namePtr(SYM_NAME_LEN - 1) As Byte
+    Dim nodes As *AstNode, typeKind As Long
+    nodes = LowAstNodes(ctx)
+    AstCopyName(ctx->ast, param, VarPtr(namePtr))
+    typeKind = nodes[param].extra
+    If typeKind < 0 Then typeKind = TY_LONG
+    LowBindOneParam = (LowAddSym(ctx, VarPtr(namePtr), typeKind, TyPtrSize(), nodes[param].right, nodes[param].num) >= 0)
+End Function
+
+Function LowBindRetVar(ctx As *LowerCtx, stmt As Long, retBuf As *Byte) As boolean
+    Dim nodes As *AstNode, typeKind As Long
+    LowBindRetVar = true
+    If retBuf[0] = 0 Then Exit Function
+    nodes = LowAstNodes(ctx)
+    typeKind = LowRetVarKind(nodes[stmt].extra)
+    LowBindRetVar = (LowAddSym(ctx, retBuf, typeKind, 8, LowFuncRetSymTi(nodes, stmt, typeKind), 0) >= 0)
+End Function
+
+' 戻り値の変数の型。String / Double / Single / *Byte / *Long / *T のほかは Long
+Function LowRetVarKind(typeKind As Long) As Long
+    LowRetVarKind = typeKind
+    If typeKind = TY_STRING Or typeKind = TY_DOUBLE Or typeKind = TY_SINGLE Then Exit Function
+    If typeKind = TY_PTR_BYTE Or typeKind = TY_PTR_LONG Or typeKind = TY_PTR_UDT Then Exit Function
+    LowRetVarKind = TY_LONG
+End Function
+
+' 戻り値の変数の typeIdx。As *T（Type / Class）なら T（Func->x のメンバを読む）、ほかは LowFuncRetTi
+Function LowFuncRetSymTi(nodes As *AstNode, stmt As Long, typeKind As Long) As Long
+    LowFuncRetSymTi = LowFuncRetTi(nodes[stmt].num)
+    If typeKind = TY_PTR_UDT And nodes[stmt].strId >= 0 Then LowFuncRetSymTi = nodes[stmt].strId
 End Function
 
 Function AstToIrEmitFuncSetup(ctx As *LowerCtx, stmt As Long, retBuf As *Byte) As Long

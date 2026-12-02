@@ -100,30 +100,36 @@ End Function
 
 ' Class 内の Sub/Function（本体あり）
 Function ParseClassMethFinish(p As *Parser, isFun As Long, name As *Byte, mangled As *Byte, nFirst As Long, nParams As Long) As Long
-    Dim ast As *Ast
-    Dim body As Long
-    Dim retTy As Long
-    Dim retW As Long
-    Dim bodyS As Long
-
+    Dim retTy As Long, retW As Long, retUdt As Long, body As Long
     ParseClassMethFinish = -1
-    ast = p->ast
-    g_parseRetWide = 0
-    If Not ParseClassMethRet(p, isFun, retTy) Then Exit Function
-    retW = 0
-    If isFun <> 0 Then retW = g_parseRetWide
+    If Not ParseClassMethRetAll(p, isFun, retTy, retW, retUdt) Then Exit Function
     nFirst = ParsePrependMeParam(p, nFirst, nParams)
     If nFirst < 0 Then Exit Function
+    If Not ParseClassMethBodyNote(p, isFun, name, mangled, nFirst, body) Then Exit Function
+    If Not ParseClassMethEnd(p, isFun) Then Exit Function
+    ParseClassMethFinish = ParseSetRetUdt(p->ast, ParseApplyRetWide(p->ast, ParseClassMethNode(p->ast, mangled, nFirst, body, isFun, nParams, retTy), retW), retUdt)
+End Function
+
+' 戻り値の型と、Int64 / QWord の印・As *T の T（Sub は 0 と -1）
+Function ParseClassMethRetAll(p As *Parser, isFun As Long, ByRef retTy As Long, ByRef retW As Long, ByRef retUdt As Long) As boolean
+    g_parseRetWide = 0 : g_parseRetUdtTi = -1
+    retW = 0 : retUdt = -1
+    ParseClassMethRetAll = ParseClassMethRet(p, isFun, retTy)
+    If Not ParseClassMethRetAll Then Exit Function
+    If isFun = 0 Then Exit Function
+    retW = g_parseRetWide
+    retUdt = g_parseRetUdtTi
+End Function
+
+' 本体を読む。後ろで書いたフィールドを直せるよう、本体の節の範囲と仮引数を覚える（ParseLateNoteMeth）
+Function ParseClassMethBodyNote(p As *Parser, isFun As Long, name As *Byte, mangled As *Byte, nFirst As Long, ByRef body As Long) As boolean
+    Dim ast As *Ast, bodyS As Long
+    ast = p->ast
     g_clsMethParams = nFirst
     bodyS = ast->count
-    If Not ParseClassMethBody(p, isFun, name, mangled, body) Then
-        g_clsMethParams = -1
-        Exit Function
-    End If
+    ParseClassMethBodyNote = ParseClassMethBody(p, isFun, name, mangled, body)
     g_clsMethParams = -1
-    ParseLateNoteMeth(bodyS, ast->count, nFirst)
-    If Not ParseClassMethEnd(p, isFun) Then Exit Function
-    ParseClassMethFinish = ParseApplyRetWide(ast, ParseClassMethNode(ast, mangled, nFirst, body, isFun, nParams, retTy), retW)
+    If ParseClassMethBodyNote Then ParseLateNoteMeth(bodyS, ast->count, nFirst)
 End Function
 
 ' 戻り値 true : 正常終了  false : エラーあり
@@ -251,3 +257,44 @@ Function ParseClassInherits(p As *Parser, ti As Long, ByRef isIface As Long) As 
     If AccInherit(p, types, ti, parentTi, isIface) = 0 Then Exit Function
     ParseClassInherits = true
 End Function
+
+' AST_TYPE の節を作り、本体・vtable・ctor/dtor まで読む。AST_TYPE の節、失敗は -1
+Function ParseClassMembers(p As *Parser, name As *Byte, ti As Long, isIface As Long) As Long
+    Dim nType As Long, nPrev As Long
+    ParseClassMembers = -1
+    p->classTypeIdx = ti
+    ParseLateReset()
+    nType = ParseVarNodeKind(p->ast, AST_TYPE, name)
+    If nType < 0 Then Exit Function
+    nPrev = nType
+    If ParseClassBodyAll(p, name, ti, isIface, nPrev) Then ParseClassMembers = nType
+End Function
+
+Function ParseClassBodyAll(p As *Parser, name As *Byte, ti As Long, isIface As Long, ByRef nPrev As Long) As boolean
+    Dim hasCtor As Long, hasDtor As Long, access As Long
+    ParseClassBodyAll = false
+    hasCtor = 0 : hasDtor = 0 : access = ACC_PRIVATE
+    If Not ParseClassBody(p, name, ti, nPrev, hasCtor, hasDtor, isIface, access) Then Exit Function
+    ParseClassBodyAll = ParseClassAfterBody(p, name, ti, isIface, nPrev, hasCtor, hasDtor)
+End Function
+
+' メソッドより後ろで書いたフィールドを This.field に直し、vtable と空の ctor/dtor を足す。
+' COM インターフェース（Virtual のみ）は空 ctor/dtor を付けない
+Function ParseClassAfterBody(p As *Parser, name As *Byte, ti As Long, isIface As Long, ByRef nPrev As Long, hasCtor As Long, hasDtor As Long) As boolean
+    ParseClassAfterBody = false
+    If Not ParseLateFieldsFix(p, ti) Then Exit Function
+    If Not ParseClassAddVt(p, name, ti, nPrev) Then Exit Function
+    If isIface = 0 Then
+        If Not ParseClassEnsureCd(p, name, hasCtor, hasDtor, nPrev) Then Exit Function
+    End If
+    ParseClassFinalize(p, ti, isIface)
+    ParseClassAfterBody = true
+End Function
+
+Sub ParseClassFinalize(p As *Parser, ti As Long, isIface As Long)
+    Dim ast As *Ast
+    ast = p->ast
+    If isIface = 0 Then TyClassMinSize(ast->types, ti)
+    TyFinalizeType(ast->types, ti)
+    p->classTypeIdx = -1
+End Sub
