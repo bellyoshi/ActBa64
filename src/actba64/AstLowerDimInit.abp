@@ -79,17 +79,12 @@ Function LowDimStoreSlot(ctx As *LowerCtx, idx As Long, slot As Long) As Long
     LowDimStoreSlot = 1
 End Function
 
+' [ メンバ, ... ] の要素（Type の配列）は LowDimUdtElem
 Function LowDimListOne(ctx As *LowerCtx, idx As Long, arg As Long, slot As Long) As Long
-    Dim ast As *Ast, nodes As *AstNode, e As Long
+    Dim e As Long
     LowDimListOne = 0
-    ast = ctx->ast
-    nodes = ast->nodes
-    e = nodes[arg].left
-    ' [ メンバ, ... ] の要素（Type の配列）
-    If nodes[e].kind = AST_ARG Then
-        If LowDimUdtElem(ctx, idx, e, slot) Then LowDimListOne = 1
-        Exit Function
-    End If
+    e = LowNodeLeft(ctx, arg)
+    If LowNodeKind(ctx, e) = AST_ARG Then LowDimListOne = LowDimUdtElem(ctx, idx, e, slot) : Exit Function
     If LowExpr(ctx, e) = 0 Then Exit Function
     LowDimListCvt(ctx, idx, e)
     LowDimListOne = LowDimStoreSlot(ctx, idx, slot)
@@ -186,69 +181,63 @@ End Function
 ' ---- Type の配列の初期化子 Dim t[n] = [ [a, "s", b], ... ] As T ----
 
 ' 1 つの要素の [ ... ] を、T のメンバへ書いた順に入れる。戻り値 true : 正常終了  false : エラーあり
-Function LowDimUdtElem(ctx As *LowerCtx, idx As Long, cur As Long, slot As Long) As boolean
-    Dim name(SYM_NAME_LEN - 1) As Byte
-    Dim vOff As Long, vTy As Long, vTi As Long, vBr As Long, vGl As Long
-    Dim t As *TypeTable, ast As *Ast, nodes As *AstNode
-    Dim firsts As *Long, nexts As *Long, offs As *Long
-    Dim fi As Long, base As Long
-    LowDimUdtElem = false
-    ast = ctx->ast
-    t = ast->types
-    AstCopyName(ast, idx, VarPtr(name))
-    If Not LowLookupVar(ctx, VarPtr(name), VarPtr(vOff), VarPtr(vTy), VarPtr(vTi), VarPtr(vBr), VarPtr(vGl)) Then Exit Function
-    If (vTy <> TY_UDT_ARR And vTy <> TY_UDT) Or vTi < 0 Then
-        LowerDiagError(ctx, idx, Tr$(1180, "[ ... ] elements need an array of a Type (] As TypeName)"))
+Function LowDimUdtElem(ctx As *LowerCtx, idx As Long, cur As Long, slot As Long) As Long
+    Dim v As LowVarInfo
+    LowDimUdtElem = 0
+    If Not LowDimUdtVar(ctx, idx, VarPtr(v)) Then Exit Function
+    If LowDimUdtFill(ctx, idx, VarPtr(v), slot * TySizeOfIdx(AccCtxTypes(ctx), v.ti), cur) Then LowDimUdtElem = 1
+End Function
+
+' 初期化する変数。Type か Type の配列でなければエラー
+Function LowDimUdtVar(ctx As *LowerCtx, idx As Long, v As *LowVarInfo) As boolean
+    LowDimUdtVar = false
+    If Not LowNodeVarV(ctx, idx, v) Then Exit Function
+    If (v->ty = TY_UDT_ARR Or v->ty = TY_UDT) And v->ti >= 0 Then
+        LowDimUdtVar = true
         Exit Function
     End If
-    firsts = t->typeFirst
-    nexts = t->fieldNext
-    offs = t->fieldOffs
-    base = slot * TySizeOfIdx(t, vTi)
-    fi = firsts[vTi]
+    LowerDiagError(ctx, idx, Tr$(1180, "[ ... ] elements need an array of a Type (] As TypeName)"))
+End Function
+
+' 値の並び cur を、要素の先頭 base からメンバの順に入れる
+Function LowDimUdtFill(ctx As *LowerCtx, idx As Long, v As *LowVarInfo, base As Long, cur As Long) As boolean
+    Dim fi As Long
+    LowDimUdtFill = false
+    fi = TyFieldFirst(AccCtxTypes(ctx), v->ti)
     While cur >= 0
-        If fi < 0 Then
-            LowerDiagError(ctx, idx, Tr$(1181, "too many values in [ ... ] for the members of the Type"))
-            Exit Function
-        End If
-        nodes = ast->nodes
-        If Not LowDimUdtField(ctx, idx, vOff, vGl, base + offs[fi], fi, nodes[cur].left) Then Exit Function
-        nodes = ast->nodes
-        fi = nexts[fi]
-        cur = nodes[cur].nxt
+        If Not LowDimUdtStep(ctx, idx, v, base, fi, cur) Then Exit Function
     Wend
-    LowDimUdtElem = true
+    LowDimUdtFill = true
+End Function
+
+' 1 つのメンバへ入れ、次のメンバと次の値へ進む
+Function LowDimUdtStep(ctx As *LowerCtx, idx As Long, v As *LowVarInfo, base As Long, ByRef fi As Long, ByRef cur As Long) As boolean
+    LowDimUdtStep = false
+    If fi < 0 Then LowerDiagError(ctx, idx, Tr$(1181, "too many values in [ ... ] for the members of the Type")) : Exit Function
+    If Not LowDimUdtField(ctx, idx, v, base + TyFieldOffOf(AccCtxTypes(ctx), fi), fi, LowNodeLeft(ctx, cur)) Then Exit Function
+    fi = TyFieldNextOf(AccCtxTypes(ctx), fi)
+    cur = LowArgNext(ctx, cur)
+    LowDimUdtStep = true
 End Function
 
 ' メンバ fi へ式 e の値を、メンバの型に合わせて入れる
-Function LowDimUdtField(ctx As *LowerCtx, idx As Long, vOff As Long, vGl As Long, byteOff As Long, fi As Long, e As Long) As boolean
-    Dim t As *TypeTable, ast As *Ast
-    Dim tys As *Long, sizes As *Long
+Function LowDimUdtField(ctx As *LowerCtx, idx As Long, v As *LowVarInfo, byteOff As Long, fi As Long, e As Long) As boolean
     Dim fty As Long, sz As Long
     LowDimUdtField = false
-    ast = ctx->ast
-    t = ast->types
-    tys = t->fieldTypeIdxs
-    sizes = t->fieldSizes
-    fty = tys[fi]
-    sz = sizes[fi]
-    If fty = FIELDTY_STRING Or LowTiIsStruct(ctx, fty) <> 0 Then
-        LowerDiagError(ctx, idx, Tr$(1182, "a String or Type member cannot be set in [ ... ]"))
-        Exit Function
-    End If
+    fty = TyFieldTyOf(AccCtxTypes(ctx), fi)
+    sz = TyFieldSizeOf(AccCtxTypes(ctx), fi)
+    If fty = FIELDTY_STRING Or LowTiIsStruct(ctx, fty) <> 0 Then LowerDiagError(ctx, idx, Tr$(1182, "a String or Type member cannot be set in [ ... ]")) : Exit Function
     If LowExpr(ctx, e) = 0 Then Exit Function
-    If fty = FIELDTY_DOUBLE Then
-        LowEmitCvtToDoubleIfNeeded(ctx, e)
-    ElseIf fty = FIELDTY_SINGLE Then
-        LowEmitCvtToSingleIfNeeded(ctx, e)
-    ElseIf fty = FIELDTY_INT64 Then
-        LowEmitCvtToWideT(ctx, e, LOW_PTI_I64)
-    ElseIf fty = FIELDTY_QWORD Then
-        LowEmitCvtToWideT(ctx, e, LOW_PTI_U64)
-    ElseIf sz = TyPtrSize() And sz = 8 Then
-        LowEmitCvtToPtrW(ctx, e)
-    Else
-        LowEmitCvtToLongIfNeeded(ctx, e, TY_LONG)
-    End If
-    LowDimUdtField = LowDimStoreAt(ctx, vOff, vGl, byteOff, sz)
+    LowDimUdtCvt(ctx, e, fty, sz)
+    LowDimUdtField = LowDimStoreAt(ctx, v->off, v->gl, byteOff, sz)
 End Function
+
+' 値をメンバの型へ（Double / Single / Int64 / QWord / 64bit のポインタ、ほかは Long）
+Sub LowDimUdtCvt(ctx As *LowerCtx, e As Long, fty As Long, sz As Long)
+    If fty = FIELDTY_DOUBLE Then LowEmitCvtToDoubleIfNeeded(ctx, e) : Exit Sub
+    If fty = FIELDTY_SINGLE Then LowEmitCvtToSingleIfNeeded(ctx, e) : Exit Sub
+    If fty = FIELDTY_INT64 Then LowEmitCvtToWideT(ctx, e, LOW_PTI_I64) : Exit Sub
+    If fty = FIELDTY_QWORD Then LowEmitCvtToWideT(ctx, e, LOW_PTI_U64) : Exit Sub
+    If sz = 8 And TyPtrSize() = 8 Then LowEmitCvtToPtrW(ctx, e) : Exit Sub
+    LowEmitCvtToLongIfNeeded(ctx, e, TY_LONG)
+End Sub

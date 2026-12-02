@@ -204,8 +204,7 @@ Sub ParseForFill(nodes As *AstNode, nFor As Long, nVar As Long, fromE As Long, t
 End Sub
 
 Function ParseForLink(ast As *Ast, nVar As Long, name As *Byte, fromE As Long, toE As Long, stepE As Long, body As Long) As Long
-    Dim nodes As *AstNode
-    Dim nFor As Long
+    Dim nodes As *AstNode, nFor As Long
     nodes = ast->nodes
     If nodes[nVar].kind = AST_VAR Then AstSetStr(ast, nVar, name)
     nFor = AstAddNode(ast, AST_FOR)
@@ -215,19 +214,13 @@ Function ParseForLink(ast As *Ast, nVar As Long, name As *Byte, fromE As Long, t
     ParseForFill(nodes, nFor, nVar, fromE, toE, stepE, body)
 End Function
 
+' メソッドの中でフィールドを制御変数にする For は This.field
 Function ParseForNode(p As *Parser, name As *Byte, fromE As Long, toE As Long, stepE As Long, body As Long) As Long
-    Dim ast As *Ast
     Dim nVar As Long
     ParseForNode = -1
-    ast = p->ast
-    ' メソッドの中でフィールドを制御変数にする For は This.field
-    If ParseIsSelfField(p, name) <> 0 Then
-        nVar = ParseClassIdentExpr(p, name)
-    Else
-        nVar = AstAddNode(ast, AST_VAR)
-    End If
+    If ParseIsSelfField(p, name) <> 0 Then nVar = ParseClassIdentExpr(p, name) Else nVar = AstAddNode(p->ast, AST_VAR)
     If nVar < 0 Then Exit Function
-    ParseForNode = ParseForLink(ast, nVar, name, fromE, toE, stepE, body)
+    ParseForNode = ParseForLink(p->ast, nVar, name, fromE, toE, stepE, body)
 End Function
 
 Function ParseForAfter(p As *Parser, name As *Byte, fromE As Long, toE As Long, stepE As Long) As Long
@@ -306,59 +299,49 @@ Function ParseFuncMakeNode(ast As *Ast, name As *Byte, nFirst As Long, body As L
 End Function
 
 Function ParseFuncStmt(p As *Parser) As Long
-    Dim ast As *Ast
     Dim name(SYM_NAME_LEN - 1) As Byte
-    Dim nFirst As Long
-    Dim body As Long
-    Dim kAs(KW_SHORT_LEN - 1) As Byte
-    Dim kEnd(KW_SHORT_LEN - 1) As Byte
-    Dim kFun(KW_LEN - 1) As Byte
-    Dim empty(1) As Byte
-    Dim nParams As Long
-    Dim retTy As Long
-    Dim exp As Long
-    Dim hdrLine As Long
-    Dim retW As Long
-    Dim retUdt As Long
-
+    Dim nFirst As Long, nParams As Long, exp As Long, body As Long
+    Dim retTy As Long, retW As Long, retUdt As Long
     ParseFuncStmt = -1
-    retUdt = -1
-    exp = ParseBeginProc(p, VarPtr(name))
+    exp = ParseFuncHead(p, VarPtr(name), nFirst, nParams, retTy, retW, retUdt)
+    If exp < 0 Then Exit Function
+    If Not ParseFuncBodyEnd(p, body) Then Exit Function
+    ParseFuncStmt = ParseSetRetUdt(p->ast, ParseApplyRetWide(p->ast, ParseApplyExport(p->ast, ParseFuncMakeNode(p->ast, VarPtr(name), nFirst, body, nParams, retTy), exp), retW), retUdt)
+End Function
+
+' Function 名前(仮引数) As 型 を読む。Export の印、失敗は -1
+Function ParseFuncHead(p As *Parser, name As *Byte, ByRef nFirst As Long, ByRef nParams As Long, ByRef retTy As Long, ByRef retW As Long, ByRef retUdt As Long) As Long
+    Dim exp As Long, hdrLine As Long
+    ParseFuncHead = -1
+    exp = ParseBeginProc(p, name)
     If exp < 0 Then Exit Function
     If Not ParseExpect(p, TK_LPAREN) Then Exit Function
-    ast = p->ast
     hdrLine = ParseTokLine(p)
     If Not ParseParamList(p, nFirst, nParams, 1, 1) Then Exit Function
-    lstrcpy(VarPtr(kAs), "as")
-    ' As 型を省いたら Double（ActiveBasic の既定の型）。型を推定できないので警告する
-    retTy = TY_DOUBLE
-    retW = 0
-    If ParseIdentIs(p, VarPtr(kAs)) <> 0 Then
-        p->pos = p->pos + 1
-        If ParseFuncRetType(p, retTy) = 0 Then Exit Function
-        retW = g_parseRetWide
-        retUdt = g_parseRetUdtTi
-    Else
-        DiagWarn(hdrLine, Tr1$(1146, "cannot infer the type of Function '{0}'; treated as Double", MakeStr(VarPtr(name))))
-    End If
-    empty[0] = 0
-    lstrcpy(VarPtr(kEnd), "end")
+    If ParseFuncAsRet(p, name, hdrLine, retTy, retW, retUdt) Then ParseFuncHead = exp
+End Function
+
+' As 型を省いたら Double（ActiveBasic の既定の型）。型を推定できないので警告する
+Function ParseFuncAsRet(p As *Parser, name As *Byte, hdrLine As Long, ByRef retTy As Long, ByRef retW As Long, ByRef retUdt As Long) As boolean
+    retTy = TY_DOUBLE : retW = 0 : retUdt = -1
+    ParseFuncAsRet = true
+    If ParseIsKw(p, "as") = 0 Then DiagWarn(hdrLine, Tr1$(1146, "cannot infer the type of Function '{0}'; treated as Double", MakeStr(name))) : Exit Function
+    p->pos = p->pos + 1
+    ParseFuncAsRet = (ParseFuncRetType(p, retTy) <> 0)
+    retW = g_parseRetWide
+    retUdt = g_parseRetUdtTi
+End Function
+
+' 本体と End Function
+Function ParseFuncBodyEnd(p As *Parser, ByRef body As Long) As boolean
+    Dim kFun(KW_LEN - 1) As Byte
+    ParseFuncBodyEnd = false
     lstrcpy(VarPtr(kFun), "function")
     g_parseProcDepth = g_parseProcDepth + 1
     body = ParseStmtListUntilEndPair(p, VarPtr(kFun))
     g_parseProcDepth = g_parseProcDepth - 1
     If p->err <> 0 Then Exit Function
-    If ParseIdentIs(p, VarPtr(kEnd)) = 0 Then
-        p->err = 1
-        Exit Function
-    End If
-    p->pos = p->pos + 1
-    If ParseIdentIs(p, VarPtr(kFun)) = 0 Then
-        p->err = 1
-        Exit Function
-    End If
-    p->pos = p->pos + 1
-    ParseFuncStmt = ParseSetRetUdt(ast, ParseApplyRetWide(ast, ParseApplyExport(ast, ParseFuncMakeNode(ast, VarPtr(name), nFirst, body, nParams, retTy), exp), retW), retUdt)
+    ParseFuncBodyEnd = ParseEndKw(p, VarPtr(kFun))
 End Function
 
 ' Def 名前(仮引数) = 式 は 1 行の Function（戻り値は Long）。AB 4.24 の書き方
@@ -376,15 +359,14 @@ End Function
 
 ' = 式 を 名前 = 式 の代入にする
 Function ParseDefBody(p As *Parser, name As *Byte) As Long
-    Dim ast As *Ast, nodes As *AstNode, nVar As Long, e As Long, nAsg As Long
+    Dim ast As *Ast, nVar As Long, e As Long
     ParseDefBody = -1
     ast = p->ast
     If Not ParseExpect(p, TK_EQ) Then Exit Function
-    nVar = AstAddNode(ast, AST_VAR) : AstSetStr(ast, nVar, name)
-    e = ParseExpr(p) : nAsg = AstAddNode(ast, AST_ASSIGN)
-    If e < 0 Or nAsg < 0 Then Exit Function
-    nodes = ast->nodes : nodes[nAsg].left = nVar : nodes[nAsg].right = e
-    ParseDefBody = nAsg
+    nVar = ParseVarNode(ast, name)
+    e = ParseExpr(p)
+    If e < 0 Then Exit Function
+    ParseDefBody = ParseAssignNode(ast, nVar, e)
 End Function
 
 ' 文頭の Def 名前( なら 1（Def という名前の変数とは区別する）
