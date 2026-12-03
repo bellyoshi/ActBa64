@@ -1,5 +1,33 @@
 # リリースノート
 
+## v0.2.6（v0.2.5 からの変更点）
+
+AB 4.20 の DirectX の `CImage2D` を D3D11 で使えるようにした更新です。全角スペースのエラーを分かる文にし、ProjectEditor のエディタで Tab キーが効くようにしました。
+
+### コンパイラ
+
+- 文字列と注釈の外に全角スペース（U+3000）があるときは、「全角スペースは文字列と注釈の外では使えません。半角スペースに直してください」のエラーを出すようにしました。これまでは「字句解析に失敗しました」だけで、何が悪いのか分かりませんでした。
+
+### ProjectEditor
+
+- エディタで Tab キーを押すと、タブ文字が入るようにしました。これまでは何も入りませんでした。
+
+### Include
+
+- AB 4.20 の DirectX の `CImage2D`（2D の画像を描くクラス）を D3D11 で作り、`Include\d3d11\dx_graphics.sbp` から読むようにしました（`dx_image2d.sbp`）。`SetTexture`（BMP と透明色）・`SetColor`・`Draw`・`DrawStretch` が AB 4.20 と同じ書き方で使え、半透明の色も合成します。ProjectEditor で作る DirectX11 対応アプリケーションからもそのまま使えます（[language.md §7.6.1](./language.md#761-2d-の画像cimage2d)）。
+  - 画像は BMP だけです（AB 4.20 も BMP 以外は `SetTexture` が 0 でした）。
+  - 色は `D3DCOLOR_XRGB` と同じく赤が下位バイトです。`D3DCOLOR_ARGB` / `D3DCOLOR_RGBA` も足しました。
+- `d3d11.sbp` にテクスチャ・シェーダー リソース ビュー・サンプラー・ブレンドの構造体と `ID3D11Device` / `ID3D11DeviceContext` のメソッドを足しました。
+
+### テスト
+
+- `t_lex_zenkaku_space`（文字列・注釈の外の全角スペースのエラー）を足しました。
+
+### 内部の整理（動きは同じ）
+
+- ProjectEditor の `MainWnd_OnChar` を 10 行以内に分けました（BackSpace・Enter・Tab を `MainWnd_CtrlChar`、普通の文字を `MainWnd_PrintChar`）。
+- `CImage2D` の手続きを 10 行以内に分け、`dx_image2d.sbp`・`dx_img2d_bmp.sbp`（BMP を読む）・`dx_img2d_res.sbp`（D3D11 のリソースを作る）の 3 つのファイルに分けました。
+
 ## v0.2.5（v0.2.4 からの変更点）
 
 AB 4.24 で書かれたプログラム（RGBA-CRT様が提供していただいたプログラムのさらにいくつか）を、書き換えずにコンパイルできるようにした更新です。ProjectEditor のデバッグ実行とメニューも直しました。
@@ -23,13 +51,6 @@ AB 4.24 で書かれたプログラム（RGBA-CRT様が提供していただい�
 - デバッグ実行でパイプを作れなかったとき、先に作ったパイプのハンドルが閉じられずに残っていたのを直しました。
 - ProjectEditor を閉じるとき、デバッグ・実行しているプログラムを停止ボタンと同じく止めるようにしました。これまでは閉じた後もプログラム（デバッグ中なら abdbg も）が動いたまま残っていました。
 - ファイル メニューの「新しいフォーム」を、「ActBa独自PJ作成」の下のメニューに移しました。
-
-### Include
-
-- AB 4.20 の DirectX の `CImage2D`（2D の画像を描くクラス）を D3D11 で作り、`Include\d3d11\dx_graphics.sbp` から読むようにしました（`dx_image2d.sbp`）。`SetTexture`（BMP と透明色）・`SetColor`・`Draw`・`DrawStretch` が AB 4.20 と同じ書き方で使え、半透明の色も合成します。ProjectEditor で作る DirectX11 対応アプリケーションからもそのまま使えます（[language.md §7.6.1](./language.md#761-2d-の画像cimage2d)）。
-  - 画像は BMP だけです（AB 4.20 も BMP 以外は `SetTexture` が 0 でした）。
-  - 色は `D3DCOLOR_XRGB` と同じく赤が下位バイトです。`D3DCOLOR_ARGB` / `D3DCOLOR_RGBA` も足しました。
-- `d3d11.sbp` にテクスチャ・シェーダー リソース ビュー・サンプラー・ブレンドの構造体と `ID3D11Device` / `ID3D11DeviceContext` のメソッドを足しました。
 
 ### テスト
 
