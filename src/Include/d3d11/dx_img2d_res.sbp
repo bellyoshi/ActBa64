@@ -1,0 +1,161 @@
+' dx_img2d_res.sbp - CImage2D が共通で使う D3D11 のオブジェクト（シェーダー・入力レイアウト・
+' 頂点バッファ・サンプラー・ブレンド・白のテクスチャ）。dx_image2d.sbp から読み込まれる。
+
+' hr が 0 なら 1。失敗なら stepName と hr を出して 0
+Function DxImg2dCheck(stepName As String, hr As DWord) As Long
+	DxImg2dCheck = 1
+	If hr = 0 Then Exit Function
+	dx_FailStep(stepName, hr)
+	DxImg2dCheck = 0
+End Function
+
+' 頂点は NDC に直してから渡す。色はテクスチャ × 頂点色
+Function DxImg2dHlsl$() As String
+	Dim u As String, h As String
+	u = Chr$(95)
+	h = "struct VI{float2 pos:POSITION;float4 col:COLOR;float2 uv:TEXCOORD;};"
+	h = h + "struct VO{float4 pos:SV" + u + "POSITION;float4 col:COLOR;float2 uv:TEXCOORD;};Texture2D tx:register(t0);SamplerState sm:register(s0);"
+	h = h + "VO VS(VI i){VO o;o.pos=float4(i.pos,0,1);o.col=i.col;o.uv=i.uv;return o;}"
+	h = h + "float4 PS(VO i):SV" + u + "Target{return tx.Sample(sm,i.uv)*i.col;}"
+	DxImg2dHlsl$ = h
+End Function
+
+Sub DxImg2dSetElem(ByRef e As D3D11_INPUT_ELEMENT_DESC, pName As BytePtr, fmt As DWord, offset As DWord)
+	e.SemanticName = pName
+	e.Format = fmt
+	e.AlignedByteOffset = offset
+	e.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA
+End Sub
+
+' 3 つの要素 pElems から入力レイアウトを作る。pVSBlob は成否にかかわらず Release する
+Function DxImg2dMakeLayout(pElems As *D3D11_INPUT_ELEMENT_DESC, pVSBlob As *ID3DBlob) As Long
+	Dim hr As DWord
+	hr = g_pDevice->CreateInputLayout(pElems, 3, pVSBlob->GetBufferPointer(), pVSBlob->GetBufferSize(), VarPtr(g_img2dLayout))
+	dx_ReleaseCom(pVSBlob)
+	DxImg2dMakeLayout = DxImg2dCheck("CreateInputLayout(CImage2D)", hr)
+End Function
+
+' POSITION（x, y）・COLOR（dwColor）・TEXCOORD（tu, tv）
+Function DxImg2dLayout(pVSBlob As *ID3DBlob) As Long
+	Dim namePos As String, nameCol As String, nameTex As String
+	Dim layout[2] As D3D11_INPUT_ELEMENT_DESC
+	namePos = "POSITION" : nameCol = "COLOR" : nameTex = "TEXCOORD"
+	ZeroMemory(VarPtr(layout[0]), Len(layout[0]) * 3)
+	DxImg2dSetElem(layout[0], StrPtr(namePos), DXGI_FORMAT_R32G32_FLOAT, 0)
+	DxImg2dSetElem(layout[1], StrPtr(nameCol), DXGI_FORMAT_R8G8B8A8_UNORM, 16)
+	DxImg2dSetElem(layout[2], StrPtr(nameTex), DXGI_FORMAT_R32G32_FLOAT, 20)
+	DxImg2dLayout = DxImg2dMakeLayout(VarPtr(layout[0]), pVSBlob)
+End Function
+
+Function DxImg2dShaders() As Long
+	Dim pVSBlob As *ID3DBlob
+	DxImg2dShaders = 0
+	If dx_CreateShaders(DxImg2dHlsl$(), g_img2dVS, g_img2dPS, pVSBlob) = 0 Then Exit Function
+	DxImg2dShaders = DxImg2dLayout(pVSBlob)
+End Function
+
+' D3D9 の既定と同じく点で拾う（拡大してもぼかさない）
+Function DxImg2dSampler() As Long
+	Dim sd As D3D11_SAMPLER_DESC
+	ZeroMemory(VarPtr(sd), Len(sd))
+	sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT
+	sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP : sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP : sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP
+	sd.MaxAnisotropy = 1
+	sd.ComparisonFunc = D3D11_COMPARISON_NEVER
+	sd.MaxLOD = 1000.0
+	DxImg2dSampler = DxImg2dCheck("CreateSamplerState", g_pDevice->CreateSamplerState(VarPtr(sd), VarPtr(g_img2dSampler)))
+End Function
+
+' AB 4.20 の D3DBLEND_SRCALPHA / D3DBLEND_INVSRCALPHA と同じ半透明合成
+Sub DxImg2dFillRtBlend(rt As *D3D11_RENDER_TARGET_BLEND_DESC)
+	rt->BlendEnable = 1
+	rt->SrcBlend = D3D11_BLEND_SRC_ALPHA : rt->DestBlend = D3D11_BLEND_INV_SRC_ALPHA : rt->BlendOp = D3D11_BLEND_OP_ADD
+	rt->SrcBlendAlpha = D3D11_BLEND_ONE : rt->DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA : rt->BlendOpAlpha = D3D11_BLEND_OP_ADD
+	rt->RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL
+End Sub
+
+' RenderTarget[0] は D3D11_BLEND_DESC の先頭から 8 バイト目
+Function DxImg2dBlend() As Long
+	Dim bd As D3D11_BLEND_DESC
+	ZeroMemory(VarPtr(bd), Len(bd))
+	DxImg2dFillRtBlend(VarPtr(bd) + 8)
+	DxImg2dBlend = DxImg2dCheck("CreateBlendState", g_pDevice->CreateBlendState(VarPtr(bd), VarPtr(g_img2dBlend)))
+End Function
+
+' RGBA（赤が下位バイト）の w × h のテクスチャ
+Sub DxImg2dTexDesc(ByRef td As D3D11_TEXTURE2D_DESC, w As Long, h As Long)
+	ZeroMemory(VarPtr(td), Len(td))
+	td.Width = w : td.Height = h
+	td.MipLevels = 1 : td.ArraySize = 1
+	td.Format = DXGI_FORMAT_R8G8B8A8_UNORM
+	td.SampleDesc.Count = 1
+	td.Usage = D3D11_USAGE_DEFAULT
+	td.BindFlags = D3D11_BIND_SHADER_RESOURCE
+End Sub
+
+' 画素 pPixels からテクスチャを作る。失敗は 0
+Function DxImg2dMakeTex(pPixels As VoidPtr, w As Long, h As Long) As *ID3D11Texture2D
+	Dim td As D3D11_TEXTURE2D_DESC, srd As D3D11_SUBRESOURCE_DATA
+	Dim pTex As *ID3D11Texture2D
+	DxImg2dTexDesc(td, w, h)
+	ZeroMemory(VarPtr(srd), Len(srd))
+	srd.pSysMem = pPixels : srd.SysMemPitch = w * 4
+	pTex = 0
+	If DxImg2dCheck("CreateTexture2D", g_pDevice->CreateTexture2D(VarPtr(td), VarPtr(srd), VarPtr(pTex))) = 0 Then pTex = 0
+	DxImg2dMakeTex = pTex
+End Function
+
+' RGBA（赤が下位バイト）の画素 w × h から、シェーダーで読むテクスチャを作る。成功すると 1
+Function DxImg2dMakeSrv(pPixels As VoidPtr, w As Long, h As Long, ByRef pSRV As *ID3D11ShaderResourceView) As Long
+	Dim pTex As *ID3D11Texture2D
+	DxImg2dMakeSrv = 0
+	pSRV = 0
+	pTex = DxImg2dMakeTex(pPixels, w, h)
+	If pTex = 0 Then Exit Function
+	DxImg2dMakeSrv = DxImg2dCheck("CreateShaderResourceView", g_pDevice->CreateShaderResourceView(pTex, 0, VarPtr(pSRV)))
+	dx_ReleaseCom(pTex)
+End Function
+
+' テクスチャのない CImage2D は白の 1 × 1 で描く（AB 4.20 と同じく SetColor の色だけが出る）
+Function DxImg2dWhiteTex() As Long
+	Dim white As DWord
+	white = &HFFFFFFFF
+	DxImg2dWhiteTex = DxImg2dMakeSrv(VarPtr(white), 1, 1, g_img2dWhite)
+End Function
+
+Function DxImg2dVB() As Long
+	Dim q[3] As DEFAULTVERTEX2D
+	ZeroMemory(VarPtr(q[0]), DX_IMG2D_STRIDE * 4)
+	DxImg2dVB = dx_CreateBuffer(DX_IMG2D_STRIDE * 4, D3D11_BIND_VERTEX_BUFFER, VarPtr(q[0]), g_img2dVB)
+End Function
+
+Function DxImg2dInit() As Long
+	DxImg2dInit = -1
+	If DxImg2dShaders() = 0 Then Exit Function
+	If DxImg2dVB() = 0 Then Exit Function
+	If DxImg2dSampler() = 0 Then Exit Function
+	If DxImg2dBlend() = 0 Then Exit Function
+	If DxImg2dWhiteTex() = 0 Then Exit Function
+	DxImg2dInit = 1
+End Function
+
+' 初めて使うときに作る。作れなければ 2 回目からは何もしない
+Function DxImg2dReady() As Long
+	DxImg2dReady = 0
+	If g_pDevice = 0 Then Exit Function
+	If g_pContext = 0 Then Exit Function
+	If g_img2dState = 0 Then g_img2dState = DxImg2dInit()
+	If g_img2dState = 1 Then DxImg2dReady = 1
+End Function
+
+' dx_Quit から呼ぶ
+Sub DxImg2dQuit()
+	dx_ReleaseCom(g_img2dWhite)
+	dx_ReleaseCom(g_img2dBlend)
+	dx_ReleaseCom(g_img2dSampler)
+	dx_ReleaseCom(g_img2dVB)
+	dx_ReleaseCom(g_img2dLayout)
+	dx_ReleaseCom(g_img2dPS)
+	dx_ReleaseCom(g_img2dVS)
+	g_img2dState = 0
+End Sub

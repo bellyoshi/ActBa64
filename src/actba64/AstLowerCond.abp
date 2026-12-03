@@ -1,0 +1,149 @@
+' ===================================================
+'  AstLowerCond - 条件の飛び（If / ElseIf / While / Do の条件）
+'  And / Or / Not は値と同じビット演算（AB 4.24 と同じ）。
+'  式が真偽値（-1 / 0）だけでできているときは結果が同じなので短絡ジャンプにする
+' ===================================================
+
+Function LowNodeNum(ctx As *LowerCtx, idx As Long) As Long
+    Dim nodes As *AstNode
+    Dim ast As *Ast
+    ast = ctx->ast
+    nodes = ast->nodes
+    LowNodeNum = nodes[idx].num
+End Function
+
+Function LowIsCmpOp(op As Long) As boolean
+    LowIsCmpOp = (op = BOP_EQ Or op = BOP_NE Or op = BOP_LT Or op = BOP_LE Or op = BOP_GT Or op = BOP_GE)
+End Function
+
+' 式の値が必ず 真=-1 / 偽=0 になるか（比較と、その Not / And / Or）
+Function LowIsBoolCond(ctx As *LowerCtx, idx As Long) As boolean
+    LowIsBoolCond = false
+    If LowNodeKind(ctx, idx) = AST_UNARY Then
+        If LowNodeNum(ctx, idx) = UOP_NOT Then LowIsBoolCond = LowIsBoolCond(ctx, LowNodeLeft(ctx, idx))
+    ElseIf LowNodeKind(ctx, idx) = AST_BINOP Then
+        LowIsBoolCond = LowIsBoolBinop(ctx, idx)
+    End If
+End Function
+
+Function LowIsBoolBinop(ctx As *LowerCtx, idx As Long) As boolean
+    Dim op As Long
+    op = LowNodeNum(ctx, idx)
+    LowIsBoolBinop = LowIsCmpOp(op)
+    If op <> BOP_AND And op <> BOP_OR Then Exit Function
+    If Not LowIsBoolCond(ctx, LowNodeLeft(ctx, idx)) Then Exit Function
+    LowIsBoolBinop = LowIsBoolCond(ctx, LowNodeRight(ctx, idx))
+End Function
+
+' 真偽値の Not か（飛び先の入れ替えにしてよい）
+Function LowIsBoolNot(ctx As *LowerCtx, idx As Long) As boolean
+    LowIsBoolNot = false
+    If LowNodeKind(ctx, idx) <> AST_UNARY Then Exit Function
+    LowIsBoolNot = LowIsBoolCond(ctx, idx)
+End Function
+
+' 式の値を作って 0 か調べ、jop（OP_JZ / OP_JNZ）で lab へ飛ぶ
+Function LowJumpTest(ctx As *LowerCtx, idx As Long, jop As Long, lab As Long) As Long
+    LowJumpTest = 0
+    If LowExpr(ctx, idx) = 0 Then Exit Function
+    LowEmitTestCond(ctx, idx)
+    IrEmit(ctx->list, jop, lab, 0)
+    LowJumpTest = 1
+End Function
+
+' 条件が偽のとき lab へ飛ぶ。戻り値 1 : 正常終了  0 : エラーあり
+Function LowJumpIfFalse(ctx As *LowerCtx, idx As Long, lab As Long) As Long
+    If LowIsBoolNot(ctx, idx) Then
+        LowJumpIfFalse = 0
+        If LowJumpIfTrue(ctx, LowNodeLeft(ctx, idx), lab) Then LowJumpIfFalse = 1
+    ElseIf LowIsBoolCond(ctx, idx) Then
+        LowJumpIfFalse = LowJumpFalseBinop(ctx, idx, lab)
+    Else
+        LowJumpIfFalse = LowJumpTest(ctx, idx, OP_JZ, lab)
+    End If
+End Function
+
+Function LowJumpFalseBinop(ctx As *LowerCtx, idx As Long, lab As Long) As Long
+    If LowNodeNum(ctx, idx) = BOP_AND Then
+        LowJumpFalseBinop = LowJumpFalseAnd(ctx, idx, lab)
+    ElseIf LowNodeNum(ctx, idx) = BOP_OR Then
+        LowJumpFalseBinop = LowJumpFalseOr(ctx, idx, lab)
+    Else
+        LowJumpFalseBinop = LowJumpCmpFalse(ctx, idx, lab)
+    End If
+End Function
+
+Function LowJumpFalseAnd(ctx As *LowerCtx, idx As Long, lab As Long) As Long
+    LowJumpFalseAnd = 0
+    If LowJumpIfFalse(ctx, LowNodeLeft(ctx, idx), lab) = 0 Then Exit Function
+    LowJumpFalseAnd = LowJumpIfFalse(ctx, LowNodeRight(ctx, idx), lab)
+End Function
+
+Function LowJumpFalseOr(ctx As *LowerCtx, idx As Long, lab As Long) As Long
+    Dim labSkip As Long
+    LowJumpFalseOr = 0
+    labSkip = LowNewLabel(ctx)
+    If Not LowJumpIfTrue(ctx, LowNodeLeft(ctx, idx), labSkip) Then Exit Function
+    If LowJumpIfFalse(ctx, LowNodeRight(ctx, idx), lab) = 0 Then Exit Function
+    IrEmit(ctx->list, OP_LABEL, labSkip, 0)
+    LowJumpFalseOr = 1
+End Function
+
+' 比較 BINOP が偽のとき lab へ飛ぶ
+Function LowJumpCmpFalse(ctx As *LowerCtx, idx As Long, lab As Long) As Long
+    Dim jcc As Long
+    LowJumpCmpFalse = 0
+    jcc = LowCmpFalseJcc(ctx, idx)
+    If jcc = 0 Then Exit Function
+    IrEmit(ctx->list, jcc, lab, 0)
+    LowJumpCmpFalse = 1
+End Function
+
+' 条件が真のとき lab へ飛ぶ。戻り値 true : 正常終了  false : エラーあり
+Function LowJumpIfTrue(ctx As *LowerCtx, idx As Long, lab As Long) As boolean
+    If LowIsBoolNot(ctx, idx) Then
+        LowJumpIfTrue = (LowJumpIfFalse(ctx, LowNodeLeft(ctx, idx), lab) <> 0)
+    ElseIf LowIsBoolCond(ctx, idx) Then
+        LowJumpIfTrue = LowJumpTrueBinop(ctx, idx, lab)
+    Else
+        LowJumpIfTrue = (LowJumpTest(ctx, idx, OP_JNZ, lab) <> 0)
+    End If
+End Function
+
+Function LowJumpTrueBinop(ctx As *LowerCtx, idx As Long, lab As Long) As boolean
+    If LowNodeNum(ctx, idx) = BOP_OR Then
+        LowJumpTrueBinop = LowJumpTrueOr(ctx, idx, lab)
+    ElseIf LowNodeNum(ctx, idx) = BOP_AND Then
+        LowJumpTrueBinop = LowJumpTrueAnd(ctx, idx, lab)
+    Else
+        LowJumpTrueBinop = LowJumpCmpTrue(ctx, idx, lab)
+    End If
+End Function
+
+Function LowJumpTrueOr(ctx As *LowerCtx, idx As Long, lab As Long) As boolean
+    LowJumpTrueOr = false
+    If Not LowJumpIfTrue(ctx, LowNodeLeft(ctx, idx), lab) Then Exit Function
+    LowJumpTrueOr = LowJumpIfTrue(ctx, LowNodeRight(ctx, idx), lab)
+End Function
+
+Function LowJumpTrueAnd(ctx As *LowerCtx, idx As Long, lab As Long) As boolean
+    Dim labSkip As Long
+    LowJumpTrueAnd = false
+    labSkip = LowNewLabel(ctx)
+    If LowJumpIfFalse(ctx, LowNodeLeft(ctx, idx), labSkip) = 0 Then Exit Function
+    If Not LowJumpIfTrue(ctx, LowNodeRight(ctx, idx), lab) Then Exit Function
+    IrEmit(ctx->list, OP_LABEL, labSkip, 0)
+    LowJumpTrueAnd = true
+End Function
+
+' 比較 BINOP が真のとき lab へ飛ぶ
+Function LowJumpCmpTrue(ctx As *LowerCtx, idx As Long, lab As Long) As boolean
+    Dim jcc As Long, jTrue As Long
+    LowJumpCmpTrue = false
+    jcc = LowCmpFalseJcc(ctx, idx)
+    If jcc = 0 Then Exit Function
+    jTrue = LowCmpTrueJcc(jcc)
+    If jTrue = 0 Then ctx->err = 1 : Exit Function
+    IrEmit(ctx->list, jTrue, lab, 0)
+    LowJumpCmpTrue = true
+End Function

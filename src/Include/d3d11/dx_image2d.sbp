@@ -1,0 +1,175 @@
+' dx_image2d.sbp - CImage2D（AB 4.20 dx_graphics.sbp の 2D 画像クラスを D3D11 で作り直したもの）
+' dx_graphics.sbp から読み込まれる。g_pDevice / g_pContext / g_vpW / g_vpH を使う。
+'
+' 使い方は AB 4.20 と同じ:
+'   Dim img As CImage2D
+'   img.SetTexture("chara.bmp", D3DCOLOR_XRGB(0, 255, 0))   ' 緑を透明にする。0 なら透明色なし
+'   img.Draw(x, y, 幅, 高さ)                                 ' dx_BeginScene と dx_Present の間で
+'   img.DrawStretch(x, y, 幅, 高さ, 画像X, 画像Y, 画像の幅, 画像の高さ)
+'   img.SetColor(D3DCOLOR_ARGB(128, 255, 255, 255))         ' 画像の色に掛ける色（半透明など）
+'
+' AB 4.20 との違い:
+' - 画像は BMP だけ（AB 4.20 も LoadImage で幅と高さを取るので、BMP 以外は SetTexture が 0 を返していた）。
+' - テクスチャを 2 のべき乗に引き伸ばさず、画像の大きさのまま作る。
+' - DrawStretch は画像の座標に 0.5 を足さない（D3D11 はピクセルの中心が D3D9 と半ピクセル違うので、
+'   足さなくても AB 4.20 と同じ画素が出る）。
+' - 色は dx_graphics.sbp の D3DCOLOR_XRGB と同じく赤が下位バイト（GDI の RGB と同じ並び）。
+
+TypeDef D3DCOLOR = DWord
+
+Type DEFAULTVERTEX2D
+	x As Single
+	y As Single
+	z As Single
+	rhw As Single
+	dwColor As DWord
+	tu As Single
+	tv As Single
+End Type
+
+Const DX_IMG2D_STRIDE = 28
+
+Dim g_img2dState As Long        ' 0: まだ作っていない、1: 作った、-1: 作れなかった
+Dim g_img2dVS As *ID3D11VertexShader
+Dim g_img2dPS As *ID3D11PixelShader
+Dim g_img2dLayout As *ID3D11InputLayout
+Dim g_img2dVB As *ID3D11Buffer
+Dim g_img2dSampler As *ID3D11SamplerState
+Dim g_img2dBlend As *ID3D11BlendState
+Dim g_img2dWhite As *ID3D11ShaderResourceView
+
+#include "dx_img2d_res.sbp"
+#include "dx_img2d_bmp.sbp"
+
+'--------------------------------------
+' 描画
+'--------------------------------------
+
+' 画面のピクセル座標の頂点 pv[j] を NDC にして pq[i] に入れる
+Sub DxImg2dVtxNdc(pv As *DEFAULTVERTEX2D, j As Long, pq As *DEFAULTVERTEX2D, i As Long)
+	pq[i].x = pv[j].x * 2 / g_vpW - 1
+	pq[i].y = 1 - pv[j].y * 2 / g_vpH
+	pq[i].dwColor = pv[j].dwColor
+	pq[i].tu = pv[j].tu
+	pq[i].tv = pv[j].tv
+End Sub
+
+' AB 4.20 の TRIANGLEFAN の順（左上・右上・右下・左下）を TRIANGLESTRIP の順（左上・右上・左下・右下）に直す。
+' i Xor (i >> 1) で 0, 1, 3, 2 になる
+Sub DxImg2dToNdc(pv As *DEFAULTVERTEX2D, pq As *DEFAULTVERTEX2D)
+	Dim i As Long
+	For i = 0 To 3
+		DxImg2dVtxNdc(pv, i Xor (i >> 1), pq, i)
+	Next
+End Sub
+
+Sub DxImg2dBindPs(pSRV As *ID3D11ShaderResourceView)
+	If pSRV = 0 Then pSRV = g_img2dWhite
+	g_pContext->PSSetShader(g_img2dPS, 0, 0)
+	g_pContext->PSSetShaderResources(0, 1, VarPtr(pSRV))
+	g_pContext->PSSetSamplers(0, 1, VarPtr(g_img2dSampler))
+	g_pContext->OMSetBlendState(g_img2dBlend, 0, &HFFFFFFFF)
+End Sub
+
+Sub DxImg2dBind(pSRV As *ID3D11ShaderResourceView)
+	Dim stride As DWord, offset As DWord
+	stride = DX_IMG2D_STRIDE : offset = 0
+	g_pContext->IASetInputLayout(g_img2dLayout)
+	g_pContext->IASetVertexBuffers(0, 1, VarPtr(g_img2dVB), VarPtr(stride), VarPtr(offset))
+	g_pContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)
+	g_pContext->VSSetShader(g_img2dVS, 0, 0)
+	DxImg2dBindPs(pSRV)
+End Sub
+
+' 4 頂点の四角形を描き、AB 4.20 と同じく描き終えたら半透明合成を止める
+Sub DxImg2dDraw(pSRV As *ID3D11ShaderResourceView, pv As *DEFAULTVERTEX2D)
+	Dim q[3] As DEFAULTVERTEX2D
+	If DxImg2dReady() = 0 Then Exit Sub
+	DxImg2dToNdc(pv, VarPtr(q[0]))
+	g_pContext->UpdateSubresource(g_img2dVB, 0, 0, VarPtr(q[0]), 0, 0)
+	DxImg2dBind(pSRV)
+	g_pContext->Draw(4, 0)
+	g_pContext->OMSetBlendState(0, 0, &HFFFFFFFF)
+End Sub
+
+'--------------------------------------
+' 頂点バッファ2Dポリゴンモデルのクラス
+'--------------------------------------
+
+Class CImage2D
+	pTexView As *ID3D11ShaderResourceView
+	vertices[3] As DEFAULTVERTEX2D
+	TextureSize As SIZE
+Public
+	Sub CImage2D()
+		Dim i As Long
+		For i = 0 To 3
+			vertices[i].z = 0
+			vertices[i].rhw = 1
+		Next
+		SetColor(&HFFFFFFFF)
+		pTexView = 0
+		TextureSize.cx = 0 : TextureSize.cy = 0
+	End Sub
+
+	Sub ~CImage2D()
+		dx_ReleaseCom(pTexView)
+	End Sub
+
+	Sub SetColor(dwColor As D3DCOLOR)
+		vertices[0].dwColor = dwColor
+		vertices[1].dwColor = dwColor
+		vertices[2].dwColor = dwColor
+		vertices[3].dwColor = dwColor
+	End Sub
+
+	' BMP を読んでテクスチャにする。TransparentColor と同じ色の画素は透明（0 なら透明色なし）。成功すると 1
+	Function SetTexture(pFileName As BytePtr, TransparentColor As D3DCOLOR) As Long
+		Dim p As *DWord
+		SetTexture = 0
+		dx_ReleaseCom(pTexView)
+		If DxImg2dReady() = 0 Then Exit Function
+		p = DxImg2dLoadBmp(pFileName, TransparentColor, TextureSize.cx, TextureSize.cy)
+		If p = 0 Then Exit Function
+		SetTexture = DxImg2dMakeSrv(p, TextureSize.cx, TextureSize.cy, pTexView)
+		free(p)
+	End Function
+
+	Sub Img2dRect(x As Single, y As Single, width As Single, height As Single)
+		vertices[0].x = x
+		vertices[0].y = y
+		vertices[1].x = x + width
+		vertices[1].y = y
+		vertices[2].x = x + width
+		vertices[2].y = y + height
+		vertices[3].x = x
+		vertices[3].y = y + height
+	End Sub
+
+	Sub Img2dUV(u0 As Single, v0 As Single, u1 As Single, v1 As Single)
+		vertices[0].tu = u0
+		vertices[0].tv = v0
+		vertices[1].tu = u1
+		vertices[1].tv = v0
+		vertices[2].tu = u1
+		vertices[2].tv = v1
+		vertices[3].tu = u0
+		vertices[3].tv = v1
+	End Sub
+
+	Sub Draw(x As Single, y As Single, width As Single, height As Single)
+		Img2dRect(x, y, width, height)
+		Img2dUV(0, 0, 1, 1)
+		DxImg2dDraw(pTexView, VarPtr(vertices[0]))
+	End Sub
+
+	Sub DrawStretch(x As Single, y As Single, width As Single, height As Single, ImageX As Single, ImageY As Single, ImageWidth As Single, ImageHeight As Single)
+		Dim cx As Single, cy As Single
+		cx = TextureSize.cx : cy = TextureSize.cy
+		If cx <= 0 Then cx = 1
+		If cy <= 0 Then cy = 1
+		Img2dRect(x, y, width, height)
+		Img2dUV(ImageX / cx, ImageY / cy, (ImageX + ImageWidth) / cx, (ImageY + ImageHeight) / cy)
+		DxImg2dDraw(pTexView, VarPtr(vertices[0]))
+	End Sub
+End Class

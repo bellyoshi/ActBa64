@@ -71,7 +71,7 @@ function Test-Actba64Driver([string]$path) {
     return $true
 }
 
-# PE32+ で SizeOfImage が末尾セクションを覆うか（AB4.20 の 16bit 切り詰め検知）
+# PE32+ で SizeOfImage が末尾セクションを覆うか（AB4.20 / AB4.24 の切り詰め検知）
 function Test-Pe64Runnable([string]$path) {
     if (-not (Test-Path -LiteralPath $path)) { return $false }
     try {
@@ -183,11 +183,12 @@ Rebuild actba64.pj with ActiveBasic 4.20 into bin\stage0\actba64.exe
     $probeOk = ($probeCode -eq 0) -and (Test-Path -LiteralPath $probeOut)
     $probePeOk = $false
     if ($probeOk) {
-        # AB4.20 旧 stage0 は SizeOfImage を 16bit 切り詰めし、無効な PE32+ を出すことがある
+        # 古い stage0 は無効な PE32+ を出すことがある
+        # （AB4.20: SizeOfImage の 16bit 切り詰め / AB4.24: セクション表の位置の 8bit 切り詰め）
         $probePeOk = Test-Pe64Runnable $probeOut
         if (-not $probePeOk) {
-            Write-Host "=== stage0 probe PE is not a valid runnable x64 image (likely AB4.20 16-bit SizeOfImage) ==="
-            Write-Host "    Rebuild bin\stage0\actba64.exe with AB4.20 from current sources (AlignUp / PeCalcLayout DWord-safe)."
+            Write-Host "=== stage0 probe PE is not a valid runnable x64 image (broken SizeOfImage or section table) ==="
+            Write-Host "    stage0 was likely built from older sources. Rebuild bin\stage0\actba64.exe with AB4.20 or AB4.24 from current sources."
         }
     }
     Remove-Item -LiteralPath $probeOut -Force -ErrorAction SilentlyContinue
