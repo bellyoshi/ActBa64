@@ -14,7 +14,7 @@
 ### DirectX 9（ActiveBasic 付属ライブラリ）
 
 - **ActiveBasic 仕様:** DirectX 9.0。Include は `d3d9types.sbp`、`dx_graphics.sbp`、`dx_input.sbp`、`dx_music.sbp`。`dx_Init(hWnd, ...)` → `dx_BeginScene` / `dx_EndScene` / `dx_Present`、`dx_GetDevice` で `IDirect3DDevice9` 取得。クラス `CAudio` / `CImage2D` / `CMeshModel` / `CInputKeyboard` 等。
-- **ActBa64:** DirectX 9 は非対応。D3D9 プロジェクトはそのまま動かない。
+- **ActBa64:** DirectX 9 は非対応。D3D9 プロジェクトはそのまま動かない。`Include\d3d11\` の D3D11 版に `dx_Init` などの関数と `CImage2D`（画像は BMP だけ、色は `D3DCOLOR_XRGB` と同じく赤が下位バイト）がある。`CMeshModel` / `CAudio` / `CInputKeyboard` などはまだない。
 
 ### 制御・プリプロセス
 
@@ -67,7 +67,7 @@ BasicHelp どおりに書いても結果が一致しない、または別の経�
 | N88 `CIRCLE` … `F` | タイルストリングによる塗りつぶし | `F` 塗りつぶしのみ（タイル未対応） |
 | 組込 vs Include | `Left$` / `Len` / `InStr` / `Hex$` 等は `basic\function.sbp` 等 | **`Len` / `Asc` / `Chr$` / … / `ELM` / ビットマクロ等は組込**。`InStr` / `Hex$` / `Val` は **`StrUtils.abp`（`default.idx` 自動挿入）**。`GetByte` 等は **`Memory.abp`（同上）** |
 | 数学関数 | `Sin` / `Cos` / `Abs` / `Sqr` 等（浮動小数） | **`Math.abp` のマクローリン展開**。複雑な入れ子は一時変数経由が安全 |
-| `Int64` / `QWord` / `Char` | 基本型として定義 | 64bit 出力と `-linux` では 64bit の整数。変数・仮引数・Type メンバ（配列のメンバも）・配列・戻り値（Function / メソッド / Declare / 関数ポインタ）が 8 バイトで、算術・比較・`For`・`Select Case`・`Print` / `Str$`・`SizeOf` / `Len` も 64bit。Long は符号で、DWord と 4294967295 までの整数のリテラルは 0 で広げる。4294967295 を超える十進（`9223372036854775807` まで）と 9〜16 桁の `&H` は Int64 のリテラル。QWord は、両辺とも符号なし（QWord・DWord・非負のリテラル）の `\` `Mod` と比較が符号なし、`>>` は論理シフト、Double との変換は 2^63 以上も正しく（符号なしの規則は 64bit の式だけで、DWord どうしの 32bit の演算は従来どおり）。`Val` は Double を経るので 2^53 まで正確。**`-actba32`** も 64bit の整数で、値は `edx:eax` の組（変数・配列・`*Int64` / `*QWord`・Type のメンバ（配列のメンバも）・仮引数（Declare と関数ポインタも、8 バイトで積む）・ByRef・戻り値（Function / メソッド / Declare）・算術・比較・シフト・`For`・Double との変換・`Print` / `Str$`・リテラル）。整数のリテラルだけの `-x`・`+`・`-`・`*` は 64bit で畳むので、`-3000000000` は Int64 / Double のどちらへ入れても -3000000000（AB 4.24 は Int64 へは同じだが、Double へは `-3000000000` が 1294967296、`-2147483648` が 2147483648 になる）。`\` `Mod` は ntdll の `_alldiv` などを呼ぶ。`DWord` は Double への変換だけ符号なし（DWord の配列・ポインタ先・`Function As DWord` の戻り値は Long と同じ）。型の位置（`As` / `SizeOf(` の後ろ）の **`Char` は `Byte`**（変数名の `char` はそのまま） |
+| `Int64` / `QWord` / `Char` | 基本型として定義 | 64bit 出力と `-linux` では 64bit の整数。変数・仮引数・Type メンバ（配列のメンバも）・配列・戻り値（Function / メソッド / Declare / 関数ポインタ）が 8 バイトで、`*Int64` / `*QWord`（変数・仮引数・戻り値・Type メンバ・TypeDef）の要素も 8 バイト。算術・比較・`For`・`Select Case`・`Print` / `Str$`・`SizeOf` / `Len` も 64bit。Long は符号で、DWord と 4294967295 までの整数のリテラルは 0 で広げる。4294967295 を超える十進（`9223372036854775807` まで）と 9〜16 桁の `&H` は Int64 のリテラル。QWord は、両辺とも符号なし（QWord・DWord・非負のリテラル）の `\` `Mod` と比較が符号なし、`>>` は論理シフト、Double との変換は 2^63 以上も正しく（符号なしの規則は 64bit の式だけで、DWord どうしの 32bit の演算は従来どおり）。`Val` は Double を経るので 2^53 まで正確。**`-actba32`** も 64bit の整数で、値は `edx:eax` の組（変数・配列・`*Int64` / `*QWord`・Type のメンバ（配列のメンバも）・仮引数（Declare と関数ポインタも、8 バイトで積む）・ByRef・戻り値（Function / メソッド / Declare）・算術・比較・シフト・`For`・Double との変換・`Print` / `Str$`・リテラル）。整数のリテラルだけの `-x`・`+`・`-`・`*` は 64bit で畳むので、`-3000000000` は Int64 / Double のどちらへ入れても -3000000000（AB 4.24 は Int64 へは同じだが、Double へは `-3000000000` が 1294967296、`-2147483648` が 2147483648 になる）。`\` `Mod` は ntdll の `_alldiv` などを呼ぶ。`DWord` は Double への変換だけ符号なし（DWord の配列・ポインタ先・`Function As DWord` の戻り値は Long と同じ）。`TypeDef A = Int64` / `TypeDef A = QWord`（`A` の別名も）の `A` も 64bit。型の位置（`As` / `SizeOf(` の後ろ）の **`Char` は `Byte`**（変数名の `char` はそのまま） |
 | DLL 再配置 | ロード時のベース再配置 | DLL は末尾に `.reloc` を出す。32bit は絶対アドレスの HIGHLOW。64bit は空の再配置表（コードは RIP 相対）。EXE は出さない。`DYNAMIC_BASE` は立てないので、優先ベースが空いていればそのまま、塞がっていればローダーが移動する |
 | 例外の巻き戻し情報（`.pdata`） | （AB4 は 32bit のみ） | 64bit の Windows の exe / DLL は `.pdata` を出す（`PeUnwind.abp`）。手続きはどれも `push rbp; mov rbp, rsp; sub rsp, N` で始まるので、rbp をフレーム レジスタにした UNWIND_INFO 1 つを全部の関数で共有する。これで OS が例外を配るときや `RtlCaptureStackBackTrace` で呼び出し履歴をたどれ、NULL の参照などはデバッガー無しでも c0000005 で終わる（以前は新しい Windows で c0000409 の fail fast になることがあった。`test/t_unwind_null.abp` / `t_unwind_walk.abp`）。`-actba32`（ebp の鎖）と `-linux` は出さない |
 | `Function` の `As` 省略 | 戻り値の型を省くと既定の型（Double） | 戻り値は **Double**。戻り値に代入しなければ 0。型を推定できないので `cannot infer the type of Function 'f'; treated as Double` の警告を出す（コンパイルは続ける）。クラスのメソッドで `As` を省いた `Function` は従来どおり Long |
@@ -76,7 +76,7 @@ BasicHelp どおりに書いても結果が一致しない、または別の経�
 | 呼ばれない手続き | 呼ばれない Function / Sub はコンパイルしない | 構文エラーのある最上位の Function / Sub は、名前がほかから参照されていなければエラーにせず読み飛ばす（参照されていれば元のエラー）。**構文は通るがコード生成で失敗した手続き・メソッド（未定義の名前など）も、本体（main）と Export からたどれなければエラーにせず、空の本体で出す**。たどれれば元のエラー |
 | 名前の大文字小文字 | 区別しない | **型・フィールド・メソッド名は区別しない**。関数・`Declare`・`Const` は完全一致を先に探し、無ければ区別せずに探す（`printf` を `Printf` で呼べる。組込みの `TRUE` と、`common\bool.abp` の `true` = -1 は別のまま） |
 | オーバーロード | 引数の数・型の違う同名の Function / Sub / メソッド / コンストラクタ | 2 つ目からの定義を内部で `name#2` … にし、呼び出しの引数の数と種類（整数・実数・ポインタ・構造体・文字列）で選ぶ。引数まで同じ定義は `already defined` |
-| 前方参照の型 | 後ろで定義する型を使える | `TypeDef` / `Enum` も先に名前と大きさを登録する。値で持つフィールドの型が後ろで定義される `Type` / `Class` は、字句の並びでその型の後ろへ移してから読む |
+| 前方参照の型 | 後ろで定義する型を使える | `TypeDef` / `Enum` も先に名前と大きさを登録する。基本型の別名（`TypeDef A = DWord` など）は、型の位置（`As` / `As *` / `SizeOf(` の後ろ）で元の型名に置き換えて読む。値で持つフィールドの型が後ろで定義される `Type` / `Class` は、字句の並びでその型の後ろへ移してから読む |
 | `Len` | 文字列は文字数、それ以外は変数・式のバイト数 | 文字列・`BytePtr`・Byte 配列・関数の戻り値は文字列の長さ。数値のスカラー変数・数値の配列・数値リテラル・数値の式はバイト数（`Len(len)` = 配列全体、`Len(0)` = 4）。`len` のように組み込み関数と同じ名前の変数も、`(` が続かなければ変数 |
 | Win32 API | `api_*.sbp` に `Declare` 定義が同梱 | **`default.idx` + `api.idx` + `UnicodeApi.sbp` 自動挿入**。任意 `Declare Lib "dll"`（自作 DLL 含む）可。未登録呼び出しはエラー |
 | DirectX | DirectX 9 + `dx_*.sbp` | **DirectX 11**（[改良点](#directx-11)）。高レベル `dx_*` 一式はサンプルのみ |
@@ -141,6 +141,7 @@ API 別の詳細（変換する API・戻り値の決まり・まだ A 版のま
   - BasicHelp の DirectX 章の利用パターン（初期化 → メッセージループ内描画 → 終了）を D3D11 上で再現していく。
   - `dx_SetProjection` / `dx_SetCamera` は [`dx_camera.sbp`](../src/Include/d3d11/dx_camera.sbp)。ビューと射影は `g_dxView` / `g_dxProj`（デバイスの `SetTransform` はない）。`dx_SetCullMode` は [`dx_graphics.sbp`](../src/Include/d3d11/dx_graphics.sbp) がラスタライザステートへ渡す。
   - シェーダー・入力レイアウト・バッファの作成は [`dx_shader.sbp`](../src/Include/d3d11/dx_shader.sbp)（`dx_graphics.sbp` が取り込む）。`dx_CreateShaders(hlsl, pVS, pPS, pVSBlob)` は入口 `VS` / `PS`（`vs_4_0` / `ps_4_0`）をコンパイルして両シェーダーを作る。`dx_PosColorHlsl$()` は位置 float3 + 色 float4（28 バイト）の頂点のシェーダーで、`dx_CreatePosColorLayout(pVSBlob, pLayout)` がその入力レイアウトを作る（`pVSBlob` はここで Release する）。`dx_CreateBuffer(byteWidth, bindFlags, pData, pBuf)` は `D3D11_USAGE_DEFAULT` のバッファ。どれも成功で 1 を返し、失敗は `dx_FailStep` が手順の名前と HRESULT を出す。`dx_ReleaseCom(p)` は 0 でなければ Release して 0 にする。
+  - AB 4.20 の `CImage2D` は [`dx_image2d.sbp`](../src/Include/d3d11/dx_image2d.sbp)（`dx_graphics.sbp` が取り込む）。`SetTexture`・`SetColor`・`Draw`・`DrawStretch` は AB 4.20 と同じ書き方。画像は BMP だけ（[language.md §7.6.1](./language.md#761-2d-の画像cimage2d)）。
 
 ---
 

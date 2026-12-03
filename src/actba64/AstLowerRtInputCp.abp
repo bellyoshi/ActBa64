@@ -1,0 +1,128 @@
+' AstLowerRtInputCp - コンソール画面からの Input だけ CP932 → UTF-8
+' パイプやファイルからはそのまま（Print の AstLowerRtPrintCp と対）
+' -16 ハンドル、-24 文字列、-32 長さ、-48 ワイド、-56 文字数、-64 新しい文字列、-72 バイト数
+
+Sub LowEmitConsoleInCp(list As *IrList)
+    Dim api(NAME32_LEN - 1) As Byte
+    lstrcpy(VarPtr(api), "GetConsoleCP")
+    LowEmitApiCallShadow(list, IR_DLL_KERNEL32, VarPtr(api))
+End Sub
+
+Sub LowEmitArgStrBody(list As *IrList, slot As Long, disp As Long)
+    IrEmit(list, OP_LOAD_LOCAL, disp, 0)
+    IrEmit(list, OP_ADD_RAX_IMM, 4, 0)
+    IrEmit(list, OP_STORE_RSP_RAX, slot * TyPtrSize(), 0)
+End Sub
+
+Sub LowEmitInCpHead(list As *IrList, nArgs As Long, cp As Long)
+    LowEmitApiBegin(list, nArgs)
+    LowEmitArgImm(list, 0, cp)
+    LowEmitArgImm(list, 1, 0)
+End Sub
+
+Sub LowEmitArgZero2(list As *IrList, slot As Long)
+    LowEmitArgImm(list, slot, 0)
+    LowEmitArgImm(list, slot + 1, 0)
+End Sub
+
+' query なら出力先を 0, 0（必要な大きさを聞く）
+Sub LowEmitInMb2WcOut(list As *IrList, query As Long)
+    If query <> 0 Then
+        LowEmitArgZero2(list, 4)
+        Exit Sub
+    End If
+    LowEmitArgLocal(list, 4, -48)
+    LowEmitArgLocal(list, 5, -56)
+End Sub
+
+Sub LowEmitInMb2Wc(list As *IrList, query As Long)
+    Dim api(NAME32_LEN - 1) As Byte
+    LowEmitInCpHead(list, 6, 932)
+    LowEmitArgStrBody(list, 2, -24)
+    LowEmitArgLocal(list, 3, -32)
+    LowEmitInMb2WcOut(list, query)
+    lstrcpy(VarPtr(api), "MultiByteToWideChar")
+    LowEmitApiEnd(list, 6, VarPtr(api))
+End Sub
+
+Sub LowEmitInWc2MbOut(list As *IrList, query As Long)
+    If query <> 0 Then
+        LowEmitArgZero2(list, 4)
+        Exit Sub
+    End If
+    LowEmitArgStrBody(list, 4, -64)
+    LowEmitArgLocal(list, 5, -72)
+End Sub
+
+Sub LowEmitInWc2Mb(list As *IrList, query As Long)
+    Dim api(NAME32_LEN - 1) As Byte
+    LowEmitInCpHead(list, 8, 65001)
+    LowEmitArgLocal(list, 2, -48)
+    LowEmitArgLocal(list, 3, -56)
+    LowEmitInWc2MbOut(list, query)
+    LowEmitArgZero2(list, 6)
+    lstrcpy(VarPtr(api), "WideCharToMultiByte")
+    LowEmitApiEnd(list, 8, VarPtr(api))
+End Sub
+
+Sub LowEmitInCpCheck(list As *IrList, labSkip As Long)
+    IrEmit(list, OP_LOAD_LOCAL, -32, 0)
+    LowEmitJle(list, labSkip)
+    LowEmitFileType(list)
+    LowEmitJneChar(list, labSkip)
+    LowEmitConsoleInCp(list)
+    LowEmitJne932(list, labSkip)
+End Sub
+
+Sub LowEmitInCpWide(list As *IrList, labSkip As Long, labFree As Long)
+    LowEmitInMb2Wc(list, 1)
+    LowEmitJle(list, labSkip)
+    IrEmit(list, OP_STORE_LOCAL, -56, 0)
+    LowEmitWideBytes(list)
+    LowEmitHeapToLocal(list, -48)
+    LowEmitJz(list, labSkip)
+    LowEmitInMb2Wc(list, 0)
+    LowEmitJle(list, labFree)
+End Sub
+
+' 長さを -72 に置き、本体 +4 と終わりの 0 の分を足して文字列を取る
+Sub LowEmitInCpAllocStr(ctx As *LowerCtx, list As *IrList, labFree As Long)
+    IrEmit(list, OP_STORE_LOCAL, -72, 0)
+    IrEmit(list, OP_ADD_RAX_IMM, 8, 0)
+    LowEmitCallStrHeapAlloc(ctx)
+    IrEmit(list, OP_STORE_LOCAL, -64, 0)
+    LowEmitJz(list, labFree)
+End Sub
+
+Sub LowEmitInCpUtf8(ctx As *LowerCtx, list As *IrList, labFree As Long)
+    LowEmitInWc2Mb(list, 1)
+    LowEmitJle(list, labFree)
+    LowEmitInCpAllocStr(ctx, list, labFree)
+    LowEmitInWc2Mb(list, 0)
+    LowEmitJle(list, labFree)
+End Sub
+
+Sub LowEmitInCpCommit(list As *IrList)
+    IrEmit(list, OP_LOAD_LOCAL, -64, 0)
+    IrEmit(list, OP_STORE_LOCAL, -24, 0)
+    IrEmit(list, OP_LOAD_LOCAL, -72, 0)
+    IrEmit(list, OP_STORE_LOCAL, -32, 0)
+End Sub
+
+Sub LowEmitInCpConvert(ctx As *LowerCtx, list As *IrList, labSkip As Long, labFree As Long)
+    LowEmitInCpCheck(list, labSkip)
+    LowEmitInCpWide(list, labSkip, labFree)
+    LowEmitInCpUtf8(ctx, list, labFree)
+    LowEmitInCpCommit(list)
+    IrEmit(list, OP_LABEL, labFree, 0)
+    LowEmitFreeLocal(list, -48)
+    IrEmit(list, OP_LABEL, labSkip, 0)
+End Sub
+
+Sub LowEmitRtInputCp(ctx As *LowerCtx, list As *IrList)
+    Dim labSkip As Long
+    Dim labFree As Long
+    labSkip = LowNewLabel(ctx)
+    labFree = LowNewLabel(ctx)
+    LowEmitInCpConvert(ctx, list, labSkip, labFree)
+End Sub

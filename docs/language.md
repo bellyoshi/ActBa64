@@ -603,9 +603,9 @@ ExitProcess(式)
 | `+ - *`（整数） | ○ |
 | `+ - * /`（`Double`） | ○（IEEE。64bit と `-actba32`） |
 | 文字列 `+` / `&`（連結・同義） | ○ |
-| 単項 `-` / `Not` | ○ |
+| 単項 `-` / `Not` | ○（`Not` はビット反転。条件でも同じで、`If Not 1 Then` は `Not 1` = -2 なので真。中身が比較のときは結果が同じなので飛び先を入れ替えるだけ） |
 | `= <> >< < > <= >=` | ○（値は -1/0。文字列は辞書順。`Double` 比較は 64bit と `-actba32`）。`=>` は `>=`、`=<` は `<=` と同じ |
-| `And` / `Or` / `Xor` | ○（ビット。条件の And/Or は短絡） |
+| `And` / `Or` / `Xor` | ○（ビット。`If` / `While` などの条件でも同じビット演算で、`If 2 And 1 Then` は偽。両辺が比較（とその `Not` / `And` / `Or`）だけのときは結果が同じなので短絡する） |
 | `\` `/`（整数除算） | ○（Long では同義） |
 | `Mod` | ○ |
 | `<<` / `>>`（`>>` は符号付き） | ○ |
@@ -877,6 +877,25 @@ dx_SetCullMode(CullMode)
 - ポインタが 0 の `dx_SetCamera` は行列を変えない
 - `dx_SetCullMode` は `D3DCULL_NONE` / `D3DCULL_CW` / `D3DCULL_CCW`。デバイスが無いときは何もしない。前面は時計回り（`D3DCULL_CCW` が背面カリング）
 - シェーダの定数バッファへは `VarPtr(g_dxProj[0])` / `VarPtr(g_dxView[0])` を渡す
+
+### 7.6.1 2D の画像（`CImage2D`）
+
+`Include\d3d11\dx_image2d.sbp`。`dx_graphics.sbp` が取り込む（D3D11 のオブジェクトを作るところは `dx_img2d_res.sbp`、BMP の読み込みは `dx_img2d_bmp.sbp`）。AB 4.20 の `CImage2D` と同じ書き方で使える。
+
+```
+Dim img As CImage2D
+img.SetTexture("chara.bmp", D3DCOLOR_XRGB(255, 0, 255))   ' 成功で 1。第 2 引数と同じ色の画素は透明（0 なら透明色なし）
+img.SetColor(D3DCOLOR_ARGB(128, 255, 255, 255))          ' 画像の色に掛ける色。不透明度 128 で半透明
+img.Draw(x, y, width, height)                            ' 画像全体を (x, y) から width × height に描く
+img.DrawStretch(x, y, width, height, ImageX, ImageY, ImageWidth, ImageHeight)   ' 画像の一部を描く
+```
+
+- 座標は画面のピクセル（左上が 0, 0）。`dx_BeginScene` と `dx_Present` の間で呼ぶ
+- 画像は BMP だけ（AB 4.20 も BMP 以外は `SetTexture` が 0）。読めないと 0 を返し、テクスチャのない `CImage2D` は `SetColor` の色の四角形になる
+- 色は `D3DCOLOR_XRGB` と同じく赤が下位バイト（本物の D3D9 は青が下位バイト）。`D3DCOLOR_ARGB(a, r, g, b)` / `D3DCOLOR_RGBA(r, g, b, a)` もある
+- 拡大は点で拾う（D3D9 の既定と同じでぼかさない）。描くあいだは半透明合成（`SRCALPHA` / `INVSRCALPHA`）にし、描き終えたら戻す
+- テクスチャは画像の大きさのまま作る（2 のべき乗に引き伸ばさない）。`DrawStretch` は AB 4.20 のように画像の座標に 0.5 を足さないが、出る画素は同じ
+- 共通のシェーダーなどは初めて描くときに作り、`dx_Quit` が解放する
 
 ### 7.7 条件付きコンパイル
 

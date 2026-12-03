@@ -267,7 +267,7 @@ AB 4.20 の「EXE - DirectX 対応アプリケーション」と同じ形のプ�
 | `<名前>.wrk` | AB 4.20 の作業状態（`<名前>.abp` をテキストで開く） |
 | `Callback.wbp` / `MakeWindow.wbp` | ノーマル ウィンドウ ベースと同じ生成器で作ったもの |
 
-`dx_*.sbp` の 3 つと `<名前>.abp` の `#include` より後ろ（`main.abp`）は、ProjectCmd の隣の `templates\directx\` から読みます（リポジトリでは `src/projecteditor/templates/directx/`。UTF-8 で置き、書くときにほかのファイルと同じく Shift_JIS・CRLF にします）。読めなければ何も書かずに終了コード 2 です。AB 4.20 がプロジェクトに写す `dx9abm.dll`（DirectX 9 用）は写しません。AB 4.20 の `dx_graphics.sbp` にあった `CImage2D` / `CMeshModel` / 光源 / マテリアル（D3DX）はまだありません。
+`dx_*.sbp` の 3 つと `<名前>.abp` の `#include` より後ろ（`main.abp`）は、ProjectCmd の隣の `templates\directx\` から読みます（リポジトリでは `src/projecteditor/templates/directx/`。UTF-8 で置き、書くときにほかのファイルと同じく Shift_JIS・CRLF にします）。読めなければ何も書かずに終了コード 2 です。AB 4.20 がプロジェクトに写す `dx9abm.dll`（DirectX 9 用）は写しません。AB 4.20 の `dx_graphics.sbp` にあった `CImage2D` は D3D11 で作り直しました（`Include\d3d11\dx_image2d.sbp`。画像は BMP だけ）。`CMeshModel` / `CRectPolygon` / 光源 / マテリアル（D3DX）はまだありません。
 
 #### 文字コードを Shift_JIS にする理由
 

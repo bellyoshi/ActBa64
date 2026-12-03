@@ -1,6 +1,16 @@
 ' ParserPreType - 本体を読む前に Type / Class / TypeDef / Enum の名前を登録する
 ' 後ろで定義する型も Dim x As T や Declare の仮引数で使えるようにする（ActiveBasic と同じ）
 
+' TypeDef A = 基本型 の別名（ParsePreAlias）。名前・置き換え先の型名・64bit の印
+Const PRE_ALIAS_MAX = 512
+Const PRE_ALIAS_NAME_LEN = 64
+Const PRE_ALIAS_BASE_LEN = 8
+Dim g_preAliasAt(PRE_ALIAS_MAX - 1) As Long
+Dim g_preAliasW(PRE_ALIAS_MAX - 1) As Long
+Dim g_preAliasName(PRE_ALIAS_MAX * PRE_ALIAS_NAME_LEN - 1) As Byte
+Dim g_preAliasBase(PRE_ALIAS_MAX * PRE_ALIAS_BASE_LEN - 1) As Byte
+Dim g_preAliasN As Long
+
 ' pos の 1 つ前の字句と論理行が違えば文頭
 Function ParsePreAtStmtStart(p As *Parser, at As Long) As boolean
     Dim ln As Long
@@ -56,6 +66,7 @@ Sub ParsePreTypeAt(p As *Parser, at As Long)
     ti = TyAdd(ast->types, VarPtr(name))
     If kind = 1 And ti >= 0 Then TySetClass(ast->types, ti)
     If kind = 2 And ti >= 0 Then ParsePreTypeDefSize(p, at + 3, ti)
+    If kind = 2 And ti >= 0 Then ParsePreAlias(p, at)
     If kind = 3 And ti >= 0 Then ParsePreEnumSize(p, ti)
 End Sub
 
@@ -163,10 +174,172 @@ Sub ParsePreTypes(p As *Parser)
     save = p->pos
     at = 0
     p->pos = 0
+    g_preAliasN = 0
     While ParseTokKind(p) <> TK_EOF
         ParsePreTypeAt(p, at)
         at = at + 1
         p->pos = at
     Wend
+    ParsePreAliasUses(p)
     p->pos = save
 End Sub
+
+' ---------------------------------------------------
+'  TypeDef A = 基本型（Byte / Word / Integer / DWord / Long / Single / Double / Char / Int64 / QWord）
+' ---------------------------------------------------
+' 型表は別名の大きさしか持たないので、DWord の符号なし・Integer の 2 バイトの符号つき・Single の実数などが
+' 別名では失われる。型の位置（As / * / SizeOf( の後ろ）で別名を使う語を元の型名に置き換える。
+' Int64 / QWord は字句解析が Long / DWord に読み替えて印を付けている（LexNarrowWideInt）ので、印も写す。
+' 字句の並べ替え（ParsePreOrder）より前に動くので、字句の位置と textSlot は同じ
+
+' at は TypeDef の語。A = 基本型（前の別名でもよい）なら A を覚える
+Sub ParsePreAlias(p As *Parser, at As Long)
+    Dim base(PRE_ALIAS_BASE_LEN - 1) As Byte
+    Dim w As Long, j As Long
+    If ParseTokKindAt(p, at + 2) <> TK_EQ Or g_preAliasN >= PRE_ALIAS_MAX Then Exit Sub
+    If Not ParsePreAliasNameOk(p, at + 1) Then Exit Sub
+    If Not ParsePreAliasTarget(p, at + 3, VarPtr(base), w) Then Exit Sub
+    j = g_preAliasN
+    g_preAliasAt[j] = at + 1 : g_preAliasW[j] = w
+    lstrcpy(VarPtr(g_preAliasBase[j * PRE_ALIAS_BASE_LEN]), VarPtr(base))
+    LexCopyText(p->lx, at + 1, VarPtr(g_preAliasName[j * PRE_ALIAS_NAME_LEN]))
+    g_preAliasN = j + 1
+End Sub
+
+' 別名の名前 k が覚えられる長さで、HANDLE / LPARAM など名前で幅を決める語でなければ true
+Function ParsePreAliasNameOk(p As *Parser, k As Long) As boolean
+    Dim name(LEX_TEXT_LEN - 1) As Byte
+    Dim save As Long
+    ParsePreAliasNameOk = false
+    If ParseTokKindAt(p, k) <> TK_IDENT Then Exit Function
+    LexCopyText(p->lx, k, VarPtr(name))
+    If lstrlen(VarPtr(name)) >= PRE_ALIAS_NAME_LEN Then Exit Function
+    save = p->pos : p->pos = k
+    If ParseIsPtrWIdent(p) = 0 Then ParsePreAliasNameOk = true
+    p->pos = save
+End Function
+
+' TypeDef の右辺 k が基本型の名前 1 つ（または前の別名）なら、置き換え先の型名を base、64bit の印を w に。
+' 右辺の 64bit の印はこの TypeDef が使う（警告しない）
+Function ParsePreAliasTarget(p As *Parser, k As Long, base As *Byte, ByRef w As Long) As boolean
+    ParsePreAliasTarget = false
+    If ParseTokKindAt(p, k) <> TK_IDENT Then Exit Function
+    If Not ParsePreAliasRhsEnds(p, k) Then Exit Function
+    If Not ParsePreAliasBaseOf(p, k, base, w) Then Exit Function
+    ' 別名の別名や Char も元の型名にそろえる
+    If w = 0 Then ParsePreAliasSet(p, k, base, 0) Else ParsePreAliasSet(p, k, base, w Or LEX_WIDE_USED)
+    ParsePreAliasTarget = true
+End Function
+
+' k の次の字句が同じ論理行に無い（: や行末）なら true
+Function ParsePreAliasRhsEnds(p As *Parser, k As Long) As boolean
+    Dim lx As *Lexer
+    Dim toks As *Tok
+    ParsePreAliasRhsEnds = true
+    If ParseTokKindAt(p, k + 1) = TK_EOF Or ParseTokKindAt(p, k + 1) = TK_COLON Then Exit Function
+    lx = p->lx
+    toks = lx->toks
+    If toks[k + 1].logLine = toks[k].logLine Then ParsePreAliasRhsEnds = false
+End Function
+
+' 字句 k が基本型か覚えた別名なら、置き換え先の型名と 64bit の印
+Function ParsePreAliasBaseOf(p As *Parser, k As Long, base As *Byte, ByRef w As Long) As boolean
+    Dim text(LEX_TEXT_LEN - 1) As Byte
+    Dim j As Long
+    LexCopyText(p->lx, k, VarPtr(text))
+    w = ParsePreTokWide(p, k) And (LEX_WIDE_USED - 1)
+    ParsePreAliasBaseOf = ParsePreAliasPrim(VarPtr(text), base)
+    If ParsePreAliasBaseOf Then Exit Function
+    j = ParsePreAliasFind(VarPtr(text))
+    If j < 0 Then Exit Function
+    lstrcpy(base, VarPtr(g_preAliasBase[j * PRE_ALIAS_BASE_LEN]))
+    w = g_preAliasW[j]
+    ParsePreAliasBaseOf = true
+End Function
+
+' text が基本型の名前なら、その型名（Char は Byte）を base に写して true
+Function ParsePreAliasPrim(text As *Byte, base As *Byte) As boolean
+    ParsePreAliasPrim = true
+    If ParsePreAliasPrimIs(text, base, "Byte") Or ParsePreAliasPrimIs(text, base, "Word") Then Exit Function
+    If ParsePreAliasPrimIs(text, base, "Integer") Or ParsePreAliasPrimIs(text, base, "DWord") Then Exit Function
+    If ParsePreAliasPrimIs(text, base, "Long") Or ParsePreAliasPrimIs(text, base, "Single") Then Exit Function
+    If ParsePreAliasPrimIs(text, base, "Double") Then Exit Function
+    If lstrcmpi(text, "Char") = 0 Then lstrcpy(base, "Byte") : Exit Function
+    ParsePreAliasPrim = false
+End Function
+
+Function ParsePreAliasPrimIs(text As *Byte, base As *Byte, prim As String) As boolean
+    ParsePreAliasPrimIs = false
+    If lstrcmpi(text, prim) <> 0 Then Exit Function
+    lstrcpy(base, prim)
+    ParsePreAliasPrimIs = true
+End Function
+
+' 名前 text の別名の番号。無ければ -1
+Function ParsePreAliasFind(text As *Byte) As Long
+    Dim j As Long
+    ParsePreAliasFind = -1
+    For j = 0 To g_preAliasN - 1
+        If lstrcmpi(text, VarPtr(g_preAliasName[j * PRE_ALIAS_NAME_LEN])) = 0 Then ParsePreAliasFind = j : Exit Function
+    Next
+End Function
+
+Function ParsePreTokWide(p As *Parser, k As Long) As Long
+    Dim lx As *Lexer
+    Dim toks As *Tok
+    lx = p->lx
+    toks = lx->toks
+    ParsePreTokWide = toks[k].wide
+End Function
+
+' 字句 k を型名 base にして 64bit の印 w を付ける
+Sub ParsePreAliasSet(p As *Parser, k As Long, base As *Byte, w As Long)
+    Dim lx As *Lexer
+    Dim toks As *Tok
+    lx = p->lx
+    toks = lx->toks
+    LexStoreText(lx, k, base, lstrlen(base))
+    toks[k].wide = w
+End Sub
+
+' 型の位置で別名を使う語を元の型名に置き換える
+Sub ParsePreAliasUses(p As *Parser)
+    Dim lx As *Lexer
+    Dim i As Long
+    If g_preAliasN = 0 Then Exit Sub
+    lx = p->lx
+    For i = 1 To lx->count - 1
+        ParsePreAliasUseAt(p, i)
+    Next
+End Sub
+
+Sub ParsePreAliasUseAt(p As *Parser, i As Long)
+    Dim text(LEX_TEXT_LEN - 1) As Byte
+    Dim j As Long
+    If ParseTokKindAt(p, i) <> TK_IDENT Then Exit Sub
+    If ParsePreTokWide(p, i) <> 0 Then Exit Sub
+    If Not ParsePreIsTypePos(p, i) Then Exit Sub
+    LexCopyText(p->lx, i, VarPtr(text))
+    j = ParsePreAliasFind(VarPtr(text))
+    If j < 0 Then Exit Sub
+    ParsePreAliasSet(p, i, VarPtr(g_preAliasBase[j * PRE_ALIAS_BASE_LEN]), g_preAliasW[j])
+End Sub
+
+' 字句 i が型の名前の位置（As T / As *T / SizeOf(T)）なら true。変数名などは置き換えない
+Function ParsePreIsTypePos(p As *Parser, i As Long) As boolean
+    Dim j As Long
+    ParsePreIsTypePos = true
+    j = i - 1
+    While ParseTokKindAt(p, j) = TK_STAR
+        j = j - 1
+    Wend
+    If ParsePreKwAt(p, j, "as") Then Exit Function
+    If ParseTokKindAt(p, j) = TK_LPAREN And ParsePreKwAt(p, j - 1, "sizeof") Then Exit Function
+    ParsePreIsTypePos = false
+End Function
+
+Function ParsePreKwAt(p As *Parser, k As Long, kw As String) As boolean
+    Dim buf(KW_LEN - 1) As Byte
+    lstrcpy(VarPtr(buf), kw)
+    ParsePreKwAt = (ParseIdentIsAt(p, k, VarPtr(buf)) <> 0)
+End Function

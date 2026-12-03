@@ -47,7 +47,7 @@ AB4 プロジェクト作成の「DirectX11対応アプリケーション」（`
 | 4.20（D3D9 系） | メモ |
 |---|---|
 | `dx_SetDefaultLight` / `dx_SetLightOff` | ライト |
-| `CImage2D` / `CMeshModel` / `CRectPolygon` | 高レベル描画 |
+| `CMeshModel` / `CRectPolygon` | 高レベル描画（`CImage2D` は `Include\d3d11\dx_image2d.sbp` で済み。BMP だけ） |
 | `CInputKeyboard` / `CInputMouse` | `dx_input.sbp`（DirectInput）。いまはテンプレートの `dx_input.sbp` が `dx_KeyDown` だけ |
 | `CAudio` / `CAudio3D` / `CListener` | `dx_music.sbp`（XAudio2 などに置き換え）。いまはテンプレートの `dx_music.sbp` は説明だけ |
 | `dx_ui.sbp` の UI ラッパ | キー・TextOut より上 |
@@ -65,6 +65,7 @@ AB4 プロジェクト作成の「DirectX11対応アプリケーション」（`
 ### P3 — 保留
 
 - 4.20 の `#N88BASIC As EXE` / `IDNAME` 相当（実行ファイル名・サブシステム指定）。いまは `.pj` / CLI で代わりにする
+- **Int64 / QWord を本物の型名として字句解析する**: いまは字句解析で Long / DWord に読み替えて印（`Tok.wide`）を付け、64bit を読める所が `ParseTakeWide` で印を使い、使われなかった印を `ParseWarnWide` が警告する。対応の抜けはもう無い（2026-12-03 に TypeDef の別名・`*Int64` の仮引数／戻り値／メンバ・Declare の戻り値まで埋めた）ので、作り直しても利用者の得は小さい。やるなら `ParseTakeWide` の約 10 か所と `"long"` / `"dword"` を名前で比べる約 18 か所を書き換え、`TyPrimSize` に 8 バイトで足す。対応し損ねた所が 8 バイトの枠を 32bit で読み書きして黙って誤るので、その場合はエラーにする仕組みが要る。型の扱いを別の理由でまとめて作り直すときに一緒にやる
 
 ---
 
