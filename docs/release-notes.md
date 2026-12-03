@@ -10,6 +10,7 @@ AB 4.20 の DirectX の `CImage2D` を D3D11 で使えるようにした更新�
 - `If` / `ElseIf` / `While` / `Do` の条件の `And` / `Or` を、変数に入れたときと同じビット演算にしました（AB 4.24 と同じ）。これまでは条件の中だけ論理演算になっていて、`If 2 And 1 Then` が真、`state = 2 And 1 : If state Then` が偽と食い違っていました。両辺が比較（`a > 0 And b = 1` など）のときは結果が変わらないので、これまでどおり右辺を飛ばします。
   - 条件の `Not` も同じくビット反転にしました。`If Not x Then` は x が 1 のとき `Not 1` = -2 なので真です（これまでは偽）。`Const TRUE = 1` や Win32 の `BOOL` を返す API に `Not` を付けて判定しているときは、`If f() = 0 Then` に書き換えてください。中身が比較や `true`（-1）/ `false`（0）のときは変わりません。
   - `i < n And IsSpace(s[i])` のように、左辺の比較で右辺の読み出しを守る書き方は、右辺も読むようになります。比較どうしにするか、`If` を入れ子にしてください。コンパイラ自身のこの書き方は直しました。
+- `TypeDef LONGLONG = Int64` / `TypeDef ULONGLONG = QWord` の別名を 64bit の整数にしました（別名の別名も）。これまでは「64 ビット整数には対応していません」の警告を出して 32bit の Long / DWord の別名にしていたため、DxLib の `As ULONGLONG` の引数などが 4 バイトになっていました。
 
 ### ProjectEditor
 
@@ -26,6 +27,7 @@ AB 4.20 の DirectX の `CImage2D` を D3D11 で使えるようにした更新�
 
 - `t_lex_zenkaku_space`（文字列・注釈の外の全角スペースのエラー）を足しました。
 - `t_and_bitcond`（条件の `And` / `Or` / `Not` がビット演算になること）を足しました。
+- `t_int64_typedef`（`TypeDef` した Int64 / QWord の別名が 64bit になること）を足しました。
 
 ### 内部の整理（動きは同じ）
 
