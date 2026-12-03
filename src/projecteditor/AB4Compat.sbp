@@ -1,0 +1,211 @@
+' AB4Compat.sbp - ActiveBasic 4.20 でビルドするときだけ取り込む（ProjectEditor.idx から）。
+' ActBa64 では取り込まない（_ACTBA64 が定義されている）。ActBa64 の Include\default にあって
+' AB4 のヘッダに無い API の宣言と関数を、このエディタが使う分だけ置く。
+' 文字列は ActBa64 と同じく UTF-8 とみて W 版の API へ渡す。
+' AB4 はこのファイルを CP932 で読むので CP932 で保存する。
+
+' TreeView / ListView / ツールバー / NMHDR（AB4 は既定では読まない）
+#include <api_commctrl.sbp>
+
+Const DEFAULT_GUI_FONT = 17
+
+Declare Function AppendMenuW Lib "user32" (hMenu As HMENU, uFlags As DWord, uIDNewItem As DWord, lpNewItem As BytePtr) As Long
+Declare Function InsertMenuW Lib "user32" (hMenu As HMENU, uPosition As DWord, uFlags As DWord, uIDNewItem As DWord, lpNewItem As BytePtr) As Long
+Declare Function ModifyMenuW Lib "user32" (hMenu As HMENU, uPosition As DWord, uFlags As DWord, uIDNewItem As HMENU, lpNewItem As BytePtr) As Long
+Declare Function MessageBoxW Lib "user32" (hWnd As HWND, lpText As BytePtr, lpCaption As BytePtr, uType As DWord) As Long
+Declare Function SendMessageW Lib "user32" (hWnd As HWND, Msg As DWord, wParam As WPARAM, lParam As LPARAM) As LRESULT
+Declare Function GetWindowTextLengthW Lib "user32" (hWnd As HWND) As Long
+Declare Function DrawTextW Lib "user32" (hdc As HDC, lpStr As BytePtr, nCount As Long, ByRef lpRect As RECT, dwFormat As DWord) As Long
+Declare Function SetWindowLongPtr Lib "user32" Alias "SetWindowLongW" (hWnd As HWND, nIndex As Long, dwNewLong As LONG_PTR) As LONG_PTR
+Declare Function CreateProcessW Lib "kernel32" (lpApplicationName As VoidPtr, lpCommandLine As BytePtr, lpProcessAttributes As Long, lpThreadAttributes As Long, bInheritHandles As Long, dwCreationFlags As DWord, lpEnvironment As Long, lpCurrentDirectory As VoidPtr, ByRef lpStartupInfo As STARTUPINFO, ByRef lpProcessInformation As PROCESS_INFORMATION) As Long
+
+' ---------- UTF-8 / CP932 / ワイド文字 ----------
+
+' 0 や 65535 以下（MAKEINTRESOURCE など）は文字列でない
+Function AB4C_IsAtom(raw As BytePtr) As Long
+    AB4C_IsAtom = 0
+    If raw = 0 Then AB4C_IsAtom = 1
+    If (raw As DWord) < 65536 Then AB4C_IsAtom = 1
+End Function
+
+' n バイトの UTF-8 のワイド文字数。妥当な UTF-8 でなければ 0
+Function BasicUtf8Chars(p As BytePtr, n As Long) As Long
+    BasicUtf8Chars = 0
+    If n <= 0 Then Exit Function
+    BasicUtf8Chars = MultiByteToWideChar(65001, 8, p, n, 0, 0)
+End Function
+
+' コードページ cp の n バイトを NUL 付きのワイド文字に（malloc）。できなければ 0
+Function AB4C_WideCp(cp As DWord, flags As DWord, raw As BytePtr, n As Long) As BytePtr
+    Dim chars As Long, wide As WordPtr
+    AB4C_WideCp = 0
+    If n <= 0 Then Exit Function
+    chars = MultiByteToWideChar(cp, flags, raw, n, 0, 0)
+    If chars <= 0 Then Exit Function
+    wide = malloc((chars + 1) * 2)
+    If wide = 0 Then Exit Function
+    MultiByteToWideChar(cp, flags, raw, n, wide, chars)
+    wide[chars] = 0
+    AB4C_WideCp = wide As BytePtr
+End Function
+
+' ワイド文字を NUL 付きのコードページ cp の文字列に（malloc）。outN は NUL を除くバイト数
+Function AB4C_FromWide(cp As DWord, wide As BytePtr, chars As Long, ByRef outN As Long) As BytePtr
+    Dim p As BytePtr
+    AB4C_FromWide = 0
+    outN = 0
+    If chars <= 0 Then Exit Function
+    outN = WideCharToMultiByte(cp, 0, wide As WordPtr, chars, 0, 0, 0, 0)
+    If outN <= 0 Then Exit Function
+    p = malloc(outN + 1)
+    If p = 0 Then Exit Function
+    WideCharToMultiByte(cp, 0, wide As WordPtr, chars, p, outN, 0, 0)
+    p[outN] = 0
+    AB4C_FromWide = p
+End Function
+
+' UTF-8 を W 版の API へ渡すワイド文字に。UTF-8 でなければ CP932 とみる。
+' 空の文字列は L""。文字列でなければ raw のまま（AB4C_Drop で解放しない）
+Function AB4C_WidePtr(raw As BytePtr) As BytePtr
+    Dim n As Long, w As BytePtr
+    AB4C_WidePtr = raw
+    If AB4C_IsAtom(raw) <> 0 Then Exit Function
+    n = lstrlen(raw)
+    If n = 0 Then
+        w = malloc(2)
+        w[0] = 0
+        w[1] = 0
+        AB4C_WidePtr = w
+        Exit Function
+    End If
+    w = AB4C_WideCp(65001, 8, raw, n)
+    If w = 0 Then w = AB4C_WideCp(932, 0, raw, n)
+    If w <> 0 Then AB4C_WidePtr = w
+End Function
+
+Sub AB4C_Drop(p As BytePtr, raw As BytePtr)
+    If p = 0 Or p = raw Then Exit Sub
+    free(p)
+End Sub
+
+' 妥当な UTF-8 のパスならワイド文字に（malloc）。そうでなければ 0（呼び出し側が A 版へ）
+Function BasicPathWide(raw As BytePtr) As BytePtr
+    BasicPathWide = 0
+    If AB4C_IsAtom(raw) <> 0 Then Exit Function
+    BasicPathWide = AB4C_WideCp(65001, 8, raw, lstrlen(raw))
+End Function
+
+' UTF-8 を A 版の API へ渡す CP932 に（malloc）。UTF-8 でなければ raw のまま
+Function BasicAnsiPtr(raw As BytePtr) As BytePtr
+    Dim n As Long, chars As Long, wide As BytePtr, a As BytePtr
+    BasicAnsiPtr = raw
+    If raw = 0 Then Exit Function
+    n = lstrlen(raw)
+    chars = BasicUtf8Chars(raw, n)
+    If chars <= 0 Then Exit Function
+    wide = AB4C_WideCp(65001, 8, raw, n)
+    If wide = 0 Then Exit Function
+    a = AB4C_FromWide(932, wide, chars, n)
+    free(wide)
+    If a <> 0 Then BasicAnsiPtr = a
+End Function
+
+Sub BasicFreeAnsi(p As BytePtr, raw As BytePtr)
+    AB4C_Drop(p, raw)
+End Sub
+
+' CP932 の n バイト（NUL を含んでよい）を UTF-8 に（malloc）。outN はできたバイト数
+Function BasicCpToUtf8(raw As BytePtr, n As Long, ByRef outN As Long) As BytePtr
+    Dim chars As Long, wide As WordPtr, u As BytePtr
+    BasicCpToUtf8 = 0
+    outN = 0
+    chars = MultiByteToWideChar(932, 0, raw, n, 0, 0)
+    If chars <= 0 Then Exit Function
+    wide = malloc(chars * 2)
+    If wide = 0 Then Exit Function
+    MultiByteToWideChar(932, 0, raw, n, wide, chars)
+    outN = WideCharToMultiByte(65001, 0, wide, chars, 0, 0, 0, 0)
+    If outN > 0 Then
+        u = malloc(outN)
+        If u <> 0 Then WideCharToMultiByte(65001, 0, wide, chars, u, outN, 0, 0)
+        BasicCpToUtf8 = u
+    End If
+    free(wide)
+End Function
+
+' ---------- メニュー・メッセージボックス（UTF-8 を W 版へ） ----------
+
+' MF_BITMAP=&H4 / MF_OWNERDRAW=&H100 / MF_SEPARATOR=&H800 は文字列ではない
+Function AB4C_MenuWide(flags As DWord, raw As BytePtr) As BytePtr
+    AB4C_MenuWide = raw
+    If (flags And &H904) = 0 Then AB4C_MenuWide = AB4C_WidePtr(raw)
+End Function
+
+Function AppendMenu(hMenu As HMENU, uFlags As DWord, uIDNewItem As DWord, lpNewItem As String) As Long
+    Dim p As BytePtr
+    p = AB4C_MenuWide(uFlags, StrPtr(lpNewItem))
+    AppendMenu = AppendMenuW(hMenu, uFlags, uIDNewItem, p)
+    AB4C_Drop(p, StrPtr(lpNewItem))
+End Function
+
+Function InsertMenu(hMenu As HMENU, uPosition As DWord, uFlags As DWord, uIDNewItem As DWord, lpNewItem As BytePtr) As Long
+    Dim p As BytePtr
+    p = AB4C_MenuWide(uFlags, lpNewItem)
+    InsertMenu = InsertMenuW(hMenu, uPosition, uFlags, uIDNewItem, p)
+    AB4C_Drop(p, lpNewItem)
+End Function
+
+Function ModifyMenu(hMenu As HMENU, pos As DWord, flags As DWord, id As HMENU, item As BytePtr) As Long
+    Dim p As BytePtr
+    p = AB4C_MenuWide(flags, item)
+    ModifyMenu = ModifyMenuW(hMenu, pos, flags, id, p)
+    AB4C_Drop(p, item)
+End Function
+
+Function BasicMsgWide(hWnd As HWND, text As BytePtr, title As BytePtr, typ As DWord) As Long
+    Dim a As BytePtr, b As BytePtr
+    a = AB4C_WidePtr(text)
+    b = AB4C_WidePtr(title)
+    BasicMsgWide = MessageBoxW(hWnd, a, b, typ)
+    AB4C_Drop(a, text)
+    AB4C_Drop(b, title)
+End Function
+
+' ---------- 文字列（ActBa64 の StrUtils.abp と同じ） ----------
+
+Function StrU_ToLowerChar(c As Long) As Long
+    StrU_ToLowerChar = c
+    If c >= &H41 And c <= &H5A Then StrU_ToLowerChar = c + 32
+End Function
+
+Function Lower$(s As String) As String
+    Dim p As BytePtr, i As Long, n As Long, r As String
+    n = Len(s)
+    If n = 0 Then
+        Lower$ = ""
+        Exit Function
+    End If
+    r = Mid$(s, 1, n)
+    p = StrPtr(r)
+    For i = 0 To n - 1
+        p[i] = StrU_ToLowerChar(p[i]) As Byte
+    Next
+    Lower$ = r
+End Function
+
+Function StartsWithCI(s As String, prefix As String) As Long
+    Dim m As Long, i As Long, a As BytePtr, b As BytePtr
+    StartsWithCI = 0
+    m = Len(prefix)
+    If Len(s) < m Then Exit Function
+    a = StrPtr(s)
+    b = StrPtr(prefix)
+    For i = 0 To m - 1
+        If StrU_ToLowerChar(a[i]) <> StrU_ToLowerChar(b[i]) Then Exit Function
+    Next
+    StartsWithCI = 1
+End Function
+
+Function InStrCI(hay As String, needle As String) As Long
+    InStrCI = InStr(1, Lower$(hay), Lower$(needle))
+End Function
