@@ -11,6 +11,7 @@ AB 4.20 の DirectX の `CImage2D` を D3D11 で使えるようにした更新�
   - 条件の `Not` も同じくビット反転にしました。`If Not x Then` は x が 1 のとき `Not 1` = -2 なので真です（これまでは偽）。`Const TRUE = 1` や Win32 の `BOOL` を返す API に `Not` を付けて判定しているときは、`If f() = 0 Then` に書き換えてください。中身が比較や `true`（-1）/ `false`（0）のときは変わりません。
   - `i < n And IsSpace(s[i])` のように、左辺の比較で右辺の読み出しを守る書き方は、右辺も読むようになります。比較どうしにするか、`If` を入れ子にしてください。コンパイラ自身のこの書き方は直しました。
 - `TypeDef LONGLONG = Int64` / `TypeDef ULONGLONG = QWord` の別名を 64bit の整数にしました（別名の別名も）。これまでは「64 ビット整数には対応していません」の警告を出して 32bit の Long / DWord の別名にしていたため、DxLib の `As ULONGLONG` の引数などが 4 バイトになっていました。
+- `TypeDef` した基本型の別名（`Byte` / `Word` / `Integer` / `DWord` / `Long` / `Single` / `Double` / `Char`、別名の別名も）を、元の型と同じに扱うようにしました（AB 4.24 と同じ）。これまでは大きさしか引き継がず、`TypeDef MyDW = DWord` の変数を Double へ入れると &HFFFFFFFF が -1 に、`TypeDef MyI = Integer` の変数は 40000 のまま（AB 4.24 は -25536）、`Single` の別名の変数は整数として扱われていました。Include の `D3DCOLOR` / `HIMC`（DWord）と `WCHAR` / `INTERNET_PORT`（Word）も同じく元の型になります。
 - `*Int64` / `*QWord` を、仮引数・戻り値・Type / Class のメンバ・`TypeDef P = *Int64` でも 8 バイトの整数を指すポインタにしました。これまでは警告を出して `*Long` / `*DWord` として読んでいたため、`v[i]` が 4 バイトずつ読み書きしていました。
 
 ### ProjectEditor
@@ -30,6 +31,7 @@ AB 4.20 の DirectX の `CImage2D` を D3D11 で使えるようにした更新�
 - `t_and_bitcond`（条件の `And` / `Or` / `Not` がビット演算になること）を足しました。
 - `t_int64_typedef`（`TypeDef` した Int64 / QWord の別名が 64bit になること）を足しました。
 - `t_int64_ptr_more`（仮引数・戻り値・メンバ・TypeDef の `*Int64` / `*QWord`）を足しました。
+- `t_typedef_prim`（基本型の別名が元の型と同じになること）を足しました。
 
 ### 内部の整理（動きは同じ）
 
