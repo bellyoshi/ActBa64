@@ -1,0 +1,231 @@
+' すべて検索。プロジェクトのソース全部（プロジェクトが無ければ開いている文書）から探し、
+' メッセージ窓に「  ファイル(行): 行の中身」の形で一覧を出す。行をクリックするとそこへ飛び、一致した所を選ぶ。
+' 開いている文書は保存前の中身を探す。開いていないファイルはディスクから読む。
+
+Const IDM_FINDALL = 1204
+Const FINDALL_MAX = 1000
+Const FINDALL_LINE_MAX = 200
+
+Dim g_findAllMode As Long        ' 1 なら検索ダイアログは「すべて検索」として開く（Enter ですべて検索）
+Dim g_findAllPending As Long     ' ダイアログの「すべて検索」が押された（閉じてから走らせる）
+Dim g_faNeedle As String         ' 最後にすべて検索した語（一覧の行から飛んだとき選ぶ）
+Dim g_faCase As Long
+Dim g_faOut As String
+Dim g_faHits As Long
+Dim g_faFiles As Long
+
+' 行の中身を一覧用に: 前の空白とタブを落とし、長ければ UTF-8 の文字の切れ目で切る
+Function FindAll_LineText$(p As *Byte, ByVal s As Long, ByVal e As Long) As String
+    Dim n As Long
+    FindAll_LineText$ = ""
+    While s < e
+        If p[s] <> 32 And p[s] <> 9 Then Exit While
+        s = s + 1
+    Wend
+    If e > s Then
+        If p[e - 1] = 13 Then e = e - 1
+    End If
+    n = e - s
+    If n <= 0 Then Exit Function
+    If n > FINDALL_LINE_MAX Then
+        n = FINDALL_LINE_MAX
+        While n > 0
+            If p[s + n] < &H80 Or p[s + n] > &HBF Then Exit While
+            n = n - 1
+        Wend
+    End If
+    FindAll_LineText$ = Enc_CopyBytes$(VarPtr(p[s]), n)
+End Function
+
+Function FindAll_LineEnd(p As *Byte, ByVal i As Long, ByVal n As Long) As Long
+    While i < n
+        If p[i] = 10 Then Exit While
+        i = i + 1
+    Wend
+    FindAll_LineEnd = i
+End Function
+
+Function FindAll_Fold(ByVal c As Long, ByVal matchCase As Long) As Long
+    FindAll_Fold = c
+    If matchCase <> 0 Then Exit Function
+    If c >= 65 And c <= 90 Then FindAll_Fold = c + 32
+End Function
+
+' p[i..] が needle（先頭の 1 バイトは一致済み）と同じなら 1
+Function FindAll_Eq(p As *Byte, np As *Byte, ByVal i As Long, ByVal nn As Long, ByVal matchCase As Long) As Long
+    Dim k As Long
+    FindAll_Eq = 0
+    For k = 1 To nn - 1
+        If FindAll_Fold(p[i + k], matchCase) <> FindAll_Fold(np[k], matchCase) Then Exit Function
+    Next
+    FindAll_Eq = 1
+End Function
+
+Sub FindAll_AddHit(shown As String, ByVal lineNo As Long, p As *Byte, ByVal s As Long, ByVal e As Long)
+    g_faOut = g_faOut + "  " + shown + "(" + EditorGutter_Num$(lineNo) + "): " + FindAll_LineText$(p, s, e) + Chr$(13) + Chr$(10)
+    g_faHits = g_faHits + 1
+End Sub
+
+' 1 行に何度あっても 1 行として出す
+Sub FindAll_ScanText(text As String, shown As String, needle As String, ByVal matchCase As Long)
+    Dim p As *Byte, np As *Byte
+    Dim n As Long, nn As Long, i As Long, ls As Long, lineNo As Long, c0 As Long, e As Long, before As Long
+    n = Len(text)
+    nn = Len(needle)
+    If nn = 0 Or n < nn Then Exit Sub
+    p = StrPtr(text)
+    np = StrPtr(needle)
+    c0 = FindAll_Fold(np[0], matchCase)
+    before = g_faHits
+    lineNo = 1
+    ls = 0
+    i = 0
+    While i <= n - nn
+        If p[i] = 10 Then
+            lineNo = lineNo + 1
+            ls = i + 1
+            i = i + 1
+        ElseIf FindAll_Fold(p[i], matchCase) <> c0 Then
+            i = i + 1
+        ElseIf FindAll_Eq(p, np, i, nn, matchCase) = 0 Then
+            i = i + 1
+        Else
+            e = FindAll_LineEnd(p, i, n)
+            FindAll_AddHit(shown, lineNo, p, ls, e)
+            If g_faHits >= FINDALL_MAX Then Exit While
+            i = e
+        End If
+    Wend
+    If g_faHits > before Then g_faFiles = g_faFiles + 1
+End Sub
+
+' 開いている文書なら編集中の中身、開いていなければファイルの中身
+Function FindAll_TextOf$(path As String) As String
+    Dim i As Long
+    If g_activeChild <> 0 And g_activeChild <> g_hProject Then
+        If ProjSamePath(g_docPath, path) <> 0 Then
+            FindAll_TextOf$ = TextBuf_GetConfirmed$()
+            Exit Function
+        End If
+    End If
+    For i = 0 To 7
+        If g_docUsed(i) <> 0 And g_docHwnd(i) <> g_activeChild Then
+            If ProjSamePath(g_docPathSlot(i), path) <> 0 Then
+                FindAll_TextOf$ = g_docText(i)
+                Exit Function
+            End If
+        End If
+    Next
+    FindAll_TextOf$ = ProjLoadBody$(path)
+End Function
+
+Sub FindAll_ScanPath(path As String, shown As String)
+    Dim text As String
+    If g_faHits >= FINDALL_MAX Then Exit Sub
+    If Len(path) = 0 Then Exit Sub
+    text = FindAll_TextOf$(path)
+    FindAll_ScanText(text, shown, g_faNeedle, g_faCase)
+End Sub
+
+' 表に出ている文書が一覧の前に来るよう、前面の文書から
+Function FindAll_ScanOpenDocs() As Long
+    Dim i As Long
+    FindAll_ScanOpenDocs = 0
+    If g_activeChild <> 0 And g_activeChild <> g_hProject And Len(g_docPath) > 0 Then
+        FindAll_ScanPath(g_docPath, g_docPath)
+        FindAll_ScanOpenDocs = 1
+    End If
+    For i = 0 To 7
+        If g_docUsed(i) <> 0 And g_docHwnd(i) <> g_activeChild And Len(g_docPathSlot(i)) > 0 Then
+            FindAll_ScanPath(g_docPathSlot(i), g_docPathSlot(i))
+            FindAll_ScanOpenDocs = 1
+        End If
+    Next
+End Function
+
+Function FindAll_ScanProject() As Long
+    Dim i As Long
+    FindAll_ScanProject = g_projCount
+    For i = 0 To g_projCount - 1
+        FindAll_ScanPath(g_projFull(i), g_projRel(i))
+    Next
+End Function
+
+Function FindAll_Head$() As String
+    Dim q As String
+    q = Chr$(34)
+    FindAll_Head$ = UiText$(UI_FIND_ALL) + ": " + q + g_faNeedle + q + "  " + EditorGutter_Num$(g_faHits) + UiText$(UI_FINDALL_HITS)
+    If g_faHits > 0 Then FindAll_Head$ = FindAll_Head$ + " / " + EditorGutter_Num$(g_faFiles) + UiText$(UI_FINDALL_FILES)
+    FindAll_Head$ = FindAll_Head$ + Chr$(13) + Chr$(10)
+End Function
+
+Sub EditorFindAll_Run(needle As String, ByVal matchCase As Long)
+    Dim found As Long
+    If Len(needle) = 0 Then Exit Sub
+    g_faNeedle = needle
+    g_faCase = matchCase
+    g_faOut = ""
+    g_faHits = 0
+    g_faFiles = 0
+    If Len(g_projectPath) > 0 Then
+        found = FindAll_ScanProject()
+    Else
+        found = FindAll_ScanOpenDocs()
+    End If
+    If found = 0 Then
+        UiMsgBox(hMainWnd, UiText$(UI_FINDALL_NOFILE), UiText$(UI_FIND_ALL))
+        Exit Sub
+    End If
+    If g_faHits >= FINDALL_MAX Then g_faOut = g_faOut + UiText$(UI_FINDALL_MORE) + Chr$(13) + Chr$(10)
+    MessageWnd_Open(hMainWnd)
+    MessageWnd_SetText(FindAll_Head$() + g_faOut)
+    MessageWnd_ScrollTop()
+    g_faOut = ""
+End Sub
+
+Sub EditorFindAll_RunPending()
+    If g_findAllPending = 0 Then Exit Sub
+    g_findAllPending = 0
+    EditorFindAll_Run(g_findNeedle, g_findCase)
+End Sub
+
+' 一覧の行から飛んだあと、その行の中の一致を選ぶ（F3 で続きを探せるよう検索語も移す）
+Sub EditorFindAll_Mark(path As String, ByVal srcLine As Long)
+    Dim hay As String
+    Dim s As Long, hit As Long
+    If Len(g_faNeedle) = 0 Then Exit Sub
+    If g_activeChild = 0 Or g_activeChild = g_hProject Then Exit Sub
+    If ProjSamePath(g_docPath, path) = 0 Then Exit Sub
+    hay = TextBuf_GetConfirmed$()
+    s = TextBuf_IndexFromLineCol(srcLine, 0)
+    hit = FindText_FwdRest(hay, g_faNeedle, s, g_faCase)
+    If hit < 0 Then Exit Sub
+    If hit + Len(g_faNeedle) > FindAll_LineEnd(StrPtr(hay), s, Len(hay)) Then Exit Sub
+    g_findNeedle = g_faNeedle
+    g_findCase = g_faCase
+    EditorFind_Select(g_activeChild, hit, Len(g_faNeedle))
+End Sub
+
+#ifdef _LINUX
+Sub EditorFindAll_Show()
+    Dim t As String
+    t = g_findNeedle
+    If LxDlg_Input(UiText$(UI_FIND_ALL), t) = 0 Then Exit Sub
+    If Len(t) = 0 Then Exit Sub
+    g_findNeedle = t
+    EditorFindAll_Run(t, g_findCase)
+End Sub
+#else
+Sub EditorFindAll_Show()
+    g_findAllMode = 1
+    EditorFind_Show()
+    g_findAllMode = 0
+End Sub
+#endif
+
+Function EditorFindAll_Cmd(ByVal id As Long) As Long
+    EditorFindAll_Cmd = 0
+    If id <> IDM_FINDALL Then Exit Function
+    EditorFindAll_Show()
+    EditorFindAll_Cmd = 1
+End Function
