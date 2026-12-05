@@ -1,0 +1,487 @@
+' AdExpr - ウォッチ式の計算（w <式>）。
+'   式 := 項 { (+ | -) 項 }。強い順に 単項の - / +、* と /、\、Mod、+ と -（AB と同じ順）。括弧も使える
+'   一番小さい単位は、数（10・1.5・2E3・&HFF）か、変数の式（p と同じ: 名前 / .メンバ / ->メンバ / (添字) / [添字]）。
+'   添字の中にも式が書ける（a(i + 1)）。変数の式の空白は無視する
+'   値は整数（Int64）か Double。/ はいつも Double、\ と Mod は整数にしてから求める
+'   変数の式 1 つだけ（数や演算子が無い）なら、p と同じ形で見せる（String・Type・配列もそのまま）
+
+Const AX_INT = 0
+Const AX_DBL = 1
+' 数でない（String・Type・配列）。g_axObj が その変数の式
+Const AX_OBJ = 2
+
+Dim g_axS As String
+Dim g_axPos As Long
+Dim g_axK As Long
+Dim g_axI As Int64
+Dim g_axD As Double
+' 最後に読んだ変数の式（空白を取り、添字は数にしたもの）と、数でない値の変数の式
+Dim g_axPath As String
+Dim g_axObj As String
+' 読んだ項（数・変数）と演算子の数（変数の式 1 つだけかを見る）
+Dim g_axPrims As Long
+Dim g_axOps As Long
+
+' 空白とタブを飛ばし、今の 1 文字（終わりなら ""）
+Function AxCh$() As String
+    While g_axPos <= Len(g_axS) And (Mid$(g_axS, g_axPos, 1) = " " Or Mid$(g_axS, g_axPos, 1) = Chr$(9))
+        g_axPos = g_axPos + 1
+    Wend
+    AxCh$ = Mid$(g_axS, g_axPos, 1)
+End Function
+
+' p 文字目を小文字にした文字コード（終わりなら 32）
+Function AxLow(p As Long) As Long
+    AxLow = Asc(Mid$(g_axS, p, 1) + " ") Or 32
+End Function
+
+Function AxIsDigit(p As Long) As Long
+    Dim c As Long
+    c = Asc(Mid$(g_axS, p, 1) + " ")
+    AxIsDigit = 0
+    If c >= 48 And c <= 57 Then AxIsDigit = 1
+End Function
+
+' 今の所が Mod（大文字小文字は見ない。後ろが名前の文字なら Mod ではない）
+Function AxIsMod() As Long
+    AxIsMod = 0
+    If AxCh$() = "" Then Exit Function
+    If AxLow(g_axPos) <> 109 Or AxLow(g_axPos + 1) <> 111 Or AxLow(g_axPos + 2) <> 100 Then Exit Function
+    If AdIsNameCh(Asc(Mid$(g_axS, g_axPos + 3, 1) + " ")) <> 0 Then Exit Function
+    AxIsMod = 1
+End Function
+
+Sub AxBad()
+    If g_aeErr <> "" Then Exit Sub
+    g_aeErr = "bad expression at: " + Mid$(g_axS, g_axPos)
+    If g_axPos > Len(g_axS) Then g_aeErr = "missing value at the end"
+End Sub
+
+' ---- 二項の演算 ----
+
+Function AxToDbl(k As Long, i As Int64, d As Double) As Double
+    AxToDbl = d
+    If k = AX_INT Then AxToDbl = i
+End Function
+
+Function AxToInt(k As Long, i As Int64, d As Double) As Int64
+    AxToInt = i
+    If k = AX_DBL Then AxToInt = d
+End Function
+
+' 左（lk li ld。数でないなら lo がその変数の式）と今の値（右）から、今の値を作る
+Sub AxApply(op As String, lk As Long, li As Int64, ld As Double, lo As String)
+    If lk = AX_OBJ Then g_aeErr = "not a number: " + lo
+    If lk <> AX_OBJ And g_axK = AX_OBJ Then g_aeErr = "not a number: " + g_axObj
+    If g_aeErr <> "" Then Exit Sub
+    If op = "/" Then
+        AxDivide(AxToDbl(lk, li, ld), AxToDbl(g_axK, g_axI, g_axD))
+    ElseIf op = Chr$(92) Or op = "Mod" Then
+        AxIntDiv(op, AxToInt(lk, li, ld), AxToInt(g_axK, g_axI, g_axD))
+    ElseIf lk = AX_INT And g_axK = AX_INT Then
+        AxIntOp(op, li)
+    Else
+        AxDblOp(op, AxToDbl(lk, li, ld), AxToDbl(g_axK, g_axI, g_axD))
+    End If
+End Sub
+
+Sub AxDivide(a As Double, b As Double)
+    If b = 0 Then g_aeErr = "division by zero"
+    If b = 0 Then Exit Sub
+    g_axK = AX_DBL
+    g_axD = a / b
+End Sub
+
+Sub AxIntDiv(op As String, a As Int64, b As Int64)
+    If b = 0 Then g_aeErr = "division by zero"
+    If b = 0 Then Exit Sub
+    g_axK = AX_INT
+    If op = "Mod" Then
+        g_axI = a Mod b
+    Else
+        g_axI = a \ b
+    End If
+End Sub
+
+Sub AxIntOp(op As String, a As Int64)
+    If op = "+" Then g_axI = a + g_axI
+    If op = "-" Then g_axI = a - g_axI
+    If op = "*" Then g_axI = a * g_axI
+End Sub
+
+Sub AxDblOp(op As String, a As Double, b As Double)
+    g_axK = AX_DBL
+    If op = "+" Then g_axD = a + b
+    If op = "-" Then g_axD = a - b
+    If op = "*" Then g_axD = a * b
+End Sub
+
+' ---- 式を読む（強いものほど下） ----
+
+Sub AxAdd()
+    Dim op As String, k As Long, i As Int64, d As Double, o As String
+    AxMod()
+    op = AxCh$()
+    While g_aeErr = "" And (op = "+" Or op = "-") And Mid$(g_axS, g_axPos, 2) <> "->"
+        k = g_axK
+        i = g_axI
+        d = g_axD
+        o = g_axObj
+        g_axPos = g_axPos + 1
+        g_axOps = g_axOps + 1
+        AxMod()
+        If g_aeErr = "" Then AxApply(op, k, i, d, o)
+        op = AxCh$()
+    Wend
+End Sub
+
+Sub AxMod()
+    Dim k As Long, i As Int64, d As Double, o As String
+    AxIDiv()
+    While g_aeErr = "" And AxIsMod() <> 0
+        k = g_axK
+        i = g_axI
+        d = g_axD
+        o = g_axObj
+        g_axPos = g_axPos + 3
+        g_axOps = g_axOps + 1
+        AxIDiv()
+        If g_aeErr = "" Then AxApply("Mod", k, i, d, o)
+    Wend
+End Sub
+
+Sub AxIDiv()
+    Dim k As Long, i As Int64, d As Double, o As String
+    AxMul()
+    While g_aeErr = "" And AxCh$() = Chr$(92)
+        k = g_axK
+        i = g_axI
+        d = g_axD
+        o = g_axObj
+        g_axPos = g_axPos + 1
+        g_axOps = g_axOps + 1
+        AxMul()
+        If g_aeErr = "" Then AxApply(Chr$(92), k, i, d, o)
+    Wend
+End Sub
+
+Sub AxMul()
+    Dim op As String, k As Long, i As Int64, d As Double, o As String
+    AxUnary()
+    op = AxCh$()
+    While g_aeErr = "" And (op = "*" Or op = "/")
+        k = g_axK
+        i = g_axI
+        d = g_axD
+        o = g_axObj
+        g_axPos = g_axPos + 1
+        g_axOps = g_axOps + 1
+        AxUnary()
+        If g_aeErr = "" Then AxApply(op, k, i, d, o)
+        op = AxCh$()
+    Wend
+End Sub
+
+Sub AxUnary()
+    Dim c As String
+    c = AxCh$()
+    If c <> "-" And c <> "+" Then
+        AxPrim()
+        Exit Sub
+    End If
+    g_axPos = g_axPos + 1
+    g_axOps = g_axOps + 1
+    AxUnary()
+    If g_aeErr <> "" Or c = "+" Then Exit Sub
+    If g_axK = AX_OBJ Then g_aeErr = "not a number: " + g_axObj
+    If g_axK = AX_INT Then g_axI = 0 - g_axI
+    If g_axK = AX_DBL Then g_axD = 0 - g_axD
+End Sub
+
+Sub AxPrim()
+    Dim c As String
+    c = AxCh$()
+    If c = "(" Then
+        AxParen()
+    ElseIf AxIsDigit(g_axPos) <> 0 Or c = "." Or c = "&" Then
+        AxNum()
+    ElseIf c <> "" And AdIsNameCh(Asc(c)) <> 0 Then
+        AxPath()
+    Else
+        AxBad()
+    End If
+End Sub
+
+Sub AxParen()
+    g_axPos = g_axPos + 1
+    AxAdd()
+    If g_aeErr <> "" Then Exit Sub
+    If AxCh$() <> ")" Then g_aeErr = "missing )"
+    If g_aeErr = "" Then g_axPos = g_axPos + 1
+End Sub
+
+' ---- 数 ----
+
+' 10 進（整数・小数・E の指数）と &H の 16 進
+Sub AxNum()
+    g_axPrims = g_axPrims + 1
+    If Mid$(g_axS, g_axPos, 1) = "&" Then
+        AxHex()
+    Else
+        AxDec()
+    End If
+End Sub
+
+Sub AxDec()
+    Dim st As Long, isD As Long, em As Long
+    st = g_axPos
+    isD = 0
+    AxDigits()
+    If Mid$(g_axS, g_axPos, 1) = "." Then
+        isD = 1
+        g_axPos = g_axPos + 1
+        AxDigits()
+    End If
+    em = g_axPos
+    If AxLow(g_axPos) = 101 And AxExpAt() <> 0 Then isD = 1
+    If g_axPos - st = 1 And Mid$(g_axS, st, 1) = "." Then g_aeErr = "bad number: ."
+    If g_aeErr <> "" Then Exit Sub
+    If isD <> 0 Then
+        g_axK = AX_DBL
+        g_axD = AxScale(Val(Mid$(g_axS, st, em - st)), em)
+    Else
+        AxDecInt(st)
+    End If
+End Sub
+
+' 仮数に E の後の指数を掛ける（Val は E を読まない）。em は E の位置（無ければ数の後ろ）
+Function AxScale(m As Double, em As Long) As Double
+    Dim e As Long, k As Long
+    AxScale = m
+    If em >= g_axPos Then Exit Function
+    e = Val(Mid$(g_axS, em + 1, g_axPos - em - 1))
+    For k = 1 To Abs(e)
+        If e > 0 Then AxScale = AxScale * 10
+        If e < 0 Then AxScale = AxScale / 10
+    Next
+End Function
+
+Sub AxDigits()
+    While AxIsDigit(g_axPos) <> 0
+        g_axPos = g_axPos + 1
+    Wend
+End Sub
+
+' E の後に数（符号も）があれば、それまで読んで 1
+Function AxExpAt() As Long
+    Dim p As Long, c As String
+    AxExpAt = 0
+    p = g_axPos + 1
+    c = Mid$(g_axS, p, 1)
+    If c = "+" Or c = "-" Then p = p + 1
+    If AxIsDigit(p) = 0 Then Exit Function
+    g_axPos = p
+    AxDigits()
+    AxExpAt = 1
+End Function
+
+Sub AxDecInt(st As Long)
+    Dim k As Long
+    g_axK = AX_INT
+    g_axI = 0
+    For k = st To g_axPos - 1
+        g_axI = g_axI * 10 + (Asc(Mid$(g_axS, k, 1)) - 48)
+    Next
+End Sub
+
+Sub AxHex()
+    Dim n As Long, c As Long
+    If AxLow(g_axPos + 1) <> 104 Then
+        AxBad()
+        Exit Sub
+    End If
+    g_axPos = g_axPos + 2
+    g_axK = AX_INT
+    g_axI = 0
+    n = 0
+    c = AxHexDigit(g_axPos)
+    While c >= 0
+        g_axI = g_axI * 16 + c
+        n = n + 1
+        g_axPos = g_axPos + 1
+        c = AxHexDigit(g_axPos)
+    Wend
+    If n = 0 Then g_aeErr = "bad number: &H"
+End Sub
+
+Function AxHexDigit(p As Long) As Long
+    Dim c As Long
+    c = AxLow(p)
+    AxHexDigit = -1
+    If AxIsDigit(p) <> 0 Then AxHexDigit = c - 48
+    If c >= 97 And c <= 102 Then AxHexDigit = c - 87
+End Function
+
+' ---- 変数の式 ----
+
+Sub AxPath()
+    Dim p As String
+    g_axPrims = g_axPrims + 1
+    p = AxPathText$()
+    If g_aeErr <> "" Then Exit Sub
+    g_axPath = p
+    If AdEval(p) = 0 Then Exit Sub
+    AxFromEval(p)
+End Sub
+
+' 名前に . / -> / ( / [ をつなげた所まで読み、空白を取って添字を数にした式にする
+Function AxPathText$() As String
+    Dim s As String, c As String
+    s = AdEvIdent$(g_axS, g_axPos)
+    c = AxCh$()
+    While g_aeErr = "" And (c = "." Or c = "(" Or c = "[" Or Mid$(g_axS, g_axPos, 2) = "->")
+        s = s + AxPathStep$(c)
+        c = AxCh$()
+    Wend
+    AxPathText$ = s
+End Function
+
+Function AxPathStep$(c As String) As String
+    If c = "(" Or c = "[" Then
+        AxPathStep$ = AxIndex$(c)
+        Exit Function
+    End If
+    AxPathStep$ = "."
+    If c <> "." Then AxPathStep$ = "->"
+    g_axPos = g_axPos + Len(AxPathStep$)
+    AxCh$()
+    AxPathStep$ = AxPathStep$ + AdEvIdent$(g_axS, g_axPos)
+End Function
+
+' ( か [ から対になる閉じ括弧までを式として求め、"(" + 数 + ")" にする
+Function AxIndex$(open As String) As String
+    Dim k As Long, depth As Long, c As String, n As Int64
+    AxIndex$ = ""
+    k = g_axPos + 1
+    depth = 1
+    While k <= Len(g_axS) And depth > 0
+        c = Mid$(g_axS, k, 1)
+        If c = "(" Or c = "[" Then depth = depth + 1
+        If c = ")" Or c = "]" Then depth = depth - 1
+        k = k + 1
+    Wend
+    If depth > 0 Then g_aeErr = "missing " + AdCloseOf$(open)
+    If depth > 0 Then Exit Function
+    If AxSubInt(Mid$(g_axS, g_axPos + 1, k - g_axPos - 2), n) = 0 Then Exit Function
+    g_axPos = k
+    AxIndex$ = open + Str$(n) + AdCloseOf$(open)
+End Function
+
+' 添字の式を求めて整数を n に。読んでいる途中の式（g_ax*）は元に戻す
+Function AxSubInt(s As String, ByRef n As Int64) As Long
+    Dim os As String, op As Long, k As Long, path As String, obj As String, prims As Long, ops As Long
+    os = g_axS
+    op = g_axPos
+    path = g_axPath
+    obj = g_axObj
+    prims = g_axPrims
+    ops = g_axOps
+    AxSubInt = AxRun(s)
+    k = g_axK
+    n = g_axI
+    g_axS = os
+    g_axPos = op
+    g_axPath = path
+    g_axObj = obj
+    g_axPrims = prims
+    g_axOps = ops
+    If AxSubInt = 0 Then Exit Function
+    If k = AX_DBL Then g_aeErr = "index must be an integer: " + s
+    If k = AX_OBJ Then g_aeErr = "not a number: " + s
+    If k <> AX_INT Then AxSubInt = 0
+End Function
+
+' AdEval の値（g_ae*）を数に。String・Type・配列は数でない
+Sub AxFromEval(p As String)
+    Dim vk As Long
+    vk = g_aeVk
+    If vk = VK_UDT And AdUdtScalar(g_aeArg) <> 0 Then vk = AdUdtScalar(g_aeArg)
+    g_axK = AX_OBJ
+    g_axObj = p
+    If g_aeCnt > 0 Or vk = VK_STRING Or vk = VK_UDT Then Exit Sub
+    If vk = VK_DOUBLE Or vk = VK_SINGLE Then
+        g_axK = AX_DBL
+        g_axD = AxReadReal(vk)
+        Exit Sub
+    End If
+    g_axK = AX_INT
+    g_axI = AdReadN(g_aeAddr, AdVkSize(vk, g_aeArg))
+    If vk = VK_LONG Or vk = VK_INTEGER Or vk = VK_LPTR Then g_axI = AdSigned(AdReadN(g_aeAddr, AdVkSize(vk, g_aeArg)), vk)
+End Sub
+
+Function AxReadReal(vk As Long) As Double
+    Dim d As Double, s As Single
+    d = 0
+    s = 0
+    If vk = VK_DOUBLE Then Ad_ReadMem(g_adHProc, g_aeAddr, VarPtr(d), 8, 0)
+    If vk = VK_SINGLE Then Ad_ReadMem(g_adHProc, g_aeAddr, VarPtr(s), 4, 0)
+    If vk = VK_SINGLE Then d = s
+    AxReadReal = d
+End Function
+
+' ---- 全体 ----
+
+' 式を最後まで読む。戻り値 1 : 値がある（g_axK ほか）  0 : 誤り（g_aeErr）
+Function AxRun(s As String) As Long
+    g_aeErr = ""
+    g_axS = s
+    g_axPos = 1
+    g_axPrims = 0
+    g_axOps = 0
+    g_axPath = ""
+    g_axObj = ""
+    AxAdd()
+    If g_aeErr = "" And AxCh$() <> "" Then AxBad()
+    AxRun = 1
+    If g_aeErr <> "" Then AxRun = 0
+End Function
+
+' 計算した値を 1 行に。整数は Long に入る範囲なら 8 桁、そうでなければ 16 桁の 16 進も付ける
+Function AxFmt$() As String
+    Dim hi As Int64, lo As Int64, q As QWord
+    If g_axK = AX_DBL Then
+        AxFmt$ = Str$(g_axD)
+        Exit Function
+    End If
+    hi = 65535
+    hi = hi * 65536 + 65535
+    lo = -2147483647
+    lo = lo - 1
+    AxFmt$ = Str$(g_axI)
+    If g_axI < lo Or g_axI > hi Then
+        AxFmt$ = AxFmt$ + " (&H" + AdWatchHex$(g_axI, 16) + ")"
+        Exit Function
+    End If
+    q = g_axI
+    If g_axI < 0 Then q = g_axI + hi + 1
+    AxFmt$ = AxFmt$ + " (&H" + AdWatchHex$(q, 8) + ")"
+End Function
+
+' w の答えの値（誤りは "error: ..."）。変数の式 1 つだけなら p と同じ形
+Function AdExprText$(s As String) As String
+    If AxRun(s) = 0 Then
+        AdExprText$ = "error: " + g_aeErr
+    ElseIf g_axPrims = 1 And g_axOps = 0 And g_axPath <> "" Then
+        AdExprText$ = AxPathVal$(g_axPath)
+    Else
+        AdExprText$ = AxFmt$()
+    End If
+End Function
+
+Function AxPathVal$(p As String) As String
+    If AdEval(p) <> 0 Then
+        AxPathVal$ = AdWatchVal$()
+    Else
+        AxPathVal$ = "error: " + g_aeErr
+    End If
+End Function
