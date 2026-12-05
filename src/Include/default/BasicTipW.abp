@@ -1,0 +1,120 @@
+' ツールバーのヒント（TTN_NEEDTEXT）。AB4 のプログラムは A 版の TOOLTIPTEXT の lpszText に文字列を入れて返す。
+' ActBa64 の文字列は UTF-8 なので、そのままでは CP932 として表示されて化ける。
+' CreateToolbarEx で作ったツールバーをサブクラス化し、ツールチップからヒントを求められたら:
+'   TTN_NEEDTEXTW（-530）: 親へ A 版の写しで TTN_NEEDTEXTA（-520）を送り、返った文字列（UTF-8。妥当でなければ CP932）を
+'     ワイドにして返す。親が何も入れなければ元の窓手続きへ（W 版を受ける親はこれまでどおり）。
+'   TTN_NEEDTEXTA（-520）: 元の窓手続きへ渡したあと、lpszText が妥当な UTF-8 なら CP932 にする。
+' リソースの番号（hinst が 0 でなく lpszText が 65536 未満）はそのまま。-linux は A 版のまま。
+
+Dim g_tipOld As VoidPtr
+Dim g_tipA(143) As Byte             ' A 版の TOOLTIPTEXT の写し（64bit は 136 バイト）
+Dim g_tipW As *Byte                 ' 返したワイドの文字列。次のヒントまで持つ
+Dim g_tipCp As *Byte                ' 返した CP932 の文字列。次のヒントまで持つ
+
+Function CreateToolbarEx(hWnd As HWND, ws As DWord, wID As DWord, nBitmaps As Long, hBMInst As HINSTANCE, wBMID As DWord, lpButtons As VoidPtr, iNumButtons As Long, dxButton As Long, dyButton As Long, dxBitmap As Long, dyBitmap As Long, uStructSize As DWord) As HWND
+    Dim h As HWND
+    h = BasicCreateToolbarEx(hWnd, ws, wID, nBitmaps, hBMInst, wBMID, lpButtons, iNumButtons, dxButton, dyButton, dxBitmap, dyBitmap, uStructSize)
+#ifndef _LINUX
+    If h <> 0 Then BasicTipAttach(h)
+#endif
+    CreateToolbarEx = h
+End Function
+
+' TOOLTIPTEXT の中の位置。lpszText は NMHDR の後ろ、szText はその後ろ（A は 80 バイト、W は 160 バイト）
+Function BasicTipText() As Long
+    BasicTipText = SizeOf(VoidPtr) * 3
+End Function
+
+Function BasicTipSz() As Long
+    BasicTipSz = SizeOf(VoidPtr) * 4
+End Function
+
+' hinst の位置。後ろに uFlags と lParam が SizeOf(VoidPtr) ずつ並ぶ
+Function BasicTipInst(wide As Long) As Long
+    BasicTipInst = BasicTipSz() + 80
+    If wide <> 0 Then BasicTipInst = BasicTipSz() + 160
+End Function
+
+Function BasicTipPtr(p As *Byte, at As Long) As *Byte
+    Dim q As *VoidPtr
+    q = (p + at) As *VoidPtr
+    BasicTipPtr = q[0] As *Byte
+End Function
+
+Sub BasicTipSetPtr(p As *Byte, at As Long, v As VoidPtr)
+    Dim q As *VoidPtr
+    q = (p + at) As *VoidPtr
+    q[0] = v
+End Sub
+
+' GWLP_WNDPROC = -4。どのツールバーも元の窓手続きは同じ（クラスの手続き）
+Sub BasicTipAttach(h As HWND)
+    Dim old As VoidPtr
+    old = SetWindowLongPtr(h, -4, AddressOf(BasicTipProc) As LONG_PTR) As VoidPtr
+    If g_tipOld = 0 Then g_tipOld = old
+End Sub
+
+Function BasicTipProc(hWnd As HWND, msg As DWord, wParam As WPARAM, lParam As LPARAM) As LRESULT
+    Dim code As Long, nm As *NMHDR
+    code = 0
+    nm = lParam As *NMHDR
+    If msg = &H4E And nm <> 0 Then code = nm->code As Long
+    BasicTipProc = 0
+    If code = -530 Then
+        If BasicTipAsk(hWnd, wParam, lParam As *Byte) <> 0 Then Exit Function
+    End If
+    BasicTipProc = CallWindowProc(g_tipOld, hWnd, msg, wParam, lParam)
+    If code = -520 Then BasicTipToCp(lParam As *Byte)
+End Function
+
+' W の求め（w）を、親へ A 版で尋ねて答える。答えたら 1
+Function BasicTipAsk(hWnd As HWND, wParam As WPARAM, w As *Byte) As Long
+    Dim a As *Byte, txt As *Byte, inst As VoidPtr
+    Dim ia As Long, iw As Long, ps As Long, nm As *NMHDR
+    BasicTipAsk = 0
+    a = VarPtr(g_tipA(0))
+    ia = BasicTipInst(0)
+    iw = BasicTipInst(1)
+    ps = SizeOf(VoidPtr)
+    FillMemory(a, ia + ps * 3, 0)
+    memcpy(a, w, BasicTipText())
+    nm = a As *NMHDR
+    nm->code = &HFFFFFDF8
+    memcpy(a + ia, w + iw, ps * 3)
+    BasicTipSetPtr(a, BasicTipText(), a + BasicTipSz())
+    SendMessageW(GetParent(hWnd), &H4E, wParam, a As LPARAM)
+    txt = BasicTipPtr(a, BasicTipText())
+    inst = BasicTipPtr(a, ia)
+    If txt = 0 Then Exit Function
+    If txt < 65536 And inst = 0 Then Exit Function
+    If txt >= 65536 Then
+        If txt[0] = 0 Then Exit Function
+        If g_tipW <> 0 Then free(g_tipW)
+        g_tipW = BasicWideOrRaw(txt)
+        If g_tipW = txt Then g_tipW = 0
+        If g_tipW = 0 Then Exit Function
+        txt = g_tipW
+    End If
+    BasicTipSetPtr(w, BasicTipText(), txt)
+    memcpy(w + iw, a + ia, ps * 3)
+    BasicTipAsk = 1
+End Function
+
+' A の答え（a）の lpszText が妥当な UTF-8（ASCII だけでない）なら CP932 にする
+Sub BasicTipToCp(a As *Byte)
+    Dim txt As *Byte, cp As *Byte, i As Long, hi As Long
+    txt = BasicTipPtr(a, BasicTipText())
+    If txt < 65536 Then Exit Sub
+    hi = 0
+    i = 0
+    While txt[i] <> 0
+        If txt[i] >= &H80 Then hi = 1
+        i = i + 1
+    Wend
+    If hi = 0 Then Exit Sub
+    cp = BasicAnsiPtr(txt)
+    If cp = txt Then Exit Sub
+    If g_tipCp <> 0 Then free(g_tipCp)
+    g_tipCp = cp
+    BasicTipSetPtr(a, BasicTipText(), cp)
+End Sub

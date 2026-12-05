@@ -1,5 +1,17 @@
 # リリースノート
 
+## v0.2.7（v0.2.6 からの変更点）
+
+ProjectEditor にプロジェクト全体を探す「すべて検索」を足した更新です。
+
+### ProjectEditor
+
+- **すべて検索**（編集 メニュー、Ctrl+Shift+F、検索ダイアログの「すべて検索」ボタン）を足しました。プロジェクトのソース全部（プロジェクトが無ければ開いている文書）から探し、一致した行をメッセージ窓に一覧で出します。一覧の行をクリックすると、そのファイルのその行へ移って一致を選びます（[projecteditor.md](./projecteditor.md)）。
+
+### Include
+
+- `CreateToolbarEx` のツールバーのヒントが文字化けしないようにしました。AB 4.20 のサンプル（TextEditor など）は `TTN_NEEDTEXT` で `lpszText` に文字列を入れて返しますが、UTF-8 のまま CP932 として表示されていました（[unicode-api.md](./unicode-api.md)）。
+
 ## v0.2.6（v0.2.5 からの変更点）
 
 AB 4.20 の DirectX の `CImage2D` を D3D11 で使えるようにした更新です。全角スペースのエラーを分かる文にし、ProjectEditor のエディタで Tab キーが効くようにしました。
