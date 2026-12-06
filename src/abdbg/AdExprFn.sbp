@@ -1,0 +1,489 @@
+' AdExprFn - ウォッチ式の関数（AdExpr の AxNode から呼ぶ）
+'   組み込み関数（パーサが AST_BUILTIN にするもの）:
+'     Len Asc Left$ Mid$ Right$ Str$ Chr$ RGB LOWORD HIWORD LOBYTE HIBYTE MAKELONG MAKEWORD MAKEINTRESOURCE
+'     VarPtr StrPtr SizeOf MakeStr
+'   Include の関数（パーサでは呼び出し。同じ名前の変数が無いときだけ関数として読む）:
+'     Abs Sgn Fix Int Sqr Min Max Val Hex$ Oct$ InStr Space$ String$ Lower$
+'     GetByte GetWord GetDWord GetSingle GetDouble
+'   値は abdbg 自身の同じ関数で求める（abdbg も同じ Include と同じ組み込みでビルドするので、プログラムと同じ答えになる）。
+'   アドレスから読むもの（MakeStr・Get*）はデバッグしているプロセスから読む。
+'   書くもの・確保するもの（memcpy・FillMemory・malloc・free）と AddressOf、ユーザーの関数は使えない
+
+' 引数を求めたときの、その引数の式（誤りの文に使う）と文字列の値
+Dim g_axArgObj As String
+Dim g_axArgS As String
+
+' ---- 引数 ----
+
+' 式 n を、外側の数え（項・演算子・変数の式）を変えずに求める。値は g_axK ほか。戻り値 1 : 求められた
+Function AxSub(n As Long) As Long
+    Dim path As String, obj As String, prims As Long, ops As Long
+    path = g_axPath
+    obj = g_axObj
+    prims = g_axPrims
+    ops = g_axOps
+    g_axObj = ""
+    AxNode(n)
+    g_axArgObj = ""
+    If g_axObj <> "" Then g_axArgObj = ": " + g_axObj
+    g_axPath = path
+    g_axObj = obj
+    g_axPrims = prims
+    g_axOps = ops
+    AxSub = 0
+    If g_aeErr = "" Then AxSub = 1
+End Function
+
+' 数の引数（Double は切り捨て）
+Function AxArgInt(n As Long, ByRef v As Int64) As Long
+    AxArgInt = 0
+    If AxSub(n) = 0 Then Exit Function
+    If g_axK = AX_STR Or g_axK = AX_OBJ Then g_aeErr = "not a number" + g_axArgObj
+    If g_aeErr <> "" Then Exit Function
+    v = AxToInt(g_axK, g_axI, g_axD)
+    AxArgInt = 1
+End Function
+
+Function AxArgDbl(n As Long, ByRef v As Double) As Long
+    AxArgDbl = 0
+    If AxSub(n) = 0 Then Exit Function
+    If g_axK = AX_STR Or g_axK = AX_OBJ Then g_aeErr = "not a number" + g_axArgObj
+    If g_aeErr <> "" Then Exit Function
+    v = AxToDbl(g_axK, g_axI, g_axD)
+    AxArgDbl = 1
+End Function
+
+' 文字列の引数（g_axArgS に）
+Function AxArgStr(n As Long) As Long
+    AxArgStr = 0
+    If AxSub(n) = 0 Then Exit Function
+    If g_axK <> AX_STR Then g_aeErr = "not a string" + g_axArgObj
+    If g_aeErr <> "" Then Exit Function
+    g_axArgS = g_axStr
+    AxArgStr = 1
+End Function
+
+' 下位 32bit を Long に（Long の引数を取る関数へ渡す）
+Function AxLo32(v As Int64) As Long
+    Dim l As Long
+    memcpy(VarPtr(l), VarPtr(v), 4)
+    AxLo32 = l
+End Function
+
+' ---- 答え ----
+
+Sub AxRetInt(v As Int64, what As String)
+    g_axK = AX_INT
+    g_axI = v
+    g_axObj = what
+End Sub
+
+Sub AxRetDbl(v As Double, what As String)
+    g_axK = AX_DBL
+    g_axD = v
+    g_axObj = what
+End Sub
+
+Sub AxRetStr(s As String, what As String)
+    g_axK = AX_STR
+    g_axStr = s
+    g_axObj = what
+End Sub
+
+' ---- 組み込み関数（AST_BUILTIN。num が種類、left / right / extra が 1〜3 番目の引数） ----
+
+Function AxBiName$(bi As Long) As String
+    AxBiName$ = "function"
+    If bi = BIK_LEN Then AxBiName$ = "Len"
+    If bi = BIK_ASC Then AxBiName$ = "Asc"
+    If bi = BIK_LEFT Then AxBiName$ = "Left$"
+    If bi = BIK_MID Then AxBiName$ = "Mid$"
+    If bi = BIK_RIGHT Then AxBiName$ = "Right$"
+    If bi = BIK_STR Then AxBiName$ = "Str$"
+    If bi = BIK_CHR Then AxBiName$ = "Chr$"
+    If bi = BIK_VARPTR Then AxBiName$ = "VarPtr"
+    If bi = BIK_STRPTR Then AxBiName$ = "StrPtr"
+    If bi = BIK_SIZEOF Then AxBiName$ = "SizeOf"
+    If bi = BIK_ADDRESSOF Then AxBiName$ = "AddressOf"
+    If bi = BIK_MALLOC Then AxBiName$ = "malloc"
+    If bi = BIK_FREE Then AxBiName$ = "free"
+    If bi = BIK_MEMCPY Then AxBiName$ = "memcpy"
+    If bi = BIK_FILLMEMORY Then AxBiName$ = "FillMemory"
+    If bi = BIK_MAKESTR Then AxBiName$ = "MakeStr"
+    If bi = BIK_ELM Then AxBiName$ = "Elm"
+End Function
+
+Sub AxBuiltin(n As Long)
+    Dim bi As Long, a0 As Long, a1 As Long, a2 As Long, what As String
+    bi = AxNumOf(n)
+    a0 = AxLeft(n)
+    a1 = AxRight(n)
+    a2 = AxExtra(n)
+    g_axOps = g_axOps + 1
+    what = AxBiName$(bi) + "(...)"
+    If bi = BIK_LEN Then
+        AxFnLen(a0, what)
+    ElseIf bi = BIK_ASC Or bi = BIK_LEFT Or bi = BIK_MID Or bi = BIK_RIGHT Then
+        AxFnStrPart(bi, a0, a1, a2, what)
+    ElseIf bi = BIK_STR Or bi = BIK_CHR Or bi = BIK_MAKESTR Or bi = BIK_MAKEINTRESOURCE Then
+        AxFnConv(bi, a0, what)
+    ElseIf bi = BIK_RGB Or bi = BIK_MAKELONG Or bi = BIK_MAKEWORD Then
+        AxFnMake(bi, a0, a1, a2, what)
+    ElseIf bi = BIK_LOWORD Or bi = BIK_HIWORD Or bi = BIK_LOBYTE Or bi = BIK_HIBYTE Then
+        AxFnPart(bi, a0, what)
+    ElseIf bi = BIK_VARPTR Or bi = BIK_STRPTR Then
+        AxFnPtr(bi, a0, what)
+    ElseIf bi = BIK_SIZEOF Then
+        AxFnSizeOf(a0, what)
+    Else
+        g_aeErr = AxBiName$(bi) + " cannot be used in a watch"
+    End If
+End Sub
+
+' Len: 文字列なら長さ。変数なら ActBa64 と同じく型のバイト数（配列は全体、Byte の配列は文字列として）
+Sub AxFnLen(a0 As Long, what As String)
+    Dim k As Long
+    k = AxKind(a0)
+    If (k = AST_VAR Or k = AST_MEMBER Or k = AST_INDEX Or k = AST_CALL) And AxIsLibCall(a0) = 0 Then
+        AxFnLenVar(a0, what)
+        Exit Sub
+    End If
+    If AxSub(a0) = 0 Then Exit Sub
+    If g_axK <> AX_STR Then g_aeErr = "Len of a number expression is not supported in a watch"
+    If g_aeErr = "" Then AxRetInt(Len(g_axStr), what)
+End Sub
+
+Sub AxFnLenVar(a0 As Long, what As String)
+    Dim p As String, vk As Long
+    p = AxPath$(a0)
+    If g_aeErr <> "" Then Exit Sub
+    If AdEval(p) = 0 Then Exit Sub
+    vk = g_aeVk
+    If vk = VK_STRING And g_aeCnt = 0 Then
+        AxRetInt(Len(AxReadStr$(AdReadP(g_aeAddr))), what)
+    ElseIf vk = VK_BYTE And g_aeCnt > 0 Then
+        AxRetInt(Len(AxReadCStr$(g_aeAddr, g_aeCnt)), what)
+    ElseIf g_aeCnt > 0 Then
+        AxRetInt(g_aeCnt * g_aeEsz, what)
+    ElseIf vk = VK_UDT Then
+        AxRetInt(AdTypeSize(g_aeArg), what)
+    Else
+        AxRetInt(AdVkSize(vk, g_aeArg), what)
+    End If
+End Sub
+
+' Asc / Left$ / Mid$ / Right$
+Sub AxFnStrPart(bi As Long, a0 As Long, a1 As Long, a2 As Long, what As String)
+    Dim s As String, i As Int64, j As Int64
+    If AxArgStr(a0) = 0 Then Exit Sub
+    s = g_axArgS
+    If bi = BIK_ASC Then
+        AxRetInt(Asc(s), what)
+        Exit Sub
+    End If
+    If AxArgInt(a1, i) = 0 Then Exit Sub
+    If bi = BIK_LEFT Then
+        AxRetStr(Left$(s, AxLo32(i)), what)
+    ElseIf bi = BIK_RIGHT Then
+        AxRetStr(Right$(s, AxLo32(i)), what)
+    ElseIf a2 < 0 Then
+        AxRetStr(Mid$(s, AxLo32(i)), what)
+    Else
+        If AxArgInt(a2, j) = 0 Then Exit Sub
+        AxRetStr(Mid$(s, AxLo32(i), AxLo32(j)), what)
+    End If
+End Sub
+
+' Str$ / Chr$ / MakeStr / MAKEINTRESOURCE
+Sub AxFnConv(bi As Long, a0 As Long, what As String)
+    Dim i As Int64
+    If bi = BIK_STR Then
+        If AxSub(a0) = 0 Then Exit Sub
+        If g_axK = AX_STR Or g_axK = AX_OBJ Then g_aeErr = "not a number" + g_axArgObj
+        If g_aeErr <> "" Then Exit Sub
+        If g_axK = AX_DBL Then
+            AxRetStr(Str$(g_axD), what)
+        Else
+            AxRetStr(Str$(g_axI), what)
+        End If
+        Exit Sub
+    End If
+    If AxArgInt(a0, i) = 0 Then Exit Sub
+    If bi = BIK_CHR Then
+        AxRetStr(Chr$(AxLo32(i)), what)
+    ElseIf bi = BIK_MAKESTR Then
+        AxRetStr(AxReadCStr$(i, AX_MAX_STR), what)
+    Else
+        AxRetInt(i, what)
+    End If
+End Sub
+
+' RGB(r, g, b) / MAKELONG(lo, hi) / MAKEWORD(lo, hi)
+Sub AxFnMake(bi As Long, a0 As Long, a1 As Long, a2 As Long, what As String)
+    Dim a As Int64, b As Int64, c As Int64
+    If AxArgInt(a0, a) = 0 Then Exit Sub
+    If AxArgInt(a1, b) = 0 Then Exit Sub
+    If bi = BIK_RGB Then
+        If AxArgInt(a2, c) = 0 Then Exit Sub
+        AxRetInt(RGB(AxLo32(a), AxLo32(b), AxLo32(c)), what)
+    ElseIf bi = BIK_MAKELONG Then
+        AxRetInt(MAKELONG(AxLo32(a), AxLo32(b)), what)
+    Else
+        AxRetInt(MAKEWORD(AxLo32(a), AxLo32(b)), what)
+    End If
+End Sub
+
+' LOWORD / HIWORD / LOBYTE / HIBYTE（下位 32bit から）
+Sub AxFnPart(bi As Long, a0 As Long, what As String)
+    Dim a As Int64, l As Long
+    If AxArgInt(a0, a) = 0 Then Exit Sub
+    l = AxLo32(a)
+    If bi = BIK_LOWORD Then AxRetInt(LOWORD(l), what)
+    If bi = BIK_HIWORD Then AxRetInt(HIWORD(l), what)
+    If bi = BIK_LOBYTE Then AxRetInt(LOBYTE(l), what)
+    If bi = BIK_HIBYTE Then AxRetInt(HIBYTE(l), what)
+End Sub
+
+' VarPtr(変数) は変数のアドレス、StrPtr(String の変数) は文字の先頭のアドレス（デバッグしているプロセスの中）
+Sub AxFnPtr(bi As Long, a0 As Long, what As String)
+    Dim k As Long, p As String
+    k = AxKind(a0)
+    If k <> AST_VAR And k <> AST_MEMBER And k <> AST_INDEX And k <> AST_CALL Then g_aeErr = AxBiName$(bi) + " needs a variable"
+    If g_aeErr <> "" Then Exit Sub
+    p = AxPath$(a0)
+    If g_aeErr <> "" Then Exit Sub
+    If AdEval(p) = 0 Then Exit Sub
+    If bi = BIK_VARPTR Then
+        AxRetInt(g_aeAddr, what)
+        Exit Sub
+    End If
+    If g_aeVk <> VK_STRING Or g_aeCnt > 0 Then g_aeErr = "StrPtr needs a String variable: " + p
+    If g_aeErr = "" Then AxRetInt(AdReadP(g_aeAddr), what)
+End Sub
+
+' SizeOf(型)。Long などの名前と、プログラムの Type
+Sub AxFnSizeOf(a0 As Long, what As String)
+    Dim name As String, sz As Long, ti As Long
+    name = AxName$(a0)
+    sz = AxBasicSize(name)
+    If sz = 0 Then
+        ti = AxTypeFind(name)
+        If ti >= 0 Then sz = AdTypeSize(ti)
+    End If
+    If sz = 0 Then g_aeErr = "no such type: " + name
+    If g_aeErr = "" Then AxRetInt(sz, what)
+End Sub
+
+Function AxBasicSize(name As String) As Long
+    Dim t As String
+    t = Lower$(name)
+    AxBasicSize = 0
+    If t = "byte" Or t = "char" Or t = "boolean" Then AxBasicSize = 1
+    If t = "word" Or t = "integer" Then AxBasicSize = 2
+    If t = "long" Or t = "dword" Or t = "single" Then AxBasicSize = 4
+    If t = "int64" Or t = "qword" Or t = "double" Then AxBasicSize = 8
+    If t = "string" Or t = "voidptr" Or t = "byteptr" Or t = "lpstr" Or t = "handle" Or t = "long_ptr" Or t = "ulong_ptr" Then AxBasicSize = AdPtrSize()
+End Function
+
+Function AxTypeFind(name As String) As Long
+    Dim i As Long, n As Long
+    AxTypeFind = -1
+    n = g_atCount.n
+    For i = 0 To n - 1
+        If Ad_lstrcmpi(AdNamesAt(VarPtr(g_atName), i), StrPtr(name)) = 0 Then
+            AxTypeFind = i
+            Exit Function
+        End If
+    Next
+End Function
+
+' ---- Include の関数（AST_CALL。引数は AST_ARG の鎖） ----
+
+' 関数として読む呼び出しか（名前が下の表にあり、同じ名前の変数が無く、メソッドの呼び出しでない）
+Function AxIsLibCall(n As Long) As Long
+    AxIsLibCall = 0
+    If AxKind(n) <> AST_CALL Then Exit Function
+    If AxRight(n) >= 0 Or AxExtra(n) = -3 Then Exit Function
+    If AxLibArgs(Lower$(AxName$(n))) < 0 Then Exit Function
+    If AxVarExists(AxName$(n)) <> 0 Then Exit Function
+    AxIsLibCall = 1
+End Function
+
+' 関数の引数の数（表に無ければ -1）
+Function AxLibArgs(f As String) As Long
+    AxLibArgs = -1
+    If f = "abs" Or f = "sgn" Or f = "fix" Or f = "int" Or f = "sqr" Or f = "val" Then AxLibArgs = 1
+    If f = "hex$" Or f = "oct$" Or f = "space$" Or f = "lower$" Then AxLibArgs = 1
+    If f = "getbyte" Or f = "getword" Or f = "getdword" Or f = "getsingle" Or f = "getdouble" Then AxLibArgs = 1
+    If f = "min" Or f = "max" Or f = "string$" Then AxLibArgs = 2
+    If f = "instr" Then AxLibArgs = 3
+End Function
+
+Function AxVarExists(name As String) As Long
+    Dim v As Long
+    v = AdVarFind(AdFrameFn(g_adCurFrame), StrPtr(name), 0)
+    If v < 0 Then v = AdVarFind(-1, StrPtr(name), 1)
+    If v < 0 Then v = AdVarFind(-1, StrPtr(name), 0)
+    AxVarExists = 0
+    If v >= 0 Then AxVarExists = 1
+End Function
+
+' k 番目（0 から）の引数の式
+Function AxCallArg(n As Long, k As Long) As Long
+    Dim a As Long, i As Long, nodes As *AstNode
+    nodes = g_axAst->nodes
+    a = nodes[n].left
+    For i = 1 To k
+        If a >= 0 Then a = nodes[a].nxt
+    Next
+    AxCallArg = -1
+    If a >= 0 Then AxCallArg = nodes[a].left
+End Function
+
+Sub AxLibCall(n As Long)
+    Dim name As String, f As String, what As String
+    name = AxName$(n)
+    f = Lower$(name)
+    what = name + "(...)"
+    g_axOps = g_axOps + 1
+    If AxNumOf(n) <> AxLibArgs(f) Then g_aeErr = name + " takes " + Str$(AxLibArgs(f)) + " argument(s)"
+    If g_aeErr <> "" Then Exit Sub
+    If f = "abs" Or f = "sgn" Or f = "fix" Or f = "int" Or f = "sqr" Then
+        AxLibMath(f, AxCallArg(n, 0), what)
+    ElseIf f = "min" Or f = "max" Then
+        AxLibMinMax(f, AxCallArg(n, 0), AxCallArg(n, 1), what)
+    ElseIf f = "hex$" Or f = "oct$" Or f = "space$" Then
+        AxLibNumStr(f, AxCallArg(n, 0), what)
+    ElseIf f = "val" Or f = "lower$" Then
+        AxLibStr1(f, AxCallArg(n, 0), what)
+    ElseIf f = "string$" Then
+        AxLibRepeat(AxCallArg(n, 0), AxCallArg(n, 1), what)
+    ElseIf f = "instr" Then
+        AxLibInStr(AxCallArg(n, 0), AxCallArg(n, 1), AxCallArg(n, 2), what)
+    Else
+        AxLibGet(f, AxCallArg(n, 0), what)
+    End If
+End Sub
+
+' Abs / Sgn / Fix / Int / Sqr（引数は Double。Sgn だけ Long を返す）
+Sub AxLibMath(f As String, a0 As Long, what As String)
+    Dim d As Double
+    If AxArgDbl(a0, d) = 0 Then Exit Sub
+    If f = "abs" Then AxRetDbl(Abs(d), what)
+    If f = "sgn" Then AxRetInt(Sgn(d), what)
+    If f = "fix" Then AxRetDbl(Fix(d), what)
+    If f = "int" Then AxRetDbl(Int(d), what)
+    If f = "sqr" Then AxRetDbl(Sqr(d), what)
+End Sub
+
+Sub AxLibMinMax(f As String, a0 As Long, a1 As Long, what As String)
+    Dim a As Int64, b As Int64
+    If AxArgInt(a0, a) = 0 Then Exit Sub
+    If AxArgInt(a1, b) = 0 Then Exit Sub
+    If f = "min" Then AxRetInt(Min(AxLo32(a), AxLo32(b)), what)
+    If f = "max" Then AxRetInt(Max(AxLo32(a), AxLo32(b)), what)
+End Sub
+
+' Hex$ / Oct$（Long に入れば Long の版、入らなければ QWord の版）、Space$
+Sub AxLibNumStr(f As String, a0 As Long, what As String)
+    Dim a As Int64, q As QWord, lo As Int64, hi As Int64
+    If AxArgInt(a0, a) = 0 Then Exit Sub
+    If f = "space$" Then
+        AxRetStr(Space$(AxLo32(a)), what)
+        Exit Sub
+    End If
+    lo = -2147483647
+    lo = lo - 1
+    hi = 65535
+    hi = hi * 65536 + 65535
+    If a >= lo And a <= hi Then
+        If f = "hex$" Then AxRetStr(Hex$(AxLo32(a)), what)
+        If f = "oct$" Then AxRetStr(Oct$(AxLo32(a)), what)
+        Exit Sub
+    End If
+    q = a
+    If f = "hex$" Then AxRetStr(Hex$(q), what)
+    If f = "oct$" Then AxRetStr(Oct$(q), what)
+End Sub
+
+' Val / Lower$
+Sub AxLibStr1(f As String, a0 As Long, what As String)
+    If AxArgStr(a0) = 0 Then Exit Sub
+    If f = "val" Then AxRetDbl(Val(g_axArgS), what)
+    If f = "lower$" Then AxRetStr(Lower$(g_axArgS), what)
+End Sub
+
+' String$(個数, 文字列)
+Sub AxLibRepeat(a0 As Long, a1 As Long, what As String)
+    Dim a As Int64
+    If AxArgInt(a0, a) = 0 Then Exit Sub
+    If AxArgStr(a1) = 0 Then Exit Sub
+    If a > AX_MAX_STR Then g_aeErr = "String$ is too long for a watch"
+    If g_aeErr = "" Then AxRetStr(String$(AxLo32(a), g_axArgS), what)
+End Sub
+
+' InStr(start, 探す文字列, 探すもの)
+Sub AxLibInStr(a0 As Long, a1 As Long, a2 As Long, what As String)
+    Dim st As Int64, hay As String
+    If AxArgInt(a0, st) = 0 Then Exit Sub
+    If AxArgStr(a1) = 0 Then Exit Sub
+    hay = g_axArgS
+    If AxArgStr(a2) = 0 Then Exit Sub
+    AxRetInt(InStr(AxLo32(st), hay, g_axArgS), what)
+End Sub
+
+' GetByte / GetWord / GetDWord / GetSingle / GetDouble（デバッグしているプロセスのアドレスから。0 なら 0）
+Sub AxLibGet(f As String, a0 As Long, what As String)
+    Dim p As Int64, n As Long, q As QWord, s As Single, d As Double
+    If AxArgInt(a0, p) = 0 Then Exit Sub
+    n = 1
+    If f = "getword" Then n = 2
+    If f = "getdword" Or f = "getsingle" Then n = 4
+    If f = "getdouble" Then n = 8
+    q = 0
+    If p <> 0 Then
+        If AxReadMem(p, VarPtr(q), n) = 0 Then Exit Sub
+    End If
+    If f = "getsingle" Then
+        memcpy(VarPtr(s), VarPtr(q), 4)
+        AxRetDbl(s, what)
+    ElseIf f = "getdouble" Then
+        memcpy(VarPtr(d), VarPtr(q), 8)
+        AxRetDbl(d, what)
+    Else
+        AxRetInt(q, what)
+    End If
+End Sub
+
+' ---- デバッグしているプロセスのメモリ ----
+
+' n バイト読む。読めなければ誤り
+Function AxReadMem(p As QWord, buf As *Byte, n As Long) As Long
+    AxReadMem = 0
+    If Ad_ReadMem(g_adHProc, p, buf, n, 0) = 0 Then
+        g_aeErr = "cannot read memory at &H" + Hex$(p)
+        Exit Function
+    End If
+    AxReadMem = 1
+End Function
+
+' p から NUL まで（lim バイトまで）。ページの境目で読めなくなったら、そこまで
+Function AxReadCStr$(p As QWord, lim As Long) As String
+    Dim buf As *Byte, i As Long, c As Byte
+    AxReadCStr$ = ""
+    If p = 0 Then Exit Function
+    buf = calloc(lim + 1)
+    If buf = NULL Then Exit Function
+    i = 0
+    While i < lim
+        If Ad_ReadMem(g_adHProc, p + i, VarPtr(c), 1, 0) = 0 Then
+            If i = 0 Then g_aeErr = "cannot read memory at &H" + Hex$(p)
+            Exit While
+        End If
+        If c = 0 Then Exit While
+        buf[i] = c
+        i = i + 1
+    Wend
+    AxReadCStr$ = MakeStr(buf)
+    free(buf)
+End Function
