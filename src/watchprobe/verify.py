@@ -11,6 +11,10 @@ extra = [probe.rel(x) for x in sys.argv[1:]]
 allf = probe.all_files()
 want = set(files) | set(extra)
 files = [f for f in allf if f in want]
+# 切った枝（pjlist.py と同じ）は abdbg の空の版で置き換える
+STUBBED = {"ParserCastFnPtr.abp", "ParserFactorMacro.abp"}
+if any(os.path.basename(f) in STUBBED for f in files):
+    files = [f for f in files if os.path.basename(f) not in STUBBED] + [r"..\abdbg\AdParseStub.sbp"]
 probe.write_pj(files)
 code, out = probe.build()
 print("files", len(files), "exit", code)
