@@ -5,6 +5,8 @@
 '     比べる = <> < <= > >=（真は -1、偽は 0。数どうしだけ）
 '     And Or Xor Not（ActBa64 と同じくビットごと。Double は切り捨ててから）
 '     ^（どちらかが Double なら pow、両方整数なら 32bit の掛け算の繰り返し）、<< >>（左の幅で。32bit は shl / sar）
+'     キャスト x As 型（Long・Byte・Word・Integer・DWord・Int64・QWord・Double・Single・ポインタ。AxCast）
+'   Single の値は単精度に丸めて Single の印を付ける（Single と Single か整数の + - * / は Single。Print と同じ 6 桁で見せる）
 '     文字列（"..." と String の変数）。+ と & でつなぎ、= <> < <= > >= で比べる（バイトの辞書順。ActBa64 の StrCmp と同じ）
 '     関数（Len・Mid$・Abs・Hex$・GetDWord など。AdExprFn）
 '     変数の式（p と同じ: 名前 / .メンバ / ->メンバ / (添字) / [添字]）。添字にも式が書ける（a(i + 1)）
@@ -29,6 +31,8 @@ Dim g_axStr As String
 Const AX_W32 = 0
 Const AX_W64 = 1
 Const AX_WQ = 2
+' AX_DBL のとき、Single の値（単精度に丸めてあり、Print と同じく 6 桁で見せる）
+Const AX_WS = 3
 Dim g_axW As Long
 ' 最後に読んだ変数の式（添字は数にしたもの）と、数でない値の変数の式
 Dim g_axPath As String
@@ -51,11 +55,12 @@ End Function
 
 ' 左（lk li ld ls lw。数でないなら lo がその変数の式）と今の値（右）から、今の値を作る
 Sub AxApply(op As String, lk As Long, li As Int64, ld As Double, lo As String, ls As String, lw As Long)
-    Dim rw As Long
+    Dim rw As Long, sgl As Long
     If lk = AX_OBJ Then g_aeErr = "not a number: " + lo
     If lk <> AX_OBJ And g_axK = AX_OBJ Then g_aeErr = "not a number: " + g_axObj
     If g_aeErr <> "" Then Exit Sub
     rw = g_axW
+    sgl = AxSingleJoin(lk, lw, g_axK, rw)
     g_axW = AX_W32
     If lk = AX_STR Or g_axK = AX_STR Then
         AxStrApply(op, lk, lo, ls)
@@ -80,6 +85,24 @@ Sub AxApply(op As String, lk As Long, li As Int64, ld As Double, lo As String, l
         AxDblOp(op, AxToDbl(lk, li, ld), AxToDbl(g_axK, g_axI, g_axD))
     End If
     If (op = "And" Or op = "Or" Or op = "Xor" Or op = Chr$(92) Or op = "Mod") And g_aeErr = "" Then g_axW = AxWJoin(lw, rw)
+    If sgl <> 0 And g_axK = AX_DBL And (op = "+" Or op = "-" Or op = "*" Or op = "/") Then AxToSingle()
+End Sub
+
+' + - * / の答えが Single になるか（コンパイラと同じく、Single と Single か整数なら Single、Double が入れば Double）
+Function AxSingleJoin(lk As Long, lw As Long, rk As Long, rw As Long) As Long
+    AxSingleJoin = 0
+    If lk = AX_DBL And lw <> AX_WS Then Exit Function
+    If rk = AX_DBL And rw <> AX_WS Then Exit Function
+    If (lk = AX_DBL And lw = AX_WS) Or (rk = AX_DBL And rw = AX_WS) Then AxSingleJoin = 1
+End Function
+
+' 今の実数を単精度に丸め、Single の印を付ける
+Sub AxToSingle()
+    Dim f As Single
+    f = g_axD
+    g_axD = f
+    g_axK = AX_DBL
+    g_axW = AX_WS
 End Sub
 
 ' 整数の幅（コンパイラの LowWideJoin と同じく、どちらかが 64bit なら 64bit。QWord が入れば QWord）
@@ -312,11 +335,83 @@ Sub AxNode(n As Long)
     ElseIf k = AST_BUILTIN Then
         AxBuiltin(n)
     ElseIf k = AST_CAST Then
-        g_aeErr = "casts are not supported in a watch yet"
+        AxCast(n)
     Else
         g_aeErr = "not supported in a watch (AST kind" + Str$(k) + ")"
     End If
 End Sub
+
+' x As 型（コンパイラの LowExprCast と同じ）。num がマスク（Byte 255、Word 65535）、extra が変換先
+'   TY_LONG（Long・DWord・Byte・Word）: 32bit の整数に（実数は切り捨て、Long に入らなければ -2147483648）してマスク
+'   LOW_PTI_S16（Integer）: 32bit にしてから下位 2 バイトを符号で広げる
+'   LOW_PTI_I64 / LOW_PTI_U64: 64bit に。TY_DOUBLE / TY_SINGLE: 実数に。LOW_PTI_PTRV: ポインタの幅に。-1: 変えない
+Sub AxCast(n As Long)
+    Dim x As Long, mask As Long
+    x = AxExtra(n)
+    mask = AxNumOf(n)
+    g_axOps = g_axOps + 1
+    AxNode(AxLeft(n))
+    If g_aeErr <> "" Then Exit Sub
+    If g_axK = AX_STR Or g_axK = AX_OBJ Then g_aeErr = "cannot cast: " + g_axObj
+    If g_aeErr <> "" Then Exit Sub
+    If x = TY_DOUBLE Then
+        g_axD = AxToDbl(g_axK, g_axI, g_axD)
+        g_axK = AX_DBL
+        g_axW = AX_W32
+    ElseIf x = TY_SINGLE Then
+        g_axD = AxToDbl(g_axK, g_axI, g_axD)
+        AxToSingle()
+    ElseIf x = TY_LONG Or x = LOW_PTI_S16 Then
+        AxCast32(x, mask)
+    ElseIf x = LOW_PTI_I64 Or x = LOW_PTI_U64 Then
+        If g_axK = AX_DBL Then g_axI = AxDblToI64(g_axD)
+        g_axK = AX_INT
+        g_axW = AX_W64
+        If x = LOW_PTI_U64 Then g_axW = AX_WQ
+    ElseIf x = LOW_PTI_PTRV Then
+        If g_axK = AX_DBL Then g_axI = AxDblToI64(g_axD)
+        g_axK = AX_INT
+        g_axW = AX_W64
+        If AdIs32() <> 0 Then AxCast32(TY_LONG, 0)
+    End If
+End Sub
+
+Sub AxCast32(x As Long, mask As Long)
+    Dim v As Long
+    If g_axK = AX_DBL Then
+        v = AxDblToI32(g_axD)
+    Else
+        v = AxLo32(g_axI)
+    End If
+    If x = LOW_PTI_S16 Then
+        v = v And 65535
+        If v >= 32768 Then v = v - 65536
+    End If
+    If mask <> 0 Then v = v And mask
+    g_axK = AX_INT
+    g_axI = v
+    g_axW = AX_W32
+End Sub
+
+' 実数を整数に（切り捨て）。入らないときは CPU と同じく最小の値（cvttsd2si）
+Function AxDblToI32(d As Double) As Long
+    Dim t As Int64
+    AxDblToI32 = -2147483647
+    AxDblToI32 = AxDblToI32 - 1
+    If d <> d Then Exit Function
+    If d >= 2147483648.0 Or d <= -2147483649.0 Then Exit Function
+    t = d
+    AxDblToI32 = AxLo32(t)
+End Function
+
+Function AxDblToI64(d As Double) As Int64
+    Dim lim As Double
+    AxDblToI64 = &H8000000000000000
+    lim = 9223372036854775807.0
+    If d <> d Then Exit Function
+    If d >= lim Or d < -lim Then Exit Function
+    AxDblToI64 = d
+End Function
 
 ' 数。Double / Single は IEEE のビット（Double は num が下位、left が上位）、64bit の整数は left が上位
 Sub AxNum(n As Long)
@@ -537,6 +632,7 @@ Sub AxFromEval(p As String)
     If vk = VK_DOUBLE Or vk = VK_SINGLE Then
         g_axK = AX_DBL
         g_axD = AxReadReal(vk)
+        If vk = VK_SINGLE Then g_axW = AX_WS
         Exit Sub
     End If
     g_axK = AX_INT
@@ -616,6 +712,10 @@ Function AxFmt$() As String
         AxFmt$ = AxFmtStr$()
         Exit Function
     End If
+    If g_axK = AX_DBL And g_axW = AX_WS Then
+        AxFmt$ = AxFmtSingle$(g_axD)
+        Exit Function
+    End If
     If g_axK = AX_DBL Then
         AxFmt$ = Str$(g_axD)
         Exit Function
@@ -632,6 +732,12 @@ Function AxFmt$() As String
     q = g_axI
     If g_axI < 0 Then q = g_axI + hi + 1
     AxFmt$ = AxFmt$ + " (&H" + AdWatchHex$(q, 8) + ")"
+End Function
+
+Function AxFmtSingle$(d As Double) As String
+    Dim f As Single
+    f = d
+    AxFmtSingle$ = Str$(f)
 End Function
 
 ' w の答えの値（誤りは "error: ..."）。変数の式 1 つだけなら p と同じ形
