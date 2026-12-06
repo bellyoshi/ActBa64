@@ -1,0 +1,271 @@
+' EditorDbgWatchView - デバッグの窓のウォッチの表（Windows だけ）。変数のツリーの右に、AB4 と同じく
+' 「ウォッチ式 / 値」の 2 列のリストビュー（詳細表示）を置く。最後の行は「...」で、クリックするとその場で
+' 式を打てる（Enter で足す）。足した式もダブルクリック・F2・Enter でその場で直せ、空にするか Delete キーで消す。
+' 変数のツリーの項目は右クリックの「ウォッチ式に追加」で足せる。一覧と値の問い合わせは EditorDbgWatch
+
+Const EDP_WATCH = 2205
+' 編集の終わりと、編集を始める（リストビューの通知の中では一覧を作り直さず、後で行う）
+Const EDW_WM_ENDEDIT = &H8101
+Const EDW_WM_BEGINEDIT = &H8102
+Const EDW_IDM_ADD = 2290
+
+Const EDW_LVN_BEGINEDITW = -175
+Const EDW_LVN_ENDEDITW = -176
+Const EDW_LVN_KEYDOWN = -155
+Const EDW_LVM_EDITLABELW = &H1076
+Const EDW_LVM_INSERTCOLUMNW = &H1061
+Const EDW_LVM_INSERTITEMW = &H104D
+Const EDW_LVM_SETITEMTEXTW = &H1074
+Const EDW_CCM_SETUNICODEFORMAT = &H2005
+Const EDW_TVM_HITTEST = &H1111
+Const EDW_TVM_GETITEMA = &H110C
+Const EDW_TVM_SELECTITEM = &H110B
+
+' 編集し終えた行と文字（EDW_WM_ENDEDIT で一覧に入れる）
+Dim g_dbgWEditRow As Long
+Dim g_dbgWEditText As String
+
+#ifndef _LINUX
+' AB4.20 の Include は SetWindowTextW を宣言していない（RGBADef.sbp だけ）ので、ここで宣言する
+Declare Function EditorDbgWatch_SetTextW Lib "user32" Alias "SetWindowTextW" (ByVal hWnd As HWND, ByVal lpString As VoidPtr) As Long
+
+Dim g_dbgLvc As LVCOLUMN
+Dim g_dbgLvi As LVITEM
+
+Function EditorDbgWatch_Wnd() As HWND
+    EditorDbgWatch_Wnd = 0
+    If g_hDbgPane <> 0 Then EditorDbgWatch_Wnd = GetDlgItem(g_hDbgPane, EDP_WATCH)
+End Function
+
+' LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_EDITLABELS と WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP。
+' 通知は W で受ける（CCM_SETUNICODEFORMAT）
+Sub EditorDbgWatch_Make()
+    Dim h As HWND
+    Ab4D_LvInit()
+    h = Dlg_Make(g_hDbgPane, "SysListView32", 0, &H5081020D, 0, 0, 10, 10, EDP_WATCH)
+    If h = 0 Then Exit Sub
+    SendMessage(h, EDW_CCM_SETUNICODEFORMAT, 1, 0)
+    SendMessage(h, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_FULLROWSELECT, LVS_EX_FULLROWSELECT)
+    EditorDbgWatch_Column(0, UiText$(UI_DBG_WATCH_EXPR), 140)
+    EditorDbgWatch_Column(1, UiText$(UI_DBG_WATCH_VAL), 160)
+    EditorDbgWatch_ViewAll()
+End Sub
+
+Sub EditorDbgWatch_Column(ByVal j As Long, s As String, ByVal cx As Long)
+    Dim wide As *Byte, chars As Long
+    wide = Enc_Utf8ToWide(s, chars)
+    FillMemory(VarPtr(g_dbgLvc), SizeOf(LVCOLUMN), 0)
+    g_dbgLvc.mask = LVCF_TEXT Or LVCF_WIDTH
+    g_dbgLvc.cx = cx
+    g_dbgLvc.pszText = wide
+    SendMessage(EditorDbgWatch_Wnd(), EDW_LVM_INSERTCOLUMNW, j, VarPtr(g_dbgLvc) As LPARAM)
+    If wide <> 0 Then free(wide)
+End Sub
+
+' 幅に合わせて、式の列を 4 割、値の列を残りにする
+Sub EditorDbgWatch_Widths(ByVal w As Long)
+    SendMessage(EditorDbgWatch_Wnd(), LVM_SETCOLUMNWIDTH, 0, w * 4 \ 10)
+    SendMessage(EditorDbgWatch_Wnd(), LVM_SETCOLUMNWIDTH, 1, -2)
+End Sub
+
+' 行 k の列 j に s を書く（列 0 なら行を足す）。空の文字も書けるように、終わりの 0 を 2 バイト付けた幅の文字にする
+Sub EditorDbgWatch_Text(ByVal k As Long, ByVal j As Long, s As String)
+    Dim wide As *Byte, chars As Long, msg As DWord, zero As DWord
+    zero = 0
+    wide = Enc_Utf8ToWide(s, chars)
+    FillMemory(VarPtr(g_dbgLvi), SizeOf(LVITEM), 0)
+    g_dbgLvi.mask = LVIF_TEXT
+    g_dbgLvi.iItem = k
+    g_dbgLvi.iSubItem = j
+    g_dbgLvi.pszText = wide
+    If wide = 0 Then g_dbgLvi.pszText = VarPtr(zero)
+    msg = EDW_LVM_SETITEMTEXTW
+    If j = 0 Then msg = EDW_LVM_INSERTITEMW
+    SendMessage(EditorDbgWatch_Wnd(), msg, k, VarPtr(g_dbgLvi) As LPARAM)
+    If wide <> 0 Then free(wide)
+End Sub
+
+' 一覧を全部出し直す。最後に「...」の行
+Sub EditorDbgWatch_ViewAll()
+    Dim i As Long
+    If EditorDbgWatch_Wnd() = 0 Then Exit Sub
+    SendMessage(EditorDbgWatch_Wnd(), LVM_DELETEALLITEMS, 0, 0)
+    For i = 0 To g_dbgWatchN - 1
+        EditorDbgWatch_Text(i, 0, g_dbgWatchExpr[i])
+        EditorDbgWatch_Text(i, 1, g_dbgWatchVal[i])
+    Next
+    EditorDbgWatch_Text(g_dbgWatchN, 0, "...")
+End Sub
+
+' i 行目の値だけ出し直す
+Sub EditorDbgWatch_ViewRow(i As Long)
+    If EditorDbgWatch_Wnd() = 0 Or i < 0 Or i >= g_dbgWatchN Then Exit Sub
+    EditorDbgWatch_Text(i, 1, g_dbgWatchVal[i])
+End Sub
+
+' ---- 通知（EditorDbgPane_Notify から） ----
+
+' 通知の NMHDR の後ろ off バイト目の Long
+Function EditorDbgWatch_NmLong(lParam As LPARAM, ByVal off As Long) As Long
+    Dim v As Long
+    memcpy(VarPtr(v), (lParam + SizeOf(NMHDR) + off) As VoidPtr, 4)
+    EditorDbgWatch_NmLong = v
+End Function
+
+Function EditorDbgWatch_NmPtr(lParam As LPARAM, ByVal off As Long) As VoidPtr
+    Dim v As VoidPtr
+    memcpy(VarPtr(v), (lParam + SizeOf(NMHDR) + off) As VoidPtr, SizeOf(VoidPtr))
+    EditorDbgWatch_NmPtr = v
+End Function
+
+' LVITEMW の pszText の位置（mask iItem iSubItem state stateMask の後。x64 は 8 バイト境界）
+Function EditorDbgWatch_TextOff() As Long
+    EditorDbgWatch_TextOff = 20
+#ifdef _WIN64
+    EditorDbgWatch_TextOff = 24
+#endif
+End Function
+
+Sub EditorDbgWatch_Notify(lParam As LPARAM, ByVal code As Long)
+    Dim item As Long
+    If code = EDW_LVN_BEGINEDITW Then EditorDbgWatch_OnBeginEdit(EditorDbgWatch_NmLong(lParam, 4))
+    If code = EDW_LVN_ENDEDITW Then EditorDbgWatch_OnEndEdit(lParam)
+    If code = EDW_LVN_KEYDOWN Then EditorDbgWatch_OnKey(EditorDbgWatch_NmLong(lParam, 0) And &HFFFF)
+    If code = NM_RETURN Then EditorDbgWatch_EditSel()
+    If code <> NM_CLICK And code <> NM_DBLCLK Then Exit Sub
+    ' NMITEMACTIVATE の iItem。「...」はクリックで、ほかの行はダブルクリックで直す
+    item = EditorDbgWatch_NmLong(lParam, 0)
+    If item = g_dbgWatchN Or (code = NM_DBLCLK And item >= 0) Then PostMessage(g_hDbgPane, EDW_WM_BEGINEDIT, item, 0)
+End Sub
+
+' 「...」の行を直し始めたら、欄を空にする
+Sub EditorDbgWatch_OnBeginEdit(ByVal item As Long)
+    Dim h As HWND, zero As DWord
+    If item <> g_dbgWatchN Then Exit Sub
+    h = SendMessage(EditorDbgWatch_Wnd(), LVM_GETEDITCONTROL, 0, 0) As HWND
+    zero = 0
+    If h <> 0 Then EditorDbgWatch_SetTextW(h, VarPtr(zero))
+End Sub
+
+' NMLVDISPINFOW の item.pszText が 0 ならやめた。決めたら後で一覧に入れる（ラベルはリストビューに書かせない）
+Sub EditorDbgWatch_OnEndEdit(lParam As LPARAM)
+    Dim p As *Byte
+    p = EditorDbgWatch_NmPtr(lParam, EditorDbgWatch_TextOff())
+    If p = 0 Then Exit Sub
+    g_dbgWEditRow = EditorDbgWatch_NmLong(lParam, 4)
+    g_dbgWEditText = Enc_WideToUtf8$(p, AB4_lstrlenW(p))
+    PostMessage(g_hDbgPane, EDW_WM_ENDEDIT, 0, 0)
+End Sub
+
+' Delete: 選んだ行を消す。F2: 選んだ行を直す
+Sub EditorDbgWatch_OnKey(ByVal vk As Long)
+    If vk = VK_DELETE Then EditorDbgWatch_DeleteSel()
+    If vk = VK_F2 Then EditorDbgWatch_EditSel()
+End Sub
+
+Function EditorDbgWatch_Sel() As Long
+    EditorDbgWatch_Sel = SendMessage(EditorDbgWatch_Wnd(), LVM_GETNEXTITEM, -1, LVNI_SELECTED) As Long
+End Function
+
+Sub EditorDbgWatch_EditSel()
+    If EditorDbgWatch_Sel() >= 0 Then PostMessage(g_hDbgPane, EDW_WM_BEGINEDIT, EditorDbgWatch_Sel(), 0)
+End Sub
+
+Sub EditorDbgWatch_DeleteSel()
+    Dim i As Long
+    i = EditorDbgWatch_Sel()
+    If i < 0 Or i >= g_dbgWatchN Then Exit Sub
+    EditorDbgWatch_Delete(i)
+    EditorDbgWatch_Select(i)
+End Sub
+
+' i 行目を選ぶ（消した後に同じ位置の行を選んで、続けて Delete できるように）
+Sub EditorDbgWatch_Select(ByVal i As Long)
+    FillMemory(VarPtr(g_dbgLvi), SizeOf(LVITEM), 0)
+    g_dbgLvi.stateMask = LVIS_SELECTED Or LVIS_FOCUSED
+    g_dbgLvi.state = LVIS_SELECTED Or LVIS_FOCUSED
+    SendMessage(EditorDbgWatch_Wnd(), LVM_SETITEMSTATE, i, VarPtr(g_dbgLvi) As LPARAM)
+End Sub
+
+' ---- 窓のメッセージ（EditorDbgPane_Proc から） ----
+
+Sub EditorDbgWatch_OnMsg(dwMsg As DWord, wParam As WPARAM)
+    If dwMsg = EDW_WM_BEGINEDIT Then EditorDbgWatch_BeginEdit(wParam As Long)
+    If dwMsg = EDW_WM_ENDEDIT Then EditorDbgWatch_Commit(g_dbgWEditRow, g_dbgWEditText)
+End Sub
+
+Sub EditorDbgWatch_BeginEdit(ByVal i As Long)
+    If i < 0 Or i > g_dbgWatchN Then Exit Sub
+    SetFocus(EditorDbgWatch_Wnd())
+    SendMessage(EditorDbgWatch_Wnd(), EDW_LVM_EDITLABELW, i, 0)
+End Sub
+#else
+Sub EditorDbgWatch_ViewAll()
+End Sub
+
+Sub EditorDbgWatch_ViewRow(i As Long)
+End Sub
+#endif
+
+' 編集し終えた。「...」の行なら足し、ほかの行なら書き換える（空なら消す）。止まっていればその行を求める
+Sub EditorDbgWatch_Commit(ByVal row As Long, text As String)
+    Dim i As Long
+    If row = g_dbgWatchN Then
+        i = EditorDbgWatch_Add(text)
+    Else
+        i = EditorDbgWatch_Set(row, text)
+    End If
+    EditorDbgWatch_ViewAll()
+    If i >= 0 And g_dbgStopped <> 0 Then EditorDbgWatch_Ask(i)
+End Sub
+
+' 変数のツリーの項目から足す（右クリックの「ウォッチ式に追加」）
+Sub EditorDbgWatch_AddExpr(expr As String)
+    Dim i As Long
+    i = EditorDbgWatch_Add(expr)
+    If i < 0 Then Exit Sub
+    EditorDbgWatch_ViewAll()
+    If g_dbgStopped <> 0 Then EditorDbgWatch_Ask(i)
+End Sub
+
+#ifndef _LINUX
+' ---- 変数のツリーの右クリック（NM_RCLICK） ----
+
+' カーソルの下の項目を選び、「ウォッチ式に追加」を出す
+Sub EditorDbgWatch_TreeMenu()
+    Dim idx As Long, pt As POINTAPI, hPop As HMENU, cmd As Long
+    idx = EditorDbgWatch_TreeHit()
+    If idx < 0 Or idx >= g_dbgTreeN Then Exit Sub
+    hPop = CreatePopupMenu()
+    If hPop = 0 Then Exit Sub
+    EditorMenu_Append(hPop, MF_STRING, EDW_IDM_ADD, UI_DBG_WATCH_ADD)
+    GetCursorPos(pt)
+    cmd = TrackPopupMenu(hPop, TPM_LEFTALIGN Or TPM_RIGHTBUTTON Or TPM_RETURNCMD, pt.x, pt.y, 0, g_hDbgPane, ByVal 0)
+    DestroyMenu(hPop)
+    If cmd = EDW_IDM_ADD Then EditorDbgWatch_AddExpr(g_dbgTreeExpr[idx])
+End Sub
+
+' カーソルの下の項目を選び、その項目の番号（lParam）を返す。無ければ -1。
+' TVHITTESTINFO は pt（8 バイト）・flags・hItem（x64 は 16 バイト目、x86 は 12）
+Function EditorDbgWatch_TreeHit() As Long
+    Dim ht[31] As Byte, pt As POINTAPI, h As VoidPtr, tvi As TVITEM, off As Long
+    EditorDbgWatch_TreeHit = -1
+    GetCursorPos(pt)
+    ScreenToClient(EditorDbgTree_Wnd(), pt)
+    FillMemory(VarPtr(ht), 32, 0)
+    memcpy(VarPtr(ht), VarPtr(pt), 8)
+    SendMessage(EditorDbgTree_Wnd(), EDW_TVM_HITTEST, 0, VarPtr(ht) As LPARAM)
+    off = 12
+#ifdef _WIN64
+    off = 16
+#endif
+    memcpy(VarPtr(h), VarPtr(ht[off]), SizeOf(VoidPtr))
+    If h = 0 Then Exit Function
+    SendMessage(EditorDbgTree_Wnd(), EDW_TVM_SELECTITEM, 9, h As LPARAM)
+    FillMemory(VarPtr(tvi), SizeOf(TVITEM), 0)
+    tvi.mask = TVIF_PARAM Or TVIF_HANDLE
+    tvi.hItem = h As HTREEITEM
+    SendMessage(EditorDbgTree_Wnd(), EDW_TVM_GETITEMA, 0, VarPtr(tvi) As LPARAM)
+    EditorDbgWatch_TreeHit = tvi.lParam As Long
+End Function
+#endif

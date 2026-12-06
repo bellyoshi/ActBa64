@@ -1,0 +1,615 @@
+' AdCall - ウォッチ式から、デバッグしているプログラムのユーザーの関数を呼ぶ（AdExpr の AxCall から）
+'   止まっているスレッドのレジスタを取っておき、関数の先頭へ飛ばして走らせ、戻り先に置いた int3 で捕まえる。
+'   戻ったらレジスタを元に戻すので、止まっている所は変わらない（関数がしたメモリの書き換えや出力はそのまま残る）。
+'   x64: 引数は rcx rdx r8 r9 と [rsp+8+8i]（ActBa64 の関数は Double もビットのまま整数レジスタで受ける）。戻り値は rax。
+'   -actba32: stdcall。引数は入口の [esp+off-4]（off は .abdbg の [ebp+off]）。戻り値は eax（Double・Int64 は edx:eax）。
+'   仮引数は .abdbg の var のうち、file が -1 で戻り値の変数（関数と同じ名前）より前のもの（32bit は off が正のもの）。
+'   引数の文字列は、プロセスの中に取った場所へ静的なリテラルと同じ形（長さ＋バイト列＋NUL。ヒープの印なし。GC は触らない）で置く。
+'   呼んでいる間はユーザーのブレークポイントを外す。関数の中で例外が起きたら、レジスタを戻して誤りにする。
+'   AC_TIMEOUT_MS で戻らなければ、そのスレッドを戻り先へ飛ばして止め、誤りにする
+
+Declare Function Ad_VirtualAllocEx Lib "kernel32.dll" Alias "VirtualAllocEx" (ByVal hp As HANDLE, ByVal addr As QWord, ByVal size As QWord, ByVal kind As DWord, ByVal prot As DWord) As QWord
+Declare Function Ad_SuspendThread Lib "kernel32.dll" Alias "SuspendThread" (ByVal ht As HANDLE) As DWord
+Declare Function Ad_ResumeThread Lib "kernel32.dll" Alias "ResumeThread" (ByVal ht As HANDLE) As DWord
+Declare Function Ad_GetTickCount Lib "kernel32.dll" Alias "GetTickCount" () As DWord
+
+Const AC_TIMEOUT_MS = 5000
+' 戻り先の int3 と、引数の文字列などを置く場所（足りなくなったら新しく取る。前のものは使い回さない）
+Const AC_MEM_SIZE = 65536
+' 64bit の CONTEXT_FULL（xmm も）と、WOW64 の CONTEXT_ALL（ExtendedRegisters の xmm も）
+Const AC_CTX64_FLAGS = &H0010000B
+Const AC_CTX32_FLAGS = &H0001003F
+' CONTEXT（x64）の rax rcx rdx r8 r9、WOW64_CONTEXT の eax ecx edx
+Const AC_CX_RAX = &H78
+Const AC_CX_RCX = &H80
+Const AC_CX_RDX = &H88
+Const AC_CX_R8 = &HB8
+Const AC_CX_R9 = &HC0
+Const AC_W32_EAX = &HB0
+Const AC_W32_ECX = &HAC
+Const AC_W32_EDX = &HA8
+' 一度に渡せる引数の数
+Const AC_MAX_ARGS = 16
+
+Dim g_acTrap As QWord
+Dim g_acMem As QWord
+Dim g_acMemUsed As Long
+Dim g_acSave As *Byte
+Dim g_acWork As *Byte
+Dim g_acCtxCopy As *Byte
+Dim g_acEv As *Byte
+Dim g_acEvCopy As *Byte
+' 外したブレークポイント（AdBp の番号）と、外した一時ブレークポイント
+Dim g_acOff As AdVec
+Dim g_acTmpOff As Long
+' 条件付きブレークポイントの条件を求めている間は 1（止まっていなくても呼べる）
+Dim g_acCanCall As Long
+' 引数（ビットと、32bit のときの [ebp+off]・大きさ）
+Dim g_acBits(AC_MAX_ARGS) As QWord
+Dim g_acOffs(AC_MAX_ARGS) As Long
+Dim g_acSizes(AC_MAX_ARGS) As Long
+Dim g_acN As Long
+' 呼ぶ手続きの仮引数（変数の番号）
+Dim g_acParam(AC_MAX_ARGS) As Long
+
+' 新しいプロセスでは取った場所を忘れる（AdOnCreate）
+Sub AcReset()
+    g_acTrap = 0
+    g_acMem = 0
+    g_acMemUsed = 0
+End Sub
+
+Sub AcEnsureBufs()
+    If g_acSave <> NULL Then Exit Sub
+    g_acSave = Ad_VirtualAlloc(0, 4096, &H3000, 4)
+    g_acWork = Ad_VirtualAlloc(0, 4096, &H3000, 4)
+    g_acCtxCopy = Ad_VirtualAlloc(0, 4096, &H3000, 4)
+    g_acEv = Ad_VirtualAlloc(0, 4096, &H3000, 4)
+    g_acEvCopy = Ad_VirtualAlloc(0, 4096, &H3000, 4)
+End Sub
+
+' ---- 関数と仮引数（.abdbg の func / var） ----
+
+' 名前（大文字小文字は見ない）の手続きの番号。無ければ -1、同じ名前が 2 つ以上なら -2
+Function AcFnFind(name As String) As Long
+    Dim i As Long, n As Long
+    AcFnFind = -1
+    n = g_adFnName.n
+    For i = 0 To n - 1
+        If Ad_lstrcmpi(AdNamesAt(VarPtr(g_adFnName), i), StrPtr(name)) = 0 Then
+            If AcFnFind >= 0 Then
+                AcFnFind = -2
+                Exit Function
+            End If
+            AcFnFind = i
+        End If
+    Next
+End Function
+
+' 手続き fn の戻り値の変数（無ければ -1。Sub）と、仮引数の数（g_acParam に変数の番号）
+Function AcParams(fn As Long, ByRef retV As Long) As Long
+    Dim v As Long, id As Long, n As Long, fnName As *Byte
+    id = AdVecAt(VarPtr(g_adFnId), fn)
+    fnName = AdNamesAt(VarPtr(g_adFnName), fn)
+    retV = -1
+    n = 0
+    For v = 0 To g_avFn.n - 1
+        If AdVecAt(VarPtr(g_avFn), v) = id And AdVecAt(VarPtr(g_avFile), v) = -1 Then
+            If Ad_lstrcmpi(AdVarName(v), fnName) = 0 Then
+                retV = v
+            ElseIf AcIsParam(v, retV) <> 0 And n < AC_MAX_ARGS Then
+                g_acParam(n) = v
+                n = n + 1
+            End If
+        End If
+    Next
+    AcParams = n
+End Function
+
+' 32bit の仮引数は [ebp+正]。64bit は戻り値の変数より前に並ぶ
+Function AcIsParam(v As Long, retV As Long) As Long
+    AcIsParam = 0
+    If AdIs32() <> 0 Then
+        If AdVecAt(VarPtr(g_avOff), v) > 0 Then AcIsParam = 1
+    Else
+        If retV < 0 Then AcIsParam = 1
+    End If
+End Function
+
+Function AcVarVk(v As Long) As Long
+    AcVarVk = AdKindVk(AdVecAt(VarPtr(g_avKind), v), AdVecAt(VarPtr(g_avTi), v))
+End Function
+
+' 32bit で 8 バイトの枠を使う型
+Function AcVkWide(vk As Long) As Long
+    AcVkWide = 0
+    If vk = VK_DOUBLE Or vk = VK_INT64 Or vk = VK_QWORD Then AcVkWide = 1
+End Function
+
+' ---- 呼ぶ（AdExpr から） ----
+
+' 名前(引数...) をユーザーの関数として呼び、答えを g_axK ほかに入れる
+Sub AcCallUser(n As Long, fn As Long)
+    Dim name As String, retV As Long, np As Long, k As Long, what As String
+    Dim pv(AC_MAX_ARGS) As Long, bits(AC_MAX_ARGS) As QWord, offs(AC_MAX_ARGS) As Long, sizes(AC_MAX_ARGS) As Long
+    name = AxName$(n)
+    what = name + "(...)"
+    g_axOps = g_axOps + 1
+    np = AcParams(fn, retV)
+    If retV < 0 Then g_aeErr = name + " is a Sub and has no value"
+    If g_aeErr = "" And AxNumOf(n) <> np Then g_aeErr = name + " takes " + Str$(np) + " argument(s)"
+    If g_aeErr = "" Then AcCheckRet(retV, name)
+    If g_aeErr <> "" Then Exit Sub
+    For k = 0 To np - 1
+        pv(k) = g_acParam(k)
+    Next
+    For k = 0 To np - 1
+        If AcArg(AxCallArg(n, k), pv(k), bits(k), offs(k), sizes(k)) = 0 Then Exit Sub
+    Next
+    For k = 0 To np - 1
+        g_acBits(k) = bits(k)
+        g_acOffs(k) = offs(k)
+        g_acSizes(k) = sizes(k)
+    Next
+    g_acN = np
+    If AcRun(fn) = 0 Then Exit Sub
+    AcTakeRet(retV, what)
+End Sub
+
+Sub AcCheckRet(retV As Long, name As String)
+    Dim vk As Long
+    vk = AcVarVk(retV)
+    If vk = VK_UDT Or AdKindIsArr(AdVecAt(VarPtr(g_avKind), retV)) <> 0 Then g_aeErr = "cannot show the value of " + name + " (Type or array)"
+End Sub
+
+' 引数の式 e を仮引数 pv に合わせてビットにする（32bit のときの [ebp+off] と大きさも）
+Function AcArg(e As Long, pv As Long, ByRef bits As QWord, ByRef off As Long, ByRef size As Long) As Long
+    Dim vk As Long
+    AcArg = 0
+    vk = AcVarVk(pv)
+    off = AdVecAt(VarPtr(g_avOff), pv)
+    size = 4 + 4 * AcVkWide(vk)
+    If AdKindIsArr(AdVecAt(VarPtr(g_avKind), pv)) <> 0 Or (vk = VK_UDT And AdVecAt(VarPtr(g_avRef), pv) = 0) Then
+        g_aeErr = "cannot pass a Type or an array in a watch: " + MakeStr(AdVarName(pv))
+        Exit Function
+    End If
+    If AdVecAt(VarPtr(g_avRef), pv) <> 0 Then
+        size = AdPtrSize()
+        If AcArgRef(e, vk, bits) = 0 Then Exit Function
+    ElseIf vk = VK_STRING Then
+        size = AdPtrSize()
+        If AcArgStr(e, bits) = 0 Then Exit Function
+    Else
+        If AcArgVal(e, vk, bits) = 0 Then Exit Function
+    End If
+    AcArg = 1
+End Function
+
+' 値を渡す: Double / Single はその型のビット、ほかは整数
+Function AcArgVal(e As Long, vk As Long, ByRef bits As QWord) As Long
+    Dim d As Double, s As Single, i As Int64
+    AcArgVal = 0
+    bits = 0
+    If vk = VK_DOUBLE Then
+        If AxArgDbl(e, d) = 0 Then Exit Function
+        memcpy(VarPtr(bits), VarPtr(d), 8)
+    ElseIf vk = VK_SINGLE Then
+        If AxArgDbl(e, d) = 0 Then Exit Function
+        s = d
+        memcpy(VarPtr(bits), VarPtr(s), 4)
+    Else
+        If AxArgInt(e, i) = 0 Then Exit Function
+        memcpy(VarPtr(bits), VarPtr(i), 8)
+    End If
+    AcArgVal = 1
+End Function
+
+' String の値: String の変数ならその文字の先頭、ほかは求めた文字列をプロセスの中に置く
+Function AcArgStr(e As Long, ByRef bits As QWord) As Long
+    AcArgStr = 0
+    If AcIsVarNode(e) <> 0 Then
+        If AdEval(AxPath$(e)) = 0 Then Exit Function
+        If g_aeVk = VK_STRING And g_aeCnt = 0 Then
+            bits = AdReadP(g_aeAddr)
+            AcArgStr = 1
+            Exit Function
+        End If
+    End If
+    If AxArgStr(e) = 0 Then Exit Function
+    bits = AcPutStr(g_axArgS)
+    If bits <> 0 Then AcArgStr = 1
+End Function
+
+' ByRef: 変数ならそのアドレス、ほかは値をプロセスの中に置いてそのアドレス
+Function AcArgRef(e As Long, vk As Long, ByRef bits As QWord) As Long
+    Dim v As QWord, n As Long
+    AcArgRef = 0
+    If AcIsVarNode(e) <> 0 Then
+        If AdEval(AxPath$(e)) = 0 Then Exit Function
+        bits = g_aeAddr
+        AcArgRef = 1
+        Exit Function
+    End If
+    If vk = VK_STRING Then
+        If AcArgStr(e, v) = 0 Then Exit Function
+        n = AdPtrSize()
+    Else
+        If AcArgVal(e, vk, v) = 0 Then Exit Function
+        n = 8
+    End If
+    bits = AcPut(VarPtr(v), n)
+    If bits <> 0 Then AcArgRef = 1
+End Function
+
+' 変数の式（名前・メンバ・添字。関数の呼び出しでない）か
+Function AcIsVarNode(e As Long) As Long
+    Dim k As Long
+    k = AxKind(e)
+    AcIsVarNode = 0
+    If k = AST_VAR Or k = AST_MEMBER Or k = AST_INDEX Then AcIsVarNode = 1
+    If k = AST_CALL Then
+        If AxIsLibCall(e) = 0 And AxVarExists(AxName$(e)) <> 0 Then AcIsVarNode = 1
+    End If
+End Function
+
+' ---- プロセスの中の場所 ----
+
+' 戻り先の int3 と、引数を置く場所を取る。取れなければ誤り
+Function AcEnsureMem(need As Long) As Long
+    Dim b As Byte, sz As Long
+    AcEnsureMem = 0
+    If g_acTrap = 0 Then
+        g_acTrap = AcAlloc(4096)
+        If g_acTrap = 0 Then Exit Function
+        b = &HCC
+        Ad_WriteMem(g_adHProc, g_acTrap, VarPtr(b), 1, 0)
+        Ad_FlushIcache(g_adHProc, g_acTrap, 1)
+    End If
+    If g_acMem = 0 Or g_acMemUsed + need > AC_MEM_SIZE Then
+        sz = AC_MEM_SIZE
+        If need > sz Then sz = need
+        g_acMem = AcAlloc(sz)
+        g_acMemUsed = 0
+        If g_acMem = 0 Then Exit Function
+    End If
+    AcEnsureMem = 1
+End Function
+
+Function AcAlloc(sz As Long) As QWord
+    AcAlloc = Ad_VirtualAllocEx(g_adHProc, 0, sz, &H3000, &H40)
+    If AcAlloc = 0 Then g_aeErr = "cannot get memory in the program"
+    If AcAlloc >= &H100000000 And AdIs32() <> 0 Then
+        g_aeErr = "cannot get memory below 4GB in the 32-bit program"
+        AcAlloc = 0
+    End If
+End Function
+
+' n バイトを置いて、そのアドレス（8 バイト境界）。失敗は 0
+Function AcPut(p As *Byte, n As Long) As QWord
+    AcPut = 0
+    If AcEnsureMem(n + 8) = 0 Then Exit Function
+    AcPut = g_acMem + g_acMemUsed
+    Ad_WriteMem(g_adHProc, AcPut, p, n, 0)
+    g_acMemUsed = (g_acMemUsed + n + 7) And (Not 7)
+End Function
+
+' 文字列を 長さ（ヒープの印なし）＋バイト列＋NUL で置き、文字の先頭のアドレス
+Function AcPutStr(s As String) As QWord
+    Dim n As Long, buf As *Byte, at As QWord
+    AcPutStr = 0
+    n = Len(s)
+    buf = calloc(n + 8)
+    If buf = NULL Then Exit Function
+    memcpy(buf, VarPtr(n), 4)
+    memcpy(VarPtr(buf[4]), StrPtr(s), n)
+    at = AcPut(buf, n + 5)
+    free(buf)
+    If at <> 0 Then AcPutStr = at + 4
+End Function
+
+' ---- レジスタ ----
+
+Sub AcCtxRead(ctx As *Byte)
+    If AdIs32() <> 0 Then
+        AdPutL(ctx, 0, AC_CTX32_FLAGS)
+        Ad_Wow64GetCtx(g_adHThr, ctx)
+    Else
+        AdPutL(ctx, AD_CX_FLAGS, AC_CTX64_FLAGS)
+        Ad_GetCtx(g_adHThr, ctx)
+    End If
+End Sub
+
+Sub AcCtxWrite(ctx As *Byte)
+    If AdIs32() <> 0 Then
+        Ad_Wow64SetCtx(g_adHThr, ctx)
+    Else
+        Ad_SetCtx(g_adHThr, ctx)
+    End If
+End Sub
+
+' 64bit は 8 バイト、32bit は 4 バイトを符号を広げずに
+Function AcRegQ(ctx As *Byte, off64 As Long, off32 As Long) As QWord
+    Dim v As QWord
+    v = 0
+    If AdIs32() <> 0 Then
+        memcpy(VarPtr(v), VarPtr(ctx[off32]), 4)
+    Else
+        memcpy(VarPtr(v), VarPtr(ctx[off64]), 8)
+    End If
+    AcRegQ = v
+End Function
+
+' ---- 呼ぶ ----
+
+' g_acBits ほかの引数で手続き fn を呼ぶ。戻ったら 1（g_acWork に戻ったときのレジスタ）
+Function AcRun(fn As Long) As Long
+    Dim pid As DWord, tid As DWord, r As Long
+    AcRun = 0
+    If AcCanCall() = 0 Then Exit Function
+    AcEnsureBufs()
+    If AcEnsureMem(64) = 0 Then Exit Function
+    If g_adHThr = 0 Then AdThreadOpen()
+    pid = g_adEvPid
+    tid = g_adEvTid
+    memcpy(g_acEvCopy, g_adEv, 1024)
+    memcpy(g_acCtxCopy, g_adCtx, 4096)
+    AcCtxRead(g_acSave)
+    AcBpsOff()
+    If AcSetup(g_adBase + AdVecAt(VarPtr(g_adFnStart), fn)) = 0 Then
+        AcBpsOn()
+        Exit Function
+    End If
+    Ad_ContinueDebugEvent(pid, tid, AD_DBG_CONTINUE)
+    r = AcWait(pid, tid)
+    If r < 0 Then
+        AcBpsOn()
+        Exit Function
+    End If
+    If r > 0 Then AcCtxRead(g_acWork)
+    AcCtxWrite(g_acSave)
+    AcBpsOn()
+    memcpy(g_adEv, g_acEvCopy, 1024)
+    memcpy(g_adCtx, g_acCtxCopy, 4096)
+    g_adEvPid = pid
+    g_adEvTid = tid
+    g_adCont = AD_DBG_CONTINUE
+    AcRun = r
+End Function
+
+' 呼べる時か（止まっている、または条件を求めている。例外で止まった所からは呼ばない）
+Function AcCanCall() As Long
+    AcCanCall = 0
+    If g_adHProc = 0 Then g_aeErr = "not stopped"
+    If g_aeErr = "" And g_adState <> AD_ST_STOP And g_acCanCall = 0 Then g_aeErr = "not stopped"
+    If g_aeErr = "" And g_adState = AD_ST_STOP And g_adStopKind = "exception" Then g_aeErr = "cannot call a function after an exception"
+    If g_aeErr = "" Then AcCanCall = 1
+End Function
+
+' 引数と戻り先を積み、関数の先頭から始めるレジスタを書く
+Function AcSetup(entry As QWord) As Long
+    Dim sp As QWord, k As Long, slot As QWord, flagsOff As Long
+    AcSetup = 0
+    memcpy(g_acWork, g_acSave, 4096)
+    sp = AdRegOf(g_acWork, AD_REG_SP)
+    If AdIs32() <> 0 Then
+        sp = ((sp - 512 - AcArgBytes32()) And (Not 15)) - 4
+        AcPutRet(sp, 4)
+        For k = 0 To g_acN - 1
+            Ad_WriteMem(g_adHProc, sp + g_acOffs(k) - 4, VarPtr(g_acBits(k)), g_acSizes(k), 0)
+        Next
+        flagsOff = AD_W32_EFLAGS
+    Else
+        sp = ((sp - 512 - 8 * (g_acN + 4)) And (Not 15)) - 8
+        AcPutRet(sp, 8)
+        For k = 0 To g_acN - 1
+            slot = sp + 8 + 8 * k
+            Ad_WriteMem(g_adHProc, slot, VarPtr(g_acBits(k)), 8, 0)
+        Next
+        AcSetArgRegs()
+        flagsOff = AD_CX_EFLAGS
+    End If
+    AdPutL(g_acWork, flagsOff, AdL(g_acWork, flagsOff) And (Not &H100))
+    AdRegSetOf(g_acWork, AD_REG_SP, sp)
+    AdRegSetOf(g_acWork, AD_REG_IP, entry)
+    AcCtxWrite(g_acWork)
+    AcSetup = 1
+End Function
+
+' 32bit の引数の大きさ（[ebp+off] の一番後ろまで）
+Function AcArgBytes32() As Long
+    Dim k As Long, e As Long
+    AcArgBytes32 = 16
+    For k = 0 To g_acN - 1
+        e = g_acOffs(k) + g_acSizes(k)
+        If e > AcArgBytes32 Then AcArgBytes32 = e
+    Next
+End Function
+
+Sub AcPutRet(sp As QWord, n As Long)
+    Ad_WriteMem(g_adHProc, sp, VarPtr(g_acTrap), n, 0)
+End Sub
+
+Sub AcSetArgRegs()
+    If g_acN > 0 Then AdPutQ(g_acWork, AC_CX_RCX, g_acBits(0))
+    If g_acN > 1 Then AdPutQ(g_acWork, AC_CX_RDX, g_acBits(1))
+    If g_acN > 2 Then AdPutQ(g_acWork, AC_CX_R8, g_acBits(2))
+    If g_acN > 3 Then AdPutQ(g_acWork, AC_CX_R9, g_acBits(3))
+End Sub
+
+' CONTEXT（ctx）のレジスタ。AdReg / AdSetReg と同じで、g_adCtx の代わりに ctx を使う
+Function AdRegOf(ctx As *Byte, which As Long) As QWord
+    Dim v As QWord
+    v = 0
+    memcpy(VarPtr(v), VarPtr(ctx[AdRegOff(which)]), AdPtrSize())
+    AdRegOf = v
+End Function
+
+Sub AdRegSetOf(ctx As *Byte, which As Long, v As QWord)
+    memcpy(VarPtr(ctx[AdRegOff(which)]), VarPtr(v), AdPtrSize())
+End Sub
+
+' ---- 呼んでいる間のイベント ----
+
+' 戻り先の int3 まで待つ。1 : 戻った  0 : 例外などで止めた（g_aeErr）  -1 : プロセスが終わった
+' 1 と 0 のときは、呼んだスレッドのイベントを続けずに持っている
+Function AcWait(pid As DWord, tid As DWord) As Long
+    Dim t0 As DWord, stopped As Long, r As Long
+    t0 = Ad_GetTickCount()
+    stopped = 0
+    Do
+        If Ad_WaitForDebugEvent(g_acEv, 100) <> 0 Then
+            r = AcOnEvent(tid, stopped)
+            If r <> 2 Then
+                AcWait = r
+                Exit Function
+            End If
+        ElseIf Ad_GetTickCount() - t0 > AC_TIMEOUT_MS Then
+            If stopped <> 0 Then
+                g_aeErr = "the function did not return, and abdbg lost the thread"
+                g_adState = AD_ST_RUN
+                AcWait = -1
+                Exit Function
+            End If
+            AcStopThread()
+            stopped = 1
+            t0 = Ad_GetTickCount()
+        End If
+    Loop
+End Function
+
+' イベント 1 つ。2 : 続けて待つ（続けてある）、ほかは AcWait の答え
+Function AcOnEvent(tid As DWord, stopped As Long) As Long
+    Dim code As Long, etid As DWord, epid As DWord
+    code = AdL(g_acEv, 0)
+    epid = AdL(g_acEv, 4)
+    etid = AdL(g_acEv, 8)
+    AcOnEvent = 2
+    If code = AD_EV_EXIT_PROCESS Then
+        Print "exit " + Str$(AdL(g_acEv, 16))
+        g_adState = AD_ST_DONE
+        g_aeErr = "the program ended while calling the function"
+        Ad_ContinueDebugEvent(epid, etid, AD_DBG_CONTINUE)
+        AcOnEvent = -1
+        Exit Function
+    End If
+    If code = AD_EV_LOAD_DLL Then AdCloseIf(AdQ(g_acEv, 16))
+    If code = AD_EV_EXCEPTION Then
+        AcOnEvent = AcOnExc(etid = tid, stopped)
+        Exit Function
+    End If
+    Ad_ContinueDebugEvent(epid, etid, AD_DBG_CONTINUE)
+End Function
+
+' 例外。mine は呼んだスレッドなら真
+Function AcOnExc(mine As Long, stopped As Long) As Long
+    Dim raw As Long, code As Long, addr As QWord, first As Long, cont As DWord
+    raw = AdL(g_acEv, AD_EX_CODE)
+    code = AdNormCode(raw)
+    addr = AdQ(g_acEv, AD_EX_ADDR)
+    first = AdL(g_acEv, AD_EX_FIRST)
+    AcOnExc = 2
+    cont = AD_DBG_CONTINUE
+    If code <> AD_EXC_BREAKPOINT And code <> AD_EXC_SINGLE_STEP Then cont = AD_DBG_NOT_HANDLED
+    If mine <> 0 And Not (AdIs32() <> 0 And raw = AD_EXC_BREAKPOINT) Then
+        If code = AD_EXC_BREAKPOINT And addr = g_acTrap Then
+            AcOnExc = 1
+            If stopped <> 0 Then
+                g_aeErr = "the function did not return within " + Str$(AC_TIMEOUT_MS \ 1000) + " seconds (stopped it)"
+                AcOnExc = 0
+            End If
+            Exit Function
+        End If
+        If code = AD_EXC_BREAKPOINT Then
+            g_aeErr = "the function stopped at an int3 (Debug)"
+            AcOnExc = 0
+            Exit Function
+        End If
+        If code <> AD_EXC_SINGLE_STEP And (first = 0 Or AdInImage(addr) <> 0) Then
+            g_aeErr = "the function raised exception &H" + AdHex8$(raw) + " at &H" + Hex$(addr)
+            AcOnExc = 0
+            Exit Function
+        End If
+    End If
+    Ad_ContinueDebugEvent(AdL(g_acEv, 4), AdL(g_acEv, 8), cont)
+End Function
+
+' 戻らないスレッドを戻り先（int3）へ飛ばす。待っている間（Sleep や入力）は戻ってから
+Sub AcStopThread()
+    Ad_SuspendThread(g_adHThr)
+    AcCtxRead(g_acWork)
+    AdRegSetOf(g_acWork, AD_REG_IP, g_acTrap)
+    AcCtxWrite(g_acWork)
+    Ad_ResumeThread(g_adHThr)
+End Sub
+
+' ---- ブレークポイントを外す・戻す ----
+
+Sub AcBpsOff()
+    Dim i As Long
+    g_acOff.n = 0
+    For i = 0 To g_adBpRva.n - 1
+        If AdBpIsOn(i) <> 0 Then
+            If AdReadB(AdBpAddr(i)) = &HCC Then
+                AdBpRestore(i)
+                AdVecPush(VarPtr(g_acOff), i)
+            End If
+        End If
+    Next
+    g_acTmpOff = 0
+    If g_adTmpAddr <> 0 Then
+        If AdReadB(g_adTmpAddr) = &HCC And AdBpFindAddr(g_adTmpAddr) < 0 Then
+            AdWriteB(g_adTmpAddr, g_adTmpOrig)
+            g_acTmpOff = 1
+        End If
+    End If
+End Sub
+
+Sub AcBpsOn()
+    Dim k As Long
+    For k = 0 To g_acOff.n - 1
+        AdBpArm(AdVecAt(VarPtr(g_acOff), k))
+    Next
+    g_acOff.n = 0
+    If g_acTmpOff <> 0 Then AdWriteB(g_adTmpAddr, &HCC)
+    g_acTmpOff = 0
+End Sub
+
+' ---- 戻り値 ----
+
+' 戻り値の変数 retV の型で、rax（32bit は eax と edx）を読む
+Sub AcTakeRet(retV As Long, what As String)
+    Dim vk As Long, lo As QWord, hi As QWord, q As QWord, d As Double, s As Single
+    vk = AcVarVk(retV)
+    lo = AcRegQ(g_acWork, AC_CX_RAX, AC_W32_EAX)
+    hi = AcRegQ(g_acWork, AC_W32_EDX, AC_W32_EDX)
+    q = lo
+    If AdIs32() <> 0 And AcVkWide(vk) <> 0 Then q = lo Or (hi << 32)
+    If vk = VK_DOUBLE Then
+        memcpy(VarPtr(d), VarPtr(q), 8)
+        AxRetDbl(d, what)
+    ElseIf vk = VK_SINGLE Then
+        memcpy(VarPtr(s), VarPtr(q), 4)
+        AxRetDbl(s, what)
+        g_axW = AX_WS
+    ElseIf vk = VK_STRING Then
+        AxRetStr(AxReadStr$(q), what)
+    Else
+        AxRetInt(AcIntOf(q, vk), what)
+        If vk = VK_INT64 Then g_axW = AX_W64
+        If vk = VK_QWORD Then g_axW = AX_WQ
+    End If
+End Sub
+
+' レジスタの値を型の幅で（符号のある型は符号を広げる）
+Function AcIntOf(q As QWord, vk As Long) As Int64
+    Dim sz As Long, m As QWord, v As QWord
+    sz = AdVkSize(vk, 0)
+    v = q
+    If sz < 8 Then
+        m = 1
+        m = (m << (sz * 8)) - 1
+        v = q And m
+    End If
+    AcIntOf = v
+    If vk = VK_LONG Or vk = VK_INTEGER Or vk = VK_LPTR Then AcIntOf = AdSigned(v, vk)
+End Function
