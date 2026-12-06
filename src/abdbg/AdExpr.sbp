@@ -1,0 +1,760 @@
+' AdExpr - ウォッチ式の計算（w <式>）。条件付きブレークポイントの両辺も（AdCond）。
+'   式はコンパイラのパーサで読む（src/actba64/ParserWatch.abp の ParseWatchExpr）。書き方と強さの順は ActBa64 と同じ
+'   ここでは、できた AST をたどって計算する。使えるのは:
+'     数（整数・小数・&H・指数）、+ - * / \ Mod、単項の - / +、括弧
+'     比べる = <> < <= > >=（真は -1、偽は 0。数どうしだけ）
+'     And Or Xor Not（ActBa64 と同じくビットごと。Double は切り捨ててから）
+'     ^（どちらかが Double なら pow、両方整数なら 32bit の掛け算の繰り返し）、<< >>（左の幅で。32bit は shl / sar）
+'     キャスト x As 型（Long・Byte・Word・Integer・DWord・Int64・QWord・Double・Single・ポインタ。AxCast）
+'   Single の値は単精度に丸めて Single の印を付ける（Single と Single か整数の + - * / は Single。Print と同じ 6 桁で見せる）
+'     文字列（"..." と String の変数）。+ と & でつなぎ、= <> < <= > >= で比べる（バイトの辞書順。ActBa64 の StrCmp と同じ）
+'     関数（Len・Mid$・Abs・Hex$・GetDWord など。AdExprFn）
+'     変数の式（p と同じ: 名前 / .メンバ / ->メンバ / (添字) / [添字]）。添字にも式が書ける（a(i + 1)）
+'   値は整数（Int64）か Double か文字列。/ はいつも Double、\ と Mod は整数にしてから求める
+'   変数の式 1 つだけ（数や演算子が無い）なら、p と同じ形で見せる（String・Type・配列もそのまま）
+
+Const AX_INT = 0
+Const AX_DBL = 1
+' 数でも文字列でもない（Type・配列）。g_axObj が その変数の式
+Const AX_OBJ = 2
+' 文字列（g_axStr）。g_axObj はその変数の式か "..."（誤りの文に使う）
+Const AX_STR = 3
+' 変数から読む文字列の長さの上限
+Const AX_MAX_STR = 65536
+
+Dim g_axAst As *Ast
+Dim g_axK As Long
+Dim g_axI As Int64
+Dim g_axD As Double
+Dim g_axStr As String
+' 整数の幅（AX_INT のとき）。コンパイラが 32bit で計算するか 64bit で計算するかを、<< と >> で使う
+Const AX_W32 = 0
+Const AX_W64 = 1
+Const AX_WQ = 2
+' AX_DBL のとき、Single の値（単精度に丸めてあり、Print と同じく 6 桁で見せる）
+Const AX_WS = 3
+Dim g_axW As Long
+' 最後に読んだ変数の式（添字は数にしたもの）と、数でない値の変数の式
+Dim g_axPath As String
+Dim g_axObj As String
+' 読んだ項（数・変数）と演算子の数（変数の式 1 つだけかを見る）
+Dim g_axPrims As Long
+Dim g_axOps As Long
+
+' ---- 二項の演算 ----
+
+Function AxToDbl(k As Long, i As Int64, d As Double) As Double
+    AxToDbl = d
+    If k = AX_INT Then AxToDbl = i
+End Function
+
+Function AxToInt(k As Long, i As Int64, d As Double) As Int64
+    AxToInt = i
+    If k = AX_DBL Then AxToInt = d
+End Function
+
+' 左（lk li ld ls lw。数でないなら lo がその変数の式）と今の値（右）から、今の値を作る
+Sub AxApply(op As String, lk As Long, li As Int64, ld As Double, lo As String, ls As String, lw As Long)
+    Dim rw As Long, sgl As Long
+    If lk = AX_OBJ Then g_aeErr = "not a number: " + lo
+    If lk <> AX_OBJ And g_axK = AX_OBJ Then g_aeErr = "not a number: " + g_axObj
+    If g_aeErr <> "" Then Exit Sub
+    rw = g_axW
+    sgl = AxSingleJoin(lk, lw, g_axK, rw)
+    g_axW = AX_W32
+    If lk = AX_STR Or g_axK = AX_STR Then
+        AxStrApply(op, lk, lo, ls)
+    ElseIf op = "&" Then
+        g_aeErr = "& joins strings only"
+    ElseIf op = "<<" Or op = ">>" Then
+        AxShift(op, lw, AxToInt(lk, li, ld), AxToInt(g_axK, g_axI, g_axD))
+    ElseIf op = "^" Then
+        AxPow(lk, li, ld)
+    ElseIf AxIsCmp(op) <> 0 Then
+        AxCompare(op, lk, li, ld)
+    ElseIf op = "And" Or op = "Or" Or op = "Xor" Then
+        AxBitOp(op, AxToInt(lk, li, ld), AxToInt(g_axK, g_axI, g_axD))
+    ElseIf op = "/" Then
+        AxDivide(AxToDbl(lk, li, ld), AxToDbl(g_axK, g_axI, g_axD))
+    ElseIf op = Chr$(92) Or op = "Mod" Then
+        AxIntDiv(op, AxToInt(lk, li, ld), AxToInt(g_axK, g_axI, g_axD))
+    ElseIf lk = AX_INT And g_axK = AX_INT Then
+        AxIntOp(op, li)
+        g_axW = AxWJoin(lw, rw)
+    Else
+        AxDblOp(op, AxToDbl(lk, li, ld), AxToDbl(g_axK, g_axI, g_axD))
+    End If
+    If (op = "And" Or op = "Or" Or op = "Xor" Or op = Chr$(92) Or op = "Mod") And g_aeErr = "" Then g_axW = AxWJoin(lw, rw)
+    If sgl <> 0 And g_axK = AX_DBL And (op = "+" Or op = "-" Or op = "*" Or op = "/") Then AxToSingle()
+End Sub
+
+' + - * / の答えが Single になるか（コンパイラと同じく、Single と Single か整数なら Single、Double が入れば Double）
+Function AxSingleJoin(lk As Long, lw As Long, rk As Long, rw As Long) As Long
+    AxSingleJoin = 0
+    If lk = AX_DBL And lw <> AX_WS Then Exit Function
+    If rk = AX_DBL And rw <> AX_WS Then Exit Function
+    If (lk = AX_DBL And lw = AX_WS) Or (rk = AX_DBL And rw = AX_WS) Then AxSingleJoin = 1
+End Function
+
+' 今の実数を単精度に丸め、Single の印を付ける
+Sub AxToSingle()
+    Dim f As Single
+    f = g_axD
+    g_axD = f
+    g_axK = AX_DBL
+    g_axW = AX_WS
+End Sub
+
+' 整数の幅（コンパイラの LowWideJoin と同じく、どちらかが 64bit なら 64bit。QWord が入れば QWord）
+Function AxWJoin(a As Long, b As Long) As Long
+    AxWJoin = AX_W32
+    If a = AX_W64 Or b = AX_W64 Then AxWJoin = AX_W64
+    If a = AX_WQ Or b = AX_WQ Then AxWJoin = AX_WQ
+End Function
+
+' << と >>。幅は左の幅（コンパイラと同じ）。32bit は shl / sar（回数は下位 5 ビット）、
+' 64bit は 6 ビット。>> は QWord なら論理シフト、ほかは算術シフト
+Sub AxShift(op As String, lw As Long, a As Int64, c As Int64)
+    Dim l As Long, n As Long, q As QWord
+    g_axK = AX_INT
+    g_axW = lw
+    If lw = AX_W32 Then
+        l = AxLo32(a)
+        n = AxLo32(c) And 31
+        If op = "<<" Then l = l << n
+        If op = ">>" Then l = l >> n
+        g_axI = l
+    ElseIf lw = AX_WQ Then
+        q = a
+        n = AxLo32(c) And 63
+        If op = "<<" Then q = q << n
+        If op = ">>" Then q = q >> n
+        g_axI = q
+    Else
+        n = AxLo32(c) And 63
+        If op = "<<" Then g_axI = a << n
+        If op = ">>" Then g_axI = a >> n
+    End If
+End Sub
+
+' ^。どちらかが Double なら pow（Include の Pow.abp。Double）、両方整数なら 32bit の掛け算を
+' 指数（32bit の符号なしの回数）だけ繰り返したもの（コンパイラの LowExprBinopPow と同じ答え）
+Sub AxPow(lk As Long, li As Int64, ld As Double)
+    Dim r As Int64, b As Int64, e As Int64, m As Int64
+    If lk = AX_DBL Or g_axK = AX_DBL Then
+        g_axD = pow(AxToDbl(lk, li, ld), AxToDbl(g_axK, g_axI, g_axD))
+        g_axK = AX_DBL
+        Exit Sub
+    End If
+    m = 65535
+    m = m * 65536 + 65535
+    b = li And m
+    e = g_axI And m
+    r = 1
+    While e > 0
+        If (e And 1) <> 0 Then r = (r * b) And m
+        b = (b * b) And m
+        e = e \ 2
+    Wend
+    g_axK = AX_INT
+    g_axI = AxLo32(r)
+End Sub
+
+' 文字列の演算。+ と & はつなぐ、比べるのはバイトの辞書順。文字列と数は混ぜられない（ActBa64 も数を文字にしない）
+Sub AxStrApply(op As String, lk As Long, lo As String, ls As String)
+    If lk <> AX_STR Or g_axK <> AX_STR Then g_aeErr = "a string and a number cannot be used together"
+    If g_aeErr <> "" Then Exit Sub
+    If op = "+" Or op = "&" Then
+        g_axStr = ls + g_axStr
+        g_axObj = "(string)"
+    ElseIf AxIsCmp(op) <> 0 Then
+        g_axK = AX_INT
+        g_axI = 0 - AdCmpInt(AxStrCmp(ls, g_axStr), 0, op)
+    Else
+        g_aeErr = "not a number: " + lo
+    End If
+End Sub
+
+' ActBa64 の StrCmp と同じく、バイト（符号なし）の辞書順。片方が他方の先頭なら短い方が小さい。a < b なら負
+Function AxStrCmp(a As String, b As String) As Long
+    Dim pa As *Byte, pb As *Byte, na As Long, nb As Long, i As Long, m As Long
+    na = Len(a)
+    nb = Len(b)
+    pa = StrPtr(a)
+    pb = StrPtr(b)
+    m = na
+    If nb < m Then m = nb
+    AxStrCmp = na - nb
+    For i = 0 To m - 1
+        If pa[i] <> pb[i] Then
+            AxStrCmp = pa[i] - pb[i]
+            Exit Function
+        End If
+    Next
+End Function
+
+' 比べた値は ActBa64 と同じく 真 = -1、偽 = 0（整数）。整数どうしは整数のまま、どちらかが Double なら Double で比べる
+Sub AxCompare(op As String, lk As Long, li As Int64, ld As Double)
+    Dim r As Long
+    If lk = AX_INT And g_axK = AX_INT Then
+        r = AdCmpInt(li, g_axI, op)
+    Else
+        r = AdCmpNum(AxToDbl(lk, li, ld), AxToDbl(g_axK, g_axI, g_axD), op)
+    End If
+    g_axK = AX_INT
+    g_axI = 0 - r
+End Sub
+
+' And / Or / Xor は ActBa64 と同じくビットごと（条件の中でも。比べた値は -1 / 0 なので論理の結果と同じ）。
+' Double は \ と Mod と同じく整数に切り捨ててから
+Sub AxBitOp(op As String, a As Int64, b As Int64)
+    g_axK = AX_INT
+    If op = "And" Then g_axI = a And b
+    If op = "Or" Then g_axI = a Or b
+    If op = "Xor" Then g_axI = a Xor b
+End Sub
+
+Sub AxDivide(a As Double, b As Double)
+    If b = 0 Then g_aeErr = "division by zero"
+    If b = 0 Then Exit Sub
+    g_axK = AX_DBL
+    g_axD = a / b
+End Sub
+
+Sub AxIntDiv(op As String, a As Int64, b As Int64)
+    If b = 0 Then g_aeErr = "division by zero"
+    If b = 0 Then Exit Sub
+    g_axK = AX_INT
+    If op = "Mod" Then
+        g_axI = a Mod b
+    Else
+        g_axI = a \ b
+    End If
+End Sub
+
+Sub AxIntOp(op As String, a As Int64)
+    If op = "+" Then g_axI = a + g_axI
+    If op = "-" Then g_axI = a - g_axI
+    If op = "*" Then g_axI = a * g_axI
+End Sub
+
+Sub AxDblOp(op As String, a As Double, b As Double)
+    g_axK = AX_DBL
+    If op = "+" Then g_axD = a + b
+    If op = "-" Then g_axD = a - b
+    If op = "*" Then g_axD = a * b
+End Sub
+
+' ---- AST をたどる ----
+
+Function AxNodes() As *AstNode
+    AxNodes = g_axAst->nodes
+End Function
+
+Function AxKind(n As Long) As Long
+    Dim nodes As *AstNode
+    nodes = g_axAst->nodes
+    AxKind = nodes[n].kind
+End Function
+
+Function AxNumOf(n As Long) As Long
+    Dim nodes As *AstNode
+    nodes = g_axAst->nodes
+    AxNumOf = nodes[n].num
+End Function
+
+Function AxLeft(n As Long) As Long
+    Dim nodes As *AstNode
+    nodes = g_axAst->nodes
+    AxLeft = nodes[n].left
+End Function
+
+Function AxRight(n As Long) As Long
+    Dim nodes As *AstNode
+    nodes = g_axAst->nodes
+    AxRight = nodes[n].right
+End Function
+
+Function AxExtra(n As Long) As Long
+    Dim nodes As *AstNode
+    nodes = g_axAst->nodes
+    AxExtra = nodes[n].extra
+End Function
+
+Function AxName$(n As Long) As String
+    Dim name(SYM_NAME_LEN - 1) As Byte
+    AstCopyName(g_axAst, n, VarPtr(name))
+    AxName$ = MakeStr(VarPtr(name))
+End Function
+
+' 二項の演算子の AST 上の番号を、AxApply の op に。使えないものは ""
+Function AxBinOp$(bop As Long) As String
+    AxBinOp$ = ""
+    If bop = BOP_ADD Then AxBinOp$ = "+"
+    If bop = BOP_SUB Then AxBinOp$ = "-"
+    If bop = BOP_MUL Then AxBinOp$ = "*"
+    If bop = BOP_DIV Then AxBinOp$ = "/"
+    If bop = BOP_IDIV Then AxBinOp$ = Chr$(92)
+    If bop = BOP_MOD Then AxBinOp$ = "Mod"
+    If bop = BOP_EQ Then AxBinOp$ = "="
+    If bop = BOP_NE Then AxBinOp$ = "<>"
+    If bop = BOP_LT Then AxBinOp$ = "<"
+    If bop = BOP_LE Then AxBinOp$ = "<="
+    If bop = BOP_GT Then AxBinOp$ = ">"
+    If bop = BOP_GE Then AxBinOp$ = ">="
+    If bop = BOP_AND Then AxBinOp$ = "And"
+    If bop = BOP_OR Then AxBinOp$ = "Or"
+    If bop = BOP_XOR Then AxBinOp$ = "Xor"
+    If bop = BOP_CAT Then AxBinOp$ = "&"
+    If bop = BOP_POW Then AxBinOp$ = "^"
+    If bop = BOP_SHL Then AxBinOp$ = "<<"
+    If bop = BOP_SHR Then AxBinOp$ = ">>"
+End Function
+
+Function AxIsCmp(op As String) As Long
+    AxIsCmp = 0
+    If op = "=" Or op = "<>" Or op = "<" Or op = "<=" Or op = ">" Or op = ">=" Then AxIsCmp = 1
+End Function
+
+Sub AxNode(n As Long)
+    Dim k As Long
+    If g_aeErr <> "" Then Exit Sub
+    k = AxKind(n)
+    If k = AST_NUM Then
+        AxNum(n)
+    ElseIf k = AST_BINOP Then
+        AxBin(n)
+    ElseIf k = AST_UNARY Then
+        AxUnary(n)
+    ElseIf k = AST_CALL Then
+        AxCall(n)
+    ElseIf k = AST_VAR Or k = AST_MEMBER Or k = AST_INDEX Then
+        AxVar(n)
+    ElseIf k = AST_STRING Then
+        AxStrLit(n)
+    ElseIf k = AST_BUILTIN Then
+        AxBuiltin(n)
+    ElseIf k = AST_CAST Then
+        AxCast(n)
+    Else
+        g_aeErr = "not supported in a watch (AST kind" + Str$(k) + ")"
+    End If
+End Sub
+
+' x As 型（コンパイラの LowExprCast と同じ）。num がマスク（Byte 255、Word 65535）、extra が変換先
+'   TY_LONG（Long・DWord・Byte・Word）: 32bit の整数に（実数は切り捨て、Long に入らなければ -2147483648）してマスク
+'   LOW_PTI_S16（Integer）: 32bit にしてから下位 2 バイトを符号で広げる
+'   LOW_PTI_I64 / LOW_PTI_U64: 64bit に。TY_DOUBLE / TY_SINGLE: 実数に。LOW_PTI_PTRV: ポインタの幅に。-1: 変えない
+Sub AxCast(n As Long)
+    Dim x As Long, mask As Long
+    x = AxExtra(n)
+    mask = AxNumOf(n)
+    g_axOps = g_axOps + 1
+    AxNode(AxLeft(n))
+    If g_aeErr <> "" Then Exit Sub
+    If g_axK = AX_STR Or g_axK = AX_OBJ Then g_aeErr = "cannot cast: " + g_axObj
+    If g_aeErr <> "" Then Exit Sub
+    If x = TY_DOUBLE Then
+        g_axD = AxToDbl(g_axK, g_axI, g_axD)
+        g_axK = AX_DBL
+        g_axW = AX_W32
+    ElseIf x = TY_SINGLE Then
+        g_axD = AxToDbl(g_axK, g_axI, g_axD)
+        AxToSingle()
+    ElseIf x = TY_LONG Or x = LOW_PTI_S16 Then
+        AxCast32(x, mask)
+    ElseIf x = LOW_PTI_I64 Or x = LOW_PTI_U64 Then
+        If g_axK = AX_DBL Then g_axI = AxDblToI64(g_axD)
+        g_axK = AX_INT
+        g_axW = AX_W64
+        If x = LOW_PTI_U64 Then g_axW = AX_WQ
+    ElseIf x = LOW_PTI_PTRV Then
+        If g_axK = AX_DBL Then g_axI = AxDblToI64(g_axD)
+        g_axK = AX_INT
+        g_axW = AX_W64
+        If AdIs32() <> 0 Then AxCast32(TY_LONG, 0)
+    End If
+End Sub
+
+Sub AxCast32(x As Long, mask As Long)
+    Dim v As Long
+    If g_axK = AX_DBL Then
+        v = AxDblToI32(g_axD)
+    Else
+        v = AxLo32(g_axI)
+    End If
+    If x = LOW_PTI_S16 Then
+        v = v And 65535
+        If v >= 32768 Then v = v - 65536
+    End If
+    If mask <> 0 Then v = v And mask
+    g_axK = AX_INT
+    g_axI = v
+    g_axW = AX_W32
+End Sub
+
+' 実数を整数に（切り捨て）。入らないときは CPU と同じく最小の値（cvttsd2si）
+Function AxDblToI32(d As Double) As Long
+    Dim t As Int64
+    AxDblToI32 = -2147483647
+    AxDblToI32 = AxDblToI32 - 1
+    If d <> d Then Exit Function
+    If d >= 2147483648.0 Or d <= -2147483649.0 Then Exit Function
+    t = d
+    AxDblToI32 = AxLo32(t)
+End Function
+
+Function AxDblToI64(d As Double) As Int64
+    Dim lim As Double
+    AxDblToI64 = &H8000000000000000
+    lim = 9223372036854775807.0
+    If d <> d Then Exit Function
+    If d >= lim Or d < -lim Then Exit Function
+    AxDblToI64 = d
+End Function
+
+' 数。Double / Single は IEEE のビット（Double は num が下位、left が上位）、64bit の整数は left が上位
+Sub AxNum(n As Long)
+    Dim nodes As *AstNode, x As Long, lo As Long, hi As Long, s As Single, w As Int64
+    g_axPrims = g_axPrims + 1
+    g_axW = AX_W32
+    nodes = AxNodes()
+    x = nodes[n].extra
+    lo = nodes[n].num
+    hi = nodes[n].left
+    If x = AST_NUM_EXTRA_DOUBLE Then
+        g_axK = AX_DBL
+        memcpy(VarPtr(g_axD), VarPtr(lo), 4)
+        memcpy(VarPtr(g_axD) + 4, VarPtr(hi), 4)
+    ElseIf x = AST_NUM_EXTRA_SINGLE Then
+        g_axK = AX_DBL
+        memcpy(VarPtr(s), VarPtr(lo), 4)
+        g_axD = s
+    ElseIf x = AST_NUM_EXTRA_I64 Or x = AST_NUM_EXTRA_U64 Then
+        g_axK = AX_INT
+        memcpy(VarPtr(w), VarPtr(lo), 4)
+        memcpy(VarPtr(w) + 4, VarPtr(hi), 4)
+        g_axI = w
+        g_axW = AX_W64
+        If x = AST_NUM_EXTRA_U64 Then g_axW = AX_WQ
+    Else
+        ' 印の無い 32bit のリテラルは 0 .. 4294967295（ParserLitFold と同じ。-2147483648 は単項の - と 2147483648 の木）
+        g_axK = AX_INT
+        g_axI = 0
+        memcpy(VarPtr(g_axI), VarPtr(lo), 4)
+    End If
+End Sub
+
+' 文字列のリテラル。num が長さ。255 バイトまでは節に、それより長いものは LongStr にある（right が番号）
+Sub AxStrLit(n As Long)
+    Dim buf(AST_STR_LEN - 1) As Byte, lid As Long
+    g_axPrims = g_axPrims + 1
+    lid = AstLongStr(g_axAst, n)
+    If lid >= 0 Then
+        g_axStr = MakeStr(LongStrPtr(lid))
+    Else
+        AstCopyStrTo(g_axAst, n, VarPtr(buf), AxNumOf(n))
+        g_axStr = MakeStr(VarPtr(buf))
+    End If
+    g_axK = AX_STR
+    g_axW = AX_W32
+    g_axObj = Chr$(34) + g_axStr + Chr$(34)
+End Sub
+
+Sub AxBin(n As Long)
+    Dim op As String, k As Long, i As Int64, d As Double, o As String, r As Long, s As String, w As Long
+    op = AxBinOp$(AxNumOf(n))
+    If op = "" Then g_aeErr = "this operator is not supported in a watch yet"
+    If op = "" Then Exit Sub
+    g_axOps = g_axOps + 1
+    r = AxRight(n)
+    AxNode(AxLeft(n))
+    If g_aeErr <> "" Then Exit Sub
+    k = g_axK
+    i = g_axI
+    d = g_axD
+    o = g_axObj
+    s = g_axStr
+    w = g_axW
+    AxNode(r)
+    If g_aeErr = "" Then AxApply(op, k, i, d, o, s, w)
+End Sub
+
+' 単項の -、Not（ビットごと。Double は切り捨ててから。Not 0 = -1、Not -1 = 0）
+Sub AxUnary(n As Long)
+    Dim u As Long
+    u = AxNumOf(n)
+    If u <> UOP_NEG And u <> UOP_NOT Then g_aeErr = "this operator is not supported in a watch yet"
+    If g_aeErr <> "" Then Exit Sub
+    g_axOps = g_axOps + 1
+    AxNode(AxLeft(n))
+    If g_aeErr <> "" Then Exit Sub
+    If g_axK = AX_OBJ Or g_axK = AX_STR Then g_aeErr = "not a number: " + g_axObj
+    If g_aeErr <> "" Then Exit Sub
+    If u = UOP_NOT Then
+        g_axI = Not AxToInt(g_axK, g_axI, g_axD)
+        g_axK = AX_INT
+        Exit Sub
+    End If
+    If g_axK = AX_INT Then g_axI = 0 - g_axI
+    If g_axK = AX_DBL Then g_axD = 0 - g_axD
+End Sub
+
+' ---- 変数の式 ----
+
+' 名前(...) は、同じ名前の変数があれば配列の添字、無くてウォッチ式の関数（AdExprFn）ならその関数、
+' どちらでもなければプログラムの関数として呼ぶ（AdCall）
+Sub AxCall(n As Long)
+    Dim name As String, fn As Long
+    If AxIsLibCall(n) <> 0 Then
+        AxLibCall(n)
+        Exit Sub
+    End If
+    name = AxName$(n)
+    If AxRight(n) < 0 And AxExtra(n) <> -3 And AxVarExists(name) = 0 Then
+        fn = AcFnFind(name)
+        If fn = -1 Then g_aeErr = "no such variable or function: " + name
+        If fn = -2 Then g_aeErr = "more than one function is named " + name
+        If fn >= 0 Then AcCallUser(n, fn)
+        Exit Sub
+    End If
+    AxVar(n)
+End Sub
+
+Sub AxVar(n As Long)
+    Dim p As String
+    g_axPrims = g_axPrims + 1
+    p = AxPath$(n)
+    If g_aeErr <> "" Then Exit Sub
+    g_axPath = p
+    If AdEval(p) = 0 Then Exit Sub
+    AxFromEval(p)
+End Sub
+
+' 変数の式のノードを、AdEval が読む文字列に（添字は計算して数にする）
+Function AxPath$(n As Long) As String
+    Dim nodes As *AstNode, k As Long
+    AxPath$ = ""
+    nodes = AxNodes()
+    k = nodes[n].kind
+    If k = AST_VAR Then
+        AxPath$ = AxName$(n)
+    ElseIf k = AST_MEMBER Then
+        AxPath$ = AxPathMember$(n)
+    ElseIf k = AST_INDEX Then
+        AxPath$ = AxPathIndex$(n)
+    ElseIf k = AST_CALL Then
+        AxPath$ = AxPathCall$(n)
+    Else
+        g_aeErr = "not a variable"
+    End If
+End Function
+
+' x.m / p->m（num が 1 なら ->）
+Function AxPathMember$(n As Long) As String
+    Dim base As String, sep As String
+    AxPathMember$ = ""
+    base = AxPath$(AxLeft(n))
+    If g_aeErr <> "" Then Exit Function
+    sep = "."
+    If AxNumOf(n) = 1 Then sep = "->"
+    AxPathMember$ = base + sep + AxName$(n)
+End Function
+
+' a[i]（left が元、right が添字、extra が 2 つ目の添字）
+Function AxPathIndex$(n As Long) As String
+    Dim base As String, i As Int64
+    AxPathIndex$ = ""
+    If AxExtra(n) >= 0 Then g_aeErr = "only one index can be used in a watch"
+    If g_aeErr <> "" Then Exit Function
+    base = AxPath$(AxLeft(n))
+    If g_aeErr <> "" Then Exit Function
+    If AxSubInt(AxRight(n), i) = 0 Then Exit Function
+    AxPathIndex$ = base + "[" + Str$(i) + "]"
+End Function
+
+' a(i) はパーサでは呼び出し（AST_CALL）。名前の後の ( ) は配列の添字として読む。
+' 引数の並びは AST_ARG の鎖（left が式）。right / extra = -3 はメソッドの呼び出し
+Function AxPathCall$(n As Long) As String
+    Dim nodes As *AstNode, name As String, i As Int64, arg As Long
+    AxPathCall$ = ""
+    nodes = AxNodes()
+    name = AxName$(n)
+    If nodes[n].right >= 0 Or nodes[n].extra = -3 Then g_aeErr = "calling a function is not supported in a watch: " + name
+    If g_aeErr = "" And nodes[n].num <> 1 Then g_aeErr = "only one index can be used in a watch: " + name
+    If g_aeErr <> "" Then Exit Function
+    arg = nodes[n].left
+    If AxSubInt(AxLeft(arg), i) = 0 Then Exit Function
+    AxPathCall$ = name + "(" + Str$(i) + ")"
+End Function
+
+' 添字の式を求めて整数を i に。外側の式の数え（項・演算子・変数の式）は元に戻す
+Function AxSubInt(n As Long, ByRef i As Int64) As Long
+    Dim path As String, obj As String, prims As Long, ops As Long, k As Long, inner As String
+    AxSubInt = 0
+    path = g_axPath
+    obj = g_axObj
+    prims = g_axPrims
+    ops = g_axOps
+    AxNode(n)
+    k = g_axK
+    i = g_axI
+    ' 添字が変数の式 1 つだけなら、誤りの文にその式を付ける
+    inner = ""
+    If g_axPrims = prims + 1 And g_axOps = ops Then inner = ": " + g_axPath
+    If k = AX_OBJ Or k = AX_STR Then inner = ": " + g_axObj
+    g_axPath = path
+    g_axObj = obj
+    g_axPrims = prims
+    g_axOps = ops
+    If g_aeErr <> "" Then Exit Function
+    If k = AX_DBL Then g_aeErr = "index must be an integer" + inner
+    If k = AX_OBJ Or k = AX_STR Then g_aeErr = "not a number" + inner
+    If g_aeErr = "" Then AxSubInt = 1
+End Function
+
+' AdEval の値（g_ae*）を数か文字列に。Type・配列は数でない
+Sub AxFromEval(p As String)
+    Dim vk As Long
+    vk = g_aeVk
+    If vk = VK_UDT And AdUdtScalar(g_aeArg) <> 0 Then vk = AdUdtScalar(g_aeArg)
+    g_axK = AX_OBJ
+    g_axObj = p
+    g_axW = AX_W32
+    If vk = VK_INT64 Then g_axW = AX_W64
+    If vk = VK_QWORD Then g_axW = AX_WQ
+    If g_aeCnt = 0 And vk = VK_STRING Then
+        g_axK = AX_STR
+        g_axStr = AxReadStr$(AdReadP(g_aeAddr))
+        Exit Sub
+    End If
+    If g_aeCnt > 0 Or vk = VK_STRING Or vk = VK_UDT Then Exit Sub
+    If vk = VK_DOUBLE Or vk = VK_SINGLE Then
+        g_axK = AX_DBL
+        g_axD = AxReadReal(vk)
+        If vk = VK_SINGLE Then g_axW = AX_WS
+        Exit Sub
+    End If
+    g_axK = AX_INT
+    g_axI = AdReadN(g_aeAddr, AdVkSize(vk, g_aeArg))
+    If vk = VK_LONG Or vk = VK_INTEGER Or vk = VK_LPTR Then g_axI = AdSigned(AdReadN(g_aeAddr, AdVkSize(vk, g_aeArg)), vk)
+End Sub
+
+' String の中身（p は文字の先頭。4 バイト前が長さ）。表示用の AdReadText$ と違い、制御文字もそのまま読む
+Function AxReadStr$(p As QWord) As String
+    Dim n As Long, buf As *Byte
+    AxReadStr$ = ""
+    If p = 0 Then Exit Function
+    n = AdReadL(p - 4) And &H7FFFFFFF
+    If n > AX_MAX_STR Then n = AX_MAX_STR
+    buf = calloc(n + 1)
+    If buf = NULL Then Exit Function
+    Ad_ReadMem(g_adHProc, p, buf, n, 0)
+    AxReadStr$ = MakeStr(buf)
+    free(buf)
+End Function
+
+' 計算した文字列を 1 行に（p と同じく "..."。AD_MAX_TEXT バイトまで、制御文字は ?）
+Function AxFmtStr$() As String
+    Dim n As Long, m As Long, buf As *Byte
+    n = Len(g_axStr)
+    m = n
+    If m > AD_MAX_TEXT Then m = AD_MAX_TEXT
+    buf = calloc(m + 1)
+    memcpy(buf, StrPtr(g_axStr), m)
+    AdNoCtrl(buf, m)
+    AxFmtStr$ = AdQuote$(MakeStr(buf), n)
+    free(buf)
+End Function
+
+Function AxReadReal(vk As Long) As Double
+    Dim d As Double, s As Single
+    d = 0
+    s = 0
+    If vk = VK_DOUBLE Then Ad_ReadMem(g_adHProc, g_aeAddr, VarPtr(d), 8, 0)
+    If vk = VK_SINGLE Then Ad_ReadMem(g_adHProc, g_aeAddr, VarPtr(s), 4, 0)
+    If vk = VK_SINGLE Then d = s
+    AxReadReal = d
+End Function
+
+' ---- 全体 ----
+
+' 式を読んで計算する。戻り値 1 : 値がある（g_axK ほか）  0 : 誤り（g_aeErr）
+Function AxRun(s As String) As Long
+    Dim root As Long
+    g_aeErr = ""
+    g_axPrims = 0
+    g_axOps = 0
+    g_axPath = ""
+    g_axObj = ""
+    g_axK = AX_INT
+    g_axI = 0
+    g_axStr = ""
+    g_axW = AX_W32
+    g_axAst = AstCreate(64)
+    If g_axAst = NULL Then g_aeErr = "out of memory"
+    If g_aeErr = "" Then
+        root = ParseWatchExpr(StrPtr(s), g_axAst)
+        If root < 0 Then g_aeErr = ParseWatchErr$()
+        If root < 0 And g_aeErr = "" Then g_aeErr = "bad expression"
+        If root >= 0 Then AxNode(root)
+        AstFree(g_axAst)
+        g_axAst = NULL
+    End If
+    AxRun = 1
+    If g_aeErr <> "" Then AxRun = 0
+End Function
+
+' 計算した値を 1 行に。整数は Long に入る範囲なら 8 桁、そうでなければ 16 桁の 16 進も付ける
+Function AxFmt$() As String
+    Dim hi As Int64, lo As Int64, q As QWord
+    If g_axK = AX_STR Then
+        AxFmt$ = AxFmtStr$()
+        Exit Function
+    End If
+    If g_axK = AX_DBL And g_axW = AX_WS Then
+        AxFmt$ = AxFmtSingle$(g_axD)
+        Exit Function
+    End If
+    If g_axK = AX_DBL Then
+        AxFmt$ = Str$(g_axD)
+        Exit Function
+    End If
+    hi = 65535
+    hi = hi * 65536 + 65535
+    lo = -2147483647
+    lo = lo - 1
+    AxFmt$ = Str$(g_axI)
+    If g_axI < lo Or g_axI > hi Then
+        AxFmt$ = AxFmt$ + " (&H" + AdWatchHex$(g_axI, 16) + ")"
+        Exit Function
+    End If
+    q = g_axI
+    If g_axI < 0 Then q = g_axI + hi + 1
+    AxFmt$ = AxFmt$ + " (&H" + AdWatchHex$(q, 8) + ")"
+End Function
+
+Function AxFmtSingle$(d As Double) As String
+    Dim f As Single
+    f = d
+    AxFmtSingle$ = Str$(f)
+End Function
+
+' w の答えの値（誤りは "error: ..."）。変数の式 1 つだけなら p と同じ形
+Function AdExprText$(s As String) As String
+    If AxRun(s) = 0 Then
+        AdExprText$ = "error: " + g_aeErr
+    ElseIf g_axPrims = 1 And g_axOps = 0 And g_axPath <> "" Then
+        AdExprText$ = AxPathVal$(g_axPath)
+    Else
+        AdExprText$ = AxFmt$()
+    End If
+End Function
+
+Function AxPathVal$(p As String) As String
+    If AdEval(p) <> 0 Then
+        AxPathVal$ = AdWatchVal$()
+    Else
+        AxPathVal$ = "error: " + g_aeErr
+    End If
+End Function
