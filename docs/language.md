@@ -633,7 +633,7 @@ Asc(s)
 Left$(s, n) / Right$(s, n) / Mid$(s, start[, len])
 Chr$(n) / Chr(n)
 Str$(n)
-Hex$(n) / Oct$(n)        ' 16進（小文字）と 8進。0 は "0"（StrUtils.abp）
+Hex$(n) / Oct$(n)        ' 16進（大文字）と 8進。0 は "0"（StrUtils.abp）
 ZeroString(n)            ' 長さ n のゼロ埋め。n が負なら空（StrUtils.abp）
 StrD$(d)                 ' Double → 文字列（Include\default\DoubleStr.abp）
 Date$() / Time$()        ' yyyy/mm/dd と hh:mm:ss（BasicCmd.abp）
