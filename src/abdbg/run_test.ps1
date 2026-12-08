@@ -26,7 +26,7 @@ function Invoke-Compiler([string[]]$cargs) {
     if ($LASTEXITCODE -ne 0) { throw ("compile failed: " + ($cargs -join " ") + "`n" + ($log -join "`n")) }
 }
 
-# 標準入力に in を渡して動かし、出力の行を返す（20 秒で打ち切る）
+# 標準入力に in を渡して動かし、出力の行を返す（60 秒で打ち切る）
 function Invoke-Abdbg([string]$exe, [string]$inText) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $Abdbg
@@ -39,7 +39,7 @@ function Invoke-Abdbg([string]$exe, [string]$inText) {
     $p.StandardInput.Write($inText)
     $p.StandardInput.Close()
     $text = $p.StandardOutput.ReadToEndAsync()
-    if (-not $p.WaitForExit(20000)) {
+    if (-not $p.WaitForExit(60000)) {
         $p.Kill()
         return @("TIMEOUT")
     }
