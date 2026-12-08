@@ -1,0 +1,179 @@
+' コード補完: キャレットの前の「a.b(1).c->」をたどって型を求め、その型のメンバを候補にする
+
+Dim g_cpChain(7) As String      ' たどる名前。後ろから積む（g_cpChain(g_cpChainN - 1) が先頭の名前）
+Dim g_cpChainN As Long
+
+' p[k - 1] が ) か ] のとき、対応する開き括弧の位置
+Function CpBackGroup(p As *Byte, ByVal k As Long) As Long
+    Dim d As Long
+    d = 0
+    While k > 0
+        k = k - 1
+        d = d - CpDepth(p[k] And &HFF)
+        If d <= 0 Then Exit While
+    Wend
+    CpBackGroup = k
+End Function
+
+Function CpGroupsBack(p As *Byte, ByVal k As Long) As Long
+    While k > 0 And CpDepth(p[k - 1] And &HFF) < 0
+        k = CpBackGroup(p, k)
+    Wend
+    CpGroupsBack = k
+End Function
+
+' k で終わる名前の始まり
+Function CpWordBack(p As *Byte, ByVal k As Long) As Long
+    While k > 0 And CpIsWordByte(p[k - 1] And &HFF) <> 0
+        k = k - 1
+    Wend
+    CpWordBack = k
+End Function
+
+' k の直前が . か -> なら、その始まり。無ければ -1
+Function CpBackSep(p As *Byte, ByVal k As Long) As Long
+    CpBackSep = -1
+    If k < 1 Then Exit Function
+    If p[k - 1] = 46 Then CpBackSep = k - 1
+    If k < 2 Then Exit Function
+    If p[k - 1] = 62 And p[k - 2] = 45 Then CpBackSep = k - 2
+End Function
+
+' k で終わる「名前(..)[..]」を 1 つ積み、その前の区切りの位置を返す。区切りが無ければ -1、名前が無ければ -2
+Function CpChainOne(p As *Byte, ByVal k As Long) As Long
+    Dim e As Long
+    CpChainOne = -2
+    e = CpGroupsBack(p, k)
+    k = CpWordBack(p, e)
+    If k = e Or g_cpChainN > 7 Then Exit Function
+    g_cpChain(g_cpChainN) = Enc_DupCStr$(p + k, e - k)
+    g_cpChainN = g_cpChainN + 1
+    CpChainOne = CpBackSep(p, k)
+End Function
+
+' k は最後の区切りの位置。たどれた名前の数を返す（たどれなければ 0）
+Function CpChainAll(p As *Byte, ByVal k As Long) As Long
+    g_cpChainN = 0
+    While k >= 0
+        k = CpChainOne(p, k)
+    Wend
+    CpChainAll = 0
+    If k = -1 Then CpChainAll = g_cpChainN
+End Function
+
+Function CpFindKind(name As String, ByVal kind As Long) As Long
+    Dim i As Long
+    CpFindKind = -1
+    For i = 0 To g_cpN - 1
+        If g_cpKind(i) = kind Then
+            If Cp_EqStr(g_cpName(i), name) <> 0 Then CpFindKind = i : Exit Function
+        End If
+    Next
+End Function
+
+' t の型を探す。見つかれば out に入れて 1。TypeDef なら t を元の型にして 0。どちらも無ければ 1（out = -1）
+Function CpResolveStep(ByRef t As String, ByRef out As Long) As Long
+    Dim r As Long
+    CpResolveStep = 1
+    out = CpFindKind(t, CK_TYPE)
+    If out >= 0 Then Exit Function
+    r = CpFindKind(t, CK_ALIAS)
+    If r < 0 Or g_cpType(r) < 0 Then Exit Function
+    t = Cp_Str$(g_cpType(r))
+    CpResolveStep = 0
+End Function
+
+' 型名から Type / Class の行（TypeDef はたどる）。無ければ -1
+Function CpResolveStr(name As String) As Long
+    Dim k As Long, res As Long
+    Dim t As String
+    t = name
+    res = -1
+    For k = 0 To 7
+        If CpResolveStep(t, res) <> 0 Then Exit For
+    Next
+    CpResolveStr = res
+End Function
+
+Function CpResolveOff(ByVal off As Long) As Long
+    CpResolveOff = -1
+    If off < 0 Then Exit Function
+    CpResolveOff = CpResolveStr(Cp_Str$(off))
+End Function
+
+Function CpFindMember(ByVal t As Long, name As String) As Long
+    Dim i As Long
+    CpFindMember = -1
+    For i = t + 1 To g_cpN - 1
+        If g_cpParent(i) = t Then
+            If Cp_EqStr(g_cpName(i), name) <> 0 Then CpFindMember = i : Exit Function
+        End If
+    Next
+End Function
+
+' t とその Inherits の親から name のメンバの行
+Function CpMemberRec(ByVal t As Long, name As String) As Long
+    Dim k As Long
+    CpMemberRec = -1
+    For k = 0 To 7
+        If t < 0 Then Exit Function
+        CpMemberRec = CpFindMember(t, name)
+        If CpMemberRec >= 0 Then Exit Function
+        t = CpResolveOff(g_cpType(t))
+    Next
+End Function
+
+Function CpMemberType(ByVal t As Long, name As String) As Long
+    Dim r As Long
+    CpMemberType = -1
+    r = CpMemberRec(t, name)
+    If r >= 0 Then CpMemberType = CpResolveOff(g_cpType(r))
+End Function
+
+' 変数（と型のある Function）の宣言。前面の文書でキャレットより上にあるものは近いものを優先する
+Function CpVarHit(ByVal i As Long, name As String, ByVal best As Long) As Long
+    CpVarHit = 0
+    If g_cpKind(i) <> CK_VAR And g_cpKind(i) <> CK_NAME Then Exit Function
+    If g_cpType(i) < 0 Or g_cpLine(i) > g_cpCaretLine Then Exit Function
+    If Cp_EqStr(g_cpName(i), name) = 0 Then Exit Function
+    If best >= 0 And g_cpLine(i) <= g_cpLine(best) Then Exit Function
+    CpVarHit = 1
+End Function
+
+Function CpVarType(name As String) As Long
+    Dim i As Long, best As Long
+    best = -1
+    For i = 0 To g_cpN - 1
+        If CpVarHit(i, name, best) <> 0 Then best = i
+    Next
+    CpVarType = -1
+    If best >= 0 Then CpVarType = CpResolveOff(g_cpType(best))
+End Function
+
+Function CpIsThis(name As String) As Long
+    Dim s As String
+    s = EditorHelp_LowerCopy$(name)
+    CpIsThis = 0
+    If s = "this" Or s = "me" Then CpIsThis = 1
+End Function
+
+' 先頭の名前の型: This、変数、キャレットを囲む Class のメンバ、型名そのもの、の順
+Function CpHeadType(name As String) As Long
+    CpHeadType = g_cpCaretCls
+    If CpIsThis(name) <> 0 Then Exit Function
+    CpHeadType = CpVarType(name)
+    If CpHeadType < 0 Then CpHeadType = CpMemberType(g_cpCaretCls, name)
+    If CpHeadType < 0 Then CpHeadType = CpResolveStr(name)
+End Function
+
+' g_cpChain をたどった型の行。たどれなければ -1
+Function CpChainType() As Long
+    Dim t As Long, i As Long
+    t = CpHeadType(g_cpChain(g_cpChainN - 1))
+    i = g_cpChainN - 2
+    While i >= 0 And t >= 0
+        t = CpMemberType(t, g_cpChain(i))
+        i = i - 1
+    Wend
+    CpChainType = t
+End Function

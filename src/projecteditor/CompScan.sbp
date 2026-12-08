@@ -1,0 +1,206 @@
+' コード補完: ソースを 1 行ずつ読み、宣言（Sub / Function / Declare / Const / Dim / Type / Class / Enum / TypeDef と
+' Type・Class のメンバ）を CompIndex の表に足す。文は ':' で分け、' の後は読まない。式は読まない
+
+Dim g_cpTs(63) As Long          ' 字句の始まり（g_cpBuf の中の位置）
+Dim g_cpTl(63) As Long          ' 字句の長さ
+Dim g_cpTn As Long
+Dim g_cpTe As Long              ' いま読んでいる文の終わり（字句の番号）
+Dim g_cpBuf As *Byte
+Dim g_cpCont As Long            ' いま中にいる Type / Class / Enum の行。外なら -1
+Dim g_cpContKind As Long        ' 0 = 外 / 1 = Type / 2 = Class / 3 = Enum
+Dim g_cpInProc As Long          ' Sub / Function の中
+Dim g_cpCaretLine As Long
+Dim g_cpCaretCls As Long        ' キャレットの行を囲む Class の行。無ければ -1
+
+Sub CpTokPush(ByVal s As Long, ByVal n As Long)
+    If g_cpTn > 63 Then Exit Sub
+    g_cpTs(g_cpTn) = s
+    g_cpTl(g_cpTn) = n
+    g_cpTn = g_cpTn + 1
+End Sub
+
+Function CpIsWordByte(ByVal c As Long) As Long
+    CpIsWordByte = EditorHelp_IsIdentChar(c)
+    If c >= 128 Then CpIsWordByte = 1
+End Function
+
+Function CpTokIdEnd(p As *Byte, ByVal i As Long, ByVal b As Long) As Long
+    i = i + 1
+    While i < b
+        If CpIsWordByte(p[i] And &HFF) = 0 Then Exit While
+        i = i + 1
+    Wend
+    CpTokIdEnd = i
+End Function
+
+Function CpTokStrEnd(p As *Byte, ByVal i As Long, ByVal b As Long) As Long
+    i = i + 1
+    While i < b
+        If (p[i] And &HFF) = 34 Then Exit While
+        i = i + 1
+    Wend
+    If i < b Then i = i + 1
+    CpTokStrEnd = i
+End Function
+
+' i から字句を 1 つ読み、次の位置を返す。' から後ろは読まない
+Function CpTokOne(p As *Byte, ByVal i As Long, ByVal b As Long) As Long
+    Dim c As Long, j As Long
+    c = p[i] And &HFF
+    j = i + 1
+    If c = 39 Then j = b
+    If c = 34 Then j = CpTokStrEnd(p, i, b)
+    If CpIsWordByte(c) <> 0 Then j = CpTokIdEnd(p, i, b)
+    If c <> 32 And c <> 9 And c <> 13 And c <> 39 Then CpTokPush(i, j - i)
+    CpTokOne = j
+End Function
+
+Sub CpTokLine(p As *Byte, ByVal a As Long, ByVal b As Long)
+    g_cpBuf = p
+    g_cpTn = 0
+    While a < b
+        a = CpTokOne(p, a, b)
+    Wend
+End Sub
+
+' 字句 i の 1 バイト目。文の外なら 0
+Function CpTkC(ByVal i As Long) As Long
+    CpTkC = 0
+    If i < 0 Or i >= g_cpTe Then Exit Function
+    CpTkC = g_cpBuf[g_cpTs(i)] And &HFF
+End Function
+
+Function CpTkLenIs(ByVal i As Long, ByVal n As Long) As Long
+    CpTkLenIs = 0
+    If i < 0 Or i >= g_cpTe Then Exit Function
+    If g_cpTl(i) = n Then CpTkLenIs = 1
+End Function
+
+' 字句 i が kw（小文字で書く）か。大文字小文字は区別しない
+Function CpTkIs(ByVal i As Long, kw As String) As Long
+    CpTkIs = 0
+    If CpTkLenIs(i, Len(kw)) = 0 Then Exit Function
+    CpTkIs = CpLowEq(g_cpBuf + g_cpTs(i), StrPtr(kw), g_cpTl(i))
+End Function
+
+' p[0..n) を小文字にしたものが k[0..n) と同じなら 1
+Function CpLowEq(p As *Byte, k As *Byte, ByVal n As Long) As Long
+    Dim j As Long
+    CpLowEq = 0
+    For j = 0 To n - 1
+        If Cp_Low(p[j]) <> k[j] Then Exit Function
+    Next
+    CpLowEq = 1
+End Function
+
+' 字句 i が名前（英字・_・全角で始まる）か
+Function CpTkId(ByVal i As Long) As Long
+    Dim c As Long
+    c = CpTkC(i)
+    CpTkId = 0
+    If (c >= 65 And c <= 90) Or (c >= 97 And c <= 122) Then CpTkId = 1
+    If c = 95 Or c >= 128 Then CpTkId = 1
+End Function
+
+Function CpTkAdd(ByVal i As Long) As Long
+    CpTkAdd = Cp_PoolAdd(g_cpBuf + g_cpTs(i), g_cpTl(i))
+End Function
+
+Function CpDepth(ByVal c As Long) As Long
+    CpDepth = 0
+    If c = 40 Or c = 91 Then CpDepth = 1
+    If c = 41 Or c = 93 Then CpDepth = -1
+End Function
+
+' 字句 i の ( か [ に対応する閉じ括弧の次の番号
+Function CpSkipGroup(ByVal i As Long) As Long
+    Dim d As Long
+    d = 0
+    While i < g_cpTe
+        d = d + CpDepth(CpTkC(i))
+        i = i + 1
+        If d <= 0 Then Exit While
+    Wend
+    CpSkipGroup = i
+End Function
+
+' [i, e) で括弧の外にある kw の番号。無ければ -2
+Function CpFind(ByVal i As Long, ByVal e As Long, kw As String) As Long
+    CpFind = -2
+    While i < e
+        If CpTkIs(i, kw) <> 0 Then
+            CpFind = i
+            Exit Function
+        End If
+        If CpDepth(CpTkC(i)) > 0 Then i = CpSkipGroup(i) Else i = i + 1
+    Wend
+End Function
+
+' [i, e) で括弧の外にある最初の ',' の番号。無ければ e
+Function CpComma(ByVal i As Long, ByVal e As Long) As Long
+    While i < e
+        If CpTkC(i) = 44 Then Exit While
+        If CpDepth(CpTkC(i)) > 0 Then i = CpSkipGroup(i) Else i = i + 1
+    Wend
+    If i > e Then i = e
+    CpComma = i
+End Function
+
+' As の後ろの型名（* は飛ばす）。関数ポインタや型が無ければ -1
+Function CpTypeAt(ByVal i As Long) As Long
+    CpTypeAt = -1
+    While CpTkC(i) = 42
+        i = i + 1
+    Wend
+    If CpTkId(i) = 0 Then Exit Function
+    If CpTkIs(i, "function") <> 0 Or CpTkIs(i, "sub") <> 0 Then Exit Function
+    CpTypeAt = CpTkAdd(i)
+End Function
+
+Function CpIsMod(ByVal i As Long) As Long
+    CpIsMod = CpTkIs(i, "public") Or CpTkIs(i, "private") Or CpTkIs(i, "protected") Or CpTkIs(i, "static")
+    CpIsMod = CpIsMod Or CpTkIs(i, "virtual") Or CpTkIs(i, "override") Or CpTkIs(i, "abstract") Or CpTkIs(i, "export")
+End Function
+
+Function CpIsArgMod(ByVal i As Long) As Long
+    CpIsArgMod = CpTkIs(i, "byval") Or CpTkIs(i, "byref") Or CpTkIs(i, "optional") Or CpTkIs(i, "paramarray")
+    CpIsArgMod = CpIsArgMod Or CpTkIs(i, "cdecl") Or CpTkIs(i, "stdcall")
+End Function
+
+Function CpSkipMods(ByVal i As Long) As Long
+    While CpIsMod(i) <> 0
+        i = i + 1
+    Wend
+    CpSkipMods = i
+End Function
+
+Function CpSkipArgMods(ByVal i As Long) As Long
+    While CpIsArgMod(i) <> 0
+        i = i + 1
+    Wend
+    CpSkipArgMods = i
+End Function
+
+Function CpParentFor(ByVal kind As Long) As Long
+    CpParentFor = -1
+    If kind = CK_MEMBER Then CpParentFor = g_cpCont
+End Function
+
+' 「名前 [(..)] As 型」か「名前 = New 型」を 1 つ（Dim・仮引数・メンバ）
+Sub CpSeg(ByVal a As Long, ByVal e As Long, ByVal kind As Long)
+    Dim t As Long
+    a = CpSkipArgMods(a)
+    If a >= e Or CpTkId(a) = 0 Then Exit Sub
+    t = CpTypeAt(CpFind(a + 1, e, "as") + 1)
+    If t < 0 Then t = CpTypeAt(CpFind(a + 1, e, "new") + 1)
+    Cp_Add(kind, CpTkAdd(a), t, CpParentFor(kind))
+End Sub
+
+Sub CpSegs(ByVal a As Long, ByVal e As Long, ByVal kind As Long)
+    Dim k As Long
+    While a < e
+        k = CpComma(a, e)
+        CpSeg(a, k, kind)
+        a = k + 1
+    Wend
+End Sub
