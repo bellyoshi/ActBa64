@@ -115,7 +115,7 @@ DLL（`#MODULETYPE=1`）の入口は `DllMain` です（[§8.4](#84-dll-を出�
 | `LINE` / `CIRCLE` / `LOCATE` / `PAINT` / `PSET` 文 | ○（パーサ） | ○（同じパーサ） |
 | `Inkey$` / `Input$(n)` | ○（`n88key.abp`） | ○ |
 | 640×480 黒窓 GUI | ○（自動） | ○ |
-| `End` → 窓待ち | ○（`N88_End`） | ○ |
+| 最後の行の後ろ → 窓待ち（`End` は待たずに終了） | ○（`N88_WaitClose` / `N88_End`） | ○ |
 
 N88 `LINE`（actba64 サブセット）:
 
