@@ -1,0 +1,151 @@
+' コード補完（Ctrl+Space）の名前の表。
+' 名前と型名は g_cpPool に 0 終端で並べ、表はその位置（オフセット）を持つ。
+' 先頭の g_cpLibN 件は Include\default の分（一度だけ読む）。その後ろは Ctrl+Space のたびに作り直す
+
+Const CP_MAX = 65535
+Const CK_KW = 1        ' キーワード・組み込み
+Const CK_NAME = 2      ' Sub / Function / Const / Declare / Enum の値（型は戻り値）
+Const CK_TYPE = 3      ' Type / Class / Enum（型は Inherits の親）
+Const CK_ALIAS = 4     ' TypeDef（型は元の型）
+Const CK_VAR = 5       ' Dim と仮引数（型は変数の型）
+Const CK_MEMBER = 6    ' Type / Class のメンバ（親は型の行、型はメンバの型・戻り値）
+
+Dim g_cpName(65535) As Long
+Dim g_cpType(65535) As Long
+Dim g_cpKind(65535) As Long
+Dim g_cpParent(65535) As Long
+Dim g_cpLine(65535) As Long
+Dim g_cpN As Long
+Dim g_cpPool As *Byte
+Dim g_cpPoolLen As Long
+Dim g_cpPoolCap As Long
+Dim g_cpLibN As Long
+Dim g_cpLibPool As Long
+Dim g_cpLineNo As Long          ' 読んでいる行
+Dim g_cpIsDoc As Long           ' 前面の文書を読んでいる（局所変数と行番号を取る）
+
+' n バイト足せるだけ g_cpPool を広げる。広げられなければ 0
+Function Cp_PoolRoom(ByVal need As Long) As Long
+    Cp_PoolRoom = 1
+    If g_cpPoolLen + need <= g_cpPoolCap Then Exit Function
+    Cp_PoolRoom = Cp_PoolGrow(g_cpPoolCap * 2 + need + 65536)
+End Function
+
+Function Cp_PoolGrow(ByVal cap As Long) As Long
+    Dim np As *Byte
+    If g_cpPool = 0 Then np = malloc(cap) Else np = realloc(g_cpPool, cap)
+    Cp_PoolGrow = 0
+    If np = 0 Then Exit Function
+    g_cpPool = np
+    g_cpPoolCap = cap
+    Cp_PoolGrow = 1
+End Function
+
+' p[0..n) を 0 終端で足し、その位置を返す。足せなければ -1
+Function Cp_PoolAdd(p As *Byte, ByVal n As Long) As Long
+    Cp_PoolAdd = -1
+    If n <= 0 Then Exit Function
+    If Cp_PoolRoom(n + 1) = 0 Then Exit Function
+    Cp_PoolAdd = g_cpPoolLen
+    Cp_PoolCopy(p, n)
+End Function
+
+Sub Cp_PoolCopy(p As *Byte, ByVal n As Long)
+    Dim i As Long
+    For i = 0 To n - 1
+        g_cpPool[g_cpPoolLen + i] = p[i]
+    Next
+    g_cpPool[g_cpPoolLen + n] = 0
+    g_cpPoolLen = g_cpPoolLen + n + 1
+End Sub
+
+Function Cp_PoolAddStr(s As String) As Long
+    Cp_PoolAddStr = Cp_PoolAdd(StrPtr(s), Len(s))
+End Function
+
+' 表に 1 件足して、その番号を返す。いっぱいなら -1
+Function Cp_Add(ByVal kind As Long, ByVal nameOff As Long, ByVal typeOff As Long, ByVal parent As Long) As Long
+    Cp_Add = -1
+    If nameOff < 0 Or g_cpN > CP_MAX Then Exit Function
+    Cp_Add = g_cpN
+    g_cpName(g_cpN) = nameOff
+    g_cpType(g_cpN) = typeOff
+    Cp_SetKind(g_cpN, kind, parent)
+    g_cpN = g_cpN + 1
+End Function
+
+' 行番号は前面の文書の分だけ持つ（ほかは -1）
+Sub Cp_SetKind(ByVal i As Long, ByVal kind As Long, ByVal parent As Long)
+    g_cpKind(i) = kind
+    g_cpParent(i) = parent
+    g_cpLine(i) = -1
+    If g_cpIsDoc <> 0 Then g_cpLine(i) = g_cpLineNo
+End Sub
+
+' Include\default の分だけを残す
+Sub Cp_ResetExtra()
+    g_cpN = g_cpLibN
+    g_cpPoolLen = g_cpLibPool
+End Sub
+
+Sub Cp_MarkLib()
+    g_cpLibN = g_cpN
+    g_cpLibPool = g_cpPoolLen
+End Sub
+
+Function Cp_Low(ByVal c As Long) As Long
+    c = c And &HFF
+    If c >= 65 And c <= 90 Then c = c + 32
+    Cp_Low = c
+End Function
+
+' 表の名前 off と p[0..n) が大文字小文字を区別せずに同じなら 1
+Function Cp_EqI(ByVal off As Long, p As *Byte, ByVal n As Long) As Long
+    Dim i As Long
+    Cp_EqI = 0
+    If off < 0 Then Exit Function
+    For i = 0 To n - 1
+        If Cp_Low(g_cpPool[off + i]) <> Cp_Low(p[i]) Then Exit Function
+    Next
+    If g_cpPool[off + n] = 0 Then Cp_EqI = 1
+End Function
+
+Function Cp_EqStr(ByVal off As Long, s As String) As Long
+    Cp_EqStr = 0
+    If Len(s) = 0 Then Exit Function
+    Cp_EqStr = Cp_EqI(off, StrPtr(s), Len(s))
+End Function
+
+' 表の名前 off が p[0..n) で始まる（大文字小文字を区別しない）なら 1
+Function Cp_StartsI(ByVal off As Long, p As *Byte, ByVal n As Long) As Long
+    Dim i As Long
+    Cp_StartsI = 0
+    For i = 0 To n - 1
+        If g_cpPool[off + i] = 0 Then Exit Function
+        If Cp_Low(g_cpPool[off + i]) <> Cp_Low(p[i]) Then Exit Function
+    Next
+    Cp_StartsI = 1
+End Function
+
+' 2 つの名前の順（大文字小文字を区別しない）。a が前なら負、同じなら 0
+Function Cp_Cmp(ByVal a As Long, ByVal b As Long) As Long
+    Dim i As Long
+    i = 0
+    While Cp_SameAt(a + i, b + i) <> 0
+        i = i + 1
+    Wend
+    Cp_Cmp = Cp_Low(g_cpPool[a + i]) - Cp_Low(g_cpPool[b + i])
+End Function
+
+' 表の a と b の字が（大文字小文字を区別せずに）同じで、名前の終わりでなければ 1
+Function Cp_SameAt(ByVal a As Long, ByVal b As Long) As Long
+    Cp_SameAt = 0
+    If g_cpPool[a] = 0 Then Exit Function
+    If Cp_Low(g_cpPool[a]) = Cp_Low(g_cpPool[b]) Then Cp_SameAt = 1
+End Function
+
+Function Cp_Str$(ByVal off As Long) As String
+    Cp_Str$ = ""
+    If off < 0 Then Exit Function
+    Cp_Str$ = Enc_DupCStr$(g_cpPool + off, lstrlen(g_cpPool + off))
+End Function

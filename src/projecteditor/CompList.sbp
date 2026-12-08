@@ -1,0 +1,221 @@
+' コード補完の一覧: Ctrl+Space で開き、上下で選び、Enter / Tab で入れ、Esc で閉じる。
+' 打つたびにキャレットの前の語で絞る。語でない文字を打つ・キャレットを動かすと閉じる
+
+Const CP_ROWS = 10
+
+Dim g_cpCand(65535) As Long     ' 開いたときの語で絞った候補（表の行）。名前の順で、同じ名前は 1 つ
+Dim g_cpCandN As Long
+Dim g_cpBaseLen As Long         ' g_cpCand を作ったときの語の長さ
+Dim g_cpVis(65535) As Long      ' いまの語で絞った候補
+Dim g_cpVisN As Long
+Dim g_cpSel As Long
+Dim g_cpTop As Long
+Dim g_cpOpen As Long
+Dim g_cpMode As Long            ' 0 = 名前 / 1 = メンバ（. か -> の後）
+Dim g_cpMemberT As Long         ' メンバを出す型の行
+Dim g_cpWordStart As Long       ' 補う語の始まり（文書の中の位置）
+Dim g_cpPrefix As String        ' 語のうちキャレットより前
+Dim g_cpSkipChar As Long        ' 次の WM_CHAR がこれなら捨てる（Ctrl+Space の空白、Enter、Tab）
+
+Function CpPrefixHit(ByVal r As Long) As Long
+    CpPrefixHit = Cp_StartsI(g_cpName(r), StrPtr(g_cpPrefix), Len(g_cpPrefix))
+End Function
+
+Sub CpCandPush(ByVal r As Long)
+    If g_cpCandN > CP_MAX Then Exit Sub
+    If CpPrefixHit(r) = 0 Then Exit Sub
+    g_cpCand(g_cpCandN) = r
+    g_cpCandN = g_cpCandN + 1
+End Sub
+
+' 型 t のメンバ（コンストラクタは除く）
+Sub CpFillOwn(ByVal t As Long)
+    Dim i As Long
+    For i = t + 1 To g_cpN - 1
+        If g_cpParent(i) = t Then
+            If Cp_Cmp(g_cpName(i), g_cpName(t)) <> 0 Then CpCandPush(i)
+        End If
+    Next
+End Sub
+
+' 型 t と Inherits の親のメンバ
+Sub CpFillMembers(ByVal t As Long)
+    Dim k As Long
+    For k = 0 To 7
+        If t < 0 Then Exit Sub
+        CpFillOwn(t)
+        t = CpResolveOff(g_cpType(t))
+    Next
+End Sub
+
+' メンバ以外の名前。Class のメソッドの中なら、その Class のメンバも
+Sub CpFillWords()
+    Dim i As Long
+    For i = 0 To g_cpN - 1
+        If g_cpKind(i) <> CK_MEMBER Then CpCandPush(i)
+    Next
+    CpFillMembers(g_cpCaretCls)
+End Sub
+
+Function CpCandLess(ByVal a As Long, ByVal b As Long) As Long
+    Dim c As Long
+    c = Cp_Cmp(g_cpName(a), g_cpName(b))
+    CpCandLess = 0
+    If c < 0 Or (c = 0 And a < b) Then CpCandLess = 1
+End Function
+
+Sub CpSortIns(ByVal j As Long, ByVal gap As Long)
+    Dim v As Long
+    v = g_cpCand(j)
+    While j >= gap And CpCandLess(v, g_cpCand(j - gap)) <> 0
+        g_cpCand(j) = g_cpCand(j - gap)
+        j = j - gap
+    Wend
+    g_cpCand(j) = v
+End Sub
+
+Sub CpSortPass(ByVal gap As Long)
+    Dim i As Long
+    For i = gap To g_cpCandN - 1
+        CpSortIns(i, gap)
+    Next
+End Sub
+
+' 間隔を 5/11 ずつ詰める Shell ソート
+Sub CpSortCand()
+    Dim gap As Long
+    gap = g_cpCandN
+    While gap > 1
+        gap = (gap * 5) \ 11
+        If gap < 1 Then gap = 1
+        CpSortPass(gap)
+    Wend
+End Sub
+
+Function CpCandNew(ByVal i As Long, ByVal n As Long) As Long
+    CpCandNew = 1
+    If n = 0 Then Exit Function
+    If Cp_Cmp(g_cpName(g_cpCand(i)), g_cpName(g_cpCand(n - 1))) = 0 Then CpCandNew = 0
+End Function
+
+Sub CpDedupe()
+    Dim i As Long, n As Long
+    n = 0
+    For i = 0 To g_cpCandN - 1
+        If CpCandNew(i, n) <> 0 Then g_cpCand(n) = g_cpCand(i) : n = n + 1
+    Next
+    g_cpCandN = n
+End Sub
+
+Sub CpFillBase()
+    g_cpCandN = 0
+    g_cpBaseLen = Len(g_cpPrefix)
+    If g_cpMode = 0 Then CpFillWords() Else CpFillMembers(g_cpMemberT)
+    CpSortCand()
+    CpDedupe()
+End Sub
+
+Sub CpFilter()
+    Dim i As Long
+    g_cpVisN = 0
+    For i = 0 To g_cpCandN - 1
+        If CpPrefixHit(g_cpCand(i)) <> 0 Then g_cpVis(g_cpVisN) = g_cpCand(i) : g_cpVisN = g_cpVisN + 1
+    Next
+    g_cpSel = 0
+    g_cpTop = 0
+End Sub
+
+' キャレットの前の語を g_cpPrefix に、その始まりを g_cpWordStart に。語の前の . か -> の位置を返す（無ければ -1）
+Function CpTakeWord(pre As String) As Long
+    Dim ws As Long
+    ws = CpWordBack(StrPtr(pre), Len(pre))
+    g_cpPrefix = Mid$(pre, ws + 1)
+    g_cpWordStart = TextBuf_CursorIndex() - (Len(pre) - ws)
+    CpTakeWord = CpBackSep(StrPtr(pre), ws)
+    g_cpMode = 0
+    If CpTakeWord >= 0 Then g_cpMode = 1
+End Function
+
+' 名前かメンバか。メンバでたどる名前が読めなければ 0
+Function CpContext() As Long
+    Dim pre As String
+    Dim k As Long
+    TextBuf_ClearSelection()
+    pre = TextBuf_GetTextBeforeCursorOnLine$()
+    k = CpTakeWord(pre)
+    CpContext = 1
+    If k < 0 Then Exit Function
+    CpContext = CpChainAll(StrPtr(pre), k)
+End Function
+
+' キャレットがまだ同じ語の中なら g_cpPrefix を今の語にして 1
+Function CpPrefixNow() As Long
+    Dim pre As String
+    Dim ls As Long
+    pre = TextBuf_GetTextBeforeCursorOnLine$()
+    ls = TextBuf_CursorIndex() - Len(pre)
+    CpPrefixNow = 0
+    If CpWordBack(StrPtr(pre), Len(pre)) + ls <> g_cpWordStart Then Exit Function
+    g_cpPrefix = Mid$(pre, g_cpWordStart - ls + 1)
+    CpPrefixNow = 1
+End Function
+
+Function CpWordEndAt(ByVal i As Long) As Long
+    While i < TextBuf_Len() And CpIsWordByte(TextBuf_GetByte(i)) <> 0
+        i = i + 1
+    Wend
+    CpWordEndAt = i
+End Function
+
+' 語（キャレットの後ろに続く分も）を s に置き換える。元に戻すは 1 段
+Sub CpReplaceWord(s As String)
+    EditorUndo_EndCoalesce()
+    TextBuf_MoveCursorTo(CpWordEndAt(TextBuf_CursorIndex()))
+    While TextBuf_CursorIndex() > g_cpWordStart
+        TextBuf_Delete()
+    Wend
+    TextBuf_Append(s)
+    EditorUndo_EndCoalesce()
+End Sub
+
+' 選んでいる候補を入れて閉じる。キャレットが語から出ていれば入れずに閉じて 0
+Function Comp_Accept() As Long
+    Comp_Accept = 0
+    g_cpOpen = 0
+    If CpPrefixNow() = 0 Or g_cpVisN = 0 Then Exit Function
+    CpReplaceWord(Cp_Str$(g_cpName(g_cpVis(g_cpSel))))
+    Comp_Accept = 1
+End Function
+
+Sub Comp_Close()
+    If g_cpOpen = 0 Then Exit Sub
+    g_cpOpen = 0
+    If g_activeChild <> 0 Then Ui_Invalidate(g_activeChild)
+End Sub
+
+' 候補が無ければ音だけ。語を打ちかけていて候補が 1 つなら、一覧を出さずに入れる
+Sub CpShowOrInsert()
+    If g_cpVisN = 0 Then MessageBeep(0) : Exit Sub
+    If g_cpVisN = 1 And Len(g_cpPrefix) > 0 Then Comp_Accept() : Exit Sub
+    g_cpOpen = 1
+End Sub
+
+Sub Comp_Open()
+    If CpContext() = 0 Then MessageBeep(0) : Exit Sub
+    Comp_Build()
+    g_cpMemberT = -1
+    If g_cpMode <> 0 Then g_cpMemberT = CpChainType()
+    If g_cpMode <> 0 And g_cpMemberT < 0 Then MessageBeep(0) : Exit Sub
+    CpFillBase()
+    CpFilter()
+    CpShowOrInsert()
+End Sub
+
+' 文字を入れた・消した後に絞り直す。語から出たか候補が無くなれば閉じる
+Sub Comp_AfterEdit()
+    If g_cpOpen = 0 Then Exit Sub
+    If CpPrefixNow() = 0 Then Comp_Close() : Exit Sub
+    If Len(g_cpPrefix) < g_cpBaseLen Then CpFillBase()
+    CpFilter()
+    If g_cpVisN = 0 Then Comp_Close()
+End Sub
