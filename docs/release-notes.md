@@ -14,6 +14,7 @@
 ### ProjectEditor
 
 - Enter を押したとき、次の行を字下げするようにしました。`If ... Then`・`For`・`While`・`Do`・`Select Case`・`Sub`・`Function`・`Class` などの行では 1 段下げ、閉じる文（`End If`・`Next`・`Wend`・`Loop`・`End Select`・`End Sub` など）がまだ無ければ下に入れます。`Else`・`ElseIf`・`Case` の行は字下げだけです。それ以外の行では前の行の字下げを引き継ぎます。
+- プロジェクトを開くとき（AB4プロジェクトやフォームの新しいプロジェクトを作るときも）、起動したときに開いている空の文書など名前の無い文書を閉じるようにしました。何も入力していなければそのまま閉じ、変更があれば保存するか尋ねます。キャンセルするとプロジェクトは開きません。
 - 「DirectX11対応アプリケーション（actba64独自）」の `dx_input.sbp` / `dx_music.sbp` が、上の `dx_dinput.sbp` / `dx_sound.sbp` を読むようにしました。説明の文も直しました（[projecteditor.md](./projecteditor.md)）。
 
 ### コンパイラ
