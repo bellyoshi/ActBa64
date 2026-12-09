@@ -1,5 +1,29 @@
 # リリースノート
 
+## v0.2.9（v0.2.8 からの変更点）
+
+DirectX の Include（`Include\d3d11\`）に、AB 4.20 の ABDX の 3D・音・DirectInput を足した更新です。AB4 の DirectX のプログラムを、同じ名前のまま移せます。
+
+### DirectX（`Include\d3d11\`）
+
+- **3D**: `CRectPolygon`（四角形）、`CMeshModel`（X ファイル）、`dx_SetDefaultLight` / `dx_SetLightOff` と、D3D9 の `SetLight` / `LightEnable` に当たる `dx_SetLight` / `dx_LightEnable`、`dx_SetAmbient` を足しました（`dx_mesh.sbp`）。光の計算は D3D9 の固定機能と同じ式を画素ごとにシェーダーでします。`dx_Init` は深度バッファも作り、`dx_Clear` が消します。`CImage2D` と `dx_DrawText` は深度に関係なく上に描きます。X ファイルはテキスト形式（`xof 0303txt`）だけで、Frame / FrameTransformMatrix・MeshNormals・MeshTextureCoords・MeshVertexColors・MeshMaterialList・Material・TextureFilename（BMP）を読みます（`dx_xfile.sbp`）。
+- **音**: `CAudio` / `CAudio3D` / `CListener`（`Load` / `Play` / `Stop` / `IsPlaying` / `SetRepeats` / `SetPrimary` / `SetSecondary` / `GetFrequency` / `SetFrequency` / `SetEffect` / `SetPosition` / `SetVelocity` / `SetMinDistance` / `SetMaxDistance` / `SetOrientation` / `CommitSettings`）を、Windows に入っている XAudio2 2.9 で作りました（`dx_sound.sbp`）。DirectMusic の `EFFECT_*` は同じ名前のエフェクトを自前の計算で、3D サウンドは距離・左右・ドップラー効果の計算でします（`dx_sound_dsp.sbp`）。MIDI は MCI で `Load` / `Play` / `Stop` / `IsPlaying` だけ使えます。`SetVolume`（1/100 dB）も足しました。
+- **入力**: `CInputKeyboard`（`GetState` と `DIK_*` の定数）と `CInputMouse` を、DirectInput ではなく `GetAsyncKeyState` で作りました（`dx_dinput.sbp`）。
+- `dx_DrawText` を、テクスチャに描いて出すようにしました（D3D11 の窓に GDI で描いても `dx_Present` で消えていました）。文字列は UTF-8 として描くので、日本語も出ます（`dx_text.sbp`）。`dx_Init` は窓のクライアント領域を `ScreenX` × `ScreenY` に合わせます（`dx_FitWindow`）。
+
+### ProjectEditor
+
+- 「DirectX11対応アプリケーション（actba64独自）」の `dx_input.sbp` / `dx_music.sbp` が、上の `dx_dinput.sbp` / `dx_sound.sbp` を読むようにしました。説明の文も直しました（[projecteditor.md](./projecteditor.md)）。
+
+### コンパイラ
+
+- `Single` と整数（リテラル・`Const`・`Long` の変数）を比べると、`Single` のビット列を整数として比べていたのを直しました（`If v > 25 Then` が `v` = 0.2 で真になっていました）。`If` の条件と、値としての比較（`b = (v > 25)`）の両方です。
+- COM のメソッド（`Virtual` だけで本体のないクラスのメソッド）と関数ポインタの呼び出しで、`Single` / `Double` の引数を `Declare` の関数と同じく xmm レジスタにも入れるようにしました。これまでは整数のレジスタにしか入らず、XAudio2 の `SetVolume` や D3D11 の `ClearDepthStencilView` に値が届いていませんでした。COM のメソッドの `Single` の引数に `0.5` のような小数の定数をそのまま書くと、まだ `Double` のまま渡ります。`Single` の変数に入れてから渡してください。
+
+### テスト
+
+- `t_dx_xfile`（X ファイルの読み込み）、`t_dx_sound_dsp`（WAVE・エフェクト・3D サウンドの計算）、`t_dx_sound`（XAudio2 で鳴らす。音の出る機器がなければ何もしない）、`t_dx_dinput`（`DIK_*` と仮想キーの対応）、`t_single_cmp` を足しました。
+
 ## v0.2.8（v0.2.7 からの変更点）
 
 デバッガーにウォッチ式を足した更新です。

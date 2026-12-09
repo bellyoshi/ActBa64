@@ -1,0 +1,631 @@
+' dx_mesh.sbp - 3D の描画（AB 4.20 dx_graphics.sbp の CRectPolygon / CMeshModel / 光源を D3D11 で作り直したもの）
+' dx_graphics.sbp から読み込まれる（dx_camera.sbp・dx_image2d.sbp の後）。
+'
+' 使い方は AB 4.20 と同じ:
+'   dx_SetCamera(...) / dx_SetProjection(...)        ' カメラと視野（dx_camera.sbp）
+'   dx_SetDefaultLight()                             ' 標準のライト 3 つ（点光源・スポットライト・平行光源）
+'   dx_SetLightOff()                                 ' ライトを使わない（頂点の色とテクスチャだけで描く）
+'   pModel = New CMeshModel("model.x")               ' X ファイル（テキスト形式）を読む
+'   pModel->Draw(VarPtr(位置), VarPtr(向き))          ' RenderProc の中で。向きは X・Y・Z 軸まわりの回転（ラジアン）
+'   pRect = New CRectPolygon : pRect->SetVertices(頂点 4 つ) : pRect->SetTexture("a.bmp", 0) : pRect->Draw(...)
+'
+' AB 4.20（Direct3D 9 の固定機能パイプライン）と同じ計算を、シェーダーで画素ごとにする:
+'   色 = 放射色 + 環境光の色 × (全体の環境光 + Σ光源の環境光) + 拡散色 × Σ光源の拡散光 × (法線・光の向き)
+'        に、テクスチャの色を掛け、鏡面反射（dx_SetDefaultLight か dx_SetSpecularEnable で有効）を足す
+'   ライトがオフなら、頂点の色 × テクスチャの色
+' 光源は 8 つまで（D3D9 と同じく dx_SetLight / dx_LightEnable）。ライトは AB 4.20 と同じく最初からオン。
+'
+' AB 4.20 との違い:
+' - X ファイルはテキスト形式だけ（dx_xfile.sbp）。テクスチャは BMP だけ（CImage2D と同じ）。
+' - テクスチャは線形補間で拾う（D3D9 の既定は点）。
+' - CRectPolygon にライトを当てると、頂点の色を拡散色と環境光の色にし、面の法線で両面を照らす
+'   （D3D9 は CRectPolygon の頂点に法線がないので、環境光しか当たらない）。
+
+#include "dx_xfile.sbp"
+
+Const D3DLIGHT_POINT = 1
+Const D3DLIGHT_SPOT = 2
+Const D3DLIGHT_DIRECTIONAL = 3
+
+Type D3DLIGHT9
+	Type_ As DWord
+	Diffuse As D3DCOLORVALUE
+	Specular As D3DCOLORVALUE
+	Ambient As D3DCOLORVALUE
+	Position As D3DVECTOR
+	Direction As D3DVECTOR
+	Range As Single
+	Falloff As Single
+	Attenuation0 As Single
+	Attenuation1 As Single
+	Attenuation2 As Single
+	Theta As Single
+	Phi As Single
+End Type
+
+' CMeshModel のマテリアルごとの描く範囲
+Type DX3DSUBSET
+	pSRV As VoidPtr
+	startVtx As Long
+	countVtx As Long
+	mat As D3DMATERIAL9
+End Type
+
+Const DX3D_STRIDE = 36
+Const DX3D_MAX_LIGHTS = 8
+
+' 定数バッファ（Single 300 個 = 1200 バイト）の並び
+'   0 ワールド 16 ビュー 32 射影 48 カメラの位置 52 拡散色 56 環境光の色 60 鏡面反射の色 64 放射色
+'   68 (ライト, Power, 頂点の色を使う, 鏡面反射) 72 全体の環境光（w は両面）
+'   76 + 28 × i 光源 i: 拡散 / 鏡面 / 環境 / 位置（w は種類、0 は無効）/ 向き（w は範囲）/ 減衰 0・1・2・Falloff / cos(Theta/2), cos(Phi/2)
+Const DX3D_CB_FLOATS = 300
+Const DX3D_CB_LIGHT0 = 76
+Const DX3D_CB_LIGHTSIZE = 28
+
+Dim g_d3Cb[299] As Single
+Dim g_d3State As Long          ' 0: まだ作っていない、1: 作った、-1: 作れなかった
+Dim g_d3VS As *ID3D11VertexShader
+Dim g_d3PS As *ID3D11PixelShader
+Dim g_d3Layout As *ID3D11InputLayout
+Dim g_d3CBuf As *ID3D11Buffer
+Dim g_d3Sampler As *ID3D11SamplerState
+Dim g_dxLighting As Long
+Dim g_dxSpecular As Long
+Dim g_dxLightType[7] As Long
+Dim g_dxLightOn[7] As Long
+
+'--------------------------------------
+' シェーダーと共通のオブジェクト
+'--------------------------------------
+
+Function DxMeshHlslLight$() As String
+	Dim h As String
+	h = "for(int k=0;k<8;k++){int b=k*7;float4 lp=L[b+3];if(lp.w<0.5)continue;"
+	h = h + "float4 ld=L[b+4];float4 at=L[b+5];float3 l;float a=1;"
+	h = h + "if(lp.w>2.5){l=normalize(-ld.xyz);}else{float3 d=lp.xyz-i.w;float dist=length(d);l=d/max(dist,1e-6);"
+	h = h + "a=dist>ld.w?0:1/max(at.x+at.y*dist+at.z*dist*dist,1e-6);a=min(a,1);"
+	h = h + "if(lp.w>1.5){float4 sp=L[b+6];float rho=dot(normalize(ld.xyz),-l);"
+	h = h + "a=rho<=sp.y?0:(rho>=sp.x?a:a*pow(saturate((rho-sp.y)/max(sp.x-sp.y,1e-6)),at.w));}}"
+	h = h + "amb+=a*L[b+2].rgb;float nl=dot(n,l);if(GA.w>0.5)nl=abs(nl);"
+	h = h + "dif+=a*L[b].rgb*max(nl,0);"
+	h = h + "if(nl>0&&F.w>0.5){float3 hv=normalize(l+vd);spe+=a*L[b+1].rgb*pow(max(dot(n,hv),0),max(F.y,1e-3));}}"
+	DxMeshHlslLight$ = h
+End Function
+
+Function DxMeshHlsl$() As String
+	Dim u As String, h As String
+	u = Chr$(95)
+	h = "cbuffer C:register(b0){row" + u + "major float4x4 W;row" + u + "major float4x4 V;row" + u + "major float4x4 P;"
+	h = h + "float4 Eye;float4 MD;float4 MA;float4 MS;float4 ME;float4 F;float4 GA;float4 L[56];};"
+	h = h + "struct VI{float3 p:POSITION;float3 n:NORMAL;float4 c:COLOR;float2 t:TEXCOORD;};"
+	h = h + "struct VO{float4 p:SV" + u + "POSITION;float3 w:TEXCOORD1;float3 n:TEXCOORD2;float4 c:COLOR;float2 t:TEXCOORD0;};"
+	h = h + "Texture2D tx:register(t0);SamplerState sm:register(s0);"
+	h = h + "VO VS(VI i){VO o;float4 w=mul(float4(i.p,1),W);o.w=w.xyz;o.p=mul(mul(w,V),P);"
+	h = h + "o.n=mul(i.n,(float3x3)W);o.c=i.c;o.t=i.t;return o;}"
+	h = h + "float4 PS(VO i):SV" + u + "Target{float4 tc=tx.Sample(sm,i.t);"
+	h = h + "if(F.x<0.5){float4 c0=tc*i.c;clip(c0.a-0.002);return c0;}"
+	h = h + "float4 md=MD;float4 ma=MA;if(F.z>0.5){md=i.c;ma=i.c;}"
+	h = h + "float3 n=normalize(i.n);float3 vd=normalize(Eye.xyz-i.w);"
+	h = h + "float3 amb=GA.rgb;float3 dif=0;float3 spe=0;"
+	h = h + DxMeshHlslLight$()
+	h = h + "float4 c=float4(saturate(ME.rgb+ma.rgb*amb+md.rgb*dif),md.a)*tc;clip(c.a-0.002);"
+	h = h + "c.rgb=saturate(c.rgb+MS.rgb*spe);return c;}"
+	DxMeshHlsl$ = h
+End Function
+
+' POSITION（x, y, z）・NORMAL（nx, ny, nz）・COLOR（dwColor）・TEXCOORD（tu, tv）
+Function DxMeshLayout(pVSBlob As *ID3DBlob) As Long
+	Dim namePos As String, nameNrm As String, nameCol As String, nameTex As String
+	Dim layout[3] As D3D11_INPUT_ELEMENT_DESC
+	Dim hr As DWord
+	namePos = "POSITION" : nameNrm = "NORMAL" : nameCol = "COLOR" : nameTex = "TEXCOORD"
+	ZeroMemory(VarPtr(layout[0]), Len(layout[0]) * 4)
+	DxImg2dSetElem(layout[0], StrPtr(namePos), DXGI_FORMAT_R32G32B32_FLOAT, 0)
+	DxImg2dSetElem(layout[1], StrPtr(nameNrm), DXGI_FORMAT_R32G32B32_FLOAT, 12)
+	DxImg2dSetElem(layout[2], StrPtr(nameCol), DXGI_FORMAT_R8G8B8A8_UNORM, 24)
+	DxImg2dSetElem(layout[3], StrPtr(nameTex), DXGI_FORMAT_R32G32_FLOAT, 28)
+	hr = g_pDevice->CreateInputLayout(VarPtr(layout[0]), 4, pVSBlob->GetBufferPointer(), pVSBlob->GetBufferSize(), VarPtr(g_d3Layout))
+	dx_ReleaseCom(pVSBlob)
+	DxMeshLayout = DxImg2dCheck("CreateInputLayout(3D)", hr)
+End Function
+
+Function DxMeshSampler() As Long
+	Dim sd As D3D11_SAMPLER_DESC
+	ZeroMemory(VarPtr(sd), Len(sd))
+	sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR
+	sd.AddressU = D3D11_TEXTURE_ADDRESS_WRAP : sd.AddressV = D3D11_TEXTURE_ADDRESS_WRAP : sd.AddressW = D3D11_TEXTURE_ADDRESS_WRAP
+	sd.MaxAnisotropy = 1
+	sd.ComparisonFunc = D3D11_COMPARISON_NEVER
+	sd.MaxLOD = 1000.0
+	DxMeshSampler = DxImg2dCheck("CreateSamplerState(3D)", g_pDevice->CreateSamplerState(VarPtr(sd), VarPtr(g_d3Sampler)))
+End Function
+
+Function DxMeshCBuf() As Long
+	Dim bd As D3D11_BUFFER_DESC, initData As D3D11_SUBRESOURCE_DATA
+	ZeroMemory(VarPtr(bd), Len(bd))
+	ZeroMemory(VarPtr(initData), Len(initData))
+	bd.ByteWidth = DX3D_CB_FLOATS * 4
+	bd.Usage = D3D11_USAGE_DEFAULT
+	bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER
+	initData.pSysMem = VarPtr(g_d3Cb[0])
+	DxMeshCBuf = DxImg2dCheck("CreateBuffer(3D constants)", g_pDevice->CreateBuffer(VarPtr(bd), VarPtr(initData), VarPtr(g_d3CBuf)))
+End Function
+
+Function DxMeshInit() As Long
+	Dim pVSBlob As *ID3DBlob
+	DxMeshInit = -1
+	If DxImg2dReady() = 0 Then Exit Function
+	If dx_CreateShaders(DxMeshHlsl$(), g_d3VS, g_d3PS, pVSBlob) = 0 Then Exit Function
+	If DxMeshLayout(pVSBlob) = 0 Then Exit Function
+	If DxMeshCBuf() = 0 Then Exit Function
+	If DxMeshSampler() = 0 Then Exit Function
+	DxMeshInit = 1
+End Function
+
+' 初めて使うときに作る。作れなければ 2 回目からは何もしない
+Function DxMeshReady() As Long
+	DxMeshReady = 0
+	If g_pDevice = 0 Then Exit Function
+	If g_pContext = 0 Then Exit Function
+	If g_d3State = 0 Then g_d3State = DxMeshInit()
+	If g_d3State = 1 Then DxMeshReady = 1
+End Function
+
+' dx_Quit から呼ぶ
+Sub DxMeshQuit()
+	dx_ReleaseCom(g_d3Sampler)
+	dx_ReleaseCom(g_d3CBuf)
+	dx_ReleaseCom(g_d3Layout)
+	dx_ReleaseCom(g_d3PS)
+	dx_ReleaseCom(g_d3VS)
+	g_d3State = 0
+End Sub
+
+'--------------------------------------
+' 光源（AB 4.20 の dx_SetDefaultLight / dx_SetLightOff と、D3D9 の SetLight / LightEnable 相当）
+'--------------------------------------
+
+Sub DxMeshPut4(i As Long, r As Single, g As Single, b As Single, a As Single)
+	g_d3Cb[i] = r : g_d3Cb[i + 1] = g : g_d3Cb[i + 2] = b : g_d3Cb[i + 3] = a
+End Sub
+
+' 光源 Index の種類を定数バッファへ（無効なら 0）
+Sub DxMeshLightKind(Index As Long)
+	Dim b As Long
+	b = DX3D_CB_LIGHT0 + DX3D_CB_LIGHTSIZE * Index
+	g_d3Cb[b + 15] = 0
+	If g_dxLightOn[Index] <> 0 Then g_d3Cb[b + 15] = g_dxLightType[Index]
+End Sub
+
+' D3D9 の IDirect3DDevice9::SetLight。Index は 0 ～ 7
+Sub dx_SetLight(Index As DWord, pLight As *D3DLIGHT9)
+	Dim b As Long, i As Long
+	i = Index
+	If i < 0 Or i >= DX3D_MAX_LIGHTS Then Exit Sub
+	If pLight = 0 Then Exit Sub
+	b = DX3D_CB_LIGHT0 + DX3D_CB_LIGHTSIZE * i
+	' 拡散・鏡面・環境の 12 個の Single は D3DLIGHT9 と同じ並び
+	memcpy(VarPtr(g_d3Cb[b]), VarPtr(pLight->Diffuse), 48)
+	memcpy(VarPtr(g_d3Cb[b + 12]), VarPtr(pLight->Position), 12)
+	memcpy(VarPtr(g_d3Cb[b + 16]), VarPtr(pLight->Direction), 12)
+	g_d3Cb[b + 19] = pLight->Range
+	g_d3Cb[b + 20] = pLight->Attenuation0
+	g_d3Cb[b + 21] = pLight->Attenuation1
+	g_d3Cb[b + 22] = pLight->Attenuation2
+	g_d3Cb[b + 23] = pLight->Falloff
+	g_d3Cb[b + 24] = Cos(DxWiden(pLight->Theta) / 2)
+	g_d3Cb[b + 25] = Cos(DxWiden(pLight->Phi) / 2)
+	' 平行光源は範囲がない
+	If pLight->Type_ = D3DLIGHT_DIRECTIONAL Then g_d3Cb[b + 19] = 1.0e30
+	g_dxLightType[i] = pLight->Type_
+	DxMeshLightKind(i)
+End Sub
+
+' D3D9 の IDirect3DDevice9::LightEnable
+Sub dx_LightEnable(Index As DWord, Enable As Long)
+	Dim i As Long
+	i = Index
+	If i < 0 Or i >= DX3D_MAX_LIGHTS Then Exit Sub
+	g_dxLightOn[i] = 0
+	If Enable <> 0 Then g_dxLightOn[i] = 1
+	DxMeshLightKind(i)
+End Sub
+
+' D3D9 の D3DRS_AMBIENT（全体の環境光。既定は黒）
+Sub dx_SetAmbient(dwColor As DWord)
+	g_d3Cb[72] = (dwColor And &HFF) / 255
+	g_d3Cb[73] = ((dwColor >> 8) And &HFF) / 255
+	g_d3Cb[74] = ((dwColor >> 16) And &HFF) / 255
+End Sub
+
+' D3D9 の D3DRS_SPECULARENABLE（既定はオフ。dx_SetDefaultLight でオン）
+Sub dx_SetSpecularEnable(bEnable As Long)
+	g_dxSpecular = 0
+	If bEnable <> 0 Then g_dxSpecular = 1
+End Sub
+
+' ライトをオンにする（D3DRS_LIGHTING を TRUE。AB 4.20 の dx_SetDefaultLight がすること）
+Sub dx_SetLightOn()
+	g_dxLighting = 1
+End Sub
+
+' ライトをオフにする（AB 4.20 と同じ）。頂点の色とテクスチャの色だけで描く
+Sub dx_SetLightOff()
+	g_dxLighting = 0
+End Sub
+
+Sub DxMeshLightColors(ByRef lt As D3DLIGHT9, dr As Single, dg As Single, db As Single)
+	lt.Diffuse.r = dr : lt.Diffuse.g = dg : lt.Diffuse.b = db : lt.Diffuse.a = 0
+	lt.Specular.r = 0.1 : lt.Specular.g = 0.1 : lt.Specular.b = 0.1 : lt.Specular.a = 0
+	lt.Ambient.r = 0.5 : lt.Ambient.g = 0.5 : lt.Ambient.b = 0.5 : lt.Ambient.a = 0
+End Sub
+
+' AB 4.20 の dx_SetDefaultLight と同じ 3 つのライト
+'   0: 緑の点光源（-5, 5, 0）  1: 赤のスポットライト（真上 (0, 5, 0) から下へ）  2: 青白い平行光源（向き (-1, -1, -1)）
+Sub dx_SetDefaultLight()
+	Dim lt As D3DLIGHT9
+	ZeroMemory(VarPtr(lt), SizeOf(D3DLIGHT9))
+	lt.Type_ = D3DLIGHT_POINT
+	DxMeshLightColors(lt, 0.0, 1.0, 0.0)
+	lt.Position.x = -5 : lt.Position.y = 5 : lt.Position.z = 0
+	lt.Range = 100.0
+	lt.Attenuation0 = 0.0 : lt.Attenuation1 = 1.0 : lt.Attenuation2 = 0.0
+	dx_SetLight(0, VarPtr(lt))
+	dx_LightEnable(0, TRUE)
+
+	ZeroMemory(VarPtr(lt), SizeOf(D3DLIGHT9))
+	lt.Type_ = D3DLIGHT_SPOT
+	DxMeshLightColors(lt, 1.0, 0.0, 0.0)
+	lt.Position.x = 0 : lt.Position.y = 5 : lt.Position.z = 0
+	lt.Direction.x = 0 : lt.Direction.y = -1 : lt.Direction.z = 0
+	lt.Range = 100.0
+	lt.Falloff = 1.0
+	lt.Attenuation0 = 0.0 : lt.Attenuation1 = 1.0 : lt.Attenuation2 = 0.0
+	lt.Theta = 30.0 * D3DX_PI / 180.0
+	lt.Phi = 60.0 * D3DX_PI / 180.0
+	dx_SetLight(1, VarPtr(lt))
+	dx_LightEnable(1, TRUE)
+
+	ZeroMemory(VarPtr(lt), SizeOf(D3DLIGHT9))
+	lt.Type_ = D3DLIGHT_DIRECTIONAL
+	DxMeshLightColors(lt, 0.7, 0.7, 0.8)
+	lt.Direction.x = -1 : lt.Direction.y = -1 : lt.Direction.z = -1
+	dx_SetLight(2, VarPtr(lt))
+	dx_LightEnable(2, TRUE)
+
+	dx_SetSpecularEnable(TRUE)
+	dx_SetLightOn()
+End Sub
+
+'--------------------------------------
+' 行列と描画
+'--------------------------------------
+
+Sub DxMeshRotX(m As *Double, a As Double)
+	XMatIdent(m)
+	m[5] = Cos(a) : m[6] = Sin(a) : m[9] = 0 - Sin(a) : m[10] = Cos(a)
+End Sub
+
+Sub DxMeshRotY(m As *Double, a As Double)
+	XMatIdent(m)
+	m[0] = Cos(a) : m[2] = 0 - Sin(a) : m[8] = Sin(a) : m[10] = Cos(a)
+End Sub
+
+Sub DxMeshRotZ(m As *Double, a As Double)
+	XMatIdent(m)
+	m[0] = Cos(a) : m[1] = Sin(a) : m[4] = 0 - Sin(a) : m[5] = Cos(a)
+End Sub
+
+' AB 4.20 と同じワールド行列: Z 軸回転 × X 軸回転 × Y 軸回転 × 平行移動
+Sub DxMeshWorld(pos As *D3DVECTOR, dir As *D3DVECTOR)
+	Dim rz[15] As Double, rx[15] As Double, ry[15] As Double, t1[15] As Double, t2[15] As Double
+	Dim i As Long
+	DxMeshRotZ(VarPtr(rz[0]), DxVecZ(dir))
+	DxMeshRotX(VarPtr(rx[0]), DxVecX(dir))
+	DxMeshRotY(VarPtr(ry[0]), DxVecY(dir))
+	XMatMul(VarPtr(rz[0]), VarPtr(rx[0]), VarPtr(t1[0]))
+	XMatMul(VarPtr(t1[0]), VarPtr(ry[0]), VarPtr(t2[0]))
+	t2[12] = t2[12] + DxVecX(pos)
+	t2[13] = t2[13] + DxVecY(pos)
+	t2[14] = t2[14] + DxVecZ(pos)
+	For i = 0 To 15
+		g_d3Cb[i] = t2[i]
+	Next
+End Sub
+
+' ビュー・射影・カメラの位置・ライトの切り替えを定数バッファへ
+Sub DxMeshFrame()
+	memcpy(VarPtr(g_d3Cb[16]), VarPtr(g_dxView[0]), 64)
+	memcpy(VarPtr(g_d3Cb[32]), VarPtr(g_dxProj[0]), 64)
+	g_d3Cb[48] = g_dxEx : g_d3Cb[49] = g_dxEy : g_d3Cb[50] = g_dxEz : g_d3Cb[51] = 1
+	g_d3Cb[68] = g_dxLighting
+	g_d3Cb[71] = g_dxSpecular
+End Sub
+
+' マテリアル（D3DMATERIAL9 の拡散・環境・鏡面・放射は定数バッファの 52 から同じ並び）
+Sub DxMeshMaterial(pMat As *D3DMATERIAL9)
+	memcpy(VarPtr(g_d3Cb[52]), pMat, 64)
+	g_d3Cb[69] = pMat->Power
+	g_d3Cb[70] = 0
+	g_d3Cb[75] = 0
+End Sub
+
+' 頂点バッファ pVB の startVtx から countVtx 個を描く（定数バッファは今の g_d3Cb）
+Sub DxMeshDrawVB(pVB As *ID3D11Buffer, topology As DWord, startVtx As Long, countVtx As Long, pSRV As *ID3D11ShaderResourceView, blend As Long)
+	Dim stride As DWord, offset As DWord
+	If pVB = 0 Or countVtx <= 0 Then Exit Sub
+	If pSRV = 0 Then pSRV = g_img2dWhite
+	stride = DX3D_STRIDE : offset = 0
+	g_pContext->UpdateSubresource(g_d3CBuf, 0, 0, VarPtr(g_d3Cb[0]), 0, 0)
+	g_pContext->IASetInputLayout(g_d3Layout)
+	g_pContext->IASetVertexBuffers(0, 1, VarPtr(pVB), VarPtr(stride), VarPtr(offset))
+	g_pContext->IASetPrimitiveTopology(topology)
+	g_pContext->VSSetShader(g_d3VS, 0, 0)
+	g_pContext->VSSetConstantBuffers(0, 1, VarPtr(g_d3CBuf))
+	g_pContext->PSSetShader(g_d3PS, 0, 0)
+	g_pContext->PSSetConstantBuffers(0, 1, VarPtr(g_d3CBuf))
+	g_pContext->PSSetShaderResources(0, 1, VarPtr(pSRV))
+	g_pContext->PSSetSamplers(0, 1, VarPtr(g_d3Sampler))
+	If blend <> 0 Then g_pContext->OMSetBlendState(g_img2dBlend, 0, &HFFFFFFFF)
+	g_pContext->Draw(countVtx, startVtx)
+	If blend <> 0 Then g_pContext->OMSetBlendState(0, 0, &HFFFFFFFF)
+End Sub
+
+' BMP を読んでテクスチャにする。読めなければ 0
+Function DxMeshLoadTex(pFileName As BytePtr, key As DWord) As *ID3D11ShaderResourceView
+	Dim p As *DWord, w As Long, h As Long, pSRV As *ID3D11ShaderResourceView
+	DxMeshLoadTex = 0
+	If DxImg2dReady() = 0 Then Exit Function
+	p = DxImg2dLoadBmp(pFileName, key, w, h)
+	If p = 0 Then Exit Function
+	pSRV = 0
+	If DxImg2dMakeSrv(p, w, h, pSRV) = 0 Then pSRV = 0
+	free(p)
+	DxMeshLoadTex = pSRV
+End Function
+
+'--------------------------------------
+' 頂点バッファ 3D ポリゴン（四角形）のクラス
+'--------------------------------------
+
+Class CRectPolygon
+	pVB As *ID3D11Buffer
+	pTexView As *ID3D11ShaderResourceView
+	vertices[3] As DX3DVERTEX
+Public
+	Sub CRectPolygon()
+		FillMemory(VarPtr(vertices[0]), DX3D_STRIDE * 4, 0)
+		vertices[1].tu = 1
+		vertices[2].tv = 1
+		vertices[3].tu = 1 : vertices[3].tv = 1
+		SetColor(&HFFFFFFFF)
+		pVB = 0
+		pTexView = 0
+	End Sub
+
+	Sub ~CRectPolygon()
+		dx_ReleaseCom(pVB)
+		dx_ReleaseCom(pTexView)
+	End Sub
+
+	' 頂点 4 つ（左上・右上・左下・右下の順。TRIANGLESTRIP で描く）
+	Sub SetVertices(pVertices As *D3DVECTOR)
+		Dim i As Long
+		For i = 0 To 3
+			vertices[i].x = GetSingle(VarPtr(pVertices[i].x))
+			vertices[i].y = GetSingle(VarPtr(pVertices[i].y))
+			vertices[i].z = GetSingle(VarPtr(pVertices[i].z))
+		Next
+		RectNormal()
+	End Sub
+
+	Sub SetColor(dwColor As D3DCOLOR)
+		vertices[0].dwColor = dwColor
+		vertices[1].dwColor = dwColor
+		vertices[2].dwColor = dwColor
+		vertices[3].dwColor = dwColor
+	End Sub
+
+	' BMP を読んでテクスチャにする。TransparentColor と同じ色は透明（0 なら透明色なし）。成功すると 1
+	Function SetTexture(pFileName As BytePtr, TransparentColor As D3DCOLOR) As Long
+		dx_ReleaseCom(pTexView)
+		pTexView = DxMeshLoadTex(pFileName, TransparentColor)
+		SetTexture = 0
+		If pTexView <> 0 Then SetTexture = 1
+	End Function
+
+	Sub Draw(VectorPosition As *D3DVECTOR, VectorDirection As *D3DVECTOR)
+		Dim mat As D3DMATERIAL9
+		If DxMeshReady() = 0 Then Exit Sub
+		If pVB = 0 Then
+			If dx_CreateBuffer(DX3D_STRIDE * 4, D3D11_BIND_VERTEX_BUFFER, VarPtr(vertices[0]), pVB) = 0 Then
+				pVB = 0
+				Exit Sub
+			End If
+		Else
+			g_pContext->UpdateSubresource(pVB, 0, 0, VarPtr(vertices[0]), 0, 0)
+		End If
+		DxMeshWorld(VectorPosition, VectorDirection)
+		DxMeshFrame()
+		ZeroMemory(VarPtr(mat), SizeOf(D3DMATERIAL9))
+		DxMeshMaterial(VarPtr(mat))
+		' 頂点の色を拡散色・環境光の色にし、両面を照らす
+		g_d3Cb[70] = 1
+		g_d3Cb[75] = 1
+		DxMeshDrawVB(pVB, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, 0, 4, pTexView, 1)
+	End Sub
+
+Private
+	' 面の法線（左上・右上・左下が時計回りに見える側が表）
+	Sub RectNormal()
+		Dim ax As Double, ay As Double, az As Double, bx As Double, by As Double, bz As Double
+		Dim nx As Double, ny As Double, nz As Double, d As Double, i As Long
+		ax = vertices[1].x - vertices[0].x : ay = vertices[1].y - vertices[0].y : az = vertices[1].z - vertices[0].z
+		bx = vertices[2].x - vertices[0].x : by = vertices[2].y - vertices[0].y : bz = vertices[2].z - vertices[0].z
+		nx = ay * bz - az * by
+		ny = az * bx - ax * bz
+		nz = ax * by - ay * bx
+		d = Sqr(nx * nx + ny * ny + nz * nz)
+		If d > 0 Then
+			nx = nx / d : ny = ny / d : nz = nz / d
+		End If
+		For i = 0 To 3
+			vertices[i].nx = nx : vertices[i].ny = ny : vertices[i].nz = nz
+		Next
+	End Sub
+End Class
+
+'--------------------------------------
+' メッシュモデル（X ファイル）のクラス
+'--------------------------------------
+
+' X ファイルの隣のファイル名（xPath のフォルダ + name）を buf（MAX_PATH）へ
+Sub DxMeshSiblingPath(buf As *Byte, xPath As *Byte, name As *Byte)
+	Dim i As Long, cut As Long, n As Long
+	cut = 0
+	i = 0
+	While xPath[i] <> 0
+		If xPath[i] = &H5C Or xPath[i] = &H2F Then cut = i + 1
+		i = i + 1
+	Wend
+	n = 0
+	For i = 0 To cut - 1
+		If n < 258 Then buf[n] = xPath[i] : n = n + 1
+	Next
+	i = 0
+	While name[i] <> 0
+		If n < 258 Then buf[n] = name[i] : n = n + 1
+		i = i + 1
+	Wend
+	buf[n] = 0
+End Sub
+
+' マテリアル m のテクスチャ（X ファイルと同じフォルダ、なければそのままの名前で探す）
+Function DxMeshMatTex(xPath As *Byte, m As Long) As *ID3D11ShaderResourceView
+	Dim buf[259] As Byte, pName As *Byte
+	DxMeshMatTex = 0
+	pName = VarPtr(g_xMat[m].texFile[0])
+	If pName[0] = 0 Then Exit Function
+	DxMeshSiblingPath(VarPtr(buf[0]), xPath, pName)
+	DxMeshMatTex = DxMeshLoadTex(VarPtr(buf[0]), 0)
+	If DxMeshMatTex = 0 Then DxMeshMatTex = DxMeshLoadTex(pName, 0)
+End Function
+
+' g_xVtx の三角形をマテリアルの順に並べ替えて頂点バッファにし、マテリアルごとの範囲を pSub に作る。描くものがあれば 1
+Function DxMeshBuild(xPath As *Byte, ByRef pVB As *ID3D11Buffer, ByRef pSub As *DX3DSUBSET, ByRef nSub As Long) As Long
+	Dim cnt As *Long, start As *Long, sorted As *DX3DVERTEX
+	Dim nTri As Long, t As Long, m As Long, k As Long, ps As *DX3DSUBSET
+	DxMeshBuild = 0
+	nTri = g_xVtxCount / 3
+	cnt = malloc((g_xMatCount + 1) * SizeOf(Long))
+	start = malloc((g_xMatCount + 1) * SizeOf(Long))
+	FillMemory(cnt, (g_xMatCount + 1) * SizeOf(Long), 0)
+	For t = 0 To nTri - 1
+		cnt[g_xTriMat[t]] = cnt[g_xTriMat[t]] + 1
+	Next
+	k = 0
+	nSub = 0
+	For m = 0 To g_xMatCount - 1
+		start[m] = k
+		k = k + cnt[m]
+		If cnt[m] > 0 Then nSub = nSub + 1
+	Next
+	sorted = malloc(g_xVtxCount * DX3D_STRIDE)
+	For t = 0 To nTri - 1
+		m = g_xTriMat[t]
+		memcpy(VarPtr(sorted[start[m] * 3]), VarPtr(g_xVtx[t * 3]), DX3D_STRIDE * 3)
+		start[m] = start[m] + 1
+	Next
+	pSub = malloc((nSub + 1) * SizeOf(DX3DSUBSET))
+	FillMemory(pSub, (nSub + 1) * SizeOf(DX3DSUBSET), 0)
+	k = 0
+	For m = 0 To g_xMatCount - 1
+		If cnt[m] > 0 Then
+			ps = VarPtr(pSub[k])
+			ps->countVtx = cnt[m] * 3
+			ps->startVtx = (start[m] - cnt[m]) * 3
+			memcpy(VarPtr(ps->mat), VarPtr(g_xMat[m].mat), SizeOf(D3DMATERIAL9))
+			ps->pSRV = DxMeshMatTex(xPath, m)
+			k = k + 1
+		End If
+	Next
+	If dx_CreateBuffer(g_xVtxCount * DX3D_STRIDE, D3D11_BIND_VERTEX_BUFFER, sorted, pVB) Then DxMeshBuild = 1
+	free(sorted)
+	free(start)
+	free(cnt)
+End Function
+
+Sub DxMeshFreeSubs(ByRef pSub As *DX3DSUBSET, ByRef nSub As Long)
+	Dim i As Long, ps As *DX3DSUBSET
+	If pSub = 0 Then Exit Sub
+	For i = 0 To nSub - 1
+		ps = VarPtr(pSub[i])
+		dx_ReleaseCom(ps->pSRV)
+	Next
+	free(pSub)
+	pSub = 0
+	nSub = 0
+End Sub
+
+Class CMeshModel
+	pVB As *ID3D11Buffer
+	pSub As *DX3DSUBSET
+	nSub As Long
+Public
+	' X ファイルを読む。読めなければメッセージを出し、Draw は何も描かない
+	Sub CMeshModel(pszFileName_xfile As BytePtr)
+		Dim msg As String
+		pVB = 0 : pSub = 0 : nSub = 0
+		If DxMeshReady() <> 0 Then
+			If dx_XLoadFile(pszFileName_xfile) <> 0 Then DxMeshBuild(pszFileName_xfile, pVB, pSub, nSub)
+			XResetOutput()
+		End If
+		If pVB = 0 Then
+			msg = "X ファイルを読めません: " + MakeStr(pszFileName_xfile)
+			MessageBox(g_dxHwnd, StrPtr(msg), "CMeshModel", MB_OK Or MB_ICONSTOP)
+		End If
+	End Sub
+
+	Sub ~CMeshModel()
+		DxMeshFreeSubs(pSub, nSub)
+		dx_ReleaseCom(pVB)
+	End Sub
+
+	Sub Draw(VectorPosition As *D3DVECTOR, VectorDirection As *D3DVECTOR)
+		Dim i As Long, ps As *DX3DSUBSET
+		If pVB = 0 Then Exit Sub
+		If DxMeshReady() = 0 Then Exit Sub
+		DxMeshWorld(VectorPosition, VectorDirection)
+		DxMeshFrame()
+		For i = 0 To nSub - 1
+			ps = VarPtr(pSub[i])
+			DxMeshMaterial(VarPtr(ps->mat))
+			DxMeshDrawVB(pVB, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ps->startVtx, ps->countVtx, ps->pSRV, 0)
+		Next
+	End Sub
+
+	' ここからは actba64 で足したもの: マテリアルの数と、マテリアルの読み書き（i は 0 から）
+	Function GetNumMaterials() As Long
+		GetNumMaterials = nSub
+	End Function
+
+	Function GetMaterial(i As Long, pMat As *D3DMATERIAL9) As Long
+		Dim ps As *DX3DSUBSET
+		GetMaterial = 0
+		If i < 0 Or i >= nSub Then Exit Function
+		ps = VarPtr(pSub[i])
+		memcpy(pMat, VarPtr(ps->mat), SizeOf(D3DMATERIAL9))
+		GetMaterial = 1
+	End Function
+
+	Function SetMaterial(i As Long, pMat As *D3DMATERIAL9) As Long
+		Dim ps As *DX3DSUBSET
+		SetMaterial = 0
+		If i < 0 Or i >= nSub Then Exit Function
+		ps = VarPtr(pSub[i])
+		memcpy(VarPtr(ps->mat), pMat, SizeOf(D3DMATERIAL9))
+		SetMaterial = 1
+	End Function
+End Class
+
+g_dxLighting = 1

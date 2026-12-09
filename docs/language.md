@@ -898,6 +898,73 @@ img.DrawStretch(x, y, width, height, ImageX, ImageY, ImageWidth, ImageHeight)   
 - テクスチャは画像の大きさのまま作る（2 のべき乗に引き伸ばさない）。`DrawStretch` は AB 4.20 のように画像の座標に 0.5 を足さないが、出る画素は同じ
 - 共通のシェーダーなどは初めて描くときに作り、`dx_Quit` が解放する
 
+### 7.6.2 3D（`CRectPolygon` / `CMeshModel` / 光源）
+
+`Include\d3d11\dx_mesh.sbp`（X ファイルの読み込みは `dx_xfile.sbp`）。`dx_graphics.sbp` が取り込む。AB 4.20 と同じ書き方で使える。
+
+```
+pRect = New CRectPolygon
+pRect->SetVertices(v)                         ' D3DVECTOR 4 つ（左上・右上・左下・右下）
+pRect->SetTexture("a.bmp", 0)                 ' 成功で 1。第 2 引数と同じ色は透明
+pRect->SetColor(D3DCOLOR_XRGB(255, 255, 255))
+pModel = New CMeshModel("model.x")            ' 読めなければメッセージを出し、Draw は何も描かない
+pModel->Draw(VarPtr(pos), VarPtr(dir))        ' dir は X・Y・Z 軸まわりの回転（ラジアン）。RenderProc の中で
+dx_SetDefaultLight()                          ' AB 4.20 と同じ 3 つのライト（緑の点光源・赤のスポット・平行光源）
+dx_SetLightOff() / dx_SetLightOn()
+dx_SetLight(Index, VarPtr(light))             ' D3DLIGHT9（Type_ / Diffuse / Specular / Ambient / Position / Direction / Range / Falloff / Attenuation0～2 / Theta / Phi）。Index は 0～7
+dx_LightEnable(Index, TRUE)
+dx_SetAmbient(D3DCOLOR_XRGB(64, 64, 64))      ' D3DRS_AMBIENT
+dx_SetSpecularEnable(TRUE)                    ' D3DRS_SPECULARENABLE
+```
+
+- ワールド行列は AB 4.20 と同じく Z 軸回転 × X 軸回転 × Y 軸回転 × 平行移動。ビューと射影は描いたときの `g_dxView` / `g_dxProj`（7.6）
+- 光の計算は D3D9 の固定機能と同じ式（放射色 + 環境光 + 拡散光 × 法線・光の向き、鏡面反射は Blinn）を画素ごとにする。点光源・スポットは範囲と減衰（Attenuation0～2）、スポットは Theta / Phi / Falloff も見る
+- ライトは最初からオン（D3D9 と同じ）。オフなら頂点の色 × テクスチャ
+- `CMeshModel` のマテリアルは X ファイルの Material（Ambient は Diffuse と同じにする。AB 4.20 と同じ）。`GetNumMaterials` / `GetMaterial` / `SetMaterial` で読み書きできる（actba64 で足したもの）
+- `CRectPolygon` にライトを当てると、頂点の色を拡散色・環境光の色にし、面の法線で両面を照らす（D3D9 は法線がないので環境光だけ）。描くあいだは半透明合成
+- テクスチャは BMP だけ。線形補間で、繰り返し（WRAP）で拾う。不透明度 0 の画素は深度も書かない
+- X ファイルはテキスト形式（`xof 0303txt`）だけ。Frame（入れ子）と FrameTransformMatrix、Mesh（いくつでも）、MeshNormals、MeshTextureCoords、MeshVertexColors、MeshMaterialList、Material（Mesh の中のものと、名前で `{ 名前 }` と指すもの）、TextureFilename を読む。面は三角形に分ける。法線がなければ面の法線。バイナリ・圧縮形式、アニメーション、スキンは読まない（スキンなどは読み飛ばす）
+- `dx_Init` は深度バッファ（24 ビット）を作り、`dx_Clear` が消す。`CImage2D` と `dx_DrawText` は深度を見ずに上へ描く
+
+### 7.6.3 音（`CAudio` / `CAudio3D` / `CListener`）
+
+`Include\d3d11\dx_sound.sbp`（計算の部分は `dx_sound_dsp.sbp`）。Windows に入っている XAudio2 2.9（`xaudio2_9.dll`）で鳴らす。D3D11 は使わないので、`dx_Init` をしないプログラムでも使える。
+
+```
+p = New CAudio
+p->Load("a.wav")                              ' WAVE（PCM 8 / 16 ビット、モノラル / ステレオ）か MIDI。成功で 1
+p->SetRepeats(DMUS_SEG_REPEAT_INFINITE)       ' 0 で 1 回。次の Play から効く
+p->SetEffect(EFFECT_STANDARD_ECHO)            ' EFFECT_FLAGS（NO_EFFECT で外す）
+p->SetSecondary()                             ' 既定はプライマリ（Play するとほかのプライマリを止める）
+p->Play() / p->Stop() / p->IsPlaying() / p->GetLength()
+p->GetFrequency(VarPtr(hz)) / p->SetFrequency(hz)   ' 0 で元に戻す。元の 1/1000 ～ 8 倍
+p->SetVolume(-600)                            ' 1/100 dB（actba64 で足したもの）
+p3 = New CAudio3D                             ' SetPosition / SetVelocity / SetMinDistance / SetMaxDistance
+pL = New CListener                            ' SetPosition / SetVelocity / SetOrientation(前, 上) / CommitSettings
+```
+
+- `dx_InitDMusic` / `dx_QuitDMusic` は XAudio2 を作る・閉じる（`CAudio` が要るときに自動で作る）
+- エフェクトは `Load` した音にその場で計算してかけた音を鳴らす（DirectSound の DMO はないため）。鳴らしている途中で `SetEffect` を呼ぶと、はじめから鳴らし直す。エコーとリバーブは後ろが長くなり、繰り返すのは元の長さの部分。`CAudio3D` の `SetEffect` は 0（AB 4.20 と同じ）
+- 3D の `Set～` は `CListener::CommitSettings` で効く（`DS3D_DEFERRED` と同じ）。音量は「最短距離 ÷ 距離」（最短距離 0 以下は 1 メートル）で、最長距離より遠くではそれ以上小さくならない。左右はリスナーの右向き（上 × 前）と音源の向きから等パワーで振り分け、周波数はドップラー効果（音速 343 m/s）を掛ける。前後・上下の聞き分けとコーンはない（`SetConeAngles` などは 1 を返すだけ）
+- MIDI は MCI（sequencer）で鳴らし、`Load` / `Play` / `Stop` / `IsPlaying` だけ使える
+- 音源は 64 まで。オブジェクトは表の番号だけを持つ（`New` したオブジェクトの `String` が GC の根にならない件を避けるため）
+
+### 7.6.4 入力（`CInputKeyboard` / `CInputMouse`）
+
+`Include\d3d11\dx_dinput.sbp`。DirectInput 8 を使わず、`GetAsyncKeyState` / `GetCursorPos` で同じ形の値を作る。
+
+```
+Dim KeyState[255] As Byte
+pInKey = New CInputKeyboard
+pInKey->GetState(KeyState)                    ' 押されているキーは &H80。窓が前にないときは全部 0 で 0 を返す
+If KeyState[DIK_UP] And &H80 Then ...
+pMouse->GetState(VarPtr(ms))                  ' DIMOUSESTATE の lX / lY（カーソルが動いた量）と rgbButtons
+```
+
+- `DIK_*` は dinput.h と同じ値（キーの場所＝スキャン コード）。`dx_DikToVk(dik)` が仮想キーを返す。記号のキーは今のキーボード配列で同じ場所の仮想キー
+- テンキーの数字は NumLock がオンのときだけ。テンキーの Enter は `DIK_RETURN` とも同時に立つ。マウスのホイール（`lZ`）はいつも 0
+- `dx_InitDInput` / `dx_QuitDInput` は何もしない（AB 4.20 の形に合わせたもの）
+
 ### 7.7 条件付きコンパイル
 
 ```

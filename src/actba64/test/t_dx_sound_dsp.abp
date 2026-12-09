@@ -1,0 +1,132 @@
+' Target: actba64
+' Expect: 0
+' Include\d3d11\dx_sound_dsp.sbp（WAVE の読み込み・エフェクト・3D サウンドの計算）
+#console
+#include "..\..\Include\d3d11\dx_sound_dsp.sbp"
+
+Function StNear(a As Double, b As Double, eps As Double) As Long
+	Dim d As Double
+	d = a - b
+	If d < 0 Then d = 0 - d
+	StNear = 0
+	If d < eps Then StNear = 1
+End Function
+
+Sub StPut32(p As *Byte, i As Long, v As DWord)
+	p[i] = v And &HFF : p[i + 1] = (v >> 8) And &HFF : p[i + 2] = (v >> 16) And &HFF : p[i + 3] = (v >> 24) And &HFF
+End Sub
+
+Sub StPut16(p As *Byte, i As Long, v As Long)
+	p[i] = v And &HFF : p[i + 1] = (v >> 8) And &HFF
+End Sub
+
+' モノラル 16 ビット rate Hz、frames サンプルの WAVE（先頭のサンプルだけ amp、ほかは 0）。LIST チャンクを fmt と data の間に挟む
+Function StWav(rate As Long, frames As Long, amp As Long, bits As Long) As *Byte
+	Dim p As *Byte, n As Long, bp As Long, i As Long
+	bp = bits / 8
+	n = 12 + 24 + 12 + 8 + frames * bp
+	p = malloc(n)
+	FillMemory(p, n, 0)
+	StPut32(p, 0, &H46464952) : StPut32(p, 4, n - 8) : StPut32(p, 8, &H45564157)
+	StPut32(p, 12, &H20746D66) : StPut32(p, 16, 16)
+	StPut16(p, 20, 1) : StPut16(p, 22, 1) : StPut32(p, 24, rate) : StPut32(p, 28, rate * bp)
+	StPut16(p, 32, bp) : StPut16(p, 34, bits)
+	StPut32(p, 36, &H5453494C) : StPut32(p, 40, 4) : StPut32(p, 44, &H4F464E49)
+	StPut32(p, 48, &H61746164) : StPut32(p, 52, frames * bp)
+	If bits = 16 Then
+		StPut16(p, 56, amp)
+	Else
+		For i = 0 To frames - 1
+			p[56 + i] = 128
+		Next
+		p[56] = 192
+	End If
+	StWav = p
+End Function
+
+Dim wav As *Byte, pcm As *Byte, fx As *Byte
+Dim rate As Long, ch As Long, frames As Long, i As Long, nz As Long
+
+wav = StWav(8000, 8000, 16000, 16)
+pcm = dx_WavParse(wav, 12 + 24 + 12 + 8 + 16000, rate, ch, frames)
+If pcm = 0 Then ExitProcess(1)
+If rate <> 8000 Or ch <> 1 Or frames <> 8000 Then ExitProcess(2)
+If DxSndS16(pcm, 0) <> 16000 Then ExitProcess(3)
+If DxSndS16(pcm, 2) <> 0 Then ExitProcess(4)
+
+' 8 ビットは 16 ビットへ（192 → 64 × 256）
+wav = StWav(8000, 100, 0, 8)
+fx = dx_WavParse(wav, 12 + 24 + 12 + 8 + 100, rate, ch, frames)
+If fx = 0 Then ExitProcess(5)
+If DxSndS16(fx, 0) <> 16384 Then ExitProcess(6)
+If DxSndS16(fx, 2) <> 0 Then ExitProcess(7)
+' 壊れたもの
+If dx_WavParse(wav, 10, rate, ch, frames) <> 0 Then ExitProcess(8)
+
+' エコー: 500 ms（4000 サンプル）後に 0.5 倍、1000 ms 後に 0.25 倍。後ろに 2 秒足す
+fx = dx_SoundEffect(pcm, 8000, 1, 8000, EFFECT_STANDARD_ECHO)
+If dx_SoundEffectTail(EFFECT_STANDARD_ECHO, 8000) <> 16000 Then ExitProcess(10)
+If StNear(DxSndS16(fx, 0), 16000, 2) = 0 Then ExitProcess(11)
+If StNear(DxSndS16(fx, 4000 * 2), 8000, 2) = 0 Then ExitProcess(12)
+If StNear(DxSndS16(fx, 8000 * 2), 4000, 2) = 0 Then ExitProcess(13)
+If DxSndS16(fx, 2000 * 2) <> 0 Then ExitProcess(14)
+' 足した後ろの部分にも響きが残る（1500 ms = 12000 サンプル目）
+If StNear(DxSndS16(fx, 12000 * 2), 2000, 2) = 0 Then ExitProcess(15)
+
+' ディストーション: 符号はそのまま、大きさは 0.5 で頭打ち
+fx = dx_SoundEffect(pcm, 8000, 1, 8000, EFFECT_STANDARD_DISTORTION)
+If StNear(DxSndS16(fx, 0), 16383, 40) = 0 Then ExitProcess(20)
+
+' ガーグル: 最初のサンプルは 0 倍（三角波の谷）
+fx = dx_SoundEffect(pcm, 8000, 1, 8000, EFFECT_STANDARD_GARGLE)
+If DxSndS16(fx, 0) <> 0 Then ExitProcess(21)
+
+' リバーブ: 少し後ろに音が残る
+fx = dx_SoundEffect(pcm, 8000, 1, 8000, EFFECT_STANDARD_I3DL2REVERB)
+nz = 0
+For i = 400 To 8000
+	If DxSndS16(fx, i * 2) <> 0 Then nz = nz + 1
+Next
+If nz < 100 Then ExitProcess(22)
+
+' ほかのエフェクトも落ちずに長さが変わらない
+For i = EFFECT_STANDARD_CHORUS To EFFECT_WAVES_REVERB
+	fx = dx_SoundEffect(pcm, 8000, 1, 8000, i)
+	If fx = 0 Then ExitProcess(23)
+	free(fx)
+Next
+
+' 3D: リスナーは原点で +z を向き、上は +y。音源は右 10 メートルで、こちらへ秒速 15 メートル
+Dim sp[2] As Double, sv[2] As Double, lp[2] As Double, lv[2] As Double, lf[2] As Double, lt[2] As Double
+sp[0] = 10 : sp[1] = 0 : sp[2] = 0
+sv[0] = -15 : sv[1] = 0 : sv[2] = 0
+lp[0] = 0 : lp[1] = 0 : lp[2] = 0
+lv[0] = 0 : lv[1] = 0 : lv[2] = 0
+lf[0] = 0 : lf[1] = 0 : lf[2] = 1
+lt[0] = 0 : lt[1] = 1 : lt[2] = 0
+dx_Sound3DCalc(VarPtr(sp[0]), VarPtr(sv[0]), 1, 100, VarPtr(lp[0]), VarPtr(lv[0]), VarPtr(lf[0]), VarPtr(lt[0]))
+If StNear(g_snd3Gain, 0.1, 0.0001) = 0 Then ExitProcess(30)
+If StNear(g_snd3R, 1, 0.001) = 0 Then ExitProcess(31)
+If StNear(g_snd3L, 0, 0.001) = 0 Then ExitProcess(32)
+If StNear(g_snd3Ratio, 343 / 328, 0.0001) = 0 Then ExitProcess(33)
+' 正面（+z）は左右同じ。遠ざかると周波数が下がる。最長距離より遠くは最長距離の音量のまま
+sp[0] = 0 : sp[2] = 200
+sv[0] = 0 : sv[2] = 15
+dx_Sound3DCalc(VarPtr(sp[0]), VarPtr(sv[0]), 5, 100, VarPtr(lp[0]), VarPtr(lv[0]), VarPtr(lf[0]), VarPtr(lt[0]))
+If StNear(g_snd3L, g_snd3R, 0.001) = 0 Then ExitProcess(34)
+If StNear(g_snd3L, 1, 0.001) = 0 Then ExitProcess(35)
+If StNear(g_snd3Gain, 0.05, 0.0001) = 0 Then ExitProcess(36)
+If StNear(g_snd3Ratio, 343 / 358, 0.0001) = 0 Then ExitProcess(37)
+' 最短距離より近い・最短距離 0 は 1 メートル扱い
+sp[2] = 0.5
+dx_Sound3DCalc(VarPtr(sp[0]), VarPtr(sv[0]), 0, 50, VarPtr(lp[0]), VarPtr(lv[0]), VarPtr(lf[0]), VarPtr(lt[0]))
+If StNear(g_snd3Gain, 1, 0.0001) = 0 Then ExitProcess(38)
+sp[2] = 4
+dx_Sound3DCalc(VarPtr(sp[0]), VarPtr(sv[0]), 0, 50, VarPtr(lp[0]), VarPtr(lv[0]), VarPtr(lf[0]), VarPtr(lt[0]))
+If StNear(g_snd3Gain, 0.25, 0.0001) = 0 Then ExitProcess(39)
+' 左（-x）
+sp[0] = -3 : sp[2] = 0
+dx_Sound3DCalc(VarPtr(sp[0]), VarPtr(sv[0]), 1, 50, VarPtr(lp[0]), VarPtr(lv[0]), VarPtr(lf[0]), VarPtr(lt[0]))
+If StNear(g_snd3L, 1, 0.001) = 0 Or StNear(g_snd3R, 0, 0.001) = 0 Then ExitProcess(40)
+Print "ok"
+ExitProcess(0)
