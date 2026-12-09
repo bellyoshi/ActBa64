@@ -21,10 +21,11 @@ DirectX の Include（`Include\d3d11\`）に、AB 4.20 の ABDX の 3D・音・D
 - COM のメソッド（`Virtual` だけで本体のないクラスのメソッド）と関数ポインタの呼び出しで、`Single` / `Double` の引数を `Declare` の関数と同じく xmm レジスタにも入れるようにしました。これまでは整数のレジスタにしか入らず、XAudio2 の `SetVolume` や D3D11 の `ClearDepthStencilView` に値が届いていませんでした。COM のメソッドの `Single` の引数に `0.5` のような小数の定数をそのまま書くと、まだ `Double` のまま渡ります。`Single` の変数に入れてから渡してください。
 
 - `Type` の変数の初期化子 `Dim v = [0, 2, -4] As D3DVECTOR` を書けるようにしました（AB 4.24 と同じ。これまでは `Type` の配列 `Dim vs[1] = [[0, 1, 2], [3, 4, 5]] As D3DVECTOR` だけでした）。ローカルでも使えます。入れ子の `Type` と配列のメンバも `[ ]` で書けます（`[1, [2, 3.5], [-4, 5, 6]]`。ActBa64 の拡張）。値の足りないメンバ・要素は 0 になります（ローカルの配列の初期化子も、残りの要素にスタックの残りが入っていたのを直しました）。
+- `p As *Single` の要素 `p[i]`（仮引数の `*Single`、`Type` の `*Single` のメンバの添字も）を `Single` の変数に代入したり `Single` の仮引数へ渡したりすると、`Single` のビット列を整数として変換した値になっていたのを直しました（`x = p[1]` で `-2.25` が `-1072693248` になっていました）。`-actba32` も同じです。
 
 ### テスト
 
-- `t_dx_xfile`（X ファイルの読み込み）、`t_dx_sound_dsp`（WAVE・エフェクト・3D サウンドの計算）、`t_dx_sound`（XAudio2 で鳴らす。音の出る機器がなければ何もしない）、`t_dx_dinput`（`DIK_*` と仮想キーの対応）、`t_single_cmp`、`t_type_init_list`（と、エラーの `t_type_init_list_*`）を足しました。
+- `t_dx_xfile`（X ファイルの読み込み）、`t_dx_sound_dsp`（WAVE・エフェクト・3D サウンドの計算）、`t_dx_sound`（XAudio2 で鳴らす。音の出る機器がなければ何もしない）、`t_dx_dinput`（`DIK_*` と仮想キーの対応）、`t_single_cmp`、`t_single_ptr_elem`、`t_type_init_list`（と、エラーの `t_type_init_list_*`）を足しました。
 
 ## v0.2.8（v0.2.7 からの変更点）
 
