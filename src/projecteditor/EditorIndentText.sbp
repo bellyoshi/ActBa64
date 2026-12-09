@@ -1,0 +1,263 @@
+' EditorIndent の文字列だけの部分（TextBuffer に触らない。unittest からも使う）
+' Enter での自動インデントと、ブロックの終わり（End If・Next など）の自動挿入
+'   If ... Then / For / While / Do / Select Case / Sub / Function / Class / Type ... の行で
+'   Enter を押すと、次の行を 1 段下げ、閉じる文がまだ無ければ下に入れる。
+'   それ以外の行では今の行の字下げをそのまま次の行へ引き継ぐ。
+
+Const EDIND_NONE = 0
+Const EDIND_IF = 1
+Const EDIND_FOR = 2
+Const EDIND_WHILE = 3
+Const EDIND_DO = 4
+Const EDIND_SELECT = 5
+Const EDIND_SUB = 6
+Const EDIND_FUNCTION = 7
+Const EDIND_CLASS = 8
+Const EDIND_TYPE = 9
+Const EDIND_INTERFACE = 10
+Const EDIND_ENUM = 11
+Const EDIND_WITH = 12
+Const EDIND_NAMESPACE = 13
+' Else・ElseIf・Case: 字下げだけ（閉じる文は入れない）
+Const EDIND_CONT = 50
+
+' 閉じる文を探して下を読む行数の上限
+Const EDIND_SCAN_MAX = 3000
+
+Function EdInd_IsBlank(ByVal c As Long) As Long
+    EdInd_IsBlank = 0
+    If c = 32 Or c = 9 Then EdInd_IsBlank = 1
+End Function
+
+Function EdInd_Lower$(s As String) As String
+    Dim p As *Byte
+    Dim n As Long
+    Dim i As Long
+    Dim r As String
+    EdInd_Lower$ = ""
+    n = Len(s)
+    If n <= 0 Then Exit Function
+    r = Mid$(s, 1, n)
+    p = StrPtr(r)
+    For i = 0 To n - 1
+        If p[i] >= 65 And p[i] <= 90 Then p[i] = p[i] + 32
+    Next
+    EdInd_Lower$ = r
+End Function
+
+' 行頭の空白（スペース・タブ）
+Function EdInd_Lead$(s As String) As String
+    Dim p As *Byte
+    Dim n As Long
+    Dim i As Long
+    EdInd_Lead$ = ""
+    n = Len(s)
+    If n <= 0 Then Exit Function
+    p = StrPtr(s)
+    i = 0
+    While i < n
+        If EdInd_IsBlank(p[i]) = 0 Then Exit While
+        i = i + 1
+    Wend
+    If i > 0 Then EdInd_Lead$ = Left$(s, i)
+End Function
+
+' 字下げの見た目の幅（タブは 4 桁ごと）。比べるだけに使う
+Function EdInd_Width(ws As String) As Long
+    Dim p As *Byte
+    Dim n As Long
+    Dim i As Long
+    Dim w As Long
+    w = 0
+    n = Len(ws)
+    If n > 0 Then
+        p = StrPtr(ws)
+        For i = 0 To n - 1
+            If p[i] = 9 Then
+                w = w + 4 - (w Mod 4)
+            Else
+                w = w + 1
+            End If
+        Next
+    End If
+    EdInd_Width = w
+End Function
+
+' 文の部分だけ: 注釈（文字列の外の '）を除き、前後の空白を除き、小文字にする
+Function EdInd_Code$(s As String) As String
+    Dim p As *Byte
+    Dim n As Long
+    Dim i As Long
+    Dim inQ As Long
+    Dim cut As Long
+    EdInd_Code$ = ""
+    n = Len(s)
+    If n <= 0 Then Exit Function
+    p = StrPtr(s)
+    inQ = 0
+    cut = n
+    For i = 0 To n - 1
+        If p[i] = 34 Then
+            inQ = 1 - inQ
+        ElseIf p[i] = 39 And inQ = 0 Then
+            cut = i
+            Exit For
+        End If
+    Next
+    If cut <= 0 Then Exit Function
+    EdInd_Code$ = EdInd_Lower$(Trim$(Left$(s, cut)))
+End Function
+
+' k 番目（1 から）の語。区切りは空白と (
+Function EdInd_Word$(code As String, ByVal k As Long) As String
+    Dim p As *Byte
+    Dim n As Long
+    Dim i As Long
+    Dim st As Long
+    Dim cnt As Long
+    EdInd_Word$ = ""
+    n = Len(code)
+    If n <= 0 Then Exit Function
+    p = StrPtr(code)
+    i = 0
+    cnt = 0
+    While i < n
+        While i < n
+            If EdInd_IsBlank(p[i]) = 0 Then Exit While
+            i = i + 1
+        Wend
+        If i >= n Then Exit Function
+        st = i
+        While i < n
+            If EdInd_IsBlank(p[i]) <> 0 Or p[i] = 40 Then Exit While
+            i = i + 1
+        Wend
+        cnt = cnt + 1
+        If cnt = k Then
+            EdInd_Word$ = Mid$(code, st + 1, i - st)
+            Exit Function
+        End If
+        If i < n Then
+            If p[i] = 40 Then Exit Function
+        End If
+    Wend
+End Function
+
+' 行が語 Then で終わるか（If x Then の後に文が無い）
+Function EdInd_EndsThen(code As String) As Long
+    Dim p As *Byte
+    Dim n As Long
+    Dim c As Long
+    EdInd_EndsThen = 0
+    n = Len(code)
+    If n < 4 Then Exit Function
+    If Right$(code, 4) <> "then" Then Exit Function
+    If n = 4 Then
+        EdInd_EndsThen = 1
+        Exit Function
+    End If
+    p = StrPtr(code)
+    c = p[n - 5]
+    If EdInd_IsBlank(c) <> 0 Or c = 41 Or c = 34 Then EdInd_EndsThen = 1
+End Function
+
+' Sub / Function / Class の前に付く語
+Function EdInd_IsModifier(w As String) As Long
+    EdInd_IsModifier = 0
+    If w = "public" Or w = "private" Or w = "protected" Then EdInd_IsModifier = 1
+    If w = "static" Or w = "virtual" Or w = "override" Then EdInd_IsModifier = 1
+    If w = "const" Or w = "export" Then EdInd_IsModifier = 1
+End Function
+
+' 文の頭の語（修飾語を飛ばした後）でブロックの種類を決める
+Function EdInd_KindOfWord(w As String, nextW As String) As Long
+    EdInd_KindOfWord = EDIND_NONE
+    If nextW = "" Then Exit Function
+    If w = "sub" Then EdInd_KindOfWord = EDIND_SUB
+    If w = "function" Then EdInd_KindOfWord = EDIND_FUNCTION
+    If w = "class" Then EdInd_KindOfWord = EDIND_CLASS
+    If w = "type" Then EdInd_KindOfWord = EDIND_TYPE
+    If w = "interface" Then EdInd_KindOfWord = EDIND_INTERFACE
+    If w = "enum" Then EdInd_KindOfWord = EDIND_ENUM
+    If w = "with" Then EdInd_KindOfWord = EDIND_WITH
+    If w = "namespace" Then EdInd_KindOfWord = EDIND_NAMESPACE
+End Function
+
+Function EdInd_Kind(code As String) As Long
+    Dim w As String
+    Dim w2 As String
+    Dim k As Long
+    Dim r As Long
+    EdInd_Kind = EDIND_NONE
+    If code = "" Then Exit Function
+    w = EdInd_Word$(code, 1)
+    w2 = EdInd_Word$(code, 2)
+    If w = "if" Then
+        If EdInd_EndsThen(code) <> 0 Then EdInd_Kind = EDIND_IF
+        Exit Function
+    End If
+    If w = "elseif" Then
+        If EdInd_EndsThen(code) <> 0 Then EdInd_Kind = EDIND_CONT
+        Exit Function
+    End If
+    r = EDIND_NONE
+    If w = "else" And w2 = "" Then r = EDIND_CONT
+    If w = "case" Then r = EDIND_CONT
+    If w = "for" Then r = EDIND_FOR
+    If w = "while" Then r = EDIND_WHILE
+    If w = "do" Then r = EDIND_DO
+    If w = "select" And w2 = "case" Then r = EDIND_SELECT
+    If r = EDIND_NONE Then
+        k = 1
+        While EdInd_IsModifier(w) <> 0 And k < 4
+            k = k + 1
+            w = EdInd_Word$(code, k)
+        Wend
+        r = EdInd_KindOfWord(w, EdInd_Word$(code, k + 1))
+    End If
+    EdInd_Kind = r
+End Function
+
+Function EdInd_Closer$(ByVal kind As Long) As String
+    EdInd_Closer$ = ""
+    If kind = EDIND_IF Then EdInd_Closer$ = "End If"
+    If kind = EDIND_FOR Then EdInd_Closer$ = "Next"
+    If kind = EDIND_WHILE Then EdInd_Closer$ = "Wend"
+    If kind = EDIND_DO Then EdInd_Closer$ = "Loop"
+    If kind = EDIND_SELECT Then EdInd_Closer$ = "End Select"
+    If kind = EDIND_SUB Then EdInd_Closer$ = "End Sub"
+    If kind = EDIND_FUNCTION Then EdInd_Closer$ = "End Function"
+    If kind = EDIND_CLASS Then EdInd_Closer$ = "End Class"
+    If kind = EDIND_TYPE Then EdInd_Closer$ = "End Type"
+    If kind = EDIND_INTERFACE Then EdInd_Closer$ = "End Interface"
+    If kind = EDIND_ENUM Then EdInd_Closer$ = "End Enum"
+    If kind = EDIND_WITH Then EdInd_Closer$ = "End With"
+    If kind = EDIND_NAMESPACE Then EdInd_Closer$ = "End Namespace"
+End Function
+
+' code（小文字）がこの種類のブロックを閉じる（または続ける）文か
+Function EdInd_ClosesKind(code As String, ByVal kind As Long) As Long
+    Dim w As String
+    Dim want As String
+    EdInd_ClosesKind = 0
+    w = EdInd_Word$(code, 1)
+    If kind = EDIND_IF Then
+        If w = "else" Or w = "elseif" Or w = "endif" Then EdInd_ClosesKind = 1
+    End If
+    If kind = EDIND_SELECT And w = "case" Then EdInd_ClosesKind = 1
+    want = EdInd_Lower$(EdInd_Closer$(kind))
+    If Left$(want, 4) = "end " Then
+        If w = "end" And EdInd_Word$(code, 2) = Mid$(want, 5) Then EdInd_ClosesKind = 1
+    ElseIf w = want Then
+        EdInd_ClosesKind = 1
+    End If
+End Function
+
+' 1 段の字下げ。今の行がスペースだけで字下げしていればスペース 4 つ、それ以外はタブ
+Function EdInd_Unit$(lead As String) As String
+    EdInd_Unit$ = Chr$(9)
+    If lead = "" Then Exit Function
+    If InStr(1, lead, Chr$(9)) > 0 Then Exit Function
+    EdInd_Unit$ = "    "
+End Function
+
