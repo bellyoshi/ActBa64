@@ -1,0 +1,869 @@
+' dx_xfile.sbp - DirectX の X ファイル（テキスト形式 "xof 0303txt"）を読む。dx_mesh.sbp から読み込まれる。
+' D3D11 を使わないので、これだけを #include してコンソールで試すこともできる。
+'
+' 読めるもの:
+'   Frame（入れ子）と FrameTransformMatrix、Mesh（いくつあってもよい）、
+'   MeshNormals、MeshTextureCoords、MeshVertexColors、MeshMaterialList、
+'   Material（Mesh の中のものと、上の階層に名前つきで置いて { 名前 } で指すもの）、TextureFilename
+' 読めないもの: バイナリ形式・圧縮形式の X ファイル、アニメーション、スキン（読み飛ばす）
+'
+' 読んだ結果は三角形のリスト（面は 3 頂点ずつに分け、四角形以上の面は扇形に三角形へ分ける）。
+'   g_xVtx[0 .. g_xVtxCount - 1]   頂点（3 つで 1 つの三角形）
+'   g_xTriMat[三角形の番号]         その三角形のマテリアルの番号（g_xMat の添字）
+'   g_xMat[0 .. g_xMatCount - 1]   マテリアル（D3DMATERIAL9 と同じ並び。Ambient は Diffuse と同じにする。AB 4.20 と同じ）
+' 法線がなければ面の法線を計算する。頂点の色がなければ白（&HFFFFFFFF）。
+
+Type D3DCOLORVALUE
+	r As Single
+	g As Single
+	b As Single
+	a As Single
+End Type
+
+Type D3DMATERIAL9
+	Diffuse As D3DCOLORVALUE
+	Ambient As D3DCOLORVALUE
+	Specular As D3DCOLORVALUE
+	Emissive As D3DCOLORVALUE
+	Power As Single
+End Type
+
+' 3D の頂点（36 バイト）。色は D3DCOLOR_XRGB と同じく赤が下位バイト
+Type DX3DVERTEX
+	x As Single
+	y As Single
+	z As Single
+	nx As Single
+	ny As Single
+	nz As Single
+	dwColor As DWord
+	tu As Single
+	tv As Single
+End Type
+
+Const DX_XNAME_LEN = 260
+
+Type DXXMATERIAL
+	mat As D3DMATERIAL9
+	texFile[259] As Byte
+	matName[259] As Byte
+End Type
+
+Dim g_xVtx As *DX3DVERTEX
+Dim g_xVtxCount As Long
+Dim g_xVtxCap As Long
+Dim g_xTriMat As *Long
+Dim g_xMat As *DXXMATERIAL
+Dim g_xMatCount As Long
+Dim g_xMatCap As Long
+Dim g_xDefMat As Long          ' MeshMaterialList のない Mesh に使う白のマテリアル（-1 はまだ作っていない）
+
+' 読んでいる文字列
+Dim g_xb As *Byte
+Dim g_xn As Long
+Dim g_xp As Long
+Dim g_xErr As Long
+
+'--------------------------------------
+' 字句
+'--------------------------------------
+
+Function XIsSpace(c As Long) As Long
+	XIsSpace = 0
+	If c = 32 Or c = 9 Or c = 10 Or c = 13 Then XIsSpace = 1
+End Function
+
+Function XIsDigitCh(c As Long) As Long
+	XIsDigitCh = 0
+	If c >= &H30 And c <= &H39 Then XIsDigitCh = 1
+End Function
+
+' 名前に使える文字（空白と { } ; , < > " 以外）
+Function XIsNameCh(c As Long) As Long
+	XIsNameCh = 1
+	If XIsSpace(c) <> 0 Then XIsNameCh = 0
+	If c = &H7B Or c = &H7D Or c = &H3B Or c = &H2C Then XIsNameCh = 0
+	If c = &H3C Or c = &H3E Or c = &H22 Or c = 0 Then XIsNameCh = 0
+End Function
+
+Function XCh(i As Long) As Long
+	XCh = 0
+	If i < g_xn Then XCh = g_xb[i]
+End Function
+
+' # と // から行末までの注釈を飛ばす。飛ばしたら 1
+Function XSkipComment() As Long
+	Dim c As Long
+	XSkipComment = 0
+	c = XCh(g_xp)
+	If c <> &H23 Then
+		If c <> &H2F Then Exit Function
+		If XCh(g_xp + 1) <> &H2F Then Exit Function
+	End If
+	While g_xp < g_xn
+		If g_xb[g_xp] = 10 Then Exit While
+		g_xp = g_xp + 1
+	Wend
+	XSkipComment = 1
+End Function
+
+' 空白・注釈・区切り（; と ,）を飛ばす。データの並びは数が分かっているので区切りは見なくてよい
+Sub XSkipSep()
+	Dim c As Long
+	While g_xp < g_xn
+		c = g_xb[g_xp]
+		If XIsSpace(c) <> 0 Or c = &H3B Or c = &H2C Then
+			g_xp = g_xp + 1
+		ElseIf XSkipComment() = 0 Then
+			Exit While
+		End If
+	Wend
+End Sub
+
+' 次の意味のある文字（読み進めない）。終わりなら 0
+Function XPeek() As Long
+	XSkipSep()
+	XPeek = XCh(g_xp)
+End Function
+
+' 次の文字が c なら読み進めて 1
+Function XAccept(c As Long) As Long
+	XAccept = 0
+	If XPeek() <> c Then Exit Function
+	g_xp = g_xp + 1
+	XAccept = 1
+End Function
+
+Sub XExpect(c As Long)
+	If XAccept(c) = 0 Then g_xErr = 1
+End Sub
+
+' 数字の並びを読み、値を v に足していく（v = v * 10 + 数字）。読んだ桁数
+Function XReadDigits(ByRef v As Double) As Long
+	XReadDigits = 0
+	While XIsDigitCh(XCh(g_xp)) <> 0
+		v = v * 10 + (g_xb[g_xp] - &H30)
+		g_xp = g_xp + 1
+		XReadDigits = XReadDigits + 1
+	Wend
+End Function
+
+Function XPow10(e As Long) As Double
+	Dim i As Long, r As Double
+	r = 1
+	If e >= 0 Then
+		For i = 1 To e
+			r = r * 10
+		Next
+	Else
+		For i = 1 To 0 - e
+			r = r / 10
+		Next
+	End If
+	XPow10 = r
+End Function
+
+' 符号を読む。マイナスなら -1、ほかは 1
+Function XReadSign() As Long
+	XReadSign = 1
+	If XCh(g_xp) = &H2D Then
+		XReadSign = -1
+		g_xp = g_xp + 1
+	ElseIf XCh(g_xp) = &H2B Then
+		g_xp = g_xp + 1
+	End If
+End Function
+
+' 数（整数か小数。1.0e-3 の形も）。数がなければ g_xErr を立てて 0
+Function XReadNum() As Double
+	Dim sgn As Long, v As Double, f As Double, nf As Long, ex As Double, es As Long, nd As Long
+	XSkipSep()
+	sgn = XReadSign()
+	v = 0
+	nd = XReadDigits(v)
+	If XCh(g_xp) = &H2E Then
+		g_xp = g_xp + 1
+		f = 0
+		nf = XReadDigits(f)
+		nd = nd + nf
+		v = v + f * XPow10(0 - nf)
+	End If
+	If nd = 0 Then
+		g_xErr = 1
+		XReadNum = 0
+		Exit Function
+	End If
+	If XCh(g_xp) = &H65 Or XCh(g_xp) = &H45 Then
+		g_xp = g_xp + 1
+		es = XReadSign()
+		ex = 0
+		XReadDigits(ex)
+		v = v * XPow10(es * Int(ex))
+	End If
+	XReadNum = v * sgn
+End Function
+
+Function XReadInt() As Long
+	XReadInt = Int(XReadNum())
+End Function
+
+' 名前を buf（DX_XNAME_LEN バイト）へ読む。名前がなければ空
+Sub XReadName(buf As *Byte)
+	Dim n As Long
+	XSkipSep()
+	n = 0
+	While g_xp < g_xn
+		If XIsNameCh(g_xb[g_xp]) = 0 Then Exit While
+		If n < DX_XNAME_LEN - 1 Then
+			buf[n] = g_xb[g_xp]
+			n = n + 1
+		End If
+		g_xp = g_xp + 1
+	Wend
+	buf[n] = 0
+End Sub
+
+' "..." を buf（DX_XNAME_LEN バイト）へ読む
+Sub XReadString(buf As *Byte)
+	Dim n As Long
+	buf[0] = 0
+	If XAccept(&H22) = 0 Then
+		g_xErr = 1
+		Exit Sub
+	End If
+	n = 0
+	While g_xp < g_xn
+		If g_xb[g_xp] = &H22 Then Exit While
+		If n < DX_XNAME_LEN - 1 Then
+			buf[n] = g_xb[g_xp]
+			n = n + 1
+		End If
+		g_xp = g_xp + 1
+	Wend
+	buf[n] = 0
+	g_xp = g_xp + 1
+End Sub
+
+' { の後ろから、対になる } の後ろまで飛ばす（文字列の中の括弧は数えない）
+Sub XSkipBlock()
+	Dim depth As Long, c As Long
+	depth = 1
+	While g_xp < g_xn
+		c = g_xb[g_xp]
+		g_xp = g_xp + 1
+		If c = &H22 Then
+			While g_xp < g_xn
+				If g_xb[g_xp] = &H22 Then Exit While
+				g_xp = g_xp + 1
+			Wend
+			g_xp = g_xp + 1
+		ElseIf c = &H7B Then
+			depth = depth + 1
+		ElseIf c = &H7D Then
+			depth = depth - 1
+			If depth = 0 Then Exit Sub
+		End If
+	Wend
+	g_xErr = 1
+End Sub
+
+' <GUID> があれば飛ばす
+Sub XSkipGuid()
+	If XPeek() <> &H3C Then Exit Sub
+	While g_xp < g_xn
+		If g_xb[g_xp] = &H3E Then Exit While
+		g_xp = g_xp + 1
+	Wend
+	g_xp = g_xp + 1
+End Sub
+
+' 型の名前の後ろ: 名前（なくてもよい）と { と <GUID> を読む。名前は nameBuf へ
+Sub XOpenObj(nameBuf As *Byte)
+	nameBuf[0] = 0
+	If XPeek() <> &H7B Then XReadName(nameBuf)
+	XExpect(&H7B)
+	XSkipGuid()
+End Sub
+
+Function XNameIs(buf As *Byte, s As *Byte) As Long
+	XNameIs = 0
+	If lstrcmpA(buf, s) = 0 Then XNameIs = 1
+End Function
+
+'--------------------------------------
+' 行列（行ベクトル × 行列。D3DX と同じ並び）
+'--------------------------------------
+
+Sub XMatIdent(m As *Double)
+	Dim i As Long
+	For i = 0 To 15
+		m[i] = 0
+	Next
+	m[0] = 1 : m[5] = 1 : m[10] = 1 : m[15] = 1
+End Sub
+
+' o = a × b（o は a、b と別の場所）
+Sub XMatMul(a As *Double, b As *Double, o As *Double)
+	Dim r As Long, c As Long
+	For r = 0 To 3
+		For c = 0 To 3
+			o[r * 4 + c] = a[r * 4] * b[c] + a[r * 4 + 1] * b[4 + c] + a[r * 4 + 2] * b[8 + c] + a[r * 4 + 3] * b[12 + c]
+		Next
+	Next
+End Sub
+
+'--------------------------------------
+' 出力（頂点・三角形・マテリアル）
+'--------------------------------------
+
+' realloc（HeapReAlloc）は p が 0 だと失敗するので、そのときは malloc
+Function XRealloc(p As VoidPtr, n As Long) As VoidPtr
+	If p = 0 Then
+		XRealloc = malloc(n)
+	Else
+		XRealloc = realloc(p, n)
+	End If
+End Function
+
+Sub XResetOutput()
+	If g_xVtx <> 0 Then free(g_xVtx)
+	If g_xTriMat <> 0 Then free(g_xTriMat)
+	If g_xMat <> 0 Then free(g_xMat)
+	g_xVtx = 0 : g_xVtxCount = 0 : g_xVtxCap = 0
+	g_xTriMat = 0
+	g_xMat = 0 : g_xMatCount = 0 : g_xMatCap = 0
+	g_xDefMat = -1
+End Sub
+
+' 頂点を n 個足せるようにする
+Sub XGrowVtx(n As Long)
+	Dim newCap As Long
+	If g_xVtxCount + n <= g_xVtxCap Then Exit Sub
+	newCap = g_xVtxCap * 2
+	If newCap < 1024 Then newCap = 1024
+	While newCap < g_xVtxCount + n
+		newCap = newCap * 2
+	Wend
+	g_xVtx = XRealloc(g_xVtx, newCap * SizeOf(DX3DVERTEX))
+	g_xTriMat = XRealloc(g_xTriMat, (newCap / 3 + 1) * SizeOf(Long))
+	g_xVtxCap = newCap
+End Sub
+
+' 名前を dst（DX_XNAME_LEN バイト）へ写す
+Sub XCopyName(dst As *Byte, src As *Byte)
+	Dim i As Long
+	i = 0
+	While src[i] <> 0 And i < DX_XNAME_LEN - 1
+		dst[i] = src[i]
+		i = i + 1
+	Wend
+	dst[i] = 0
+End Sub
+
+' マテリアルを 1 つ足し、その番号を返す（白、Power 0、テクスチャなし）
+Function XAddMat(nameBuf As *Byte) As Long
+	Dim pm As *DXXMATERIAL
+	If g_xMatCount >= g_xMatCap Then
+		g_xMatCap = g_xMatCap * 2
+		If g_xMatCap < 16 Then g_xMatCap = 16
+		g_xMat = XRealloc(g_xMat, g_xMatCap * SizeOf(DXXMATERIAL))
+	End If
+	pm = VarPtr(g_xMat[g_xMatCount])
+	FillMemory(pm, SizeOf(DXXMATERIAL), 0)
+	pm->mat.Diffuse.r = 1 : pm->mat.Diffuse.g = 1 : pm->mat.Diffuse.b = 1 : pm->mat.Diffuse.a = 1
+	pm->mat.Ambient.r = 1 : pm->mat.Ambient.g = 1 : pm->mat.Ambient.b = 1 : pm->mat.Ambient.a = 1
+	If nameBuf <> 0 Then XCopyName(VarPtr(pm->matName[0]), nameBuf)
+	XAddMat = g_xMatCount
+	g_xMatCount = g_xMatCount + 1
+End Function
+
+Function XDefaultMat() As Long
+	If g_xDefMat < 0 Then g_xDefMat = XAddMat(0)
+	XDefaultMat = g_xDefMat
+End Function
+
+' 名前つきのマテリアルを探す。なければ -1
+Function XFindMat(nameBuf As *Byte) As Long
+	Dim i As Long
+	XFindMat = -1
+	If nameBuf[0] = 0 Then Exit Function
+	For i = 0 To g_xMatCount - 1
+		If lstrcmpA(VarPtr(g_xMat[i].matName[0]), nameBuf) = 0 Then
+			XFindMat = i
+			Exit Function
+		End If
+	Next
+End Function
+
+' Material の中身（{ と名前の後ろから } まで）を読んでマテリアル idx に入れる
+Sub XParseMaterialBody(idx As Long)
+	Dim pm As *DXXMATERIAL
+	Dim typeName[DX_XNAME_LEN - 1] As Byte, nm[DX_XNAME_LEN - 1] As Byte
+	pm = VarPtr(g_xMat[idx])
+	pm->mat.Diffuse.r = XReadNum() : pm->mat.Diffuse.g = XReadNum()
+	pm->mat.Diffuse.b = XReadNum() : pm->mat.Diffuse.a = XReadNum()
+	pm->mat.Power = XReadNum()
+	pm->mat.Specular.r = XReadNum() : pm->mat.Specular.g = XReadNum() : pm->mat.Specular.b = XReadNum()
+	pm->mat.Specular.a = 1
+	pm->mat.Emissive.r = XReadNum() : pm->mat.Emissive.g = XReadNum() : pm->mat.Emissive.b = XReadNum()
+	pm->mat.Emissive.a = 0
+	' AB 4.20 の CMeshModel と同じく Ambient は Diffuse と同じにする
+	memcpy(VarPtr(pm->mat.Ambient), VarPtr(pm->mat.Diffuse), SizeOf(D3DCOLORVALUE))
+	While g_xErr = 0
+		If XAccept(&H7D) <> 0 Then Exit Sub
+		If g_xp >= g_xn Then
+			g_xErr = 1
+			Exit Sub
+		End If
+		XReadName(VarPtr(typeName[0]))
+		XOpenObj(VarPtr(nm[0]))
+		If XNameIs(VarPtr(typeName[0]), "TextureFilename") <> 0 Or XNameIs(VarPtr(typeName[0]), "TextureFileName") <> 0 Then
+			XReadString(VarPtr(g_xMat[idx].texFile[0]))
+			XExpect(&H7D)
+		Else
+			XSkipBlock()
+		End If
+	Wend
+End Sub
+
+'--------------------------------------
+' Mesh
+'--------------------------------------
+
+' 読んでいる Mesh の一時データ
+Dim g_xmPos As *Double        ' 3 × 頂点数
+Dim g_xmNV As Long
+Dim g_xmFaceIdx As *Long      ' 面ごとに [頂点数, 番号...]
+Dim g_xmFaceOff As *Long      ' 面 i の g_xmFaceIdx の位置
+Dim g_xmNF As Long
+Dim g_xmNrm As *Double        ' 3 × 法線数
+Dim g_xmNN As Long
+Dim g_xmNrmIdx As *Long       ' 面ごとの法線番号（g_xmFaceIdx と同じ並び）。0 ならなし
+Dim g_xmUV As *Double         ' 2 × 頂点数。0 ならなし
+Dim g_xmCol As *DWord         ' 頂点数。0 ならなし
+Dim g_xmFaceMat As *Long      ' 面ごとの（全体の）マテリアル番号。0 ならなし
+Dim g_xmMatMap As *Long       ' Mesh の中のマテリアル番号 → 全体の番号
+Dim g_xmNMat As Long
+
+Sub XMeshFree()
+	If g_xmPos <> 0 Then free(g_xmPos)
+	If g_xmFaceIdx <> 0 Then free(g_xmFaceIdx)
+	If g_xmFaceOff <> 0 Then free(g_xmFaceOff)
+	If g_xmNrm <> 0 Then free(g_xmNrm)
+	If g_xmNrmIdx <> 0 Then free(g_xmNrmIdx)
+	If g_xmUV <> 0 Then free(g_xmUV)
+	If g_xmCol <> 0 Then free(g_xmCol)
+	If g_xmFaceMat <> 0 Then free(g_xmFaceMat)
+	If g_xmMatMap <> 0 Then free(g_xmMatMap)
+	g_xmPos = 0 : g_xmFaceIdx = 0 : g_xmFaceOff = 0 : g_xmNrm = 0 : g_xmNrmIdx = 0
+	g_xmUV = 0 : g_xmCol = 0 : g_xmFaceMat = 0 : g_xmMatMap = 0
+	g_xmNV = 0 : g_xmNF = 0 : g_xmNN = 0 : g_xmNMat = 0
+End Sub
+
+' 数の並び（n 個）を malloc した Double の配列に読む
+Function XReadDoubles(n As Long) As *Double
+	Dim p As *Double, i As Long
+	p = malloc((n + 1) * SizeOf(Double))
+	For i = 0 To n - 1
+		p[i] = XReadNum()
+		If g_xErr <> 0 Then Exit For
+	Next
+	XReadDoubles = p
+End Function
+
+' 面の並び（面の数、[頂点数; 番号, ...] × 面の数）を読む。off に面ごとの位置、戻り値は番号の並び
+Function XReadFaces(nf As Long, ByRef off As *Long) As *Long
+	Dim p As *Long, cap As Long, n As Long, i As Long, k As Long, cnt As Long
+	cap = nf * 4 + 16
+	p = malloc(cap * SizeOf(Long))
+	off = malloc((nf + 1) * SizeOf(Long))
+	n = 0
+	For i = 0 To nf - 1
+		cnt = XReadInt()
+		If cnt < 0 Then cnt = 0
+		If n + cnt + 1 > cap Then
+			cap = (n + cnt + 1) * 2
+			p = XRealloc(p, cap * SizeOf(Long))
+		End If
+		off[i] = n
+		p[n] = cnt
+		n = n + 1
+		For k = 1 To cnt
+			p[n] = XReadInt()
+			n = n + 1
+		Next
+		If g_xErr <> 0 Then Exit For
+	Next
+	XReadFaces = p
+End Function
+
+Sub XParseMeshNormals()
+	Dim nf As Long, off As *Long
+	g_xmNN = XReadInt()
+	If g_xmNrm <> 0 Then free(g_xmNrm)
+	g_xmNrm = XReadDoubles(g_xmNN * 3)
+	nf = XReadInt()
+	If g_xmNrmIdx <> 0 Then free(g_xmNrmIdx)
+	g_xmNrmIdx = XReadFaces(nf, off)
+	free(off)
+	' 面の数が Mesh と違えば法線は使わない
+	If nf <> g_xmNF Then
+		free(g_xmNrmIdx)
+		g_xmNrmIdx = 0
+	End If
+	XExpect(&H7D)
+End Sub
+
+Sub XParseMeshTexCoords()
+	Dim n As Long
+	n = XReadInt()
+	If g_xmUV <> 0 Then free(g_xmUV)
+	g_xmUV = XReadDoubles(n * 2)
+	If n < g_xmNV Then
+		free(g_xmUV)
+		g_xmUV = 0
+	End If
+	XExpect(&H7D)
+End Sub
+
+Function XColorByte(v As Double) As DWord
+	Dim i As Long
+	i = Int(v * 255 + 0.5)
+	If i < 0 Then i = 0
+	If i > 255 Then i = 255
+	XColorByte = i
+End Function
+
+Sub XParseMeshVertexColors()
+	Dim n As Long, i As Long, vi As Long, r As DWord, g As DWord, b As DWord, a As DWord
+	n = XReadInt()
+	If g_xmCol = 0 Then
+		g_xmCol = malloc((g_xmNV + 1) * SizeOf(DWord))
+		For i = 0 To g_xmNV - 1
+			g_xmCol[i] = &HFFFFFFFF
+		Next
+	End If
+	For i = 0 To n - 1
+		vi = XReadInt()
+		r = XColorByte(XReadNum()) : g = XColorByte(XReadNum()) : b = XColorByte(XReadNum()) : a = XColorByte(XReadNum())
+		If vi >= 0 And vi < g_xmNV Then g_xmCol[vi] = (a << 24) Or (b << 16) Or (g << 8) Or r
+		If g_xErr <> 0 Then Exit For
+	Next
+	XExpect(&H7D)
+End Sub
+
+' MeshMaterialList の中の子: Material { ... } か、名前で指す { 名前 }
+Sub XParseMatListChild(ByRef k As Long)
+	Dim typeName[DX_XNAME_LEN - 1] As Byte, nm[DX_XNAME_LEN - 1] As Byte, idx As Long
+	If XAccept(&H7B) <> 0 Then
+		XReadName(VarPtr(nm[0]))
+		XExpect(&H7D)
+		idx = XFindMat(VarPtr(nm[0]))
+		If idx < 0 Then idx = XDefaultMat()
+	Else
+		XReadName(VarPtr(typeName[0]))
+		XOpenObj(VarPtr(nm[0]))
+		If XNameIs(VarPtr(typeName[0]), "Material") = 0 Then
+			XSkipBlock()
+			Exit Sub
+		End If
+		idx = XAddMat(VarPtr(nm[0]))
+		XParseMaterialBody(idx)
+	End If
+	If k < g_xmNMat Then g_xmMatMap[k] = idx
+	k = k + 1
+End Sub
+
+Sub XParseMeshMaterialList()
+	Dim nfi As Long, i As Long, k As Long, last As Long
+	Dim faceLocal As *Long
+	g_xmNMat = XReadInt()
+	nfi = XReadInt()
+	faceLocal = malloc((nfi + 1) * SizeOf(Long))
+	For i = 0 To nfi - 1
+		faceLocal[i] = XReadInt()
+	Next
+	If g_xmMatMap <> 0 Then free(g_xmMatMap)
+	g_xmMatMap = malloc((g_xmNMat + 1) * SizeOf(Long))
+	For i = 0 To g_xmNMat - 1
+		g_xmMatMap[i] = -1
+	Next
+	k = 0
+	While g_xErr = 0
+		If XAccept(&H7D) <> 0 Then Exit While
+		If g_xp >= g_xn Then
+			g_xErr = 1
+			Exit While
+		End If
+		XParseMatListChild(k)
+	Wend
+	' 面ごとの全体の番号（面の番号の並びが短ければ、最後の値を続ける）
+	If g_xmFaceMat <> 0 Then free(g_xmFaceMat)
+	g_xmFaceMat = malloc((g_xmNF + 1) * SizeOf(Long))
+	last = 0
+	For i = 0 To g_xmNF - 1
+		If i < nfi Then last = faceLocal[i]
+		If last >= 0 And last < g_xmNMat Then
+			g_xmFaceMat[i] = g_xmMatMap[last]
+		Else
+			g_xmFaceMat[i] = -1
+		End If
+		If g_xmFaceMat[i] < 0 Then g_xmFaceMat[i] = XDefaultMat()
+	Next
+	free(faceLocal)
+End Sub
+
+' 頂点番号 vi を行列 m で動かして pv に入れる
+Sub XPutPos(pv As *DX3DVERTEX, vi As Long, m As *Double)
+	Dim x As Double, y As Double, z As Double
+	x = 0 : y = 0 : z = 0
+	If vi >= 0 And vi < g_xmNV Then
+		x = g_xmPos[vi * 3] : y = g_xmPos[vi * 3 + 1] : z = g_xmPos[vi * 3 + 2]
+	End If
+	pv->x = x * m[0] + y * m[4] + z * m[8] + m[12]
+	pv->y = x * m[1] + y * m[5] + z * m[9] + m[13]
+	pv->z = x * m[2] + y * m[6] + z * m[10] + m[14]
+End Sub
+
+' 法線番号 ni を行列 m の回転で動かし、長さ 1 にして pv に入れる
+Sub XPutNrm(pv As *DX3DVERTEX, ni As Long, m As *Double)
+	Dim x As Double, y As Double, z As Double, nx As Double, ny As Double, nz As Double, d As Double
+	x = 0 : y = 0 : z = 0
+	If ni >= 0 And ni < g_xmNN Then
+		x = g_xmNrm[ni * 3] : y = g_xmNrm[ni * 3 + 1] : z = g_xmNrm[ni * 3 + 2]
+	End If
+	nx = x * m[0] + y * m[4] + z * m[8]
+	ny = x * m[1] + y * m[5] + z * m[9]
+	nz = x * m[2] + y * m[6] + z * m[10]
+	d = Sqr(nx * nx + ny * ny + nz * nz)
+	If d > 0 Then
+		nx = nx / d : ny = ny / d : nz = nz / d
+	End If
+	pv->nx = nx : pv->ny = ny : pv->nz = nz
+End Sub
+
+' 三角形 t（3 頂点）の面の法線を 3 頂点に入れる（左手系・時計回りが表）
+Sub XFaceNormal(t As Long)
+	Dim p0 As *DX3DVERTEX, p1 As *DX3DVERTEX, p2 As *DX3DVERTEX
+	Dim ax As Double, ay As Double, az As Double, bx As Double, by As Double, bz As Double
+	Dim nx As Double, ny As Double, nz As Double, d As Double
+	p0 = VarPtr(g_xVtx[t * 3]) : p1 = VarPtr(g_xVtx[t * 3 + 1]) : p2 = VarPtr(g_xVtx[t * 3 + 2])
+	ax = p1->x - p0->x : ay = p1->y - p0->y : az = p1->z - p0->z
+	bx = p2->x - p0->x : by = p2->y - p0->y : bz = p2->z - p0->z
+	nx = ay * bz - az * by
+	ny = az * bx - ax * bz
+	nz = ax * by - ay * bx
+	d = Sqr(nx * nx + ny * ny + nz * nz)
+	If d > 0 Then
+		nx = nx / d : ny = ny / d : nz = nz / d
+	End If
+	p0->nx = nx : p0->ny = ny : p0->nz = nz
+	p1->nx = nx : p1->ny = ny : p1->nz = nz
+	p2->nx = nx : p2->ny = ny : p2->nz = nz
+End Sub
+
+' 面 f の k 番目の角を頂点 pv にする
+Sub XPutCorner(pv As *DX3DVERTEX, f As Long, k As Long, m As *Double)
+	Dim vi As Long
+	vi = g_xmFaceIdx[g_xmFaceOff[f] + 1 + k]
+	XPutPos(pv, vi, m)
+	If g_xmNrmIdx <> 0 Then XPutNrm(pv, g_xmNrmIdx[g_xmFaceOff[f] + 1 + k], m)
+	pv->dwColor = &HFFFFFFFF
+	If g_xmCol <> 0 And vi >= 0 And vi < g_xmNV Then pv->dwColor = g_xmCol[vi]
+	pv->tu = 0 : pv->tv = 0
+	If g_xmUV <> 0 And vi >= 0 And vi < g_xmNV Then
+		pv->tu = g_xmUV[vi * 2]
+		pv->tv = g_xmUV[vi * 2 + 1]
+	End If
+End Sub
+
+' 読んだ Mesh を三角形にして出力へ足す
+Sub XEmitMesh(m As *Double)
+	Dim f As Long, cnt As Long, k As Long, t As Long, mat As Long
+	Dim nrmOk As Long
+	nrmOk = 0
+	If g_xmNrmIdx <> 0 Then nrmOk = 1
+	For f = 0 To g_xmNF - 1
+		cnt = g_xmFaceIdx[g_xmFaceOff[f]]
+		' 法線の面の頂点数が違えば、その面は面の法線にする
+		If nrmOk <> 0 Then
+			If g_xmNrmIdx[g_xmFaceOff[f]] <> cnt Then nrmOk = 0
+		End If
+		If g_xmFaceMat <> 0 Then
+			mat = g_xmFaceMat[f]
+		Else
+			mat = XDefaultMat()
+		End If
+		For k = 1 To cnt - 2
+			XGrowVtx(3)
+			t = g_xVtxCount / 3
+			XPutCorner(VarPtr(g_xVtx[g_xVtxCount]), f, 0, m)
+			XPutCorner(VarPtr(g_xVtx[g_xVtxCount + 1]), f, k, m)
+			XPutCorner(VarPtr(g_xVtx[g_xVtxCount + 2]), f, k + 1, m)
+			g_xVtxCount = g_xVtxCount + 3
+			If nrmOk = 0 Then XFaceNormal(t)
+			g_xTriMat[t] = mat
+		Next
+		If g_xmNrmIdx <> 0 Then nrmOk = 1
+	Next
+End Sub
+
+' Mesh の中身（{ の後ろから } まで）
+Sub XParseMesh(m As *Double)
+	Dim typeName[DX_XNAME_LEN - 1] As Byte, nm[DX_XNAME_LEN - 1] As Byte
+	XMeshFree()
+	g_xmNV = XReadInt()
+	g_xmPos = XReadDoubles(g_xmNV * 3)
+	g_xmNF = XReadInt()
+	g_xmFaceIdx = XReadFaces(g_xmNF, g_xmFaceOff)
+	While g_xErr = 0
+		If XAccept(&H7D) <> 0 Then Exit While
+		If g_xp >= g_xn Then
+			g_xErr = 1
+			Exit While
+		End If
+		If XPeek() = &H7B Then
+			' { 名前 } の参照は Mesh の中では読み飛ばす
+			g_xp = g_xp + 1
+			XSkipBlock()
+		Else
+			XReadName(VarPtr(typeName[0]))
+			XOpenObj(VarPtr(nm[0]))
+			If XNameIs(VarPtr(typeName[0]), "MeshNormals") <> 0 Then
+				XParseMeshNormals()
+			ElseIf XNameIs(VarPtr(typeName[0]), "MeshTextureCoords") <> 0 Then
+				XParseMeshTexCoords()
+			ElseIf XNameIs(VarPtr(typeName[0]), "MeshVertexColors") <> 0 Then
+				XParseMeshVertexColors()
+			ElseIf XNameIs(VarPtr(typeName[0]), "MeshMaterialList") <> 0 Then
+				XParseMeshMaterialList()
+			Else
+				XSkipBlock()
+			End If
+		End If
+	Wend
+	If g_xErr = 0 Then XEmitMesh(m)
+	XMeshFree()
+End Sub
+
+'--------------------------------------
+' Frame と上の階層
+'--------------------------------------
+
+' typeName の物（名前と { はもう読んだ）の中身を読む。parent は親の Frame までの行列
+Sub XParseObjBody(typeName As *Byte, nameBuf As *Byte, parent As *Double)
+	If XNameIs(typeName, "Mesh") <> 0 Then
+		XParseMesh(parent)
+	ElseIf XNameIs(typeName, "Frame") <> 0 Then
+		XParseFrame(parent)
+	ElseIf XNameIs(typeName, "Material") <> 0 Then
+		XParseMaterialBody(XAddMat(nameBuf))
+	Else
+		XSkipBlock()
+	End If
+End Sub
+
+' Frame の中身。FrameTransformMatrix があれば、その後の子にその行列を掛ける
+Sub XParseFrame(parent As *Double)
+	Dim frameM[15] As Double, world[15] As Double, i As Long
+	Dim typeName[DX_XNAME_LEN - 1] As Byte, nm[DX_XNAME_LEN - 1] As Byte
+	For i = 0 To 15
+		world[i] = parent[i]
+	Next
+	While g_xErr = 0
+		If XAccept(&H7D) <> 0 Then Exit Sub
+		If g_xp >= g_xn Then
+			g_xErr = 1
+			Exit Sub
+		End If
+		If XPeek() = &H7B Then
+			g_xp = g_xp + 1
+			XSkipBlock()
+		Else
+			XReadName(VarPtr(typeName[0]))
+			XOpenObj(VarPtr(nm[0]))
+			If XNameIs(VarPtr(typeName[0]), "FrameTransformMatrix") <> 0 Then
+				For i = 0 To 15
+					frameM[i] = XReadNum()
+				Next
+				XExpect(&H7D)
+				XMatMul(VarPtr(frameM[0]), parent, VarPtr(world[0]))
+			Else
+				XParseObjBody(VarPtr(typeName[0]), VarPtr(nm[0]), VarPtr(world[0]))
+			End If
+		End If
+	Wend
+End Sub
+
+' 上の階層の物を読む。template は読み飛ばす
+Sub XParseTop()
+	Dim ident[15] As Double
+	Dim typeName[DX_XNAME_LEN - 1] As Byte, nm[DX_XNAME_LEN - 1] As Byte
+	XMatIdent(VarPtr(ident[0]))
+	While g_xErr = 0
+		If XPeek() = 0 Then Exit Sub
+		XReadName(VarPtr(typeName[0]))
+		If typeName[0] = 0 Then
+			g_xErr = 1
+			Exit Sub
+		End If
+		XOpenObj(VarPtr(nm[0]))
+		If XNameIs(VarPtr(typeName[0]), "template") <> 0 Then
+			XSkipBlock()
+		Else
+			XParseObjBody(VarPtr(typeName[0]), VarPtr(nm[0]), VarPtr(ident[0]))
+		End If
+	Wend
+End Sub
+
+' メモリ上の X ファイル（n バイト）を読む。三角形が 1 つ以上読めれば 1。
+' 結果は g_xVtx / g_xVtxCount / g_xTriMat / g_xMat / g_xMatCount（次に読むまで、または XResetOutput まで残る）
+Function dx_XLoadFromMemory(p As *Byte, n As Long) As Long
+	dx_XLoadFromMemory = 0
+	XResetOutput()
+	If n < 16 Then Exit Function
+	' "xof 0303txt 0032"。txt 以外（bin / tzip / bzip）は読めない
+	If p[0] <> &H78 Or p[1] <> &H6F Or p[2] <> &H66 Then Exit Function
+	If p[8] <> &H74 Or p[9] <> &H78 Or p[10] <> &H74 Then Exit Function
+	g_xb = p : g_xn = n : g_xp = 16 : g_xErr = 0
+	XParseTop()
+	XMeshFree()
+	g_xb = 0
+	If g_xErr <> 0 Then Exit Function
+	If g_xVtxCount < 3 Then Exit Function
+	dx_XLoadFromMemory = 1
+End Function
+
+' ファイルを丸ごと読む。読めなければ 0（n は 0）。使い終えたら free する
+Function dx_XReadFile(pszFileName As *Byte, ByRef n As Long) As *Byte
+	Dim h As HANDLE, sz As DWord, got As DWord, p As *Byte
+	dx_XReadFile = 0
+	n = 0
+	h = CreateFileA(pszFileName, &H80000000, 1, 0, 3, &H80, 0)
+	If h = INVALID_HANDLE_VALUE Or h = 0 Then Exit Function
+	sz = GetFileSize(h, 0)
+	If sz = &HFFFFFFFF Then
+		CloseHandle(h)
+		Exit Function
+	End If
+	p = malloc(sz + 1)
+	got = 0
+	ReadFile(h, p, sz, VarPtr(got), 0)
+	CloseHandle(h)
+	p[got] = 0
+	n = got
+	dx_XReadFile = p
+End Function
+
+' X ファイルを読む。三角形が 1 つ以上読めれば 1
+Function dx_XLoadFile(pszFileName As *Byte) As Long
+	Dim p As *Byte, n As Long
+	dx_XLoadFile = 0
+	XResetOutput()
+	p = dx_XReadFile(pszFileName, n)
+	If p = 0 Then Exit Function
+	dx_XLoadFile = dx_XLoadFromMemory(p, n)
+	free(p)
+End Function
+
+g_xDefMat = -1

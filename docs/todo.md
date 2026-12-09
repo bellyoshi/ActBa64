@@ -46,10 +46,9 @@ AB4 プロジェクト作成の「DirectX11対応アプリケーション」（`
 
 | 4.20（D3D9 系） | メモ |
 |---|---|
-| `dx_SetDefaultLight` / `dx_SetLightOff` | ライト |
-| `CMeshModel` / `CRectPolygon` | 高レベル描画（`CImage2D` は `Include\d3d11\dx_image2d.sbp` で済み。BMP だけ） |
-| `CInputKeyboard` / `CInputMouse` | `dx_input.sbp`（DirectInput）。いまはテンプレートの `dx_input.sbp` が `dx_KeyDown` だけ |
-| `CAudio` / `CAudio3D` / `CListener` | `dx_music.sbp`（XAudio2 などに置き換え）。いまはテンプレートの `dx_music.sbp` は説明だけ |
+| `dx_SetDefaultLight` / `dx_SetLightOff` / `CMeshModel` / `CRectPolygon` | 済み（`Include\d3d11\dx_mesh.sbp`）。X ファイルはテキスト形式だけ・テクスチャは BMP だけ。バイナリの X ファイル・JPEG / PNG のテクスチャ・アニメーションはまだ |
+| `CInputKeyboard` / `CInputMouse` | 済み（`Include\d3d11\dx_dinput.sbp`。`GetAsyncKeyState` で読む）。マウスのホイール（`lZ`）はまだ |
+| `CAudio` / `CAudio3D` / `CListener` | 済み（`Include\d3d11\dx_sound.sbp`。XAudio2 2.9）。MIDI は MCI で Load / Play / Stop / IsPlaying だけ。エフェクトは鳴らす前の計算、3D に HRTF・コーンはない |
 | `dx_ui.sbp` の UI ラッパ | キー・TextOut より上 |
 
 ### P2 — ProjectEditor の RAD
