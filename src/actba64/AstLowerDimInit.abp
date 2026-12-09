@@ -110,13 +110,14 @@ Function LowDimListWalk(ctx As *LowerCtx, idx As Long, cur As Long, ByRef slot A
 End Function
 
 Function LowStmtDimList(ctx As *LowerCtx, idx As Long) As Long
-    Dim ast As *Ast, nodes As *AstNode, cur As Long, slot As Long
+    Dim v As LowVarInfo, cur As Long, slot As Long
     LowStmtDimList = 0
-    ast = ctx->ast
-    nodes = ast->nodes
-    cur = nodes[idx].right
+    cur = LowNodeRight(ctx, idx)
     slot = 0
-    LowStmtDimList = LowDimListWalk(ctx, idx, cur, slot)
+    ' 値の足りないメンバ・要素は 0（ローカルはスタックの残りを消す）
+    If LowDimZeroLocal(ctx, idx) = 0 Then Exit Function
+    If Not LowDimIsUdtOne(ctx, idx, VarPtr(v)) Then LowStmtDimList = LowDimListWalk(ctx, idx, cur, slot) : Exit Function
+    If LowDimUdtFill(ctx, idx, VarPtr(v), 0, v.ti, cur) Then LowStmtDimList = 1
 End Function
 
 ' ローカルの Type・配列は Dim で 0 にする（ActiveBasic と同じ）。スタックの残りが入らないように
@@ -178,14 +179,15 @@ Function LowDimZeroLocal(ctx As *LowerCtx, idx As Long) As Long
     If nbytes > 0 Then LowEmitZeroFill(ctx, vOff, vGl, nbytes)
 End Function
 
-' ---- Type の配列の初期化子 Dim t[n] = [ [a, "s", b], ... ] As T ----
+' ---- Type の初期化子 Dim v = [a, b, ...] As T / Dim t[n] = [ [a, "s", b], ... ] As T ----
+' メンバの値が Type や配列なら、その値も [ ... ] で書く（[1, [2, 3.5], 4]）
 
-' 1 つの要素の [ ... ] を、T のメンバへ書いた順に入れる。戻り値 true : 正常終了  false : エラーあり
+' 1 つの要素の [ ... ] を、T のメンバへ書いた順に入れる。戻り値 1 : 正常終了  0 : エラーあり
 Function LowDimUdtElem(ctx As *LowerCtx, idx As Long, cur As Long, slot As Long) As Long
     Dim v As LowVarInfo
     LowDimUdtElem = 0
     If Not LowDimUdtVar(ctx, idx, VarPtr(v)) Then Exit Function
-    If LowDimUdtFill(ctx, idx, VarPtr(v), slot * TySizeOfIdx(AccCtxTypes(ctx), v.ti), cur) Then LowDimUdtElem = 1
+    If LowDimUdtFill(ctx, idx, VarPtr(v), slot * TySizeOfIdx(AccCtxTypes(ctx), v.ti), v.ti, cur) Then LowDimUdtElem = 1
 End Function
 
 ' 初期化する変数。Type か Type の配列でなければエラー
@@ -199,11 +201,18 @@ Function LowDimUdtVar(ctx As *LowerCtx, idx As Long, v As *LowVarInfo) As boolea
     LowerDiagError(ctx, idx, Tr$(1180, "[ ... ] elements need an array of a Type (] As TypeName)"))
 End Function
 
-' 値の並び cur を、要素の先頭 base からメンバの順に入れる
-Function LowDimUdtFill(ctx As *LowerCtx, idx As Long, v As *LowVarInfo, base As Long, cur As Long) As boolean
+' Dim v = [a, b, ...] As T（配列でない Type の変数）なら true
+Function LowDimIsUdtOne(ctx As *LowerCtx, idx As Long, v As *LowVarInfo) As boolean
+    LowDimIsUdtOne = false
+    If Not LowNodeVarV(ctx, idx, v) Then Exit Function
+    If v->ty = TY_UDT And v->ti >= 0 Then LowDimIsUdtOne = true
+End Function
+
+' Type ti の値の並び cur を、base からメンバの順に入れる
+Function LowDimUdtFill(ctx As *LowerCtx, idx As Long, v As *LowVarInfo, base As Long, ti As Long, cur As Long) As boolean
     Dim fi As Long
     LowDimUdtFill = false
-    fi = TyFieldFirst(AccCtxTypes(ctx), v->ti)
+    fi = TyFieldFirst(AccCtxTypes(ctx), ti)
     While cur >= 0
         If Not LowDimUdtStep(ctx, idx, v, base, fi, cur) Then Exit Function
     Wend
@@ -220,16 +229,52 @@ Function LowDimUdtStep(ctx As *LowerCtx, idx As Long, v As *LowVarInfo, base As 
     LowDimUdtStep = true
 End Function
 
-' メンバ fi へ式 e の値を、メンバの型に合わせて入れる
+' メンバ fi へ式 e の値を入れる。配列のメンバは [ ... ] の値を要素の順に
 Function LowDimUdtField(ctx As *LowerCtx, idx As Long, v As *LowVarInfo, byteOff As Long, fi As Long, e As Long) As boolean
-    Dim fty As Long, sz As Long
-    LowDimUdtField = false
+    Dim fty As Long, sz As Long, cnt As Long
     fty = TyFieldTyOf(AccCtxTypes(ctx), fi)
     sz = TyFieldSizeOf(AccCtxTypes(ctx), fi)
-    If fty = FIELDTY_STRING Or LowTiIsStruct(ctx, fty) <> 0 Then LowerDiagError(ctx, idx, Tr$(1182, "a String or Type member cannot be set in [ ... ]")) : Exit Function
+    cnt = TyFieldCountOf(AccCtxTypes(ctx), fi)
+    If cnt > 1 Then LowDimUdtField = LowDimUdtArrMem(ctx, idx, v, byteOff, fty, sz, cnt, e) : Exit Function
+    LowDimUdtField = LowDimUdtVal(ctx, idx, v, byteOff, fty, sz, e)
+End Function
+
+' 型 fty・大きさ sz の 1 つの場所 byteOff へ値 e を入れる。Type の値は [ ... ]
+Function LowDimUdtVal(ctx As *LowerCtx, idx As Long, v As *LowVarInfo, byteOff As Long, fty As Long, sz As Long, e As Long) As boolean
+    LowDimUdtVal = false
+    If LowTiIsStruct(ctx, fty) <> 0 Then LowDimUdtVal = LowDimUdtNest(ctx, idx, v, byteOff, fty, e) : Exit Function
+    If fty = FIELDTY_STRING Then LowerDiagError(ctx, idx, Tr$(1182, "a String member cannot be set in [ ... ]")) : Exit Function
+    If LowNodeKind(ctx, e) = AST_ARG Then LowerDiagError(ctx, idx, Tr$(1185, "[ ... ] is given for a member that is neither a Type nor an array")) : Exit Function
     If LowExpr(ctx, e) = 0 Then Exit Function
     LowDimUdtCvt(ctx, e, fty, sz)
-    LowDimUdtField = LowDimStoreAt(ctx, v->off, v->gl, byteOff, sz)
+    LowDimUdtVal = LowDimStoreAt(ctx, v->off, v->gl, byteOff, sz)
+End Function
+
+' 値が [ ... ] でなければエラー
+Function LowDimUdtNeedList(ctx As *LowerCtx, idx As Long, e As Long) As boolean
+    LowDimUdtNeedList = true
+    If LowNodeKind(ctx, e) = AST_ARG Then Exit Function
+    LowerDiagError(ctx, idx, Tr$(1184, "a Type or array member needs its values in [ ... ]"))
+    LowDimUdtNeedList = false
+End Function
+
+' Type のメンバ（入れ子の Type）
+Function LowDimUdtNest(ctx As *LowerCtx, idx As Long, v As *LowVarInfo, byteOff As Long, ti As Long, e As Long) As boolean
+    LowDimUdtNest = false
+    If Not LowDimUdtNeedList(ctx, idx, e) Then Exit Function
+    LowDimUdtNest = LowDimUdtFill(ctx, idx, v, byteOff, ti, e)
+End Function
+
+' 配列のメンバ a[n]。[ ... ] の値を要素 0, 1, ... へ
+Function LowDimUdtArrMem(ctx As *LowerCtx, idx As Long, v As *LowVarInfo, byteOff As Long, fty As Long, sz As Long, cnt As Long, cur As Long) As boolean
+    Dim i As Long
+    LowDimUdtArrMem = false : i = 0
+    If Not LowDimUdtNeedList(ctx, idx, cur) Then Exit Function
+    While cur >= 0 And i < cnt
+        If Not LowDimUdtVal(ctx, idx, v, byteOff + i * sz, fty, sz, LowNodeLeft(ctx, cur)) Then Exit Function
+        cur = LowArgNext(ctx, cur) : i = i + 1
+    Wend
+    If cur >= 0 Then LowerDiagError(ctx, idx, Tr$(1186, "too many values in [ ... ] for the array member")) Else LowDimUdtArrMem = true
 End Function
 
 ' 値をメンバの型へ（Double / Single / Int64 / QWord / 64bit のポインタ、ほかは Long）
