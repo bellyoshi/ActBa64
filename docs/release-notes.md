@@ -2,7 +2,7 @@
 
 ## v0.2.9（v0.2.8 からの変更点）
 
-DirectX の Include（`Include\d3d11\`）に、AB 4.20 の ABDX の 3D・音・DirectInput を足した更新です。AB4 の DirectX のプログラムを、同じ名前のまま移せます。
+エディターの入力を楽にする更新と、DirectX の Include（`Include\d3d11\`）に AB 4.20 の ABDX の 3D・音・DirectInput を足した更新です。AB4 の DirectX のプログラムを、同じ名前のまま移せます。
 
 ### DirectX（`Include\d3d11\`）
 
@@ -13,19 +13,26 @@ DirectX の Include（`Include\d3d11\`）に、AB 4.20 の ABDX の 3D・音・D
 
 ### ProjectEditor
 
+- Enter を押したとき、次の行を字下げするようにしました。`If ... Then`・`For`・`While`・`Do`・`Select Case`・`Sub`・`Function`・`Class` などの行では 1 段下げ、閉じる文（`End If`・`Next`・`Wend`・`Loop`・`End Select`・`End Sub` など）がまだ無ければ下に入れます。`Else`・`ElseIf`・`Case` の行は字下げだけです。それ以外の行では前の行の字下げを引き継ぎます。
 - 「DirectX11対応アプリケーション（actba64独自）」の `dx_input.sbp` / `dx_music.sbp` が、上の `dx_dinput.sbp` / `dx_sound.sbp` を読むようにしました。説明の文も直しました（[projecteditor.md](./projecteditor.md)）。
 
 ### コンパイラ
 
+- 64bit 出力で、ポインタと整数の定数（`0`・`NULL`・`65536`・`-1` など）の比較、ポインタどうしの比較を 64bit でするようにしました。これまでは下位 32bit だけを符号付きで比べていたので、DLL（既定の読み込み先 0x180000000）の中の文字列などのアドレスが負に見えて `p < 65536` が真になり、DLL の中で `GetOpenFileName` などの題や文字列が化けていました。上位 32bit だけが立つアドレスを `p = 0` が真と見ることもありました。ポインタと Long の変数の比較はこれまでどおりです。
+- `.rc` に ICON 文が 2 つ以上あるとき、どの RT_GROUP_ICON も 1 つ目のアイコンの画像を指していたのを直しました（`LoadImage` で 2 つ目以降のアイコンを読んでも 1 つ目が出ていました）。
 - `Single` と整数（リテラル・`Const`・`Long` の変数）を比べると、`Single` のビット列を整数として比べていたのを直しました（`If v > 25 Then` が `v` = 0.2 で真になっていました）。`If` の条件と、値としての比較（`b = (v > 25)`）の両方です。
 - COM のメソッド（`Virtual` だけで本体のないクラスのメソッド）と関数ポインタの呼び出しで、`Single` / `Double` の引数を `Declare` の関数と同じく xmm レジスタにも入れるようにしました。これまでは整数のレジスタにしか入らず、XAudio2 の `SetVolume` や D3D11 の `ClearDepthStencilView` に値が届いていませんでした。COM のメソッドの `Single` の引数に `0.5` のような小数の定数をそのまま書くと、まだ `Double` のまま渡ります。`Single` の変数に入れてから渡してください。
 - `Type` の変数の初期化子 `Dim v = [0, 2, -4] As D3DVECTOR` を書けるようにしました（AB 4.24 と同じ。これまでは `Type` の配列 `Dim vs[1] = [[0, 1, 2], [3, 4, 5]] As D3DVECTOR` だけでした）。ローカルでも使えます。入れ子の `Type` と配列のメンバも `[ ]` で書けます（`[1, [2, 3.5], [-4, 5, 6]]`。ActBa64 の拡張）。値の足りないメンバ・要素は 0 になります（ローカルの配列の初期化子も、残りの要素にスタックの残りが入っていたのを直しました）。
 - `p As *Single` の要素 `p[i]`（仮引数の `*Single`、`Type` の `*Single` のメンバの添字も）を `Single` の変数に代入したり `Single` の仮引数へ渡したりすると、`Single` のビット列を整数として変換した値になっていたのを直しました（`x = p[1]` で `-2.25` が `-1072693248` になっていました）。`-actba32` も同じです。
 - `Dim h As HGDIOBJ` のように無い型の名前を `As` に書くと、次の行で `syntax error` になっていたのを、`Dim` の行で `unknown type 'HGDIOBJ'`（日本語なら「型 'HGDIOBJ' が見つかりません」）と出すようにしました。`As *型名` と配列の `Dim a[3] As 型名` も同じです。
 
+### Include
+
+- `MCI_STATUS_PARMS` の `dwReturn` を Windows と同じく `DWORD_PTR` にしました。64bit で `dwItem` が 4 バイト前にずれていたので、`mciSendCommand(..., MCI_STATUS, ...)` が曲の長さや再生位置を返しませんでした。
+
 ### テスト
 
-- `t_dx_xfile`（X ファイルの読み込み）、`t_dx_sound_dsp`（WAVE・エフェクト・3D サウンドの計算）、`t_dx_sound`（XAudio2 で鳴らす。音の出る機器がなければ何もしない）、`t_dx_dinput`（`DIK_*` と仮想キーの対応）、`t_single_cmp`、`t_single_ptr_elem`、`t_type_init_list`（と、エラーの `t_type_init_list_*`）、`t_err_dim_unknown_type` を足しました。
+- `t_dx_xfile`（X ファイルの読み込み）、`t_dx_sound_dsp`（WAVE・エフェクト・3D サウンドの計算）、`t_dx_sound`（XAudio2 で鳴らす。音の出る機器がなければ何もしない）、`t_dx_dinput`（`DIK_*` と仮想キーの対応）、`t_single_cmp`、`t_single_ptr_elem`、`t_type_init_list`（と、エラーの `t_type_init_list_*`）、`t_err_dim_unknown_type`、`t_ptr_cmp64`、`t_iconres2`、`t_mci_status_layout` を足しました。
 
 ## v0.2.8（v0.2.7 からの変更点）
 
@@ -37,7 +44,6 @@ DirectX の Include（`Include\d3d11\`）に、AB 4.20 の ABDX の 3D・音・D
 - 編集 メニューの「すべて検索」を外しました。検索と同じダイアログを開くだけだったためです。Windows 版では Ctrl+Shift+F も外し、すべて検索は検索ダイアログの「すべて検索」ボタンから使います。Linux 版は検索に「すべて検索」ボタンが無いので、Ctrl+Shift+F を残しています。
 - 条件付きブレークポイントの条件にも、ウォッチ式と同じ計算が両辺に書けるようにしました（`i Mod 3 = 0`、`a(i + 1) > n * 2` など）。また、`p->x > 3` の `->` の `>` を比べ方と取り違えていたのを直しました。
 - コード補完を足しました。Ctrl+Space で、キャレットの前の語で始まる名前（キーワード、文書・プロジェクト・Include の Sub / Function / 変数 / 型など）の一覧を出し、`a.b.` や `p->` の後ではその型のメンバ（`Inherits` の親の分も）を出します。上下で選び、Enter・Tab で入れます。Linux 版でも同じです（[projecteditor.md §4](./projecteditor.md#4-編集)）。
-- プロジェクトを開くとき（AB4プロジェクトやフォームの新しいプロジェクトを作るときも）、起動したときに開いている空の文書など名前の無い文書を閉じるようにしました。何も入力していなければそのまま閉じ、変更があれば保存するか尋ねます。キャンセルするとプロジェクトは開きません。
 - AB4デザイナーで部品をダブルクリックすると、その部品の最初のイベント（押しボタンなら Click）のプロシージャへ移るようにしました。無ければ「イベント コード」と同じく `Sub` を足して `ProjectCmd -regen` を動かします（[projecteditor.md §12](./projecteditor.md#イベント処理)）。
 - 定義へ移動を足しました。Shift+F12 か右クリックのメニューの「定義へ移動」で、キャレットの語の宣言（Sub / Function / 変数 / 型 / メンバ。`a.b` や `p->x` はその型のメンバ）の行を開きます。Include の宣言ならそのファイルを開きます。右クリックしたときは、選択が無ければその位置へキャレットを移すようにしました（[projecteditor.md §4](./projecteditor.md#4-編集)）。
 - Windows 版で、マウスで選択範囲を広げているときなどに文書がちらついていたのを直しました。文書を裏の画像に描いてから一度に写し、ドラッグ中はキャレットの位置が変わったときだけ描き直します。
