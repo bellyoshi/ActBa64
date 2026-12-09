@@ -142,6 +142,9 @@ API 別の詳細（変換する API・戻り値の決まり・まだ A 版のま
   - `dx_SetProjection` / `dx_SetCamera` は [`dx_camera.sbp`](../src/Include/d3d11/dx_camera.sbp)。ビューと射影は `g_dxView` / `g_dxProj`（デバイスの `SetTransform` はない）。`dx_SetCullMode` は [`dx_graphics.sbp`](../src/Include/d3d11/dx_graphics.sbp) がラスタライザステートへ渡す。
   - シェーダー・入力レイアウト・バッファの作成は [`dx_shader.sbp`](../src/Include/d3d11/dx_shader.sbp)（`dx_graphics.sbp` が取り込む）。`dx_CreateShaders(hlsl, pVS, pPS, pVSBlob)` は入口 `VS` / `PS`（`vs_4_0` / `ps_4_0`）をコンパイルして両シェーダーを作る。`dx_PosColorHlsl$()` は位置 float3 + 色 float4（28 バイト）の頂点のシェーダーで、`dx_CreatePosColorLayout(pVSBlob, pLayout)` がその入力レイアウトを作る（`pVSBlob` はここで Release する）。`dx_CreateBuffer(byteWidth, bindFlags, pData, pBuf)` は `D3D11_USAGE_DEFAULT` のバッファ。どれも成功で 1 を返し、失敗は `dx_FailStep` が手順の名前と HRESULT を出す。`dx_ReleaseCom(p)` は 0 でなければ Release して 0 にする。
   - AB 4.20 の `CImage2D` は [`dx_image2d.sbp`](../src/Include/d3d11/dx_image2d.sbp)（`dx_graphics.sbp` が取り込む）。`SetTexture`・`SetColor`・`Draw`・`DrawStretch` は AB 4.20 と同じ書き方。画像は BMP だけ（[language.md §7.6.1](./language.md#761-2d-の画像cimage2d)）。
+  - AB 4.20 の `CRectPolygon` / `CMeshModel`（X ファイルはテキスト形式だけ）/ `dx_SetDefaultLight` などの光源は [`dx_mesh.sbp`](../src/Include/d3d11/dx_mesh.sbp)（[language.md §7.6.2](./language.md#762-3dcrectpolygon--cmeshmodel--光源)）。
+  - DirectMusic の `CAudio` / `CAudio3D` / `CListener` は XAudio2 2.9 で鳴らす [`dx_sound.sbp`](../src/Include/d3d11/dx_sound.sbp)。MIDI は再生・停止だけ（[language.md §7.6.3](./language.md#763-音caudio--caudio3d--clistener)）。
+  - DirectInput の `CInputKeyboard` / `CInputMouse` は `GetAsyncKeyState` で読む [`dx_dinput.sbp`](../src/Include/d3d11/dx_dinput.sbp)（[language.md §7.6.4](./language.md#764-入力cinputkeyboard--cinputmouse)）。
 
 ---
 
