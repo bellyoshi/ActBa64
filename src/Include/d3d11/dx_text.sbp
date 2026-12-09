@@ -1,0 +1,88 @@
+' dx_text.sbp - dx_DrawText。dx_graphics.sbp から読み込まれる（dx_image2d.sbp の後）。
+'
+' D3D11 のスワップ チェーンのウィンドウに GDI で直接描いても、dx_Present で上書きされて見えない。
+' そこで文字を GDI でビットマップに描き、その場でテクスチャにして CImage2D と同じ方法で描く。
+' 文字は actba64 の文字列と同じ UTF-8（日本語も出る）。フォントは MS ゴシックの 16 ピクセル。
+
+Dim g_dxFont As HFONT
+
+Function DxTextFont() As HFONT
+	If g_dxFont = 0 Then g_dxFont = CreateFontA(16, 0, 0, 0, 400, 0, 0, 0, 128, 0, 0, ANTIALIASED_QUALITY, 0, "MS Gothic")
+	DxTextFont = g_dxFont
+End Function
+
+' dx_Quit から呼ぶ
+Sub DxTextQuit()
+	If g_dxFont <> 0 Then DeleteObject(g_dxFont)
+	g_dxFont = 0
+End Sub
+
+' 黒地に白で psz を描いたビットマップ（w × h）。失敗は 0
+Function DxTextBitmap(psz As BytePtr, n As Long, ByRef w As Long, ByRef h As Long) As HBITMAP
+	Dim hScr As HDC, hdc As HDC, hBmp As HBITMAP, sz As SIZE
+	hScr = GetDC(0)
+	hdc = CreateCompatibleDC(hScr)
+	SelectObject(hdc, DxTextFont())
+	GetTextExtentPoint32(hdc, psz, n, sz)
+	w = sz.cx : h = sz.cy
+	hBmp = 0
+	If w > 0 And h > 0 Then hBmp = CreateCompatibleBitmap(hScr, w, h)
+	If hBmp <> 0 Then
+		SelectObject(hdc, hBmp)
+		PatBlt(hdc, 0, 0, w, h, BLACKNESS)
+		SetBkMode(hdc, TRANSPARENT)
+		SetTextColor(hdc, &HFFFFFF)
+		TextOut(hdc, 0, 0, psz, n)
+	End If
+	DeleteDC(hdc)
+	ReleaseDC(0, hScr)
+	DxTextBitmap = hBmp
+End Function
+
+' 白黒の濃さを不透明度にし、色を d3dColor にする（d3dColor の不透明度も掛ける）
+Sub DxTextToRgba(p As *DWord, n As Long, d3dColor As DWord)
+	Dim i As Long, a As DWord, ca As DWord, rgb As DWord
+	ca = (d3dColor >> 24) And &HFF
+	rgb = d3dColor And &HFFFFFF
+	For i = 0 To n - 1
+		a = (p[i] >> 8) And &HFF
+		a = a * ca / 255
+		p[i] = (a << 24) Or rgb
+	Next
+End Sub
+
+Sub DxTextVtx(pv As *DEFAULTVERTEX2D, i As Long, x As Single, y As Single, u As Single, v As Single)
+	pv[i].x = x : pv[i].y = y : pv[i].z = 0 : pv[i].rhw = 1
+	pv[i].dwColor = &HFFFFFFFF
+	pv[i].tu = u : pv[i].tv = v
+End Sub
+
+' 画面の (x, y) に w × h の pSRV を描く
+Sub DxTextQuad(pSRV As *ID3D11ShaderResourceView, x As Long, y As Long, w As Long, h As Long)
+	Dim q[3] As DEFAULTVERTEX2D
+	DxTextVtx(VarPtr(q[0]), 0, x, y, 0, 0)
+	DxTextVtx(VarPtr(q[0]), 1, x + w, y, 1, 0)
+	DxTextVtx(VarPtr(q[0]), 2, x + w, y + h, 1, 1)
+	DxTextVtx(VarPtr(q[0]), 3, x, y + h, 0, 1)
+	DxImg2dDraw(pSRV, VarPtr(q[0]))
+End Sub
+
+' AB 4.20 と同じく RenderProc の中（dx_BeginScene と dx_Present の間）で呼ぶ
+Sub dx_DrawText(x As Long, y As Long, psz As BytePtr, d3dColor As DWord)
+	Dim n As Long, w As Long, h As Long, hBmp As HBITMAP, p As *DWord
+	Dim pSRV As *ID3D11ShaderResourceView
+	If psz = 0 Then Exit Sub
+	n = lstrlenA(psz)
+	If n <= 0 Then Exit Sub
+	If DxImg2dReady() = 0 Then Exit Sub
+	hBmp = DxTextBitmap(psz, n, w, h)
+	If hBmp = 0 Then Exit Sub
+	p = DxImg2dDibBits(hBmp, w, h)
+	DeleteObject(hBmp)
+	If p = 0 Then Exit Sub
+	DxTextToRgba(p, w * h, d3dColor)
+	pSRV = 0
+	If DxImg2dMakeSrv(p, w, h, pSRV) Then DxTextQuad(pSRV, x, y, w, h)
+	dx_ReleaseCom(pSRV)
+	free(p)
+End Sub

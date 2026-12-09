@@ -1,0 +1,713 @@
+' dx_sound.sbp - 音（AB 4.20 dx_music.sbp の CAudio / CAudio3D / CListener を XAudio2 で作り直したもの）
+' DirectMusic は Windows 10 / 11 にないので、Windows に入っている XAudio2 2.9（xaudio2_9.dll）で鳴らす。
+' ほかに入れるものはない。D3D11 を使わないので、dx_Init をしないプログラムでも使える。
+'
+' 使い方は AB 4.20 と同じ:
+'   pAudio = New CAudio
+'   pAudio->Load("test.wav")                    ' WAVE（PCM 8 / 16 ビット、モノラル / ステレオ）か MIDI
+'   pAudio->SetRepeats(DMUS_SEG_REPEAT_INFINITE) ' 繰り返し（0 で 1 回だけ）
+'   pAudio->SetEffect(EFFECT_STANDARD_ECHO)      ' エフェクト（dx_sound_dsp.sbp）
+'   pAudio->Play() / pAudio->Stop()
+'   pAudio3D = New CAudio3D : pAudio3D->SetPosition(x, y, z) ...       ' 3D 空間の音源
+'   pListener = New CListener : pListener->SetPosition(...) : pListener->CommitSettings()
+'
+' AB 4.20 との違い:
+' - MIDI は Load・Play・Stop・IsPlaying だけ（MCI の sequencer で鳴らす）。繰り返し・周波数・エフェクト・3D は WAVE だけ。
+' - エフェクトは DirectSound の DMO ではなく、Load した音にその場で計算してかける（dx_sound_dsp.sbp）。
+'   SetEffect は鳴らしている途中で呼ぶと、はじめから鳴らし直す。
+' - 3D は DirectSound 3D と同じ考え方の簡単な計算（距離で小さく・左右に振り分け・ドップラー効果）。
+'   前後・上下の聞き分け（HRTF）とコーンはない（SetConeAngles などは値を受け取るだけ）。
+' - GetFrequency / SetFrequency は CAudio でも使える（AB 4.20 は CAudio3D だけ）。
+' - SetVolume（1/100 dB。0 が最大、-10000 が無音）を足した（DirectSound の SetVolume と同じ単位）。
+' - プライマリ（既定）の音を Play すると、鳴っているほかのプライマリの音は止まる（DirectMusic と同じ）。
+'   重ねて鳴らすものは SetSecondary にする。
+
+#include "dx_sound_dsp.sbp"
+
+Const DMUS_SEG_REPEAT_INFINITE = &HFFFFFFFF
+Const DX_SOUND_MAX = 64
+Const XAUDIO2_LOOP_INFINITE = 255
+Const XAUDIO2_END_OF_STREAM = &H40
+Const XAUDIO2_VOICE_NOSAMPLESPLAYED = &H100
+
+'--------------------------------------
+' XAudio2 の COM（IXAudio2Voice は IUnknown を継承しない）
+'--------------------------------------
+
+Class IXAudio2
+Public
+	Virtual Function QueryInterface(riid As VoidPtr, ppvObject As VoidPtr) As DWord
+	Virtual Function AddRef() As DWord
+	Virtual Function Release() As DWord
+	Virtual Function RegisterForCallbacks(pCallback As VoidPtr) As DWord
+	Virtual Sub UnregisterForCallbacks(pCallback As VoidPtr)
+	Virtual Function CreateSourceVoice(ppSourceVoice As VoidPtr, pSourceFormat As VoidPtr, Flags As DWord, MaxFrequencyRatio As Single, pCallback As VoidPtr, pSendList As VoidPtr, pEffectChain As VoidPtr) As DWord
+	Virtual Function CreateSubmixVoice() As DWord
+	Virtual Function CreateMasteringVoice(ppMasteringVoice As VoidPtr, InputChannels As DWord, InputSampleRate As DWord, Flags As DWord, szDeviceId As VoidPtr, pEffectChain As VoidPtr, StreamCategory As DWord) As DWord
+	Virtual Function StartEngine() As DWord
+	Virtual Sub StopEngine()
+	Virtual Function CommitChanges(OperationSet As DWord) As DWord
+End Class
+
+Class IXAudio2Voice
+Public
+	Virtual Sub GetVoiceDetails(pVoiceDetails As VoidPtr)
+	Virtual Function SetOutputVoices(pSendList As VoidPtr) As DWord
+	Virtual Function SetEffectChain(pEffectChain As VoidPtr) As DWord
+	Virtual Function EnableEffect(EffectIndex As DWord, OperationSet As DWord) As DWord
+	Virtual Function DisableEffect(EffectIndex As DWord, OperationSet As DWord) As DWord
+	Virtual Sub GetEffectState(EffectIndex As DWord, pEnabled As VoidPtr)
+	Virtual Function SetEffectParameters(EffectIndex As DWord, pParameters As VoidPtr, ParametersByteSize As DWord, OperationSet As DWord) As DWord
+	Virtual Function GetEffectParameters(EffectIndex As DWord, pParameters As VoidPtr, ParametersByteSize As DWord) As DWord
+	Virtual Function SetFilterParameters(pParameters As VoidPtr, OperationSet As DWord) As DWord
+	Virtual Sub GetFilterParameters(pParameters As VoidPtr)
+	Virtual Function SetOutputFilterParameters(pDestinationVoice As VoidPtr, pParameters As VoidPtr, OperationSet As DWord) As DWord
+	Virtual Sub GetOutputFilterParameters(pDestinationVoice As VoidPtr, pParameters As VoidPtr)
+	' Single の引数は Single の変数で渡す（小数の定数をそのまま書くと Double のまま渡る）
+	Virtual Function SetVolume(Volume As Single, OperationSet As DWord) As DWord
+	Virtual Sub GetVolume(pVolume As *Single)
+	Virtual Function SetChannelVolumes(Channels As DWord, pVolumes As *Single, OperationSet As DWord) As DWord
+	Virtual Sub GetChannelVolumes(Channels As DWord, pVolumes As *Single)
+	Virtual Function SetOutputMatrix(pDestinationVoice As VoidPtr, SourceChannels As DWord, DestinationChannels As DWord, pLevelMatrix As *Single, OperationSet As DWord) As DWord
+	Virtual Sub GetOutputMatrix(pDestinationVoice As VoidPtr, SourceChannels As DWord, DestinationChannels As DWord, pLevelMatrix As *Single)
+	Virtual Sub DestroyVoice()
+End Class
+
+Class IXAudio2SourceVoice
+	Inherits IXAudio2Voice
+Public
+	Virtual Function Start(Flags As DWord, OperationSet As DWord) As DWord
+	Virtual Function Stop(Flags As DWord, OperationSet As DWord) As DWord
+	Virtual Function SubmitSourceBuffer(pBuffer As VoidPtr, pBufferWMA As VoidPtr) As DWord
+	Virtual Function FlushSourceBuffers() As DWord
+	Virtual Function Discontinuity() As DWord
+	Virtual Function ExitLoop(OperationSet As DWord) As DWord
+	Virtual Sub GetState(pVoiceState As VoidPtr, Flags As DWord)
+	Virtual Function SetFrequencyRatio(Ratio As Single, OperationSet As DWord) As DWord
+	Virtual Sub GetFrequencyRatio(pRatio As *Single)
+	Virtual Function SetSourceSampleRate(NewSourceSampleRate As DWord) As DWord
+End Class
+
+' XAUDIO2_BUFFER（48 バイト）
+Type XAUDIO2_BUFFER
+	Flags As DWord
+	AudioBytes As DWord
+	pAudioData As VoidPtr
+	PlayBegin As DWord
+	PlayLength As DWord
+	LoopBegin As DWord
+	LoopLength As DWord
+	LoopCount As DWord
+	pad As DWord
+	pContext As VoidPtr
+End Type
+
+' XAUDIO2_VOICE_STATE（24 バイト）
+Type XAUDIO2_VOICE_STATE
+	pCurrentBufferContext As VoidPtr
+	BuffersQueued As DWord
+	pad As DWord
+	SamplesPlayedLo As DWord
+	SamplesPlayedHi As DWord
+End Type
+
+Declare Function XAudio2Create Lib "xaudio2_9.dll" (ppXAudio2 As VoidPtr, Flags As DWord, XAudio2Processor As DWord) As DWord
+Declare Function DxSndMci Lib "winmm.dll" Alias "mciSendStringA" (lpszCommand As BytePtr, lpszReturnString As BytePtr, cchReturn As DWord, hwndCallback As VoidPtr) As DWord
+
+Dim g_xa2 As *IXAudio2
+Dim g_xa2Master As *IXAudio2Voice
+Dim g_xa2State As Long           ' 0: まだ、1: 使える、-1: 使えない
+Dim g_xa2Com As Long             ' dx_InitDMusic が CoInitialize したら 1
+
+'--------------------------------------
+' 音源の表（CAudio のオブジェクトは表の番号だけを持つ）
+'--------------------------------------
+Dim g_sndUsed[DX_SOUND_MAX - 1] As Long
+Dim g_sndVoice[DX_SOUND_MAX - 1] As VoidPtr     ' *IXAudio2SourceVoice
+Dim g_sndOrig[DX_SOUND_MAX - 1] As VoidPtr      ' 読んだ PCM（16 ビット）
+Dim g_sndData[DX_SOUND_MAX - 1] As VoidPtr      ' 鳴らす PCM（エフェクトをかけたもの。なければ g_sndOrig と同じ）
+Dim g_sndFrames[DX_SOUND_MAX - 1] As Long       ' 読んだ長さ
+Dim g_sndDataFrames[DX_SOUND_MAX - 1] As Long   ' 鳴らす長さ（エコーなどは後ろが長い）
+Dim g_sndRate[DX_SOUND_MAX - 1] As Long
+Dim g_sndCh[DX_SOUND_MAX - 1] As Long
+Dim g_sndRepeats[DX_SOUND_MAX - 1] As DWord
+Dim g_sndSecondary[DX_SOUND_MAX - 1] As Long
+Dim g_sndFreq[DX_SOUND_MAX - 1] As DWord        ' SetFrequency の値（0 は元のまま）
+Dim g_sndVol[DX_SOUND_MAX - 1] As Long          ' SetVolume の値（1/100 dB）
+Dim g_sndEffect[DX_SOUND_MAX - 1] As Long
+Dim g_sndMidi[DX_SOUND_MAX - 1] As Long         ' MIDI なら 1（MCI の別名 abdxmidi<番号>）
+Dim g_sndIs3D[DX_SOUND_MAX - 1] As Long
+' 3D: 位置・速度（3 つずつ）。Set～ は予定の値（Pend）に入れ、CListener::CommitSettings で効かせる
+Dim g_sndPos[DX_SOUND_MAX * 3 - 1] As Double
+Dim g_sndVel[DX_SOUND_MAX * 3 - 1] As Double
+Dim g_sndPendPos[DX_SOUND_MAX * 3 - 1] As Double
+Dim g_sndPendVel[DX_SOUND_MAX * 3 - 1] As Double
+Dim g_sndMin[DX_SOUND_MAX - 1] As Double
+Dim g_sndMax[DX_SOUND_MAX - 1] As Double
+Dim g_sndPendMin[DX_SOUND_MAX - 1] As Double
+Dim g_sndPendMax[DX_SOUND_MAX - 1] As Double
+Dim g_sndPrimary As Long          ' 鳴っているプライマリの音（-1 はなし）
+' リスナー（1 つだけ）
+Dim g_lisPos[2] As Double
+Dim g_lisVel[2] As Double
+Dim g_lisFront[2] As Double
+Dim g_lisTop[2] As Double
+Dim g_lisPendPos[2] As Double
+Dim g_lisPendVel[2] As Double
+Dim g_lisPendFront[2] As Double
+Dim g_lisPendTop[2] As Double
+
+' XAudio2 を作る（AB 4.20 の dx_InitDMusic の代わり）。使えれば 1
+Function dx_InitDMusic() As Long
+	Dim hr As DWord
+	dx_InitDMusic = 0
+	If g_xa2State = 1 Then dx_InitDMusic = 1 : Exit Function
+	If g_xa2State = -1 Then Exit Function
+	g_xa2State = -1
+	' XAudio2 は COM を使う（dx_Init がしていれば S_FALSE が返るだけ）
+	hr = CoInitialize(0)
+	If (hr And &H80000000) = 0 Then g_xa2Com = 1
+	hr = XAudio2Create(VarPtr(g_xa2), 0, 1)
+	If hr <> 0 Then
+		g_xa2 = 0
+		Exit Function
+	End If
+	' 出力は 2 チャンネル（左右）。AudioCategory_GameEffects = 6
+	hr = g_xa2->CreateMasteringVoice(VarPtr(g_xa2Master), 2, 0, 0, 0, 0, 6)
+	If hr <> 0 Then
+		g_xa2Master = 0
+		g_xa2->Release()
+		g_xa2 = 0
+		Exit Function
+	End If
+	g_xa2State = 1
+	dx_InitDMusic = 1
+End Function
+
+' すべての音を止めて XAudio2 を閉じる（AB 4.20 の dx_QuitDMusic）
+Sub dx_QuitDMusic()
+	Dim i As Long
+	For i = 0 To DX_SOUND_MAX - 1
+		If g_sndUsed[i] <> 0 Then DxSndUnload(i)
+	Next
+	If g_xa2Master <> 0 Then g_xa2Master->DestroyVoice()
+	g_xa2Master = 0
+	If g_xa2 <> 0 Then g_xa2->Release()
+	g_xa2 = 0
+	g_xa2State = 0
+	If g_xa2Com <> 0 Then CoUninitialize()
+	g_xa2Com = 0
+End Sub
+
+Function DxSndAlloc() As Long
+	Dim i As Long
+	DxSndAlloc = -1
+	For i = 0 To DX_SOUND_MAX - 1
+		If g_sndUsed[i] = 0 Then
+			g_sndUsed[i] = 1
+			g_sndVoice[i] = 0 : g_sndOrig[i] = 0 : g_sndData[i] = 0
+			g_sndFrames[i] = 0 : g_sndDataFrames[i] = 0 : g_sndRate[i] = 0 : g_sndCh[i] = 0
+			g_sndRepeats[i] = 0 : g_sndSecondary[i] = 0 : g_sndFreq[i] = 0 : g_sndVol[i] = 0
+			g_sndEffect[i] = 0 : g_sndMidi[i] = 0 : g_sndIs3D[i] = 0
+			DxSndZero3(VarPtr(g_sndPos[i * 3])) : DxSndZero3(VarPtr(g_sndVel[i * 3]))
+			DxSndZero3(VarPtr(g_sndPendPos[i * 3])) : DxSndZero3(VarPtr(g_sndPendVel[i * 3]))
+			g_sndMin[i] = 1 : g_sndMax[i] = 1000000000 : g_sndPendMin[i] = 1 : g_sndPendMax[i] = 1000000000
+			DxSndAlloc = i
+			Exit Function
+		End If
+	Next
+End Function
+
+Sub DxSndZero3(p As *Double)
+	p[0] = 0 : p[1] = 0 : p[2] = 0
+End Sub
+
+Sub DxSndSet3(p As *Double, x As Double, y As Double, z As Double)
+	p[0] = x : p[1] = y : p[2] = z
+End Sub
+
+Function DxSndVoice(slot As Long) As *IXAudio2SourceVoice
+	DxSndVoice = 0
+	If slot < 0 Or slot >= DX_SOUND_MAX Then Exit Function
+	DxSndVoice = g_sndVoice[slot]
+End Function
+
+' MCI の別名 "abdxmidi<番号>"
+Function DxSndMidiAlias$(slot As Long) As String
+	DxSndMidiAlias$ = "abdxmidi" + Str$(slot)
+End Function
+
+Function DxSndMidiCmd(cmd As String) As DWord
+	DxSndMidiCmd = DxSndMci(StrPtr(cmd), 0, 0, 0)
+End Function
+
+' 読んだ音を捨てる（表の番号はそのまま）
+Sub DxSndUnload(slot As Long)
+	Dim pv As *IXAudio2SourceVoice
+	If g_sndMidi[slot] <> 0 Then
+		DxSndMidiCmd("close " + DxSndMidiAlias$(slot))
+		g_sndMidi[slot] = 0
+	End If
+	pv = DxSndVoice(slot)
+	If pv <> 0 Then
+		pv->Stop(0, 0)
+		pv->FlushSourceBuffers()
+		pv->DestroyVoice()
+	End If
+	g_sndVoice[slot] = 0
+	If g_sndData[slot] <> 0 And g_sndData[slot] <> g_sndOrig[slot] Then free(g_sndData[slot])
+	If g_sndOrig[slot] <> 0 Then free(g_sndOrig[slot])
+	g_sndData[slot] = 0 : g_sndOrig[slot] = 0
+	g_sndFrames[slot] = 0 : g_sndDataFrames[slot] = 0
+	If g_sndPrimary = slot Then g_sndPrimary = -1
+End Sub
+
+Sub DxSndFree(slot As Long)
+	If slot < 0 Or slot >= DX_SOUND_MAX Then Exit Sub
+	DxSndUnload(slot)
+	g_sndUsed[slot] = 0
+End Sub
+
+' MIDI を MCI で開く。成功すると 1
+Function DxSndLoadMidi(slot As Long, pszFileName As BytePtr) As Long
+	Dim q As String
+	q = Chr$(34)
+	DxSndLoadMidi = 0
+	If DxSndMidiCmd("open " + q + MakeStr(pszFileName) + q + " type sequencer alias " + DxSndMidiAlias$(slot)) <> 0 Then Exit Function
+	g_sndMidi[slot] = 1
+	DxSndLoadMidi = 1
+End Function
+
+' PCM（16 ビット）の音源を作る。成功すると 1
+Function DxSndMakeVoice(slot As Long) As Long
+	Dim fmt[4] As DWord, pv As *IXAudio2SourceVoice, maxRatio As Single, ch As Long, rate As Long
+	DxSndMakeVoice = 0
+	ch = g_sndCh[slot] : rate = g_sndRate[slot]
+	' WAVEFORMATEX（18 バイト）: PCM, ch, rate, rate × ch × 2, ch × 2, 16, 0
+	FillMemory(VarPtr(fmt[0]), 20, 0)
+	SetWord(VarPtr(fmt[0]), 1)
+	SetWord(VarPtr(fmt[0]) + 2, ch)
+	SetDWord(VarPtr(fmt[0]) + 4, rate)
+	SetDWord(VarPtr(fmt[0]) + 8, rate * ch * 2)
+	SetWord(VarPtr(fmt[0]) + 12, ch * 2)
+	SetWord(VarPtr(fmt[0]) + 14, 16)
+	maxRatio = 8
+	pv = 0
+	If g_xa2->CreateSourceVoice(VarPtr(pv), VarPtr(fmt[0]), 0, maxRatio, 0, 0, 0) <> 0 Then Exit Function
+	g_sndVoice[slot] = pv
+	DxSndApply(slot)
+	DxSndMakeVoice = 1
+End Function
+
+' ファイルを読む（WAVE か MIDI）。成功すると 1
+Function DxSndLoad(slot As Long, pszFileName As BytePtr) As Long
+	Dim p As *Byte, n As Long, pcm As *Byte, rate As Long, ch As Long, frames As Long
+	DxSndLoad = 0
+	If slot < 0 Then Exit Function
+	DxSndUnload(slot)
+	p = DxSndReadFile(pszFileName, n)
+	If p = 0 Then Exit Function
+	' "MThd" なら MIDI
+	If n >= 4 And p[0] = &H4D And p[1] = &H54 And p[2] = &H68 And p[3] = &H64 Then
+		free(p)
+		DxSndLoad = DxSndLoadMidi(slot, pszFileName)
+		Exit Function
+	End If
+	pcm = dx_WavParse(p, n, rate, ch, frames)
+	free(p)
+	If pcm = 0 Then Exit Function
+	If dx_InitDMusic() = 0 Then
+		free(pcm)
+		Exit Function
+	End If
+	g_sndOrig[slot] = pcm : g_sndData[slot] = pcm
+	g_sndFrames[slot] = frames : g_sndDataFrames[slot] = frames
+	g_sndRate[slot] = rate : g_sndCh[slot] = ch
+	g_sndEffect[slot] = NO_EFFECT
+	If DxSndMakeVoice(slot) = 0 Then
+		DxSndUnload(slot)
+		Exit Function
+	End If
+	DxSndLoad = 1
+End Function
+
+' ファイルを丸ごと読む（malloc。読めなければ 0）
+Function DxSndReadFile(pszFileName As BytePtr, ByRef n As Long) As *Byte
+	Dim h As HANDLE, sz As DWord, got As DWord, p As *Byte
+	DxSndReadFile = 0
+	n = 0
+	h = CreateFileA(pszFileName, &H80000000, 1, 0, 3, &H80, 0)
+	If h = -1 Or h = 0 Then Exit Function
+	sz = GetFileSize(h, 0)
+	If sz = &HFFFFFFFF Then
+		CloseHandle(h)
+		Exit Function
+	End If
+	p = malloc(sz + 1)
+	got = 0
+	ReadFile(h, p, sz, VarPtr(got), 0)
+	CloseHandle(h)
+	n = got
+	DxSndReadFile = p
+End Function
+
+' 3D の計算・音量・周波数を音源へ
+Sub DxSndApply(slot As Long)
+	Dim pv As *IXAudio2SourceVoice, g As Double, gl As Double, gr As Double, ratio As Double
+	Dim lv[3] As Single, r As Single
+	pv = DxSndVoice(slot)
+	If pv = 0 Then Exit Sub
+	g = 1 : gl = 1 : gr = 1 : ratio = 1
+	If g_sndIs3D[slot] <> 0 Then
+		dx_Sound3DCalc(VarPtr(g_sndPos[slot * 3]), VarPtr(g_sndVel[slot * 3]), g_sndMin[slot], g_sndMax[slot], VarPtr(g_lisPos[0]), VarPtr(g_lisVel[0]), VarPtr(g_lisFront[0]), VarPtr(g_lisTop[0]))
+		g = g_snd3Gain : gl = g_snd3L : gr = g_snd3R : ratio = g_snd3Ratio
+	End If
+	' SetVolume（1/100 dB）
+	If g_sndVol[slot] < 0 Then g = g * Exp(g_sndVol[slot] / 2000 * Log(10))
+	If g_sndVol[slot] <= -10000 Then g = 0
+	If g_sndCh[slot] = 1 Then
+		lv[0] = g * gl : lv[1] = g * gr
+	Else
+		lv[0] = g * gl : lv[1] = 0 : lv[2] = 0 : lv[3] = g * gr
+	End If
+	pv->SetOutputMatrix(0, g_sndCh[slot], 2, VarPtr(lv[0]), 0)
+	If g_sndFreq[slot] > 0 And g_sndRate[slot] > 0 Then ratio = ratio * g_sndFreq[slot] / g_sndRate[slot]
+	If ratio > 8 Then ratio = 8
+	If ratio < 0.001 Then ratio = 0.001
+	r = ratio
+	pv->SetFrequencyRatio(r, 0)
+End Sub
+
+Sub DxSndStop(slot As Long)
+	Dim pv As *IXAudio2SourceVoice
+	If g_sndMidi[slot] <> 0 Then
+		DxSndMidiCmd("stop " + DxSndMidiAlias$(slot))
+		Exit Sub
+	End If
+	pv = DxSndVoice(slot)
+	If pv = 0 Then Exit Sub
+	pv->Stop(0, 0)
+	pv->FlushSourceBuffers()
+	If g_sndPrimary = slot Then g_sndPrimary = -1
+End Sub
+
+' はじめから鳴らす。成功すると 1
+Function DxSndPlay(slot As Long) As Long
+	Dim pv As *IXAudio2SourceVoice, b As XAUDIO2_BUFFER, rep As DWord, prev As Long
+	DxSndPlay = 0
+	If slot < 0 Then Exit Function
+	' プライマリは、鳴っているほかのプライマリを止める
+	If g_sndSecondary[slot] = 0 Then
+		prev = g_sndPrimary
+		If prev >= 0 And prev <> slot Then DxSndStop(prev)
+	End If
+	If g_sndMidi[slot] <> 0 Then
+		If DxSndMidiCmd("play " + DxSndMidiAlias$(slot) + " from 0") = 0 Then DxSndPlay = 1
+		If g_sndSecondary[slot] = 0 Then g_sndPrimary = slot
+		Exit Function
+	End If
+	pv = DxSndVoice(slot)
+	If pv = 0 Then Exit Function
+	pv->Stop(0, 0)
+	pv->FlushSourceBuffers()
+	FillMemory(VarPtr(b), SizeOf(XAUDIO2_BUFFER), 0)
+	b.Flags = XAUDIO2_END_OF_STREAM
+	b.AudioBytes = g_sndDataFrames[slot] * g_sndCh[slot] * 2
+	b.pAudioData = g_sndData[slot]
+	rep = g_sndRepeats[slot]
+	If rep <> 0 Then
+		' 繰り返すのは元の長さの部分（エコーなどの後ろの響きは最後に 1 回）
+		b.LoopBegin = 0
+		b.LoopLength = g_sndFrames[slot]
+		If rep >= XAUDIO2_LOOP_INFINITE Then
+			b.LoopCount = XAUDIO2_LOOP_INFINITE
+		Else
+			b.LoopCount = rep
+		End If
+	End If
+	If pv->SubmitSourceBuffer(VarPtr(b), 0) <> 0 Then Exit Function
+	DxSndApply(slot)
+	If pv->Start(0, 0) <> 0 Then Exit Function
+	If g_sndSecondary[slot] = 0 Then g_sndPrimary = slot
+	DxSndPlay = 1
+End Function
+
+Function DxSndIsPlaying(slot As Long) As Long
+	Dim pv As *IXAudio2SourceVoice, st As XAUDIO2_VOICE_STATE, mode[31] As Byte, cmd As String
+	DxSndIsPlaying = 0
+	If slot < 0 Then Exit Function
+	If g_sndMidi[slot] <> 0 Then
+		cmd = "status " + DxSndMidiAlias$(slot) + " mode"
+		mode[0] = 0
+		DxSndMci(StrPtr(cmd), VarPtr(mode[0]), 32, 0)
+		' "playing"
+		If mode[0] = &H70 And mode[1] = &H6C Then DxSndIsPlaying = 1
+		Exit Function
+	End If
+	pv = DxSndVoice(slot)
+	If pv = 0 Then Exit Function
+	FillMemory(VarPtr(st), SizeOf(XAUDIO2_VOICE_STATE), 0)
+	pv->GetState(VarPtr(st), XAUDIO2_VOICE_NOSAMPLESPLAYED)
+	If st.BuffersQueued > 0 Then DxSndIsPlaying = 1
+End Function
+
+' エフェクトをかけ直す。成功すると 1
+Function DxSndSetEffect(slot As Long, effect As Long) As Long
+	Dim wasPlaying As Long, tail As Long
+	DxSndSetEffect = 0
+	If slot < 0 Then Exit Function
+	If g_sndOrig[slot] = 0 Then Exit Function
+	If effect < NO_EFFECT Or effect > EFFECT_WAVES_REVERB Then Exit Function
+	wasPlaying = DxSndIsPlaying(slot)
+	If wasPlaying <> 0 Then
+		DxSndPlayStopOnly(slot)
+	End If
+	If g_sndData[slot] <> g_sndOrig[slot] Then free(g_sndData[slot])
+	g_sndData[slot] = g_sndOrig[slot]
+	g_sndDataFrames[slot] = g_sndFrames[slot]
+	If effect <> NO_EFFECT Then
+		tail = dx_SoundEffectTail(effect, g_sndRate[slot])
+		g_sndData[slot] = dx_SoundEffect(g_sndOrig[slot], g_sndFrames[slot], g_sndCh[slot], g_sndRate[slot], effect)
+		g_sndDataFrames[slot] = g_sndFrames[slot] + tail
+	End If
+	g_sndEffect[slot] = effect
+	If wasPlaying <> 0 Then DxSndPlay(slot)
+	DxSndSetEffect = 1
+End Function
+
+' 止めるだけ（プライマリの記録は残す）
+Sub DxSndPlayStopOnly(slot As Long)
+	Dim pv As *IXAudio2SourceVoice
+	pv = DxSndVoice(slot)
+	If pv = 0 Then Exit Sub
+	pv->Stop(0, 0)
+	pv->FlushSourceBuffers()
+End Sub
+
+'------------------------
+' サウンド再生用のクラス
+'------------------------
+
+Class CAudio
+Protected
+	slot As Long
+Public
+	Sub CAudio()
+		slot = DxSndAlloc()
+	End Sub
+
+	Sub ~CAudio()
+		DxSndFree(slot)
+		slot = -1
+	End Sub
+
+	' WAVE ファイル（PCM 8 / 16 ビット、モノラル / ステレオ）か MIDI ファイルを読む。成功すると 1
+	Function Load(pszFileName As BytePtr) As Long
+		Load = DxSndLoad(slot, pszFileName)
+	End Function
+
+	' はじめから鳴らす。成功すると 1
+	Function Play() As Long
+		Play = DxSndPlay(slot)
+	End Function
+
+	' 止める
+	Function Stop() As Long
+		Stop = 0
+		If slot < 0 Then Exit Function
+		DxSndStop(slot)
+		Stop = 1
+	End Function
+
+	' 長さ（ミリ秒）
+	Function GetLength() As DWord
+		GetLength = 0
+		If slot < 0 Then Exit Function
+		If g_sndRate[slot] > 0 Then GetLength = g_sndFrames[slot] * 1000 / g_sndRate[slot]
+	End Function
+
+	' プライマリにする（既定。鳴らすとほかのプライマリの音が止まる）
+	Sub SetPrimary()
+		If slot >= 0 Then g_sndSecondary[slot] = 0
+	End Sub
+
+	' セカンダリにする（ほかの音と重ねて鳴らす）
+	Sub SetSecondary()
+		If slot >= 0 Then g_sndSecondary[slot] = 1
+	End Sub
+
+	' エフェクトをかける（NO_EFFECT で外す）。成功すると 1
+	Function SetEffect(EffectFlag As Long) As Long
+		SetEffect = DxSndSetEffect(slot, EffectFlag)
+	End Function
+
+	' 繰り返す回数（0 で 1 回だけ鳴らす。DMUS_SEG_REPEAT_INFINITE でずっと）。次の Play から効く
+	Function SetRepeats(dwRepeats As DWord) As Long
+		SetRepeats = 0
+		If slot < 0 Then Exit Function
+		g_sndRepeats[slot] = dwRepeats
+		SetRepeats = 1
+	End Function
+
+	' AB 4.20 と同じく何もしない
+	Sub Seek(dwSeekTime As DWord)
+	End Sub
+
+	' 鳴っていれば 1
+	Function IsPlaying() As Long
+		IsPlaying = DxSndIsPlaying(slot)
+	End Function
+
+	' 今の周波数（Hz）を *lpdwFrequency に入れる。成功すると 1
+	Function GetFrequency(lpdwFrequency As *DWord) As Long
+		GetFrequency = 0
+		If slot < 0 Then Exit Function
+		If g_sndRate[slot] = 0 Then Exit Function
+		lpdwFrequency[0] = g_sndFreq[slot]
+		If g_sndFreq[slot] = 0 Then lpdwFrequency[0] = g_sndRate[slot]
+		GetFrequency = 1
+	End Function
+
+	' 周波数（Hz）を変える（0 で元に戻す）。元の 1/1000 倍から 8 倍まで。成功すると 1
+	Function SetFrequency(dwFrequency As DWord) As Long
+		SetFrequency = 0
+		If slot < 0 Then Exit Function
+		If g_sndRate[slot] = 0 Then Exit Function
+		g_sndFreq[slot] = dwFrequency
+		DxSndApply(slot)
+		SetFrequency = 1
+	End Function
+
+	' 音量（1/100 dB。0 が最大、-10000 で無音）。actba64 で足したもの
+	Function SetVolume(lVolume As Long) As Long
+		SetVolume = 0
+		If slot < 0 Then Exit Function
+		If lVolume > 0 Then lVolume = 0
+		g_sndVol[slot] = lVolume
+		DxSndApply(slot)
+		SetVolume = 1
+	End Function
+End Class
+
+'3D空間内音源
+Class CAudio3D
+	Inherits CAudio
+Public
+	Sub CAudio3D()
+		If slot >= 0 Then g_sndIs3D[slot] = 1
+	End Sub
+
+	Sub ~CAudio3D()
+	End Sub
+
+	' CAudio3D ではエフェクトを使えない（AB 4.20 と同じ）
+	Function SetEffect(EffectFlag As Long) As Long
+		SetEffect = 0
+	End Function
+
+	'--------------------------
+	' 音源に関するメソッド（CListener::CommitSettings で効く）
+	'--------------------------
+
+	' 最短距離（これより遠いと小さくなり始める）
+	Function SetMinDistance(distance As Single) As Long
+		SetMinDistance = 0
+		If slot < 0 Then Exit Function
+		g_sndPendMin[slot] = distance
+		SetMinDistance = 1
+	End Function
+
+	' 最長距離（これより遠くではもう小さくならない）
+	Function SetMaxDistance(distance As Single) As Long
+		SetMaxDistance = 0
+		If slot < 0 Then Exit Function
+		g_sndPendMax[slot] = distance
+		SetMaxDistance = 1
+	End Function
+
+	' 位置（メートル）
+	Function SetPosition(x As Single, y As Single, z As Single) As Long
+		SetPosition = 0
+		If slot < 0 Then Exit Function
+		DxSndSet3(VarPtr(g_sndPendPos[slot * 3]), x, y, z)
+		SetPosition = 1
+	End Function
+
+	' 速度（メートル毎秒）。ドップラー効果に使う
+	Function SetVelocity(x As Single, y As Single, z As Single) As Long
+		SetVelocity = 0
+		If slot < 0 Then Exit Function
+		DxSndSet3(VarPtr(g_sndPendVel[slot * 3]), x, y, z)
+		SetVelocity = 1
+	End Function
+
+	' コーンは使わない（AB 4.20 の形に合わせて値を受け取るだけ）
+	Function SetConeAngles(dwInsideAngle As DWord, dwOutsideAngle As DWord) As Long
+		SetConeAngles = 1
+	End Function
+
+	Function SetConeOrientation(x As Single, y As Single, z As Single) As Long
+		SetConeOrientation = 1
+	End Function
+
+	Function SetConeOutsideVolume(ConeOutsideVolume As Long) As Long
+		SetConeOutsideVolume = 1
+	End Function
+End Class
+
+'リスナー
+Class CListener
+Public
+	Sub CListener()
+		dx_InitDMusic()
+		DxSndZero3(VarPtr(g_lisPendPos[0]))
+		DxSndZero3(VarPtr(g_lisPendVel[0]))
+		DxSndSet3(VarPtr(g_lisPendFront[0]), 0, 0, 1)
+		DxSndSet3(VarPtr(g_lisPendTop[0]), 0, 1, 0)
+	End Sub
+
+	Sub ~CListener()
+	End Sub
+
+	' リスナーの位置
+	Function SetPosition(x As Single, y As Single, z As Single) As Long
+		DxSndSet3(VarPtr(g_lisPendPos[0]), x, y, z)
+		SetPosition = 1
+	End Function
+
+	' リスナーの速度
+	Function SetVelocity(x As Single, y As Single, z As Single) As Long
+		DxSndSet3(VarPtr(g_lisPendVel[0]), x, y, z)
+		SetVelocity = 1
+	End Function
+
+	' リスナーの向き（前向きと頭の上向き）
+	Function SetOrientation(FrontX As Single, FrontY As Single, FrontZ As Single, TopX As Single, TopY As Single, TopZ As Single) As Long
+		DxSndSet3(VarPtr(g_lisPendFront[0]), FrontX, FrontY, FrontZ)
+		DxSndSet3(VarPtr(g_lisPendTop[0]), TopX, TopY, TopZ)
+		SetOrientation = 1
+	End Function
+
+	' リスナーとすべての音源の Set～ の値を効かせる
+	Function CommitSettings() As Long
+		Dim i As Long
+		memcpy(VarPtr(g_lisPos[0]), VarPtr(g_lisPendPos[0]), 24)
+		memcpy(VarPtr(g_lisVel[0]), VarPtr(g_lisPendVel[0]), 24)
+		memcpy(VarPtr(g_lisFront[0]), VarPtr(g_lisPendFront[0]), 24)
+		memcpy(VarPtr(g_lisTop[0]), VarPtr(g_lisPendTop[0]), 24)
+		For i = 0 To DX_SOUND_MAX - 1
+			If g_sndUsed[i] <> 0 And g_sndIs3D[i] <> 0 Then
+				memcpy(VarPtr(g_sndPos[i * 3]), VarPtr(g_sndPendPos[i * 3]), 24)
+				memcpy(VarPtr(g_sndVel[i * 3]), VarPtr(g_sndPendVel[i * 3]), 24)
+				g_sndMin[i] = g_sndPendMin[i]
+				g_sndMax[i] = g_sndPendMax[i]
+				DxSndApply(i)
+			End If
+		Next
+		CommitSettings = 1
+	End Function
+End Class
+
+g_sndPrimary = -1
+g_lisFront[2] = 1 : g_lisTop[1] = 1
+g_lisPendFront[2] = 1 : g_lisPendTop[1] = 1

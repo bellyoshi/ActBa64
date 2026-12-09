@@ -1,0 +1,414 @@
+' dx_sound_dsp.sbp - dx_sound.sbp（CAudio / CAudio3D / CListener）の計算の部分。
+' XAudio2 を使わないので、これだけを #include してコンソールで試すこともできる。
+'
+'   dx_WavParse      WAVE ファイル（PCM 8 / 16 ビット、モノラル / ステレオ）を 16 ビットの PCM にする
+'   dx_SoundEffect   エフェクト（AB 4.20 の EFFECT_FLAGS）を PCM にかける。DirectX 9 の DirectSound の
+'                    エフェクト（DMO）はもうないので、同じ名前のエフェクトを自前の計算で作る
+'   dx_Sound3DCalc   音源とリスナーの位置・速度から、左右の音量と周波数の倍率（ドップラー効果）を出す
+
+'エフェクト フラグ（AB 4.20 と同じ）
+Enum EFFECT_FLAGS
+	NO_EFFECT                   = 0   'エフェクト無し
+	EFFECT_STANDARD_CHORUS      = 1   'コーラス
+	EFFECT_STANDARD_COMPRESSOR  = 2   'コンプレッサー
+	EFFECT_STANDARD_DISTORTION  = 3   'ディストーション
+	EFFECT_STANDARD_ECHO        = 4   'エコー
+	EFFECT_STANDARD_FLANGER     = 5   'フランジ
+	EFFECT_STANDARD_GARGLE      = 6   'ガーグル
+	EFFECT_STANDARD_I3DL2REVERB = 7   'Interactive 3D Level 2 リバーブ
+	EFFECT_STANDARD_PARAMEQ     = 8   'パラメトリック イコライザ
+	EFFECT_WAVES_REVERB         = 9   'Waves リバーブ
+End Enum
+
+Const DX_SOUND_C = 343.0      ' 音の速さ（メートル毎秒）。DirectSound の既定と同じ
+
+'--------------------------------------
+' WAVE ファイル
+'--------------------------------------
+
+Function DxSndU32(p As *Byte, i As Long) As DWord
+	DxSndU32 = p[i] Or (p[i + 1] << 8) Or (p[i + 2] << 16) Or (p[i + 3] << 24)
+End Function
+
+Function DxSndU16(p As *Byte, i As Long) As Long
+	DxSndU16 = p[i] Or (p[i + 1] << 8)
+End Function
+
+' 16 ビットの符号つきの値（下位・上位の 2 バイト）
+Function DxSndS16(p As *Byte, i As Long) As Long
+	DxSndS16 = DxSndU16(p, i)
+	If DxSndS16 >= 32768 Then DxSndS16 = DxSndS16 - 65536
+End Function
+
+Sub DxSndPutS16(p As *Byte, i As Long, v As Long)
+	If v > 32767 Then v = 32767
+	If v < -32768 Then v = -32768
+	If v < 0 Then v = v + 65536
+	p[i] = v And &HFF
+	p[i + 1] = (v >> 8) And &HFF
+End Sub
+
+' "RIFF....WAVE" の中の fmt と data を読み、16 ビットの PCM（malloc した領域）にする。
+' rate・ch・frames（1 チャンネル分のサンプル数）を返す。読めなければ 0
+Function dx_WavParse(p As *Byte, n As Long, ByRef rate As Long, ByRef ch As Long, ByRef frames As Long) As *Byte
+	Dim i As Long, sz As Long, fmtOk As Long, tag As Long, bits As Long, dataOff As Long, dataLen As Long
+	Dim out As *Byte, k As Long, bytesPer As Long, total As Long
+	dx_WavParse = 0
+	rate = 0 : ch = 0 : frames = 0
+	If n < 12 Then Exit Function
+	' RIFF / WAVE
+	If DxSndU32(p, 0) <> &H46464952 Then Exit Function
+	If DxSndU32(p, 8) <> &H45564157 Then Exit Function
+	fmtOk = 0 : dataOff = -1
+	i = 12
+	While i + 8 <= n
+		sz = DxSndU32(p, i + 4)
+		If sz < 0 Or sz > n - i - 8 Then sz = n - i - 8
+		If DxSndU32(p, i) = &H20746D66 And sz >= 16 Then
+			tag = DxSndU16(p, i + 8)
+			ch = DxSndU16(p, i + 10)
+			rate = DxSndU32(p, i + 12)
+			bits = DxSndU16(p, i + 22)
+			' WAVE_FORMAT_EXTENSIBLE は中の形式の最初の 2 バイトを見る（PCM なら 1）
+			If tag = &HFFFE And sz >= 26 Then tag = DxSndU16(p, i + 32)
+			fmtOk = 1
+		ElseIf DxSndU32(p, i) = &H61746164 Then
+			dataOff = i + 8
+			dataLen = sz
+		End If
+		i = i + 8 + sz + (sz And 1)
+	Wend
+	If fmtOk = 0 Or dataOff < 0 Then Exit Function
+	If tag <> 1 Then Exit Function
+	If ch < 1 Or ch > 2 Then Exit Function
+	If bits <> 8 And bits <> 16 Then Exit Function
+	If rate < 1000 Or rate > 200000 Then Exit Function
+	bytesPer = bits / 8
+	frames = dataLen / (bytesPer * ch)
+	If frames <= 0 Then Exit Function
+	total = frames * ch
+	out = malloc(total * 2 + 2)
+	For k = 0 To total - 1
+		If bits = 16 Then
+			out[k * 2] = p[dataOff + k * 2]
+			out[k * 2 + 1] = p[dataOff + k * 2 + 1]
+		Else
+			' 8 ビットは 128 が無音
+			DxSndPutS16(out, k * 2, (p[dataOff + k] - 128) * 256)
+		End If
+	Next
+	dx_WavParse = out
+End Function
+
+'--------------------------------------
+' エフェクト（16 ビットの PCM を Double にして計算する）
+'--------------------------------------
+
+' 16 ビットの PCM（frames × ch）を Double（-1 ～ 1）の配列にする。長さは frames + tail
+Function DxSndToDbl(p As *Byte, frames As Long, ch As Long, tail As Long) As *Double
+	Dim d As *Double, k As Long, total As Long
+	total = (frames + tail) * ch
+	d = malloc(total * SizeOf(Double) + 8)
+	For k = 0 To total - 1
+		d[k] = 0
+		If k < frames * ch Then d[k] = DxSndS16(p, k * 2) / 32768
+	Next
+	DxSndToDbl = d
+End Function
+
+Sub DxSndFromDbl(d As *Double, total As Long, p As *Byte)
+	Dim k As Long, v As Double
+	For k = 0 To total - 1
+		v = d[k] * 32767
+		If v >= 0 Then
+			DxSndPutS16(p, k * 2, Int(v + 0.5))
+		Else
+			DxSndPutS16(p, k * 2, 0 - Int(0.5 - v))
+		End If
+	Next
+End Sub
+
+' 遅らせた値を線形補間で読む（チャンネル c、frames 本の中の位置 pos。範囲外は 0）
+Function DxSndAt(d As *Double, ch As Long, c As Long, pos As Double, frames As Long) As Double
+	Dim i As Long, f As Double, a As Double, b As Double
+	DxSndAt = 0
+	If pos < 0 Then Exit Function
+	i = Int(pos)
+	f = pos - i
+	If i >= frames Then Exit Function
+	a = d[i * ch + c]
+	b = 0
+	If i + 1 < frames Then b = d[(i + 1) * ch + c]
+	DxSndAt = a + (b - a) * f
+End Function
+
+' コーラス / フランジ: 揺れる遅れ（中心 baseMs、幅 depthMs、速さ rateHz）の音を混ぜる。fb は帰還
+Sub DxSndModDelay(d As *Double, frames As Long, ch As Long, rate As Long, baseMs As Double, depthMs As Double, rateHz As Double, fb As Double)
+	Dim src As *Double, c As Long, i As Long, dl As Double, w As Double, total As Long
+	total = frames * ch
+	src = malloc(total * SizeOf(Double) + 8)
+	memcpy(src, d, total * SizeOf(Double))
+	For c = 0 To ch - 1
+		For i = 0 To frames - 1
+			' 左右で揺れをずらす
+			dl = (baseMs + depthMs * Sin(2 * 3.14159265358979 * rateHz * i / rate + c * 1.5708)) * rate / 1000
+			w = DxSndAt(d, ch, c, i - dl, frames)
+			d[i * ch + c] = 0.6 * src[i * ch + c] + 0.5 * w * (1 + fb) / 2
+		Next
+	Next
+	free(src)
+End Sub
+
+' エコー: delayMs ごとに fb 倍で繰り返す
+Sub DxSndEcho(d As *Double, frames As Long, ch As Long, rate As Long, delayMs As Double, fb As Double, wet As Double)
+	Dim c As Long, i As Long, dl As Long, total As Long, buf As *Double
+	dl = Int(delayMs * rate / 1000)
+	If dl < 1 Then dl = 1
+	total = frames * ch
+	' buf は帰還を含めた遅れの音
+	buf = malloc(total * SizeOf(Double) + 8)
+	For c = 0 To ch - 1
+		For i = 0 To frames - 1
+			buf[i * ch + c] = d[i * ch + c]
+			If i >= dl Then buf[i * ch + c] = buf[i * ch + c] + fb * buf[(i - dl) * ch + c]
+		Next
+		For i = 0 To frames - 1
+			If i >= dl Then d[i * ch + c] = d[i * ch + c] + wet * buf[(i - dl) * ch + c]
+		Next
+	Next
+	free(buf)
+End Sub
+
+' ディストーション: 強く増幅して丸く切る
+Sub DxSndDistortion(d As *Double, total As Long)
+	Dim k As Long, x As Double, e As Double
+	For k = 0 To total - 1
+		x = d[k] * 12
+		' tanh(x) = (e^2x - 1) / (e^2x + 1)
+		If x > 10 Then x = 10
+		If x < -10 Then x = -10
+		e = Exp(2 * x)
+		d[k] = 0.5 * (e - 1) / (e + 1)
+	Next
+End Sub
+
+' ガーグル: 20 Hz の三角波で音量を揺らす（DirectSound の既定と同じ）
+Sub DxSndGargle(d As *Double, frames As Long, ch As Long, rate As Long)
+	Dim i As Long, c As Long, ph As Double, g As Double
+	For i = 0 To frames - 1
+		ph = i * 20.0 / rate
+		ph = ph - Int(ph)
+		g = 2 * ph
+		If ph >= 0.5 Then g = 2 - 2 * ph
+		For c = 0 To ch - 1
+			d[i * ch + c] = d[i * ch + c] * g
+		Next
+	Next
+End Sub
+
+' コンプレッサー: -20 dB を超えた分を 1/4 にし、そのぶん持ち上げる
+Sub DxSndCompressor(d As *Double, frames As Long, ch As Long, rate As Long)
+	Dim i As Long, c As Long, lvl As Double, env As Double, att As Double, rel As Double, g As Double, thr As Double
+	att = Exp(-1 / (0.01 * rate))
+	rel = Exp(-1 / (0.2 * rate))
+	thr = 0.1
+	env = 0
+	For i = 0 To frames - 1
+		lvl = 0
+		For c = 0 To ch - 1
+			If Abs(d[i * ch + c]) > lvl Then lvl = Abs(d[i * ch + c])
+		Next
+		If lvl > env Then
+			env = att * env + (1 - att) * lvl
+		Else
+			env = rel * env + (1 - rel) * lvl
+		End If
+		g = 1
+		If env > thr Then g = (thr + (env - thr) / 4) / env
+		g = g * 2.5
+		For c = 0 To ch - 1
+			d[i * ch + c] = d[i * ch + c] * g
+		Next
+	Next
+End Sub
+
+' パラメトリック イコライザ: 1 kHz を中心に 1 オクターブの幅で +12 dB（ピーキング フィルタ）
+Sub DxSndParamEq(d As *Double, frames As Long, ch As Long, rate As Long)
+	Dim a As Double, w0 As Double, alpha As Double, b0 As Double, b1 As Double, b2 As Double, a0 As Double, a1 As Double, a2 As Double
+	Dim c As Long, i As Long, x As Double, x1 As Double, x2 As Double, y As Double, y1 As Double, y2 As Double
+	a = Exp(12.0 / 40 * Log(10))
+	w0 = 2 * 3.14159265358979 * 1000 / rate
+	alpha = Sin(w0) * 0.5 * 1.414
+	b0 = 1 + alpha * a : b1 = -2 * Cos(w0) : b2 = 1 - alpha * a
+	a0 = 1 + alpha / a : a1 = -2 * Cos(w0) : a2 = 1 - alpha / a
+	For c = 0 To ch - 1
+		x1 = 0 : x2 = 0 : y1 = 0 : y2 = 0
+		For i = 0 To frames - 1
+			x = d[i * ch + c]
+			y = (b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2) / a0
+			x2 = x1 : x1 = x : y2 = y1 : y1 = y
+			d[i * ch + c] = y * 0.7
+		Next
+	Next
+End Sub
+
+' 遅れ dl の帰還つきくし形フィルタを in から out へ足す
+Sub DxSndComb(src As *Double, out As *Double, frames As Long, ch As Long, c As Long, dl As Long, fb As Double, damp As Double)
+	Dim buf As *Double, i As Long, y As Double, lp As Double, k As Long
+	buf = malloc((dl + 1) * SizeOf(Double))
+	For i = 0 To dl - 1
+		buf[i] = 0
+	Next
+	lp = 0
+	k = 0
+	For i = 0 To frames - 1
+		y = buf[k]
+		lp = y * (1 - damp) + lp * damp
+		buf[k] = src[i * ch + c] + lp * fb
+		k = k + 1
+		If k >= dl Then k = 0
+		out[i * ch + c] = out[i * ch + c] + y
+	Next
+	free(buf)
+End Sub
+
+' 遅れ dl の全域通過フィルタ（その場で）
+Sub DxSndAllpass(d As *Double, frames As Long, ch As Long, c As Long, dl As Long)
+	Dim buf As *Double, i As Long, k As Long, b As Double, x As Double
+	buf = malloc((dl + 1) * SizeOf(Double))
+	For i = 0 To dl - 1
+		buf[i] = 0
+	Next
+	k = 0
+	For i = 0 To frames - 1
+		b = buf[k]
+		x = d[i * ch + c]
+		buf[k] = x + b * 0.5
+		d[i * ch + c] = b - x * 0.5
+		k = k + 1
+		If k >= dl Then k = 0
+	Next
+	free(buf)
+End Sub
+
+' リバーブ（Schroeder 型: くし形 4 つ + 全域通過 2 つ）。size は部屋の大きさの倍率、fb は残響の長さ、wet は混ぜる量
+Sub DxSndReverb(d As *Double, frames As Long, ch As Long, rate As Long, size As Double, fb As Double, damp As Double, wet As Double)
+	Dim wetBuf As *Double, total As Long, c As Long, k As Long, sp As Long
+	total = frames * ch
+	wetBuf = malloc(total * SizeOf(Double) + 8)
+	For k = 0 To total - 1
+		wetBuf[k] = 0
+	Next
+	For c = 0 To ch - 1
+		' 右は少しずらして広がりを出す
+		sp = c * Int(0.0005 * rate)
+		DxSndComb(d, wetBuf, frames, ch, c, Int(0.0297 * size * rate) + sp, fb, damp)
+		DxSndComb(d, wetBuf, frames, ch, c, Int(0.0371 * size * rate) + sp, fb, damp)
+		DxSndComb(d, wetBuf, frames, ch, c, Int(0.0411 * size * rate) + sp, fb, damp)
+		DxSndComb(d, wetBuf, frames, ch, c, Int(0.0437 * size * rate) + sp, fb, damp)
+		DxSndAllpass(wetBuf, frames, ch, c, Int(0.005 * rate) + 1)
+		DxSndAllpass(wetBuf, frames, ch, c, Int(0.0017 * rate) + 1)
+	Next
+	For k = 0 To total - 1
+		d[k] = d[k] * (1 - wet * 0.5) + wetBuf[k] * wet * 0.25
+	Next
+	free(wetBuf)
+End Sub
+
+' エフェクトのあとに足す長さ（フレーム数）。エコーとリバーブは音が終わったあとも響く
+Function dx_SoundEffectTail(effect As Long, rate As Long) As Long
+	dx_SoundEffectTail = 0
+	If effect = EFFECT_STANDARD_ECHO Then dx_SoundEffectTail = Int(2.0 * rate)
+	If effect = EFFECT_STANDARD_I3DL2REVERB Then dx_SoundEffectTail = Int(2.5 * rate)
+	If effect = EFFECT_WAVES_REVERB Then dx_SoundEffectTail = Int(1.5 * rate)
+End Function
+
+' src（16 ビット、frames × ch）にエフェクトをかけ、新しい PCM（malloc。長さは frames + dx_SoundEffectTail）を返す
+Function dx_SoundEffect(src As *Byte, frames As Long, ch As Long, rate As Long, effect As Long) As *Byte
+	Dim d As *Double, tail As Long, n As Long, out As *Byte
+	tail = dx_SoundEffectTail(effect, rate)
+	n = frames + tail
+	d = DxSndToDbl(src, frames, ch, tail)
+	Select Case effect
+		Case EFFECT_STANDARD_CHORUS
+			DxSndModDelay(d, n, ch, rate, 16, 4, 1.1, 0)
+		Case EFFECT_STANDARD_COMPRESSOR
+			DxSndCompressor(d, n, ch, rate)
+		Case EFFECT_STANDARD_DISTORTION
+			DxSndDistortion(d, n * ch)
+		Case EFFECT_STANDARD_ECHO
+			DxSndEcho(d, n, ch, rate, 500, 0.5, 0.5)
+		Case EFFECT_STANDARD_FLANGER
+			DxSndModDelay(d, n, ch, rate, 2, 1.8, 0.25, 0.5)
+		Case EFFECT_STANDARD_GARGLE
+			DxSndGargle(d, n, ch, rate)
+		Case EFFECT_STANDARD_I3DL2REVERB
+			DxSndReverb(d, n, ch, rate, 1.5, 0.84, 0.3, 0.9)
+		Case EFFECT_STANDARD_PARAMEQ
+			DxSndParamEq(d, n, ch, rate)
+		Case EFFECT_WAVES_REVERB
+			DxSndReverb(d, n, ch, rate, 1.0, 0.75, 0.15, 0.6)
+	End Select
+	out = malloc(n * ch * 2 + 2)
+	DxSndFromDbl(d, n * ch, out)
+	free(d)
+	dx_SoundEffect = out
+End Function
+
+'--------------------------------------
+' 3D サウンド（DirectSound 3D と同じ考え方の簡単な計算）
+'--------------------------------------
+' 音量 = 最短距離 ÷ 距離（最短距離より近ければ 1。最長距離より遠くでは最長距離のときの値のまま）。
+'        最短距離が 0 以下なら DirectSound の既定の 1 メートル。
+' 左右 = リスナーの右向き（頭の上向き × 前向き）と、音源の方向の内積で振り分ける。
+' 周波数の倍率 = (音速 + リスナーの速度の音源向きの成分) ÷ (音速 + 音源の速度のリスナーから遠ざかる向きの成分)
+
+Dim g_snd3Gain As Double     ' 距離による音量（0 ～ 1）
+Dim g_snd3L As Double        ' 左の音量（0 ～ 1）
+Dim g_snd3R As Double        ' 右の音量
+Dim g_snd3Ratio As Double    ' ドップラー効果による周波数の倍率
+
+' sp: 音源の位置、sv: 音源の速度、lp / lv: リスナーの位置・速度、lf / lt: リスナーの前向き・上向き（どれも Double が 3 つ）
+Sub dx_Sound3DCalc(sp As *Double, sv As *Double, minD As Double, maxD As Double, lp As *Double, lv As *Double, lf As *Double, lt As *Double)
+	Dim rx As Double, ry As Double, rz As Double, dist As Double, ux As Double, uy As Double, uz As Double
+	Dim gx As Double, gy As Double, gz As Double, gl As Double, s As Double, th As Double
+	Dim vl As Double, vs As Double, num As Double, den As Double, md As Double
+	rx = sp[0] - lp[0] : ry = sp[1] - lp[1] : rz = sp[2] - lp[2]
+	dist = Sqr(rx * rx + ry * ry + rz * rz)
+	md = minD
+	If md <= 0 Then md = 1
+	g_snd3Gain = 1
+	If dist > md Then
+		If maxD > md And dist > maxD Then
+			g_snd3Gain = md / maxD
+		Else
+			g_snd3Gain = md / dist
+		End If
+	End If
+	g_snd3L = 1 : g_snd3R = 1 : g_snd3Ratio = 1
+	If dist < 0.000001 Then Exit Sub
+	ux = rx / dist : uy = ry / dist : uz = rz / dist
+	' 右向き = 上向き × 前向き（左手系）
+	gx = lt[1] * lf[2] - lt[2] * lf[1]
+	gy = lt[2] * lf[0] - lt[0] * lf[2]
+	gz = lt[0] * lf[1] - lt[1] * lf[0]
+	gl = Sqr(gx * gx + gy * gy + gz * gz)
+	If gl > 0 Then
+		s = (ux * gx + uy * gy + uz * gz) / gl
+		' 等パワーで振り分け、真ん中で左右とも 1 になるように √2 倍する
+		th = (s + 1) * 3.14159265358979 / 4
+		g_snd3L = Cos(th) * 1.41421356
+		g_snd3R = Sin(th) * 1.41421356
+		If g_snd3L > 1 Then g_snd3L = 1
+		If g_snd3R > 1 Then g_snd3R = 1
+		If g_snd3L < 0 Then g_snd3L = 0
+		If g_snd3R < 0 Then g_snd3R = 0
+	End If
+	vl = lv[0] * ux + lv[1] * uy + lv[2] * uz
+	vs = sv[0] * ux + sv[1] * uy + sv[2] * uz
+	num = DX_SOUND_C + vl
+	den = DX_SOUND_C + vs
+	If num < DX_SOUND_C * 0.1 Then num = DX_SOUND_C * 0.1
+	If den < DX_SOUND_C * 0.1 Then den = DX_SOUND_C * 0.1
+	g_snd3Ratio = num / den
+End Sub

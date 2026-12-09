@@ -108,8 +108,10 @@ editor - C:\work\hello.sbp [32bit, Shift-JIS] *
 
 Undo は全文スナップショットで、最大 **64** 段です。入力は 1 文字ずつ 1 段になります。貼り付け・切り取り・削除は 1 操作で 1 段です。別の子へ切り替えると、その子の Undo は初期化されます（開いた直後の全文が最初の 1 段）。
 
-IME の変換中文字列はキャレット位置に重ねて表示し、確定した文字列を UTF-8 で挿入します。変換ウィンドウはキャレット位置に合わせます。
-
+IME の変換中文字列はキャレット位置に重ねて表示し、確定した文字列を UTF-8 で挿入します。変換ウィンドウはキャレット位置に合わせます。
+
+
+
 **コード補完** は Ctrl+Space で、キャレットの前の語で始まる名前の一覧をキャレットの行の下（窓に入らなければ上）に出します。語が `.` か `->` の後ろにあるときは、その前の `a.b(1).c` のような並びをたどって型を求め、その型のメンバ（`Inherits` の親のメンバも。コンストラクタは除く）を出します。先頭の名前は、`This` / `Me` ならキャレットを囲む `Class`、ほかは変数（前面の文書ではキャレットより上で一番近い宣言）、型のある `Function`、キャレットを囲む `Class` のメンバ、型名そのもの、の順に探します。`TypeDef` はたどり、`*` は区別しません。たどれなければ音を鳴らすだけです。
 
 それ以外の語では、キーワードと組み込みの名前、`Sub` / `Function` / `Declare` / `Const` / `Enum` の値 / `Type` / `Class` / `TypeDef` / `Dim` の名前を出します。前面の文書は編集中の中身から局所変数と仮引数も取り、`Class` のメソッドの中ではその `Class` のメンバも出します。名前を集めるのは、前面の文書、プロジェクトを開いていれば `#SOURCE` のファイル、`Include\default` の `default.idx` と `api.idx` のファイル（最初の 1 回だけ読む）、それらの `#include` の先です（`"x"` は書いたファイルの隣、無ければ `Include`。`<x>` は `Include`）。大文字小文字は区別せずに絞り、名前の順に並べ、同じ名前は 1 つにします。メンバや変数には型を右に灰色で出します。
@@ -275,12 +277,12 @@ AB 4.20 の「EXE - DirectX 対応アプリケーション」と同じ形のプ�
 | `<名前>.wnd` | 480×360 の `MainWnd`（`STYLE = &H000c0000`） |
 | `MainWnd.sbp` | `MainWndProc`（引数は 4 つとも `DWord`）と `MainWnd_Destroy` |
 | `dx_graphics.sbp` | `Include\d3d11\d3d11.sbp` と `Include\d3d11\dx_graphics.sbp` を読む（`dx_Init` / `dx_BeginScene` / `dx_Clear` / `dx_EndScene` / `dx_Present` / `dx_RestoreDevice` / `dx_Quit` / `dx_DrawText` / `dx_SetCamera` など） |
-| `dx_input.sbp` | `Include\d3d11\dx_ui.sbp` を読む（`dx_KeyDown`）。AB 4.20 の DirectInput 版（`CInputKeyboard` など）はまだない |
-| `dx_music.sbp` | 説明だけ。AB 4.20 の DirectMusic / DirectSound 版（`CAudio` など）はまだない |
+| `dx_input.sbp` | `Include\d3d11\dx_dinput.sbp`（AB 4.20 と同じ形の `CInputKeyboard` / `CInputMouse` と `DIK_*`。DirectInput ではなく `GetAsyncKeyState` で読む）と `Include\d3d11\dx_ui.sbp`（`dx_KeyDown`）を読む |
+| `dx_music.sbp` | `Include\d3d11\dx_sound.sbp` を読む（AB 4.20 と同じ形の `CAudio` / `CAudio3D` / `CListener`。XAudio2 2.9 で鳴らす。MIDI は MCI で Load / Play / Stop / IsPlaying だけ） |
 | `<名前>.wrk` | AB 4.20 の作業状態（`<名前>.abp` をテキストで開く） |
 | `Callback.wbp` / `MakeWindow.wbp` | ノーマル ウィンドウ ベースと同じ生成器で作ったもの |
 
-`dx_*.sbp` の 3 つと `<名前>.abp` の `#include` より後ろ（`main.abp`）は、ProjectCmd の隣の `templates\directx\` から読みます（リポジトリでは `src/projecteditor/templates/directx/`。UTF-8 で置き、書くときにほかのファイルと同じく Shift_JIS・CRLF にします）。読めなければ何も書かずに終了コード 2 です。AB 4.20 がプロジェクトに写す `dx9abm.dll`（DirectX 9 用）は写しません。AB 4.20 の `dx_graphics.sbp` にあった `CImage2D` は D3D11 で作り直しました（`Include\d3d11\dx_image2d.sbp`。画像は BMP だけ）。`CMeshModel` / `CRectPolygon` / 光源 / マテリアル（D3DX）はまだありません。
+`dx_*.sbp` の 3 つと `<名前>.abp` の `#include` より後ろ（`main.abp`）は、ProjectCmd の隣の `templates\directx\` から読みます（リポジトリでは `src/projecteditor/templates/directx/`。UTF-8 で置き、書くときにほかのファイルと同じく Shift_JIS・CRLF にします）。読めなければ何も書かずに終了コード 2 です。AB 4.20 がプロジェクトに写す `dx9abm.dll`（DirectX 9 用）は写しません。AB 4.20 の `dx_graphics.sbp` にあった `CImage2D` は D3D11 で作り直しました（`Include\d3d11\dx_image2d.sbp`。画像は BMP だけ）。`CRectPolygon` / `CMeshModel`（X ファイルはテキスト形式だけ。`Include\d3d11\dx_xfile.sbp`）/ `dx_SetDefaultLight` などの光源 / マテリアルと深度バッファも D3D11 で作り直しました（`Include\d3d11\dx_mesh.sbp`。D3D9 の固定機能の光の計算をシェーダーでする）。
 
 #### 文字コードを Shift_JIS にする理由
 
