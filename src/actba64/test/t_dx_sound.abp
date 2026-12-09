@@ -1,0 +1,160 @@
+' Target: actba64
+' Expect: 0
+' Include\d3d11\dx_sound.sbp（CAudio / CAudio3D / CListener を XAudio2 で）。
+' 音の出る機器がなく XAudio2 を作れないときは何も調べずに 0 で終わる。
+#console
+#include "..\..\Include\d3d11\dx_sound.sbp"
+
+Function SnNear(a As Double, b As Double, eps As Double) As Long
+	Dim d As Double
+	d = a - b
+	If d < 0 Then d = 0 - d
+	SnNear = 0
+	If d < eps Then SnNear = 1
+End Function
+
+' 22050 Hz モノラル 16 ビット、0.5 秒の 440 Hz の WAVE を path に書く
+Sub SnWriteWav(path As String)
+	Dim n As Long, frames As Long, p As *Byte, i As Long, h As HANDLE, w As DWord, v As Long
+	frames = 11025
+	n = 44 + frames * 2
+	p = malloc(n)
+	FillMemory(p, n, 0)
+	SetDWord(p, &H46464952) : SetDWord(p + 4, n - 8) : SetDWord(p + 8, &H45564157)
+	SetDWord(p + 12, &H20746D66) : SetDWord(p + 16, 16)
+	SetWord(p + 20, 1) : SetWord(p + 22, 1) : SetDWord(p + 24, 22050) : SetDWord(p + 28, 44100)
+	SetWord(p + 32, 2) : SetWord(p + 34, 16)
+	SetDWord(p + 36, &H61746164) : SetDWord(p + 40, frames * 2)
+	For i = 0 To frames - 1
+		v = Int(Sin(2 * 3.14159265 * 440 * i / 22050) * 8000)
+		If v < 0 Then v = v + 65536
+		SetWord(p + 44 + i * 2, v)
+	Next
+	h = CreateFileA(StrPtr(path), &H40000000, 0, 0, 2, &H80, 0)
+	WriteFile(h, p, n, VarPtr(w), 0)
+	CloseHandle(h)
+	free(p)
+End Sub
+
+Function SnRatio(slot As Long) As Double
+	Dim pv As *IXAudio2SourceVoice, r As Single
+	pv = DxSndVoice(slot)
+	r = 0
+	pv->GetFrequencyRatio(VarPtr(r))
+	SnRatio = r
+End Function
+
+' 出力の行列（モノラル → 左右）の i 番目
+Function SnLevel(slot As Long, i As Long) As Double
+	Dim pv As *IXAudio2SourceVoice, lv[3] As Single
+	pv = DxSndVoice(slot)
+	lv[0] = -1 : lv[1] = -1
+	pv->GetOutputMatrix(0, 1, 2, VarPtr(lv[0]))
+	SnLevel = lv[i]
+End Function
+
+Dim tmp[259] As Byte, path As String
+Dim pA As *CAudio, pB As *CAudio, p3 As *CAudio3D, pL As *CListener
+Dim fq As DWord, slotA As Long, slot3 As Long, t As Long
+
+If dx_InitDMusic() = 0 Then
+	Print "no audio device; skipped"
+	ExitProcess(0)
+End If
+GetTempPathA(260, VarPtr(tmp[0]))
+path = MakeStr(VarPtr(tmp[0])) + "t_dx_sound_440.wav"
+SnWriteWav(path)
+
+pA = New CAudio
+slotA = 0
+While g_sndUsed[slotA] = 0
+	slotA = slotA + 1
+Wend
+If pA->Load("no_such_file.wav") <> 0 Then ExitProcess(1)
+If pA->Load(StrPtr(path)) = 0 Then ExitProcess(2)
+If pA->GetLength() <> 500 Then ExitProcess(3)
+If pA->GetFrequency(VarPtr(fq)) = 0 Or fq <> 22050 Then ExitProcess(4)
+' 周波数: XAudio2 の音源に倍率が入る（反映は次の処理の回なので少し待つ）
+If pA->SetFrequency(33075) = 0 Then ExitProcess(5)
+Sleep(60)
+If SnNear(SnRatio(slotA), 1.5, 0.001) = 0 Then ExitProcess(6)
+pA->GetFrequency(VarPtr(fq))
+If fq <> 33075 Then ExitProcess(7)
+pA->SetFrequency(0)
+' 再生と停止
+If pA->Play() = 0 Then ExitProcess(8)
+If pA->IsPlaying() = 0 Then ExitProcess(9)
+pA->Stop()
+Sleep(60)
+If pA->IsPlaying() <> 0 Then ExitProcess(10)
+' 1 回だけなら 0.5 秒で終わる。繰り返しはずっと
+pA->Play()
+Sleep(800)
+If pA->IsPlaying() <> 0 Then ExitProcess(11)
+pA->SetRepeats(DMUS_SEG_REPEAT_INFINITE)
+pA->Play()
+Sleep(800)
+If pA->IsPlaying() = 0 Then ExitProcess(12)
+' エフェクト（エコーは後ろが 2 秒長くなる）。鳴っている途中でもかけられる
+If pA->SetEffect(EFFECT_STANDARD_ECHO) = 0 Then ExitProcess(13)
+If g_sndDataFrames[slotA] <> 11025 + 44100 Then ExitProcess(14)
+If pA->IsPlaying() = 0 Then ExitProcess(15)
+If pA->SetEffect(NO_EFFECT) = 0 Then ExitProcess(16)
+If g_sndDataFrames[slotA] <> 11025 Then ExitProcess(17)
+' 音量: -600（-6 dB）で約 0.5 倍
+pA->SetVolume(-600)
+Sleep(60)
+If SnNear(SnLevel(slotA, 0), 0.501, 0.01) = 0 Then ExitProcess(18)
+pA->SetVolume(0)
+' プライマリの音を Play すると、ほかのプライマリは止まる。セカンダリは止めない
+pB = New CAudio
+pB->Load(StrPtr(path))
+pB->Play()
+Sleep(60)
+If pA->IsPlaying() <> 0 Then ExitProcess(19)
+pA->SetSecondary()
+pA->Play()
+pB->SetSecondary()
+pB->Play()
+Sleep(60)
+If pA->IsPlaying() = 0 Or pB->IsPlaying() = 0 Then ExitProcess(20)
+pA->Stop()
+Delete pB
+
+' 3D: 音源は右 10 メートル（最短距離 1）。CommitSettings までは真ん中のまま
+pL = New CListener
+p3 = New CAudio3D
+slot3 = slotA + 1
+While g_sndUsed[slot3] = 0 Or g_sndIs3D[slot3] = 0
+	slot3 = slot3 + 1
+Wend
+If p3->Load(StrPtr(path)) = 0 Then ExitProcess(30)
+If p3->SetEffect(EFFECT_STANDARD_ECHO) <> 0 Then ExitProcess(31)
+p3->SetMinDistance(1)
+p3->SetMaxDistance(100)
+p3->SetPosition(10, 0, 0)
+p3->SetVelocity(-15, 0, 0)
+pL->SetPosition(0, 0, 0)
+pL->SetOrientation(0, 0, 1, 0, 1, 0)
+Sleep(60)
+If SnNear(SnLevel(slot3, 0), 1, 0.001) = 0 Then ExitProcess(32)
+pL->CommitSettings()
+Sleep(60)
+If SnNear(SnLevel(slot3, 0), 0, 0.001) = 0 Then ExitProcess(33)
+If SnNear(SnLevel(slot3, 1), 0.1, 0.001) = 0 Then ExitProcess(34)
+If SnNear(SnRatio(slot3), 343 / 328, 0.001) = 0 Then ExitProcess(35)
+' 周波数とドップラー効果は掛け合わせる
+p3->SetFrequency(11025)
+Sleep(60)
+If SnNear(SnRatio(slot3), 0.5 * 343 / 328, 0.001) = 0 Then ExitProcess(36)
+Delete p3
+Delete pL
+Delete pA
+' Delete で表の番号を返す
+For t = 0 To DX_SOUND_MAX - 1
+	If g_sndUsed[t] <> 0 Then ExitProcess(40)
+Next
+dx_QuitDMusic()
+DeleteFileA(StrPtr(path))
+Print "ok"
+ExitProcess(0)
