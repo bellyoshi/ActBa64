@@ -1,0 +1,464 @@
+'-----------------------------------------------------------------------------
+' RtsUnit.sbp - 兵士・障害物・カメラ・マウスでの選択と命令
+'-----------------------------------------------------------------------------
+' 兵士のデータは Type や New を使わず、配列を並べて持つ
+' （New したオブジェクトの中の String は GC に消されるので、文字列も持たない）。
+
+Const NU = 20                 ' 兵士の数（0〜9 が青＝自分、10〜19 が赤）
+Const KIND_SWORD = 0
+Const KIND_ARCH = 1
+Const UNIT_R = 0.38           ' 兵士どうしが離れる半径
+Const UNIT_SPEED = 2.2        ' 1 秒に進むマス
+Const SPACING = 0.9          ' 並んだときの間隔
+
+Dim ux[19] As Double          ' 位置
+Dim uz[19] As Double
+Dim uhd[19] As Double         ' 向き（Y 軸まわり、ラジアン。0 で +Z を向く）
+Dim utx[19] As Double         ' 行き先
+Dim utz[19] As Double
+Dim umove[19] As Long         ' 1 なら歩いている
+Dim uteam[19] As Long         ' 0 = 青（自分）、1 = 赤
+Dim ukind[19] As Long
+Dim usel[19] As Long          ' 1 なら選ばれている
+Dim uphase[19] As Double      ' 歩くときの上下の揺れ
+
+' 戦い（RtsCombat.sbp）
+Const ORD_IDLE = 0            ' 命令なし: 見える敵がいれば自分から戦う
+Const ORD_MOVE = 1            ' 移動: 着くまで敵にかまわない
+Const ORD_ATTACK = 2          ' 攻撃: 決めた相手を追いかけて攻める
+Const ORD_AMOVE = 3           ' 攻撃移動: 行き先へ進み、途中で見えた敵とは戦う（赤の AI が使う）
+Dim uorder[19] As Long
+Dim utgt[19] As Long          ' 攻める相手（いなければ -1）
+Dim uhp[19] As Double
+Dim umaxhp[19] As Double
+Dim ucool[19] As Double       ' 次に攻められるまでの秒
+Dim uswing[19] As Double      ' 攻めた動きの残りの秒
+Dim udead[19] As Long         ' 1 なら倒れている
+Dim udeadT[19] As Double      ' 倒れてからの秒
+Dim uamX[19] As Double        ' 攻撃移動の行き先
+Dim uamZ[19] As Double
+Dim ukite[19] As Double       ' 弓兵が下がっている残りの秒
+
+' 障害物（木・岩・城）: 丸で近似する
+Const NOBS_MAX = 64
+Dim obx[63] As Double
+Dim obz[63] As Double
+Dim obr[63] As Double
+Dim obModel[63] As Long
+Dim obHd[63] As Double
+Dim g_nObs As Long
+
+' 兵士が歩ける範囲
+Dim g_minX As Double, g_maxX As Double, g_minZ As Double, g_maxZ As Double
+
+' 行き先の印
+Dim g_markX As Double, g_markZ As Double, g_markT As Double
+
+'--------------------------------------
+' 数学
+'--------------------------------------
+
+Function RtsAtan2(y As Double, x As Double) As Double
+	Dim pi As Double
+	pi = MathPi()
+	If x > 0 Then
+		RtsAtan2 = Atn(y / x)
+	ElseIf x < 0 Then
+		If y >= 0 Then
+			RtsAtan2 = Atn(y / x) + pi
+		Else
+			RtsAtan2 = Atn(y / x) - pi
+		End If
+	ElseIf y > 0 Then
+		RtsAtan2 = pi / 2
+	ElseIf y < 0 Then
+		RtsAtan2 = 0 - pi / 2
+	Else
+		RtsAtan2 = 0
+	End If
+End Function
+
+' 向き a を b へ、最大 maxStep だけ回す（遠回りしない）
+Function TurnToward(a As Double, b As Double, maxStep As Double) As Double
+	Dim d As Double, pi As Double
+	pi = MathPi()
+	d = b - a
+	While d > pi
+		d = d - pi * 2
+	Wend
+	While d < 0 - pi
+		d = d + pi * 2
+	Wend
+	If d > maxStep Then d = maxStep
+	If d < 0 - maxStep Then d = 0 - maxStep
+	TurnToward = a + d
+End Function
+
+'--------------------------------------
+' 置く
+'--------------------------------------
+
+Sub AddObs(id As Long, x As Double, z As Double, r As Double, hd As Double)
+	If g_nObs >= NOBS_MAX Then Exit Sub
+	obModel[g_nObs] = id
+	obx[g_nObs] = x : obz[g_nObs] = z : obr[g_nObs] = r : obHd[g_nObs] = hd
+	g_nObs = g_nObs + 1
+End Sub
+
+' (x, z0) から (x, z1) まで、Z の向きに石垣を並べる
+Sub AddWallZ(x As Double, z0 As Double, z1 As Double)
+	Dim z As Double
+	z = z0
+	While z <= z1 + 0.01
+		AddObs(M_WALL, x, z, 0.3, 0)
+		z = z + 0.5
+	Wend
+End Sub
+
+Sub PlaceUnit(i As Long, team As Long, kind As Long, x As Double, z As Double, hd As Double)
+	uteam[i] = team : ukind[i] = kind
+	ux[i] = x : uz[i] = z : uhd[i] = hd
+	utx[i] = x : utz[i] = z
+	umove[i] = 0 : usel[i] = 0
+	uphase[i] = i * 0.7
+	upn[i] = 0 : upi[i] = 0 : urepath[i] = 0
+	uorder[i] = ORD_IDLE : utgt[i] = -1
+	umaxhp[i] = KindHp(kind) : uhp[i] = umaxhp[i]
+	ucool[i] = 0 : uswing[i] = 0
+	udead[i] = 0 : udeadT[i] = 0
+	ukite[i] = 0
+End Sub
+
+Sub InitWorld()
+	Dim i As Long, pi As Double
+	pi = MathPi()
+	g_minX = -9.3 : g_maxX = 9.3
+	g_minZ = -5.6 : g_maxZ = 8.5
+	g_nObs = 0
+	AddObs(M_KEEP0, -8.2, 4.6, 1.1, pi / 4)
+	AddObs(M_KEEP1, 8.2, -3.8, 1.1, 0 - pi * 3 / 4)
+	AddObs(M_TREE, -3.2, 5.4, 0.45, 0)
+	AddObs(M_TREE, -2.3, 6.0, 0.45, 1)
+	AddObs(M_TREE, -4.1, 6.3, 0.45, 2)
+	AddObs(M_TREE, -2.9, 4.4, 0.45, 3)
+	AddObs(M_TREE, 2.6, -4.6, 0.45, 0)
+	AddObs(M_TREE, 3.5, -5.2, 0.45, 1)
+	AddObs(M_TREE, 1.8, -5.5, 0.45, 2)
+	AddObs(M_TREE, 5.5, 5.8, 0.45, 0)
+	AddObs(M_TREE, 6.3, 6.4, 0.45, 2)
+	AddObs(M_TREE, -6.5, -5.5, 0.45, 1)
+	AddObs(M_TREE, -7.4, -4.9, 0.45, 2)
+	AddObs(M_ROCK, 0.6, 2.6, 0.5, 0.5)
+	AddObs(M_ROCK, -1.2, -2.9, 0.5, 2)
+	AddObs(M_ROCK, 4.8, 2.2, 0.5, 4)
+	' 真ん中の石垣（道の所だけ切れている）
+	AddWallZ(-0.3, 3.25, 8.75)
+	AddWallZ(0.3, -5.75, -1.75)
+	BuildNavGrid()
+	For i = 0 To 4
+		PlaceUnit(i, 0, KIND_SWORD, -5.4, -2.0 + i * 0.9, pi / 2)
+		PlaceUnit(i + 5, 0, KIND_ARCH, -6.6, -2.0 + i * 0.9, pi / 2)
+		PlaceUnit(i + 10, 1, KIND_SWORD, 5.4, -2.0 + i * 0.9, 0 - pi / 2)
+		PlaceUnit(i + 15, 1, KIND_ARCH, 6.6, -2.0 + i * 0.9, 0 - pi / 2)
+	Next
+	g_markT = 0
+	ClearArrows()
+	AIReset()
+End Sub
+
+'--------------------------------------
+' 動かす
+'--------------------------------------
+
+Sub MoveUnits(dt As Double)
+	Dim i As Long, dx As Double, dz As Double, d As Double, stp As Double, wx As Double, wz As Double
+	For i = 0 To NU - 1
+		If umove[i] <> 0 And udead[i] = 0 Then
+			' 経路の今の点へ向かう。途中の点は近づいたら次へ、最後の点に着いたら止まる
+			If CurWaypoint(i, wx, wz) = 0 Then
+				wx = utx[i] : wz = utz[i]
+			End If
+			dx = wx - ux[i] : dz = wz - uz[i]
+			d = Sqr(dx * dx + dz * dz)
+			If upi[i] < upn[i] - 1 And d < 0.25 Then
+				upi[i] = upi[i] + 1
+			ElseIf d < 0.05 Then
+				umove[i] = 0
+			Else
+				stp = UNIT_SPEED * dt
+				If stp > d Then stp = d
+				ux[i] = ux[i] + dx / d * stp
+				uz[i] = uz[i] + dz / d * stp
+				uhd[i] = TurnToward(uhd[i], RtsAtan2(dx, dz), 10 * dt)
+				uphase[i] = uphase[i] + dt * 12
+			End If
+		End If
+	Next
+End Sub
+
+' 兵士どうし・障害物と重ならないように押し出す
+Sub Separate()
+	Dim i As Long, j As Long, dx As Double, dz As Double, d As Double, push As Double, minD As Double
+	For i = 0 To NU - 2
+		For j = i + 1 To NU - 1
+			dx = ux[j] - ux[i] : dz = uz[j] - uz[i]
+			d = Sqr(dx * dx + dz * dz)
+			minD = UNIT_R * 2
+			If udead[i] <> 0 Or udead[j] <> 0 Then d = minD
+			If d < minD Then
+				If d < 0.001 Then
+					dx = 1 : dz = 0 : d = 1
+					push = minD / 2
+				Else
+					push = (minD - d) / 2
+				End If
+				ux[i] = ux[i] - dx / d * push : uz[i] = uz[i] - dz / d * push
+				ux[j] = ux[j] + dx / d * push : uz[j] = uz[j] + dz / d * push
+			End If
+		Next
+	Next
+	For i = 0 To NU - 1
+		For j = 0 To g_nObs - 1
+			dx = ux[i] - obx[j] : dz = uz[i] - obz[j]
+			d = Sqr(dx * dx + dz * dz)
+			minD = obr[j] + UNIT_R
+			If d < minD And d > 0.001 Then
+				ux[i] = obx[j] + dx / d * minD
+				uz[i] = obz[j] + dz / d * minD
+			End If
+		Next
+		If ux[i] < g_minX Then ux[i] = g_minX
+		If ux[i] > g_maxX Then ux[i] = g_maxX
+		If uz[i] < g_minZ Then uz[i] = g_minZ
+		If uz[i] > g_maxZ Then uz[i] = g_maxZ
+	Next
+End Sub
+
+Sub UpdateWorld(dt As Double)
+	UpdateAI(dt)
+	ThinkUnits(dt)
+	MoveUnits(dt)
+	Separate()
+	UpdateArrows(dt)
+	If g_markT > 0 Then g_markT = g_markT - dt
+	If g_atkMarkT > 0 Then g_atkMarkT = g_atkMarkT - dt
+End Sub
+
+'--------------------------------------
+' カメラ（真上寄りの斜めから、動かさない）
+'--------------------------------------
+
+Dim g_fov As Double
+Dim g_projXs As Double        ' 射影の x の倍率（1 / tan(fov/2) / アスペクト比）
+Dim g_projYs As Double
+
+Sub SetupCamera(w As Long, h As Long)
+	Dim eye As D3DVECTOR, at As D3DVECTOR, up As D3DVECTOR
+	eye.x = 0 : eye.y = 19 : eye.z = -12.5
+	at.x = 0 : at.y = 0 : at.z = 0.6
+	up.x = 0 : up.y = 1 : up.z = 0
+	dx_SetCamera(VarPtr(eye), VarPtr(at), VarPtr(up))
+	g_fov = 40 * MathPi() / 180
+	dx_SetProjection(g_fov, w / h, 0.5, 100)
+	g_projYs = 1 / Tan(g_fov / 2)
+	g_projXs = g_projYs * h / w
+End Sub
+
+' 世界の点 → 画面の点（後ろなら 0 を返す）
+Function WorldToScreen(x As Double, y As Double, z As Double, ByRef sx As Double, ByRef sy As Double) As Long
+	Dim px As Double, py As Double, pz As Double, vx As Double, vy As Double, vz As Double
+	px = x - g_dxEx : py = y - g_dxEy : pz = z - g_dxEz
+	vx = px * g_dxXx + py * g_dxXy + pz * g_dxXz
+	vy = px * g_dxYx + py * g_dxYy + pz * g_dxYz
+	vz = px * g_dxZx + py * g_dxZy + pz * g_dxZz
+	WorldToScreen = 0
+	If vz < 0.01 Then Exit Function
+	sx = (vx * g_projXs / vz + 1) * g_vpW / 2
+	sy = (1 - vy * g_projYs / vz) * g_vpH / 2
+	WorldToScreen = 1
+End Function
+
+' 画面の点 → 地面（y = 0）の点。地面に当たらなければ 0
+Function ScreenToGround(mx As Double, my As Double, ByRef gx As Double, ByRef gz As Double) As Long
+	Dim nx As Double, ny As Double, dx As Double, dy As Double, dz As Double, t As Double
+	nx = (mx * 2 / g_vpW - 1) / g_projXs
+	ny = (1 - my * 2 / g_vpH) / g_projYs
+	dx = g_dxZx + g_dxXx * nx + g_dxYx * ny
+	dy = g_dxZy + g_dxXy * nx + g_dxYy * ny
+	dz = g_dxZz + g_dxXz * nx + g_dxYz * ny
+	ScreenToGround = 0
+	If dy > -0.0001 Then Exit Function
+	t = (0 - g_dxEy) / dy
+	gx = g_dxEx + dx * t
+	gz = g_dxEz + dz * t
+	ScreenToGround = 1
+End Function
+
+'--------------------------------------
+' 選ぶ・命令する
+'--------------------------------------
+
+Function CountSelected() As Long
+	Dim i As Long, n As Long
+	n = 0
+	For i = 0 To NU - 1
+		If usel[i] <> 0 Then n = n + 1
+	Next
+	CountSelected = n
+End Function
+
+Sub ClearSelection()
+	Dim i As Long
+	For i = 0 To NU - 1
+		usel[i] = 0
+	Next
+End Sub
+
+' 画面の (mx, my) に一番近い team の生きている兵士（22 ピクセル以内）。いなければ -1
+Function PickUnit(mx As Double, my As Double, team As Long) As Long
+	Dim i As Long, best As Long, bestD As Double, sx As Double, sy As Double, d As Double
+	best = -1 : bestD = 22 * 22
+	For i = 0 To NU - 1
+		If uteam[i] = team And udead[i] = 0 Then
+			If WorldToScreen(ux[i], 0.6, uz[i], sx, sy) <> 0 Then
+				d = (sx - mx) * (sx - mx) + (sy - my) * (sy - my)
+				If d < bestD Then
+					bestD = d : best = i
+				End If
+			End If
+		End If
+	Next
+	PickUnit = best
+End Function
+
+' 画面の四角の中の自分の兵士を選ぶ
+Sub BoxSelect(x0 As Double, y0 As Double, x1 As Double, y1 As Double)
+	Dim i As Long, sx As Double, sy As Double, t As Double
+	If x1 < x0 Then
+		t = x0 : x0 = x1 : x1 = t
+	End If
+	If y1 < y0 Then
+		t = y0 : y0 = y1 : y1 = t
+	End If
+	For i = 0 To NU - 1
+		If uteam[i] = 0 And udead[i] = 0 Then
+			If WorldToScreen(ux[i], 0.6, uz[i], sx, sy) <> 0 Then
+				If sx >= x0 And sx <= x1 And sy >= y0 And sy <= y1 Then usel[i] = 1
+			End If
+		End If
+	Next
+End Sub
+
+' 選んだ兵士を (gx, gz) へ、横に並べて歩かせる
+Sub OrderMove(gx As Double, gz As Double)
+	Dim i As Long, n As Long, k As Long, cols As Long, row As Long, col As Long
+	Dim cx As Double, cz As Double, fx As Double, fz As Double, d As Double
+	Dim rx As Double, rz As Double, ox As Double, oz As Double, rows As Long
+	n = CountSelected()
+	If n = 0 Then Exit Sub
+	If gx < g_minX Then gx = g_minX
+	If gx > g_maxX Then gx = g_maxX
+	If gz < g_minZ Then gz = g_minZ
+	If gz > g_maxZ Then gz = g_maxZ
+	' 選んだ兵士の重心から行き先への向きを「前」にして、その横に並べる
+	cx = 0 : cz = 0
+	For i = 0 To NU - 1
+		If usel[i] <> 0 Then
+			cx = cx + ux[i] : cz = cz + uz[i]
+		End If
+	Next
+	cx = cx / n : cz = cz / n
+	fx = gx - cx : fz = gz - cz
+	d = Sqr(fx * fx + fz * fz)
+	If d < 0.01 Then
+		fx = 1 : fz = 0
+	Else
+		fx = fx / d : fz = fz / d
+	End If
+	rx = fz : rz = 0 - fx       ' 右
+	cols = 5
+	If n < cols Then cols = n
+	rows = (n + cols - 1) \ cols
+	k = 0
+	For i = 0 To NU - 1
+		If usel[i] <> 0 Then
+			row = k \ cols : col = k Mod cols
+			ox = (col - (cols - 1) / 2) * SPACING
+			oz = ((rows - 1) / 2 - row) * SPACING
+			SetGoal(i, gx + rx * ox + fx * oz, gz + rz * ox + fz * oz)
+			uorder[i] = ORD_MOVE : utgt[i] = -1
+			k = k + 1
+		End If
+	Next
+	g_markX = gx : g_markZ = gz : g_markT = 0.8
+End Sub
+
+'--------------------------------------
+' マウス（MainWnd.sbp の MainWndProc から呼ばれる）
+'--------------------------------------
+
+Dim g_mouseX As Double, g_mouseY As Double
+Dim g_dragging As Long
+Dim g_dragX0 As Double, g_dragY0 As Double
+
+' ウィンドウの座標 → バック バッファの座標
+Sub MouseToBuffer(hWnd As HWND, lParam As DWord, ByRef x As Double, ByRef y As Double)
+	Dim rc As RECT, ix As Long, iy As Long
+	ix = lParam And &HFFFF
+	iy = (lParam >> 16) And &HFFFF
+	If ix > 32767 Then ix = ix - 65536
+	If iy > 32767 Then iy = iy - 65536
+	GetClientRect(hWnd, rc)
+	x = CDbl(ix) : y = CDbl(iy)
+	If rc.right > 0 Then x = x * g_vpW / rc.right
+	If rc.bottom > 0 Then y = y * g_vpH / rc.bottom
+End Sub
+
+Sub OnLButtonDown(hWnd As HWND, lParam As DWord)
+	MouseToBuffer(hWnd, lParam, g_mouseX, g_mouseY)
+	g_dragging = 1
+	g_dragX0 = g_mouseX : g_dragY0 = g_mouseY
+	SetCapture(hWnd)
+End Sub
+
+Sub OnMouseMove(hWnd As HWND, lParam As DWord)
+	MouseToBuffer(hWnd, lParam, g_mouseX, g_mouseY)
+End Sub
+
+Sub OnLButtonUp(hWnd As HWND, lParam As DWord)
+	Dim k As Long, shift As Long
+	MouseToBuffer(hWnd, lParam, g_mouseX, g_mouseY)
+	If g_dragging = 0 Then Exit Sub
+	g_dragging = 0
+	ReleaseCapture()
+	shift = 0
+	If (GetKeyState(VK_SHIFT) And &H8000) <> 0 Then shift = 1
+	If shift = 0 Then ClearSelection()
+	If Abs(g_mouseX - g_dragX0) < 5 And Abs(g_mouseY - g_dragY0) < 5 Then
+		k = PickUnit(g_mouseX, g_mouseY, 0)
+		If k >= 0 Then usel[k] = 1
+	Else
+		BoxSelect(g_dragX0, g_dragY0, g_mouseX, g_mouseY)
+	End If
+End Sub
+
+Sub OnRButtonDown(hWnd As HWND, lParam As DWord)
+	Dim gx As Double, gz As Double
+	Dim t As Long
+	MouseToBuffer(hWnd, lParam, g_mouseX, g_mouseY)
+	' 敵の上なら攻撃、地面なら移動
+	t = PickUnit(g_mouseX, g_mouseY, 1)
+	If t >= 0 Then
+		OrderAttack(t)
+	ElseIf ScreenToGround(g_mouseX, g_mouseY, gx, gz) <> 0 Then
+		OrderMove(gx, gz)
+	End If
+End Sub
+
+' Ctrl+A で自分の兵士をみな選ぶ
+Sub SelectAllOwn()
+	Dim i As Long
+	For i = 0 To NU - 1
+		If uteam[i] = 0 And udead[i] = 0 Then usel[i] = 1
+	Next
+End Sub
