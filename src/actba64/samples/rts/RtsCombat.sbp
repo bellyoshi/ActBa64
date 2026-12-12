@@ -1,0 +1,406 @@
+'-----------------------------------------------------------------------------
+' RtsCombat.sbp - 戦い: 敵を見つける・追う・攻める、矢、HP、倒れる、勝ち負け
+'-----------------------------------------------------------------------------
+' 剣士は近づいて斬り、弓兵は離れて矢を射る。どちらの陣営も同じ決まりで動く:
+'   命令なし（ORD_IDLE）: 見える範囲の一番近い敵を自分から攻める
+'   移動（ORD_MOVE）    : 着くまで敵にかまわない。着いたら命令なしに戻る
+'   攻撃（ORD_ATTACK）  : 右クリックした敵を、倒すまで追いかける
+'   攻撃移動（ORD_AMOVE）: 行き先へ進み、見えた敵とは戦う（赤の AI。RtsAI.sbp）
+' 攻められた兵士は、命令なしなら攻めてきた相手にやり返す。
+
+Dim g_atkMarkT As Double       ' 攻める相手の印を出す残りの秒
+Dim g_atkMarkU As Long
+
+'--------------------------------------
+' 兵種ごとの強さ
+'--------------------------------------
+
+' 剣士・弓兵・農夫の順
+Function KindHp(k As Long) As Double
+	Select Case k
+		Case KIND_SWORD
+			KindHp = 100
+		Case KIND_ARCH
+			KindHp = 60
+		Case Else
+			KindHp = 40
+	End Select
+End Function
+
+Function KindDamage(k As Long) As Double
+	Select Case k
+		Case KIND_SWORD
+			KindDamage = 14
+		Case KIND_ARCH
+			KindDamage = 9
+		Case Else
+			KindDamage = 4
+	End Select
+End Function
+
+' 届く距離（兵士の中心どうし）
+Function KindRange(k As Long) As Double
+	If k = KIND_ARCH Then KindRange = 5.0 Else KindRange = UNIT_R * 2 + 0.25
+End Function
+
+' 攻めてから次に攻められるまでの秒
+Function KindCooldown(k As Long) As Double
+	Select Case k
+		Case KIND_SWORD
+			KindCooldown = 1.0
+		Case KIND_ARCH
+			KindCooldown = 1.6
+		Case Else
+			KindCooldown = 1.3
+	End Select
+End Function
+
+' 自分から敵に気づく距離（農夫は自分からは戦わない）
+Function KindSight(k As Long) As Double
+	Select Case k
+		Case KIND_SWORD
+			KindSight = 4.0
+		Case KIND_ARCH
+			KindSight = 5.5
+		Case Else
+			KindSight = 0
+	End Select
+End Function
+
+Function UnitDist(i As Long, j As Long) As Double
+	Dim dx As Double, dz As Double
+	dx = ux[j] - ux[i] : dz = uz[j] - uz[i]
+	UnitDist = Sqr(dx * dx + dz * dz)
+End Function
+
+Function IsAlive(i As Long) As Long
+	IsAlive = 0
+	If i < 0 Or i >= NU Then Exit Function
+	If udead[i] = 0 Then IsAlive = 1
+End Function
+
+' i から maxD 以内で一番近い生きている敵。いなければ -1
+Function NearestEnemy(i As Long, maxD As Double) As Long
+	Dim j As Long, best As Long, bestD As Double, d As Double
+	best = -1 : bestD = maxD
+	For j = 0 To NU - 1
+		If uteam[j] <> uteam[i] And udead[j] = 0 Then
+			d = UnitDist(i, j)
+			If d < bestD Then
+				bestD = d : best = j
+			End If
+		End If
+	Next
+	NearestEnemy = best
+End Function
+
+Function CountAlive(team As Long) As Long
+	Dim i As Long, n As Long
+	n = 0
+	For i = 0 To NU - 1
+		If uteam[i] = team And udead[i] = 0 Then n = n + 1
+	Next
+	CountAlive = n
+End Function
+
+'--------------------------------------
+' 傷と倒れる
+'--------------------------------------
+
+Sub KillUnit(i As Long)
+	udead[i] = 1 : udeadT[i] = 0
+	usel[i] = 0 : umove[i] = 0
+	utgt[i] = -1 : uorder[i] = ORD_IDLE
+	uhp[i] = 0
+End Sub
+
+' i が from から dmg の傷を受ける
+Sub DamageUnit(i As Long, dmg As Double, from As Long)
+	If udead[i] <> 0 Then Exit Sub
+	uhp[i] = uhp[i] - dmg
+	If uhp[i] <= 0 Then
+		KillUnit(i)
+		Exit Sub
+	End If
+	' 命令なしで相手もいなければ、やり返す
+	If uorder[i] = ORD_IDLE And IsAlive(utgt[i]) = 0 And IsAlive(from) <> 0 Then utgt[i] = from
+End Sub
+
+'--------------------------------------
+' 矢
+'--------------------------------------
+
+Const NARROW = 40
+Const ARROW_SPEED = 9.0
+Dim arOn[39] As Long
+Dim arX0[39] As Double        ' 射た所
+Dim arZ0[39] As Double
+Dim arX1[39] As Double        ' 当たる所（相手が動けば付いていく）
+Dim arZ1[39] As Double
+Dim arT[39] As Double         ' 飛んだ秒
+Dim arDur[39] As Double       ' 着くまでの秒
+Dim arTgt[39] As Long
+Dim arFrom[39] As Long
+Dim arDmg[39] As Double
+
+Sub ClearArrows()
+	Dim k As Long
+	For k = 0 To NARROW - 1
+		arOn[k] = 0
+	Next
+End Sub
+
+Sub ShootArrow(i As Long, t As Long)
+	Dim k As Long, d As Double
+	For k = 0 To NARROW - 1
+		If arOn[k] = 0 Then
+			arOn[k] = 1
+			arX0[k] = ux[i] : arZ0[k] = uz[i]
+			arX1[k] = ux[t] : arZ1[k] = uz[t]
+			d = UnitDist(i, t)
+			arT[k] = 0
+			arDur[k] = d / ARROW_SPEED + 0.05
+			arTgt[k] = t : arFrom[k] = i
+			arDmg[k] = KindDamage(ukind[i]) * (0.8 + Rnd() * 0.4)
+			Exit Sub
+		End If
+	Next
+End Sub
+
+Sub UpdateArrows(dt As Double)
+	Dim k As Long, t As Long
+	For k = 0 To NARROW - 1
+		If arOn[k] <> 0 Then
+			t = arTgt[k]
+			If udead[t] = 0 Then
+				arX1[k] = ux[t] : arZ1[k] = uz[t]
+			End If
+			arT[k] = arT[k] + dt
+			If arT[k] >= arDur[k] Then
+				arOn[k] = 0
+				DamageUnit(t, arDmg[k], arFrom[k])
+			End If
+		End If
+	Next
+End Sub
+
+' 矢の位置と向き（放物線で飛ぶ）
+Sub ArrowPose(k As Long, ByRef x As Double, ByRef y As Double, ByRef z As Double, ByRef pitch As Double, ByRef hd As Double)
+	Dim s As Double, dx As Double, dz As Double, d As Double, h As Double, slope As Double
+	s = arT[k] / arDur[k]
+	If s > 1 Then s = 1
+	dx = arX1[k] - arX0[k] : dz = arZ1[k] - arZ0[k]
+	d = Sqr(dx * dx + dz * dz)
+	h = d * 0.12
+	x = arX0[k] + dx * s
+	z = arZ0[k] + dz * s
+	y = 0.9 + (0.6 - 0.9) * s + 4 * h * s * (1 - s)
+	hd = RtsAtan2(dx, dz)
+	slope = 0
+	If d > 0.01 Then slope = ((0.6 - 0.9) + 4 * h * (1 - 2 * s)) / d
+	pitch = 0 - Atn(slope)
+End Sub
+
+'--------------------------------------
+' 考える（毎フレーム）
+'--------------------------------------
+
+Sub AttackNow(i As Long, t As Long)
+	ucool[i] = KindCooldown(ukind[i])
+	uswing[i] = 0.3
+	If ukind[i] = KIND_ARCH Then
+		ShootArrow(i, t)
+	Else
+		DamageUnit(t, KindDamage(ukind[i]) * (0.8 + Rnd() * 0.4), i)
+	End If
+End Sub
+
+' 射程の中で一番 HP の少ない敵（とどめを狙う）。いなければ -1
+Function WeakestEnemyInRange(i As Long) As Long
+	Dim j As Long, best As Long, bestHp As Double, rng As Double
+	best = -1 : bestHp = 1000000
+	rng = KindRange(ukind[i])
+	For j = 0 To NU - 1
+		If uteam[j] <> uteam[i] And udead[j] = 0 Then
+			If UnitDist(i, j) <= rng And uhp[j] < bestHp Then
+				bestHp = uhp[j] : best = j
+			End If
+		End If
+	Next
+	WeakestEnemyInRange = best
+End Function
+
+' 命令なし・攻撃移動のときに攻める相手を決める。いなければ -1
+Function PickTarget(i As Long) As Long
+	Dim t As Long, nearT As Long, w As Long
+	' 今の相手が見えなくなったら、もっと近い敵を探す
+	t = utgt[i]
+	If IsAlive(t) <> 0 Then
+		If UnitDist(i, t) > KindSight(ukind[i]) + 1.5 Then t = -1
+	Else
+		t = -1
+	End If
+	' 赤の弓兵は、射程の中の一番弱った敵を狙う
+	If uteam[i] = 1 And ukind[i] = KIND_ARCH Then
+		w = WeakestEnemyInRange(i)
+		If w >= 0 Then
+			PickTarget = w
+			Exit Function
+		End If
+	End If
+	nearT = NearestEnemy(i, KindSight(ukind[i]))
+	If t < 0 Then
+		t = nearT
+	ElseIf nearT >= 0 Then
+		' 今の相手よりずっと近い敵がいれば乗り換える
+		If UnitDist(i, nearT) + 1.0 < UnitDist(i, t) Then t = nearT
+	End If
+	PickTarget = t
+End Function
+
+' i から maxD 以内で一番近い敵の剣士。いなければ -1
+Function NearestEnemySword(i As Long, maxD As Double) As Long
+	Dim j As Long, best As Long, bestD As Double, d As Double
+	best = -1 : bestD = maxD
+	For j = 0 To NU - 1
+		If uteam[j] <> uteam[i] And udead[j] = 0 And ukind[j] = KIND_SWORD Then
+			d = UnitDist(i, j)
+			If d < bestD Then
+				bestD = d : best = j
+			End If
+		End If
+	Next
+	NearestEnemySword = best
+End Function
+
+' 弓兵 i が、近づいた剣士 k から離れる（まっすぐ後ろが塞がっていれば斜めへ）
+Function KiteAway(i As Long, k As Long) As Long
+	Dim ax As Double, az As Double, d As Double, a As Double, tr As Long, ang As Double
+	Dim gx As Double, gz As Double
+	KiteAway = 0
+	ax = ux[i] - ux[k] : az = uz[i] - uz[k]
+	d = Sqr(ax * ax + az * az)
+	If d < 0.001 Then
+		ax = 1 : az = 0 : d = 1
+	End If
+	a = RtsAtan2(ax, az)
+	For tr = 0 To 4
+		Select Case tr
+			Case 0
+				ang = a
+			Case 1
+				ang = a + 0.7
+			Case 2
+				ang = a - 0.7
+			Case 3
+				ang = a + 1.4
+			Case Else
+				ang = a - 1.4
+		End Select
+		gx = ux[i] + Sin(ang) * 1.6
+		gz = uz[i] + Cos(ang) * 1.6
+		If gx > g_minX And gx < g_maxX And gz > g_minZ And gz < g_maxZ Then
+			If LineClear(ux[i], uz[i], gx, gz) <> 0 Then
+				SetGoal(i, gx, gz)
+				ukite[i] = 0.6
+				KiteAway = 1
+				Exit Function
+			End If
+		End If
+	Next
+End Function
+
+Sub ThinkUnit(i As Long, dt As Double)
+	Dim t As Long, d As Double, k As Long, dx As Double, dz As Double
+	If ucool[i] > 0 Then ucool[i] = ucool[i] - dt
+	If uswing[i] > 0 Then uswing[i] = uswing[i] - dt
+	If ukite[i] > 0 Then
+		' 下がっている間は戦わない
+		ukite[i] = ukite[i] - dt
+		If umove[i] <> 0 Then Exit Sub
+	End If
+
+	If uorder[i] = ORD_GATHER Then
+		ThinkGather(i, dt)
+		Exit Sub
+	End If
+
+	If uorder[i] = ORD_MOVE Then
+		If umove[i] <> 0 Then Exit Sub
+		uorder[i] = ORD_IDLE
+		utgt[i] = -1
+	End If
+
+	If uorder[i] = ORD_ATTACK And IsAlive(utgt[i]) = 0 Then
+		uorder[i] = ORD_IDLE
+		utgt[i] = -1
+		umove[i] = 0
+	End If
+
+	If uorder[i] = ORD_IDLE Or uorder[i] = ORD_AMOVE Then
+		t = PickTarget(i)
+		utgt[i] = t
+		If t < 0 Then
+			If uorder[i] = ORD_AMOVE Then
+				' 敵が見えなければ、攻撃移動の行き先へ進み続ける
+				dx = ux[i] - uamX[i] : dz = uz[i] - uamZ[i]
+				If dx * dx + dz * dz < 0.8 * 0.8 Then
+					uorder[i] = ORD_IDLE
+					umove[i] = 0
+				Else
+					dx = ugoalX[i] - uamX[i] : dz = ugoalZ[i] - uamZ[i]
+					If umove[i] = 0 Or dx * dx + dz * dz > 0.25 * 0.25 Then SetGoal(i, uamX[i], uamZ[i])
+					If umove[i] = 0 Then uorder[i] = ORD_IDLE
+				End If
+			Else
+				umove[i] = 0
+			End If
+			Exit Sub
+		End If
+	End If
+
+	' 赤の弓兵は、剣士に寄られたら下がって距離をとる（引き撃ち）
+	If uteam[i] = 1 And ukind[i] = KIND_ARCH Then
+		k = NearestEnemySword(i, 1.7)
+		If k >= 0 Then
+			If KiteAway(i, k) <> 0 Then Exit Sub
+		End If
+	End If
+
+	t = utgt[i]
+	d = UnitDist(i, t)
+	If d > KindRange(ukind[i]) Then
+		' 届かないので近づく（障害物があれば回り込む）
+		ChaseTo(i, ux[t], uz[t], dt)
+	Else
+		umove[i] = 0
+		uhd[i] = TurnToward(uhd[i], RtsAtan2(ux[t] - ux[i], uz[t] - uz[i]), 12 * dt)
+		If ucool[i] <= 0 Then AttackNow(i, t)
+	End If
+End Sub
+
+Sub ThinkUnits(dt As Double)
+	Dim i As Long
+	For i = 0 To NU - 1
+		If udead[i] = 0 Then
+			ThinkUnit(i, dt)
+		Else
+			udeadT[i] = udeadT[i] + dt
+		End If
+	Next
+End Sub
+
+' 選んだ兵士で敵 t を攻める
+Sub OrderAttack(t As Long)
+	Dim i As Long
+	If CountSelected() = 0 Then Exit Sub
+	For i = 0 To NU - 1
+		If usel[i] <> 0 Then
+			uorder[i] = ORD_ATTACK
+			utgt[i] = t
+		End If
+	Next
+	g_atkMarkT = 0.8
+	g_atkMarkU = t
+End Sub
+

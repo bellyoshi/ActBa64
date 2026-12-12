@@ -1,0 +1,220 @@
+'-----------------------------------------------------------------------------
+' RtsGather.sbp - 農夫: 木と食料を集めて城へ運ぶ
+'-----------------------------------------------------------------------------
+' 木（M_TREE）からは木、草むら（M_BUSH）からは食料がとれる。どちらも障害物の 1 つで、
+' 残りの量 obAmt が 0 になると消える（格子も作り直す）。
+' 農夫の採集（ORD_GATHER）は 3 つの段を繰り返す:
+'   GT_GO     資源へ歩く
+'   GT_WORK   資源の横で 0.8 秒に 1 ずつとる（GATHER_CAP まで）
+'   GT_RETURN 自分の城へ運ぶ。着いたら蓄えに足して、同じ資源へ戻る
+' 資源が尽きたら、近くの同じ種類の資源へ移る（無ければ命令なしに戻る）。
+
+Const RES_NONE = -1
+Const RES_WOOD = 0
+Const RES_FOOD = 1
+Const GATHER_CAP = 10         ' 一度に運べる量
+Const GATHER_TIME = 0.8       ' 1 とるのにかかる秒
+
+Const GT_GO = 1
+Const GT_WORK = 2
+Const GT_RETURN = 3
+
+Dim g_wood[1] As Long         ' 陣営ごとの蓄え
+Dim g_food[1] As Long
+
+'--------------------------------------
+' 資源
+'--------------------------------------
+
+Sub ResetResources()
+	g_wood[0] = 0 : g_wood[1] = 0
+	g_food[0] = 0 : g_food[1] = 0
+End Sub
+
+Function ResAlive(r As Long) As Long
+	ResAlive = 0
+	If r < 0 Or r >= g_nObs Then Exit Function
+	If obRes[r] <> RES_NONE And obAmt[r] > 0 Then ResAlive = 1
+End Function
+
+' 尽きた資源を消して、通れるようにする
+Sub RemoveObstacle(r As Long)
+	obModel[r] = -1
+	obRes[r] = RES_NONE
+	obAmt[r] = 0
+	obr[r] = 0
+	BuildNavGrid()
+End Sub
+
+' (x, z) から maxD 以内で一番近い、種類 kind の資源。無ければ -1
+Function NearestRes(x As Double, z As Double, kind As Long, maxD As Double) As Long
+	Dim r As Long, best As Long, bestD As Double, dx As Double, dz As Double, d As Double
+	best = -1 : bestD = maxD * maxD
+	For r = 0 To g_nObs - 1
+		If ResAlive(r) <> 0 And obRes[r] = kind Then
+			dx = obx[r] - x : dz = obz[r] - z
+			d = dx * dx + dz * dz
+			If d < bestD Then
+				bestD = d : best = r
+			End If
+		End If
+	Next
+	NearestRes = best
+End Function
+
+' 画面の (mx, my) の近くの資源（28 ピクセル以内）。無ければ -1
+Function PickResource(mx As Double, my As Double) As Long
+	Dim r As Long, best As Long, bestD As Double, sx As Double, sy As Double, d As Double
+	best = -1 : bestD = 28 * 28
+	For r = 0 To g_nObs - 1
+		If ResAlive(r) <> 0 Then
+			If WorldToScreen(obx[r], 0.5, obz[r], sx, sy) <> 0 Then
+				d = (sx - mx) * (sx - mx) + (sy - my) * (sy - my)
+				If d < bestD Then
+					bestD = d : best = r
+				End If
+			End If
+		End If
+	Next
+	PickResource = best
+End Function
+
+' 陣営 team の城（障害物の番号。InitWorld で 0 が青、1 が赤）
+Function KeepOf(team As Long) As Long
+	KeepOf = team
+End Function
+
+'--------------------------------------
+' 農夫の動き
+'--------------------------------------
+
+Function DistTo(i As Long, x As Double, z As Double) As Double
+	Dim dx As Double, dz As Double
+	dx = x - ux[i] : dz = z - uz[i]
+	DistTo = Sqr(dx * dx + dz * dz)
+End Function
+
+' 農夫 i に資源 r を集めさせる
+Sub StartGather(i As Long, r As Long)
+	If ResAlive(r) = 0 Then Exit Sub
+	' 違う種類を持っていたら捨てる
+	If ucarry[i] > 0 And ucarryType[i] <> obRes[r] Then ucarry[i] = 0
+	uorder[i] = ORD_GATHER
+	utgt[i] = -1
+	ugRes[i] = r
+	ugTask[i] = GT_GO
+	ugTimer[i] = 0
+	SetGoal(i, obx[r], obz[r])
+End Sub
+
+' 城へ運ぶ
+Sub StartReturn(i As Long)
+	Dim k As Long
+	k = KeepOf(uteam[i])
+	ugTask[i] = GT_RETURN
+	SetGoal(i, obx[k], obz[k])
+End Sub
+
+' 今の資源が尽きたら、近くの同じ種類へ。無ければ -1
+Function NextRes(i As Long) As Long
+	Dim r As Long
+	r = ugRes[i]
+	If ResAlive(r) <> 0 Then
+		NextRes = r
+		Exit Function
+	End If
+	NextRes = NearestRes(ux[i], uz[i], ucarryType[i], 7)
+End Function
+
+Sub ThinkGather(i As Long, dt As Double)
+	Dim r As Long, k As Long, reach As Double
+	r = ugRes[i]
+	Select Case ugTask[i]
+		Case GT_GO
+			If ResAlive(r) = 0 Then
+				r = NearestRes(ux[i], uz[i], ucarryType[i], 7)
+				If r < 0 Then
+					uorder[i] = ORD_IDLE : umove[i] = 0
+					Exit Sub
+				End If
+				StartGather(i, r)
+			End If
+			reach = obr[r] + UNIT_R + 0.35
+			If DistTo(i, obx[r], obz[r]) <= reach Then
+				umove[i] = 0
+				ugTask[i] = GT_WORK
+				ugTimer[i] = 0
+			ElseIf umove[i] = 0 Then
+				' 止まったのに届かない: 3 回引き直してもだめなら、あきらめる
+				ugTimer[i] = ugTimer[i] + 1
+				If ugTimer[i] > 3 Then
+					uorder[i] = ORD_IDLE
+					Exit Sub
+				End If
+				SetGoal(i, obx[r], obz[r])
+			End If
+
+		Case GT_WORK
+			If ResAlive(r) = 0 Then
+				If ucarry[i] > 0 Then
+					StartReturn(i)
+				Else
+					ugTask[i] = GT_GO
+				End If
+				Exit Sub
+			End If
+			umove[i] = 0
+			uhd[i] = TurnToward(uhd[i], RtsAtan2(obx[r] - ux[i], obz[r] - uz[i]), 10 * dt)
+			ugTimer[i] = ugTimer[i] + dt
+			If ugTimer[i] >= GATHER_TIME Then
+				ugTimer[i] = 0
+				uswing[i] = 0.3
+				obAmt[r] = obAmt[r] - 1
+				ucarry[i] = ucarry[i] + 1
+				ucarryType[i] = obRes[r]
+				If obAmt[r] <= 0 Then RemoveObstacle(r)
+				If ucarry[i] >= GATHER_CAP Or ResAlive(r) = 0 Then StartReturn(i)
+			End If
+
+		Case GT_RETURN
+			k = KeepOf(uteam[i])
+			reach = obr[k] + UNIT_R + 0.4
+			If DistTo(i, obx[k], obz[k]) <= reach Then
+				If ucarryType[i] = RES_WOOD Then
+					g_wood[uteam[i]] = g_wood[uteam[i]] + ucarry[i]
+				Else
+					g_food[uteam[i]] = g_food[uteam[i]] + ucarry[i]
+				End If
+				ucarry[i] = 0
+				r = NextRes(i)
+				If r < 0 Then
+					uorder[i] = ORD_IDLE : umove[i] = 0
+				Else
+					StartGather(i, r)
+				End If
+			ElseIf umove[i] = 0 Then
+				SetGoal(i, obx[k], obz[k])
+			End If
+	End Select
+End Sub
+
+' 選んだ農夫に資源 r を集めさせ、ほかの選んだ兵士はそこへ歩かせる
+Sub OrderGather(r As Long, gx As Double, gz As Double)
+	Dim i As Long, n As Long, keep[21] As Long
+	n = 0
+	For i = 0 To NU - 1
+		keep[i] = usel[i]
+		If usel[i] <> 0 And ukind[i] = KIND_FARMER Then
+			StartGather(i, r)
+			usel[i] = 0        ' OrderMove に入れないように一度外す
+			n = n + 1
+		End If
+	Next
+	OrderMove(gx, gz)
+	For i = 0 To NU - 1
+		usel[i] = keep[i]
+	Next
+	If n > 0 Then
+		g_markX = obx[r] : g_markZ = obz[r] : g_markT = 0.8
+	End If
+End Sub
