@@ -35,7 +35,7 @@ for r,y in enumerate(cy):
     for c,x in enumerate(cx):
         box=(x-52,y-53,x+52,y+53)
         crop=src.crop(box)
-        if r in (2,) or (r==1 and c>=9) or (r==4 and c>=10) or (r==5 and c>=9):
+        if r in (2,) or (r==1 and c>=5) or (r==4 and c>=10) or (r==5 and c>=9):
             t=keyed_resize(crop,bg,40,(T,T))
         else:
             t=crop.crop((2,2,102,104)).resize((T,T),Image.LANCZOS)
@@ -69,3 +69,44 @@ for yy in range(76,111):
 src.crop((180,62,1164,292)).resize((752,176),Image.LANCZOS).save(out+'/ui_msg.bmp')
 src.crop((180,328,944,540)).resize((560,155),Image.LANCZOS).save(out+'/ui_panel.bmp')
 src.crop((180,578,378,636)).resize((160,47),Image.LANCZOS).save(out+'/ui_button.bmp')
+
+# ビット（5.jpg）とバクスビー（6.jpg）: 3x4 の飛ぶ絵。背景は外から塗りつぶしでつながった所だけ抜く
+from PIL import ImageDraw
+def flood_mask(crop, bg, thr):
+    a=np.asarray(crop).astype(int)
+    near=(np.abs(a-np.array(bg)).sum(2)<=thr)
+    m=Image.fromarray(np.where(near,255,0).astype(np.uint8)).copy()  # copy: fromarray の画像は floodfill が効かない
+    w,h=m.size
+    for x in range(0,w,4):
+        for y in (0,h-1):
+            if m.getpixel((x,y))==255: ImageDraw.floodfill(m,(x,y),128,thresh=0)
+    for y in range(0,h,4):
+        for x in (0,w-1):
+            if m.getpixel((x,y))==255: ImageDraw.floodfill(m,(x,y),128,thresh=0)
+    return np.asarray(m)==128
+def flood_resize(crop,bg,thr,size):
+    a=np.asarray(crop).copy()
+    m=flood_mask(crop,bg,thr)
+    rgba=np.dstack([a,np.where(m,0,255).astype(np.uint8)])
+    r=np.asarray(Image.fromarray(rgba).resize(size,Image.LANCZOS)).astype(int)
+    o=np.where((r[:,:,3]<128)[:,:,None],np.array(KEY),r[:,:,:3])
+    return Image.fromarray(np.clip(o,0,255).astype(np.uint8))
+def fly_sheet(fn, xs, cw, size, outname):
+    src=Image.open(fn).convert('RGB')
+    bg=src.getpixel((5,5))
+    ys=[106,292,478,661]
+    W,H=size
+    sh=Image.new('RGB',(3*W,4*H),KEY)
+    for r,y in enumerate(ys):
+        for c,x in enumerate(xs):
+            crop=src.crop((x-cw//2,y-93,x+cw//2,y+93))
+            sh.paste(flood_resize(crop,bg,45,(W,H)),(c*W,r*H))
+    sh.save(out+'/'+outname)
+    return src
+s5=fly_sheet('5.jpg',[251,671,1099],164,(44,50),'bit_fly.bmp')
+s6=fly_sheet('6.jpg',[251,671,1091],228,(72,59),'bak_fly.bmp')
+# 会話の顔 128x128（正面の絵の上半分）
+fc=Image.new('RGB',(256,128))
+fc.paste(s5.crop((671-80,12,671+80,172)).resize((128,128),Image.LANCZOS),(0,0))
+fc.paste(s6.crop((671-90,8,671+90,188)).resize((128,128),Image.LANCZOS),(128,0))
+fc.save(out+'/buddy_face.bmp')
