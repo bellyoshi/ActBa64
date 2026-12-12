@@ -1,0 +1,169 @@
+'-----------------------------------------------------------------------------
+' RtsAI.sbp - 赤（敵）の指揮
+'-----------------------------------------------------------------------------
+' 1 秒に 1 回だけ考える。兵士一人ひとりの戦い方は RtsCombat.sbp の決まりどおりで、
+' ここでは「どこへ進むか」だけを決める。
+'   様子見: 始めの AI_WAIT 秒は動かない（見えた敵とは戦う）。赤が攻められたらすぐ進軍へ
+'   進軍  : 剣士は青の真ん中へ横一列で攻撃移動、弓兵は剣士の 2.2 マス後ろについていく
+' 弓兵の「弱った敵を狙う」「剣士に寄られたら下がる」は RtsCombat.sbp の ThinkUnit にある。
+
+Const AI_WAIT = 8             ' 様子見の秒
+Const AI_HOLD = 0
+Const AI_ADVANCE = 1
+
+Dim g_aiT As Double           ' 始まってからの秒
+Dim g_aiTick As Double        ' 次に考えるまでの秒
+Dim g_aiState As Long
+
+Sub AIReset()
+	g_aiT = 0
+	g_aiTick = 0
+	g_aiState = AI_HOLD
+End Sub
+
+' 赤の誰かが戦っているか
+Function AnyRedFighting() As Long
+	Dim i As Long
+	AnyRedFighting = 0
+	For i = 0 To NU - 1
+		If uteam[i] = 1 And udead[i] = 0 Then
+			If IsAlive(utgt[i]) <> 0 Then
+				AnyRedFighting = 1
+				Exit Function
+			End If
+		End If
+	Next
+End Function
+
+' team の生きている兵士（kind = -1 なら全部）の真ん中。いなければ 0
+Function TeamCenter(team As Long, kind As Long, ByRef cx As Double, ByRef cz As Double) As Long
+	Dim i As Long, n As Long
+	cx = 0 : cz = 0 : n = 0
+	For i = 0 To NU - 1
+		If uteam[i] = team And udead[i] = 0 Then
+			If kind < 0 Or ukind[i] = kind Then
+				cx = cx + ux[i] : cz = cz + uz[i]
+				n = n + 1
+			End If
+		End If
+	Next
+	If n > 0 Then
+		cx = cx / n : cz = cz / n
+	End If
+	TeamCenter = n
+End Function
+
+Function ClampX(x As Double) As Double
+	If x < g_minX Then x = g_minX
+	If x > g_maxX Then x = g_maxX
+	ClampX = x
+End Function
+
+Function ClampZ(z As Double) As Double
+	If z < g_minZ Then z = g_minZ
+	If z > g_maxZ Then z = g_maxZ
+	ClampZ = z
+End Function
+
+' 戦っていない兵士 i を (gx, gz) へ攻撃移動させる（行き先がほとんど同じなら出し直さない）
+Sub AIMove(i As Long, gx As Double, gz As Double)
+	Dim dx As Double, dz As Double
+	If IsAlive(utgt[i]) <> 0 Then Exit Sub
+	If ukite[i] > 0 Then Exit Sub
+	gx = ClampX(gx) : gz = ClampZ(gz)
+	If uorder[i] = ORD_AMOVE Then
+		dx = gx - uamX[i] : dz = gz - uamZ[i]
+		If dx * dx + dz * dz < 0.8 * 0.8 Then Exit Sub
+	End If
+	uorder[i] = ORD_AMOVE
+	uamX[i] = gx : uamZ[i] = gz
+	SetGoal(i, gx, gz)
+End Sub
+
+' 赤の農夫: 手が空いたら、蓄えの少ない方の資源を城の近くから集める
+Sub AIFarmers()
+	Dim i As Long, r As Long, kind As Long, k As Long
+	For i = 0 To NU - 1
+		If uteam[i] = 1 And udead[i] = 0 And ukind[i] = KIND_FARMER And uorder[i] = ORD_IDLE Then
+			If IsAlive(utgt[i]) = 0 Then
+				kind = RES_FOOD
+				If g_wood[1] < g_food[1] Then kind = RES_WOOD
+				k = KeepOf(1)
+				r = NearestRes(obx[k], obz[k], kind, 30)
+				If r < 0 Then r = NearestRes(obx[k], obz[k], 1 - kind, 30)
+				If r >= 0 Then StartGather(i, r)
+			End If
+		End If
+	Next
+End Sub
+
+Sub UpdateAI(dt As Double)
+	Dim i As Long, ns As Long, nr As Long, k As Long, ka As Long, na As Long
+	Dim bx As Double, bz As Double, sx As Double, sz As Double
+	Dim fx As Double, fz As Double, d As Double, px As Double, pz As Double, off As Double
+	g_aiT = g_aiT + dt
+	g_aiTick = g_aiTick - dt
+	If g_aiTick > 0 Then Exit Sub
+	g_aiTick = 1.0
+	If TeamCenter(0, -1, bx, bz) = 0 Then Exit Sub
+	nr = TeamCenter(1, -1, sx, sz)
+	If nr = 0 Then Exit Sub
+
+	AIFarmers()
+
+	If g_aiState = AI_HOLD Then
+		If g_aiT < AI_WAIT And AnyRedFighting() = 0 Then Exit Sub
+		g_aiState = AI_ADVANCE
+	End If
+
+	' 剣士の真ん中（剣士がいなければ赤全体の真ん中）から青の真ん中へが「前」
+	ns = TeamCenter(1, KIND_SWORD, sx, sz)
+	If ns = 0 Then nr = TeamCenter(1, -1, sx, sz)
+	fx = bx - sx : fz = bz - sz
+	d = Sqr(fx * fx + fz * fz)
+	If d < 0.01 Then
+		fx = -1 : fz = 0
+	Else
+		fx = fx / d : fz = fz / d
+	End If
+	px = fz : pz = 0 - fx           ' 横の向き
+
+	' 弓兵の数
+	na = 0
+	For i = 0 To NU - 1
+		If uteam[i] = 1 And udead[i] = 0 And ukind[i] = KIND_ARCH Then na = na + 1
+	Next
+
+	k = 0 : ka = 0
+	For i = 0 To NU - 1
+		If uteam[i] = 1 And udead[i] = 0 And ukind[i] <> KIND_FARMER Then
+			If ukind[i] = KIND_SWORD Then
+				' 青の真ん中へ、横一列で
+				off = (k - (ns - 1) / 2) * 0.9
+				AIMove(i, bx + px * off, bz + pz * off)
+				k = k + 1
+			Else
+				off = (ka - (na - 1) / 2) * 0.9
+				If ns > 0 Then
+					' 剣士の後ろについていく
+					AIMove(i, sx - fx * 2.2 + px * off, sz - fz * 2.2 + pz * off)
+				Else
+					' 剣士がいなければ、青から射程くらい離れた所へ
+					AIMove(i, bx - fx * 4.5 + px * off, bz - fz * 4.5 + pz * off)
+				End If
+				ka = ka + 1
+			End If
+		End If
+	Next
+End Sub
+
+' 画面に出す赤の様子
+Function AIStateText$() As String
+	Dim t As String
+	If g_aiState = AI_HOLD Then
+		t = "赤: 様子見（あと " + Str$(Int(AI_WAIT - g_aiT) + 1) + " 秒）"
+	Else
+		t = "赤: 進軍中"
+	End If
+	AIStateText$ = t + "　木 " + Str$(g_wood[1]) + "　食料 " + Str$(g_food[1])
+End Function

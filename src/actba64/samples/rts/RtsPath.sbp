@@ -1,0 +1,327 @@
+'-----------------------------------------------------------------------------
+' RtsPath.sbp - 経路探索（0.5 マスの格子の上の A*）
+'-----------------------------------------------------------------------------
+' 1. BuildNavGrid: 障害物（木・岩・城・壁）に兵士の半径を足した丸に入る格子を「通れない」にする
+' 2. FindPath    : 斜めも含めた 8 方向の A*。角をかすめる斜めは通らない
+' 3. 見通しで間引き: 途中の点のうち、まっすぐ行ける所は飛ばす（ジグザグにしない）
+' 兵士 i の経路は upx/upz の i * MAXWP から upn[i] 個、今向かっている点は upi[i]。
+
+Const GS = 0.5                ' 格子 1 つの大きさ
+Const GX0 = -9.5              ' 格子の左下の隅
+Const GZ0 = -5.75
+Const GW = 38                 ' 横の数（-9.5〜9.5）
+Const GH = 29                 ' 縦の数（-5.75〜8.75）
+Const GN = 1102               ' GW * GH
+Const MAXWP = 48              ' 1 体の経路の点の数の上限
+
+Dim gBlk[1101] As Long        ' 1 なら通れない
+Dim asG[1101] As Double       ' 始めからの距離
+Dim asF[1101] As Double       ' 距離 + 残りの見積もり
+Dim asPar[1101] As Long       ' どこから来たか
+Dim asSt[1101] As Long        ' 0: まだ、1: 候補（open）、2: 済み（closed）
+Dim asOpen[1101] As Long      ' 候補の一覧
+Dim asOpenN As Long
+Dim asTmp[1101] As Long       ' 経路を逆にたどるときの置き場
+Dim asBest As Long            ' 調べた中で行き先に一番近かった格子（着けなかったときの行き先）
+
+Dim upx[1055] As Double        ' NU * MAXWP
+Dim upz[1055] As Double
+Dim upn[21] As Long
+Dim upi[21] As Long
+Dim urepath[21] As Double     ' 追いかけるとき、次に経路を引き直すまでの秒
+Dim ugoalX[21] As Double      ' 引いた経路の行き先（追う相手が離れたら引き直す）
+Dim ugoalZ[21] As Double
+
+'--------------------------------------
+' 格子
+'--------------------------------------
+
+Function CellXOf(x As Double) As Long
+	Dim c As Long
+	c = Int((x - GX0) / GS)
+	If c < 0 Then c = 0
+	If c > GW - 1 Then c = GW - 1
+	CellXOf = c
+End Function
+
+Function CellZOf(z As Double) As Long
+	Dim c As Long
+	c = Int((z - GZ0) / GS)
+	If c < 0 Then c = 0
+	If c > GH - 1 Then c = GH - 1
+	CellZOf = c
+End Function
+
+Function CellCX(c As Long) As Double
+	CellCX = GX0 + ((c Mod GW) + 0.5) * GS
+End Function
+
+Function CellCZ(c As Long) As Double
+	CellCZ = GZ0 + ((c \ GW) + 0.5) * GS
+End Function
+
+Function IsBlockedAt(x As Double, z As Double) As Long
+	IsBlockedAt = gBlk[CellZOf(z) * GW + CellXOf(x)]
+End Function
+
+Sub BuildNavGrid()
+	Dim c As Long, j As Long, x As Double, z As Double, dx As Double, dz As Double, r As Double
+	For c = 0 To GN - 1
+		gBlk[c] = 0
+		x = CellCX(c) : z = CellCZ(c)
+		For j = 0 To g_nObs - 1
+			If obModel[j] < 0 Then Continue
+			dx = x - obx[j] : dz = z - obz[j]
+			r = obr[j] + UNIT_R * 0.8
+			If dx * dx + dz * dz < r * r Then gBlk[c] = 1
+		Next
+	Next
+End Sub
+
+' c が通れなければ、一番近い通れる格子（見つからなければ c のまま）
+Function NearestFree(c As Long) As Long
+	Dim cx As Long, cz As Long, r As Long, x As Long, z As Long, k As Long, best As Long, bestD As Long, d As Long
+	NearestFree = c
+	If gBlk[c] = 0 Then Exit Function
+	cx = c Mod GW : cz = c \ GW
+	For r = 1 To 12
+		best = -1 : bestD = 1000000
+		For z = cz - r To cz + r
+			For x = cx - r To cx + r
+				If x >= 0 And x < GW And z >= 0 And z < GH Then
+					k = z * GW + x
+					If gBlk[k] = 0 Then
+						d = (x - cx) * (x - cx) + (z - cz) * (z - cz)
+						If d < bestD Then
+							bestD = d : best = k
+						End If
+					End If
+				End If
+			Next
+		Next
+		If best >= 0 Then
+			NearestFree = best
+			Exit Function
+		End If
+	Next
+End Function
+
+' (x0, z0) から (x1, z1) まで、通れない格子を通らずにまっすぐ行けるか
+Function LineClear(x0 As Double, z0 As Double, x1 As Double, z1 As Double) As Long
+	Dim d As Double, n As Long, k As Long, t As Double
+	LineClear = 0
+	d = Sqr((x1 - x0) * (x1 - x0) + (z1 - z0) * (z1 - z0))
+	n = Int(d / 0.15) + 1
+	For k = 0 To n
+		t = k / n
+		If IsBlockedAt(x0 + (x1 - x0) * t, z0 + (z1 - z0) * t) <> 0 Then Exit Function
+	Next
+	LineClear = 1
+End Function
+
+'--------------------------------------
+' A*
+'--------------------------------------
+
+' 斜めを 1.414 とした、障害物が無いときの距離（octile）
+Function PathH(a As Long, b As Long) As Double
+	Dim dx As Long, dz As Long
+	dx = Abs((a Mod GW) - (b Mod GW))
+	dz = Abs((a \ GW) - (b \ GW))
+	If dx > dz Then
+		PathH = dx + dz * 0.41421356
+	Else
+		PathH = dz + dx * 0.41421356
+	End If
+End Function
+
+Sub OpenPush(c As Long)
+	asOpen[asOpenN] = c
+	asOpenN = asOpenN + 1
+End Sub
+
+' 候補のうち asF が一番小さいものを取り出す。無ければ -1
+Function OpenPopBest() As Long
+	Dim k As Long, best As Long, bestF As Double
+	OpenPopBest = -1
+	If asOpenN = 0 Then Exit Function
+	best = 0 : bestF = asF[asOpen[0]]
+	For k = 1 To asOpenN - 1
+		If asF[asOpen[k]] < bestF Then
+			bestF = asF[asOpen[k]] : best = k
+		End If
+	Next
+	OpenPopBest = asOpen[best]
+	asOpenN = asOpenN - 1
+	asOpen[best] = asOpen[asOpenN]
+End Function
+
+' 隣 n を、cur から cost で行ける候補として見る
+Sub Relax(cur As Long, n As Long, cost As Double, goal As Long)
+	Dim g As Double
+	If gBlk[n] <> 0 Then Exit Sub
+	If asSt[n] = 2 Then Exit Sub
+	g = asG[cur] + cost
+	If asSt[n] = 1 And g >= asG[n] Then Exit Sub
+	asG[n] = g
+	asF[n] = g + PathH(n, goal)
+	asPar[n] = cur
+	If asSt[n] = 0 Then
+		asSt[n] = 1
+		OpenPush(n)
+	End If
+End Sub
+
+' 格子 s から g までの A*。着いたら 1（asPar をたどれる）。着けなければ 0 で、
+' asBest に、行ける中で g に一番近い格子を残す
+Function AStar(s As Long, g As Long) As Long
+	Dim c As Long, cx As Long, cz As Long, l As Long, r As Long, u As Long, d As Long, bestH As Double, h As Double
+	For c = 0 To GN - 1
+		asSt[c] = 0
+	Next
+	asOpenN = 0
+	asG[s] = 0 : asF[s] = PathH(s, g) : asPar[s] = -1 : asSt[s] = 1
+	OpenPush(s)
+	AStar = 0
+	asBest = s : bestH = PathH(s, g)
+	Do
+		c = OpenPopBest()
+		If c < 0 Then Exit Function
+		If c = g Then
+			AStar = 1
+			Exit Function
+		End If
+		asSt[c] = 2
+		h = PathH(c, g)
+		If h < bestH Then
+			bestH = h : asBest = c
+		End If
+		cx = c Mod GW : cz = c \ GW
+		' 縦横
+		l = 0 : r = 0 : u = 0 : d = 0
+		If cx > 0 Then
+			Relax(c, c - 1, 1, g)
+			If gBlk[c - 1] = 0 Then l = 1
+		End If
+		If cx < GW - 1 Then
+			Relax(c, c + 1, 1, g)
+			If gBlk[c + 1] = 0 Then r = 1
+		End If
+		If cz > 0 Then
+			Relax(c, c - GW, 1, g)
+			If gBlk[c - GW] = 0 Then d = 1
+		End If
+		If cz < GH - 1 Then
+			Relax(c, c + GW, 1, g)
+			If gBlk[c + GW] = 0 Then u = 1
+		End If
+		' 斜めは、両側の縦横が通れるときだけ（角をかすめない）
+		If l <> 0 And d <> 0 Then Relax(c, c - 1 - GW, 1.41421356, g)
+		If r <> 0 And d <> 0 Then Relax(c, c + 1 - GW, 1.41421356, g)
+		If l <> 0 And u <> 0 Then Relax(c, c - 1 + GW, 1.41421356, g)
+		If r <> 0 And u <> 0 Then Relax(c, c + 1 + GW, 1.41421356, g)
+	Loop
+End Function
+
+'--------------------------------------
+' 兵士の経路
+'--------------------------------------
+
+Sub PathPush(i As Long, x As Double, z As Double)
+	If upn[i] >= MAXWP Then Exit Sub
+	upx[i * MAXWP + upn[i]] = x
+	upz[i * MAXWP + upn[i]] = z
+	upn[i] = upn[i] + 1
+End Sub
+
+' 兵士 i に (gx, gz) までの経路を引いて歩かせる
+Sub SetGoal(i As Long, gx As Double, gz As Double)
+	Dim s As Long, g As Long, n As Long, c As Long, k As Long, j As Long, far As Long
+	Dim fx As Double, fz As Double, px As Double, pz As Double
+	upn[i] = 0 : upi[i] = 0
+	ugoalX[i] = gx : ugoalZ[i] = gz
+	utx[i] = gx : utz[i] = gz
+	umove[i] = 1
+	' 行き先が通れない所なら、一番近い通れる格子の真ん中へ
+	fx = gx : fz = gz
+	g = CellZOf(gz) * GW + CellXOf(gx)
+	If gBlk[g] <> 0 Then
+		g = NearestFree(g)
+		fx = CellCX(g) : fz = CellCZ(g)
+		utx[i] = fx : utz[i] = fz
+	End If
+	' まっすぐ行けるなら A* はいらない
+	If LineClear(ux[i], uz[i], fx, fz) <> 0 Then
+		PathPush(i, fx, fz)
+		Exit Sub
+	End If
+	s = NearestFree(CellZOf(uz[i]) * GW + CellXOf(ux[i]))
+	If AStar(s, g) = 0 Then
+		' 行き先へは着けない（囲まれている）: 行ける中で一番近い所まで行く
+		g = asBest
+		fx = CellCX(g) : fz = CellCZ(g)
+		utx[i] = fx : utz[i] = fz
+		If g = s Then
+			umove[i] = 0
+			Exit Sub
+		End If
+	End If
+	' g から s へ逆にたどって asTmp に並べる（asTmp[0] が g）
+	n = 0 : c = g
+	While c >= 0 And n < GN
+		asTmp[n] = c
+		n = n + 1
+		c = asPar[c]
+	Wend
+	' 今の位置から、見通しのきく一番遠い点へ、を繰り返す
+	px = ux[i] : pz = uz[i]
+	k = n - 1
+	While k >= 0
+		far = k
+		For j = 0 To k
+			' j が小さいほど行き先に近い
+			If LineClear(px, pz, CellCX(asTmp[j]), CellCZ(asTmp[j])) <> 0 Then
+				far = j
+				Exit For
+			End If
+		Next
+		If far = 0 Then
+			If LineClear(px, pz, fx, fz) <> 0 Then
+				PathPush(i, fx, fz)
+				Exit Sub
+			End If
+		End If
+		px = CellCX(asTmp[far]) : pz = CellCZ(asTmp[far])
+		PathPush(i, px, pz)
+		k = far - 1
+	Wend
+	PathPush(i, fx, fz)
+End Sub
+
+' 今向かっている点（無ければ 0）
+Function CurWaypoint(i As Long, ByRef x As Double, ByRef z As Double) As Long
+	CurWaypoint = 0
+	If upi[i] >= upn[i] Then Exit Function
+	x = upx[i * MAXWP + upi[i]]
+	z = upz[i * MAXWP + upi[i]]
+	CurWaypoint = 1
+End Function
+
+' 動く相手 (tx, tz) を追う。見通しがあればまっすぐ、無ければ時々経路を引き直す
+Sub ChaseTo(i As Long, tx As Double, tz As Double, dt As Double)
+	Dim dx As Double, dz As Double
+	urepath[i] = urepath[i] - dt
+	If LineClear(ux[i], uz[i], tx, tz) <> 0 Then
+		upn[i] = 0 : upi[i] = 0
+		PathPush(i, tx, tz)
+		utx[i] = tx : utz[i] = tz
+		ugoalX[i] = tx : ugoalZ[i] = tz
+		umove[i] = 1
+		Exit Sub
+	End If
+	dx = tx - ugoalX[i] : dz = tz - ugoalZ[i]
+	If umove[i] = 0 Or urepath[i] <= 0 Or dx * dx + dz * dz > 1.0 Then
+		SetGoal(i, tx, tz)
+		urepath[i] = 0.5
+	End If
+End Sub
