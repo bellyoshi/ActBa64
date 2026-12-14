@@ -1,0 +1,154 @@
+' EditorRename - 文書の右クリック「名前の変更」。名前を探して書き換えるのは ProjectCmd -rename（RenMain.sbp）。
+'   1. 新しい名前を聞く（1 行の入力）
+'   2. 変更のある文書を保存する（ProjectCmd はディスクのファイルを読み書きする）
+'   3. ProjectCmd -rename <文書> <行> <桁> <新しい名前> [-pj <.pj>] を動かす。
+'      終了コード 3（Export の付いた関数）なら「本当に変更しますか？」と尋ね、はいなら -yes を付けて動かし直す。
+'      4（システムのコード = Include の下にかかる）や 2（変えられない）はその理由を出す
+'   4. 出力（変えた行の一覧。行をクリックするとそこへ飛ぶ）をメッセージの欄に出し、開いている文書を読み直す。
+'      前面の文書は元に戻す（Ctrl+Z）で変える前に戻せる
+
+Const IDM_RENAME = 1371
+Const RENAME_EXIT_EXPORT = 3
+Const RENAME_EXIT_SYSTEM = 4
+
+' キャレットの語の始まりの桁（EditorHelp_KeywordAtCursor$ と同じ選び方）。語が無ければ -1
+Function EditorRename_WordCol(ByVal lineNo As Long) As Long
+    Dim lineText As String
+    Dim n As Long, col As Long
+    Dim bp As *Byte
+    EditorRename_WordCol = -1
+    lineText = TextBuf_GetLineText$(lineNo)
+    n = Len(lineText)
+    If n <= 0 Then Exit Function
+    col = TextBuf_CursorIndex() - TextBuf_GetLineStart(lineNo)
+    If col < 0 Then col = 0
+    If col > n Then col = n
+    If col = n And col > 0 Then col = col - 1
+    bp = StrPtr(lineText)
+    col = EditorHelp_SnapIdentCol(bp, col, n)
+    If col < 0 Then Exit Function
+    EditorRename_WordCol = EditorHelp_IdentStart(bp, col)
+End Function
+
+' 変更のある文書（名前の付いたもの）を保存する。保存できなければ 0
+Function EditorRename_SaveAll() As Long
+    Dim i As Long
+    EditorRename_SaveAll = 0
+    If g_docDirty <> 0 Then
+        If EditorDoc_Save(g_activeChild) = 0 Then Exit Function
+    End If
+    For i = 0 To 7
+        If g_docUsed(i) <> 0 And g_docHwnd(i) <> g_activeChild And g_docDirtySlot(i) <> 0 Then
+            If Len(g_docPathSlot(i)) > 0 Then
+                If ProjWriteSlot(i) = 0 Then Exit Function
+            End If
+        End If
+    Next
+    EditorRename_SaveAll = 1
+End Function
+
+Function EditorRename_Args$(newName As String, ByVal lineNo As Long, ByVal col As Long) As String
+    Dim a As String
+    a = "-rename " + EditorBuild_QuoteArg$(g_docPath) + " " + EditorGutter_Num$(lineNo) + " " + EditorGutter_Num$(col)
+    a = a + " " + EditorBuild_QuoteArg$(newName)
+    If Len(g_projectPath) > 0 Then a = a + " -pj " + EditorBuild_QuoteArg$(g_projectPath)
+    EditorRename_Args$ = a
+End Function
+
+' 出力の最後の行（理由）
+Function EditorRename_LastLine$(outText As String) As String
+    Dim e As Long, s As Long
+    e = Len(outText)
+    While e > 0
+        If Mid$(outText, e, 1) <> Chr$(10) And Mid$(outText, e, 1) <> Chr$(13) Then Exit While
+        e = e - 1
+    Wend
+    s = e
+    While s > 0
+        If Mid$(outText, s, 1) = Chr$(10) Then Exit While
+        s = s - 1
+    Wend
+    EditorRename_LastLine$ = Mid$(outText, s + 1, e - s)
+End Function
+
+Sub EditorRename_Run(kw As String)
+    Dim newName As String, args As String, outText As String, crlf As String
+    Dim code As Long, lineNo As Long, col As Long
+    crlf = Chr$(13) + Chr$(10)
+    If g_activeChild = 0 Or g_activeChild = g_hProject Or Len(kw) = 0 Then Exit Sub
+    If Len(g_docPath) = 0 Then UiMsgBox(hMainWnd, UiText$(UI_RENAME_SAVEFIRST), UiText$(UI_RENAME_TITLE)) : Exit Sub
+    lineNo = TextBuf_CursorLine()
+    col = EditorRename_WordCol(lineNo)
+    If col < 0 Then MessageBeep(0) : Exit Sub
+    newName = kw
+    If Ab4D_Input(hMainWnd, UiText$(UI_RENAME_ASK) + " " + kw, newName) = 0 Then Exit Sub
+    If Len(newName) = 0 Or newName = kw Then Exit Sub
+    If EditorRename_SaveAll() = 0 Then Exit Sub
+    args = EditorRename_Args$(newName, lineNo, col)
+    If EditorProjCmd_Run(args, outText, code) = 0 Then UiMsgBox(hMainWnd, outText, UiText$(UI_RENAME_TITLE)) : Exit Sub
+    If code = RENAME_EXIT_EXPORT Then
+        If UiMsgBoxYesNo(hMainWnd, UiText$(UI_RENAME_EXPORT) + crlf + crlf + EditorRename_LastLine$(outText), UiText$(UI_RENAME_TITLE)) = 0 Then Exit Sub
+        args = args + " -yes"
+        If EditorProjCmd_Run(args, outText, code) = 0 Then UiMsgBox(hMainWnd, outText, UiText$(UI_RENAME_TITLE)) : Exit Sub
+    End If
+    MessageWnd_Open(hMainWnd)
+    MessageWnd_SetText("ProjectCmd " + args + crlf + outText)
+    MessageWnd_ScrollTop()
+    If code = 0 Then EditorRename_ReloadAll() : Exit Sub
+    If code = RENAME_EXIT_SYSTEM Then
+        UiMsgBox(hMainWnd, UiText$(UI_RENAME_SYSTEM) + crlf + crlf + EditorRename_LastLine$(outText), UiText$(UI_RENAME_TITLE))
+    Else
+        UiMsgBox(hMainWnd, UiText$(UI_RENAME_FAILED) + crlf + crlf + EditorRename_LastLine$(outText), UiText$(UI_RENAME_TITLE))
+    End If
+End Sub
+
+' ディスクの中身を読む（g_docEncoding は変えない）。enc に文字コード
+Function EditorRename_Load$(path As String, ByRef enc As Long) As String
+    Dim saved As Long
+    saved = g_docEncoding
+    EditorRename_Load$ = EditorDoc_LoadTextFile$(path)
+    enc = g_docEncoding
+    g_docEncoding = saved
+End Function
+
+' 前面の文書。キャレットは同じ行・桁に置き、変える前の中身を元に戻す（Ctrl+Z）で戻せるよう残す
+Sub EditorRename_ReloadActive()
+    Dim text As String
+    Dim enc As Long, lineNo As Long, col As Long
+    text = EditorRename_Load$(g_docPath, enc)
+    If text = TextBuf_GetConfirmed$() Then Exit Sub
+    lineNo = TextBuf_CursorLine()
+    col = TextBuf_CursorIndex() - TextBuf_GetLineStart(lineNo)
+    If g_undoCount <= 0 Then EditorUndo_Reset()
+    TextBuf_SetText(text)
+    TextBuf_MoveCursorTo(TextBuf_IndexFromLineCol(lineNo, col))
+    g_selAnchor = -1
+    EditorUndo_Push(TextBuf_GetConfirmed$())
+    TextBuf_SyncPreferredCol()
+    EditorDoc_ClearDirty()
+    EditorDoc_UpdateTitle(g_activeChild)
+    InvalidateRect(g_activeChild, ByVal 0, FALSE)
+End Sub
+
+' 後ろの文書は、表に出たとき（MdiLoad）に新しい中身を読む
+Sub EditorRename_ReloadSlot(ByVal i As Long)
+    Dim text As String
+    Dim enc As Long
+    text = EditorRename_Load$(g_docPathSlot(i), enc)
+    If text = g_docText(i) Then Exit Sub
+    g_docText(i) = text
+    g_docEncSlot(i) = enc
+    g_docDirtySlot(i) = 0
+    If g_docCursor(i) > Len(text) Then g_docCursor(i) = Len(text)
+    g_docSel(i) = -1
+End Sub
+
+Sub EditorRename_ReloadAll()
+    Dim i As Long
+    If Len(g_docPath) > 0 Then EditorRename_ReloadActive()
+    For i = 0 To 7
+        If g_docUsed(i) <> 0 And g_docHwnd(i) <> g_activeChild Then
+            If Len(g_docPathSlot(i)) > 0 Then EditorRename_ReloadSlot(i)
+        End If
+    Next
+End Sub
