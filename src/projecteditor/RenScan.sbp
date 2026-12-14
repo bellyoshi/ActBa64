@@ -1,0 +1,444 @@
+' RenScan - 名前の変更: ファイルを 1 行ずつ読み、古い名前と新しい名前の出てくる所（字句）を表に取る。
+' 宣言なら、それが大域（Sub / Function / Declare / Const / Dim / Type / Class / Enum / TypeDef / Enum の値）か、
+' 手続きの局所（Dim / Const / 仮引数）か、Type / Class のメンバ（メソッドを含む）かを付ける。
+' システムのファイルは宣言だけを取る。手続きと Type / Class / Enum の塊にも番号を振る。
+
+Const RO_REF = 0         ' 使う所
+Const RO_GLOBAL = 1      ' 大域の宣言
+Const RO_LOCAL = 2       ' 手続きの局所の宣言
+Const RO_MEMBER = 3      ' Type / Class のメンバの宣言
+Const RO_SKIP = 4        ' Declare の仮引数（どこからも使えない名前）
+
+Const RN_OCC_MAX = 65535
+Dim g_roFile(65535) As Long
+Dim g_roOff(65535) As Long       ' ファイルの中の位置（UTF-8 のバイト）
+Dim g_roLine(65535) As Long      ' 行（1 から）
+Dim g_roCol(65535) As Long       ' 行の中のバイト位置（0 から）
+Dim g_roRole(65535) As Long
+Dim g_roProc(65535) As Long      ' 中にいる手続き（外なら -1）
+Dim g_roBlk(65535) As Long       ' 中にいる Type / Class / Enum（外なら -1）
+Dim g_roDot(65535) As Long       ' . か -> の後
+Dim g_roNew(65535) As Long       ' 1 = 新しい名前、0 = 古い名前
+Dim g_roExp(65535) As Long       ' Export の付いた Sub / Function の名前
+Dim g_roPre(65535) As Long       ' . / -> の前の変数の名前の位置（たどれなければ -1）
+Dim g_roPreLen(65535) As Long
+Dim g_roN As Long
+
+' 利用者のファイルの「名前 As 型」の宣言（. / -> の前の変数の型を調べるため）。位置はファイルの中のバイト
+Const RN_DECL_MAX = 65535
+Dim g_rdFile(65535) As Long
+Dim g_rdOff(65535) As Long
+Dim g_rdLen(65535) As Long
+Dim g_rdTOff(65535) As Long
+Dim g_rdTLen(65535) As Long
+Dim g_rdProc(65535) As Long      ' 局所・仮引数ならその手続き、ほかは -1
+Dim g_rdBlk(65535) As Long       ' メンバならその塊、ほかは -1
+Dim g_rdN As Long
+
+Const RN_PROC_MAX = 65535
+Dim g_rpFile(65535) As Long
+Dim g_rpBlk(65535) As Long       ' 手続きを持つ Type / Class（メソッドなら）。無ければ -1
+Dim g_rpLocOld(65535) As Long    ' 古い名前を局所に宣言している
+Dim g_rpLocNew(65535) As Long    ' 新しい名前を局所に宣言している
+Dim g_rpN As Long
+
+Const RN_BLK_MAX = 65535
+Dim g_rbFile(65535) As Long
+Dim g_rbKind(65535) As Long      ' 1 = Type / 2 = Class / 3 = Enum
+Dim g_rbLine(65535) As Long
+Dim g_rbMemOld(65535) As Long    ' 古い名前のメンバがある
+Dim g_rbMemNew(65535) As Long
+Dim g_rbName(65535) As String
+Dim g_rbN As Long
+
+Dim g_rnOld As String
+Dim g_rnNew As String
+Dim g_rnNewOn As Long            ' 新しい名前も取る（大文字小文字だけの変更なら 0）
+
+' 読んでいるファイル
+Dim g_rsFile As Long
+Dim g_rsSys As Long
+Dim g_rsBlk As Long
+Dim g_rsBlkKind As Long
+Dim g_rsProc As Long
+Dim g_rsLine As Long
+Dim g_rsLineStart As Long
+Dim g_rsTr(255) As Long          ' 字句の役（RO_*）
+Dim g_rsTp(255) As Long          ' 字句の手続き
+Dim g_rsExpTok As Long           ' Export の付いた手続きの名前の字句（無ければ -1）
+
+Function Rs_NewProc() As Long
+    Rs_NewProc = -1
+    If g_rpN > RN_PROC_MAX Then g_rnErr = "too many procedures" : Exit Function
+    Rs_NewProc = g_rpN
+    g_rpFile(g_rpN) = g_rsFile
+    g_rpBlk(g_rpN) = -1
+    If g_rsBlkKind = 1 Or g_rsBlkKind = 2 Then g_rpBlk(g_rpN) = g_rsBlk
+    g_rpLocOld(g_rpN) = 0
+    g_rpLocNew(g_rpN) = 0
+    g_rpN = g_rpN + 1
+End Function
+
+Function Rs_NewBlk(ByVal kind As Long, ByVal i As Long) As Long
+    Rs_NewBlk = -1
+    If g_rbN > RN_BLK_MAX Then g_rnErr = "too many types" : Exit Function
+    Rs_NewBlk = g_rbN
+    g_rbFile(g_rbN) = g_rsFile
+    g_rbKind(g_rbN) = kind
+    g_rbLine(g_rbN) = g_rsLine
+    g_rbMemOld(g_rbN) = 0
+    g_rbMemNew(g_rbN) = 0
+    g_rbName(g_rbN) = Enc_CopyBytes$(g_rxBuf + g_rxTs(i), g_rxTl(i))
+    g_rbN = g_rbN + 1
+End Function
+
+Function Rs_IsMod(ByVal i As Long) As Long
+    Rs_IsMod = Rx_TkIs(i, "public") Or Rx_TkIs(i, "private") Or Rx_TkIs(i, "protected") Or Rx_TkIs(i, "static")
+    Rs_IsMod = Rs_IsMod Or Rx_TkIs(i, "virtual") Or Rx_TkIs(i, "override") Or Rx_TkIs(i, "abstract") Or Rx_TkIs(i, "export")
+End Function
+
+Function Rs_IsArgMod(ByVal i As Long) As Long
+    Rs_IsArgMod = Rx_TkIs(i, "byval") Or Rx_TkIs(i, "byref") Or Rx_TkIs(i, "optional") Or Rx_TkIs(i, "paramarray")
+End Function
+
+Function Rs_BlkKindOf(ByVal i As Long) As Long
+    Rs_BlkKindOf = 0
+    If Rx_TkIs(i, "type") <> 0 Then Rs_BlkKindOf = 1
+    If Rx_TkIs(i, "class") <> 0 Then Rs_BlkKindOf = 2
+    If Rx_TkIs(i, "enum") <> 0 Then Rs_BlkKindOf = 3
+End Function
+
+' Dim / Const の名前の役: 手続きの中なら局所、Type / Class の中ならメンバ、ほかは大域
+Function Rs_DeclRole() As Long
+    Rs_DeclRole = RO_GLOBAL
+    If g_rsBlkKind = 1 Or g_rsBlkKind = 2 Then Rs_DeclRole = RO_MEMBER
+    If g_rsProc >= 0 Then Rs_DeclRole = RO_LOCAL
+End Function
+
+Sub Rs_Set(ByVal i As Long, ByVal role As Long)
+    If Rx_Id(i) <> 0 Then g_rsTr(i) = role
+End Sub
+
+' 「[ByVal] 名前 [(..)] As 型」を 1 つ。名前だけに役を付ける（型の名前は使う所）
+Sub Rs_Seg(ByVal a As Long, ByVal e As Long, ByVal role As Long)
+    While a < e And Rs_IsArgMod(a) <> 0
+        a = a + 1
+    Wend
+    If a >= e Then Exit Sub
+    Rs_Set(a, role)
+    If role <> RO_SKIP Then Rs_AddDecl(a, Rs_FindAs(a + 1, e), role)
+End Sub
+
+' [i, e) で括弧の外にある As の番号。無ければ -1
+Function Rs_FindAs(ByVal i As Long, ByVal e As Long) As Long
+    Rs_FindAs = -1
+    While i < e
+        If Rx_TkIs(i, "as") <> 0 Then Rs_FindAs = i : Exit Function
+        If Rx_Depth(Rx_C(i)) > 0 Then i = Rx_SkipGroup(i, e) Else i = i + 1
+    Wend
+End Function
+
+' 名前 n の宣言を、As（a）の後の型の名前と一緒に取る（利用者のファイルだけ）
+Sub Rs_AddDecl(ByVal n As Long, ByVal a As Long, ByVal role As Long)
+    Dim t As Long
+    If g_rsSys <> 0 Or a < 0 Or g_rdN > RN_DECL_MAX Then Exit Sub
+    t = a + 1
+    While Rx_Is1(t, 42) <> 0
+        t = t + 1
+    Wend
+    If Rx_Id(t) = 0 Then Exit Sub
+    g_rdFile(g_rdN) = g_rsFile
+    g_rdOff(g_rdN) = g_rxTs(n)
+    g_rdLen(g_rdN) = g_rxTl(n)
+    g_rdTOff(g_rdN) = g_rxTs(t)
+    g_rdTLen(g_rdN) = g_rxTl(t)
+    g_rdProc(g_rdN) = -1
+    g_rdBlk(g_rdN) = -1
+    If role = RO_LOCAL Then g_rdProc(g_rdN) = g_rsTp(n)
+    If role = RO_MEMBER Then g_rdBlk(g_rdN) = g_rsBlk
+    g_rdN = g_rdN + 1
+End Sub
+
+Sub Rs_Segs(ByVal a As Long, ByVal e As Long, ByVal role As Long)
+    Dim k As Long
+    While a < e
+        k = Rx_Comma(a, e)
+        Rs_Seg(a, k, role)
+        a = k + 1
+    Wend
+End Sub
+
+' i から最初の ( の番号。無ければ e
+Function Rs_FindOpen(ByVal i As Long, ByVal e As Long) As Long
+    While i < e
+        If Rx_Is1(i, 40) <> 0 Then Exit While
+        i = i + 1
+    Wend
+    Rs_FindOpen = i
+End Function
+
+' Declare Sub / Function 名前 Lib ".." (仮引数)
+Sub Rs_Declare(ByVal k As Long, ByVal e As Long)
+    Dim o As Long
+    Rs_Set(k + 2, RO_GLOBAL)
+    o = Rs_FindOpen(k + 3, e)
+    If o < e Then Rs_Segs(o + 1, Rx_SkipGroup(o, e) - 1, RO_SKIP)
+End Sub
+
+' Sub / Function [Export] 名前 [cdecl] (仮引数) [As 型]。前の手続きが閉じていなければ（中身の無いメソッド）閉じる
+Sub Rs_Proc(ByVal k As Long, ByVal e As Long, ByVal exp As Long)
+    Dim n As Long, p As Long, o As Long, i As Long
+    g_rsProc = -1
+    n = k + 1
+    If Rx_TkIs(n, "export") <> 0 And Rx_Id(n + 1) <> 0 Then exp = 1 : n = n + 1
+    If Rx_Id(n) = 0 Then Exit Sub
+    p = Rs_NewProc()
+    If p < 0 Then Exit Sub
+    If g_rpBlk(p) >= 0 Then Rs_Set(n, RO_MEMBER) Else Rs_Set(n, RO_GLOBAL)
+    If exp <> 0 Then g_rsExpTok = n
+    For i = n + 1 To e - 1
+        g_rsTp(i) = p
+    Next
+    o = n + 1
+    While Rx_TkIs(o, "cdecl") <> 0 Or Rx_TkIs(o, "stdcall") <> 0
+        o = o + 1
+    Wend
+    If Rx_Is1(o, 40) <> 0 Then Rs_Segs(o + 1, Rx_SkipGroup(o, e) - 1, RO_LOCAL)
+    g_rsProc = p
+End Sub
+
+' Type / Class / Enum 名前
+Sub Rs_Open(ByVal k As Long, ByVal kind As Long)
+    Rs_Set(k + 1, RO_GLOBAL)
+    g_rsProc = -1
+    g_rsBlk = Rs_NewBlk(kind, k + 1)
+    g_rsBlkKind = kind
+    If g_rsBlk < 0 Then g_rsBlkKind = 0
+End Sub
+
+' End Sub / End Function / End Type / End Class / End Enum（字句を取った後に呼ぶ）
+Sub Rs_End(ByVal i As Long)
+    If Rx_TkIs(i, "sub") <> 0 Or Rx_TkIs(i, "function") <> 0 Then g_rsProc = -1
+    If Rs_BlkKindOf(i) <> 0 Then
+        g_rsProc = -1
+        g_rsBlk = -1
+        g_rsBlkKind = 0
+    End If
+End Sub
+
+' 宣言の語で始まらない文: Enum の中なら値の名前、Type / Class の中で「名前 [(..)] As」ならメンバ
+Sub Rs_Body(ByVal k As Long, ByVal e As Long)
+    Dim m As Long
+    If g_rsProc >= 0 Or Rx_Id(k) = 0 Then Exit Sub
+    If g_rsBlkKind = 3 Then Rs_Set(k, RO_GLOBAL) : Exit Sub
+    If g_rsBlkKind = 0 Then Exit Sub
+    m = k + 1
+    If Rx_Depth(Rx_C(m)) > 0 Then m = Rx_SkipGroup(m, e)
+    If Rx_TkIs(m, "as") = 0 Then Exit Sub
+    Rs_Set(k, RO_MEMBER)
+    Rs_AddDecl(k, m, RO_MEMBER)
+End Sub
+
+' 先頭の語ごとに役を付ける。k は修飾子の後、mods は飛ばした修飾子の数
+Sub Rs_Head(ByVal k As Long, ByVal e As Long, ByVal mods As Long, ByVal exp As Long)
+    Dim kind As Long
+    kind = Rs_BlkKindOf(k)
+    If Rx_TkIs(k, "declare") <> 0 Then
+        Rs_Declare(k, e)
+    ElseIf Rx_TkIs(k, "sub") <> 0 Or Rx_TkIs(k, "function") <> 0 Then
+        Rs_Proc(k, e, exp)
+    ElseIf kind <> 0 And Rx_Id(k + 1) <> 0 Then
+        Rs_Open(k, kind)
+    ElseIf Rx_TkIs(k, "typedef") <> 0 Then
+        Rs_Set(k + 1, RO_GLOBAL)
+    ElseIf Rx_TkIs(k, "const") <> 0 Then
+        Rs_Set(k + 1, Rs_DeclRole())
+    ElseIf Rx_TkIs(k, "dim") <> 0 Then
+        Rs_Segs(k + 1, e, Rs_DeclRole())
+    ElseIf mods > 0 Then
+        Rs_Segs(k, e, Rs_DeclRole())
+    ElseIf Rx_TkIs(k, "end") = 0 Then
+        Rs_Body(k, e)
+    End If
+End Sub
+
+Sub Rs_Stmt(ByVal s As Long, ByVal e As Long)
+    Dim k As Long, mods As Long, exp As Long, i As Long
+    For i = s To e - 1
+        g_rsTr(i) = RO_REF
+        g_rsTp(i) = g_rsProc
+    Next
+    g_rsExpTok = -1
+    k = s
+    mods = 0
+    exp = 0
+    While k < e And Rs_IsMod(k) <> 0
+        If Rx_TkIs(k, "export") <> 0 Then exp = 1
+        k = k + 1
+        mods = mods + 1
+    Wend
+    If k < e Then Rs_Head(k, e, mods, exp)
+    Rs_Record(s, e)
+    If k < e And Rx_TkIs(k, "end") <> 0 Then Rs_End(k + 1)
+End Sub
+
+' 字句 i が古い名前なら 0、新しい名前なら 1、どちらでもなければ -1
+Function Rs_Which(ByVal i As Long) As Long
+    Rs_Which = -1
+    If Rx_Id(i) = 0 Then Exit Function
+    If Rx_EqI(g_rxBuf + g_rxTs(i), g_rxTl(i), g_rnOld) <> 0 Then Rs_Which = 0 : Exit Function
+    If g_rnNewOn = 0 Then Exit Function
+    If Rx_EqI(g_rxBuf + g_rxTs(i), g_rxTl(i), g_rnNew) <> 0 Then Rs_Which = 1
+End Function
+
+Sub Rs_Record(ByVal s As Long, ByVal e As Long)
+    Dim i As Long, w As Long
+    For i = s To e - 1
+        w = Rs_Which(i)
+        If w >= 0 Then
+            If g_rsSys = 0 Or g_rsTr(i) <> RO_REF Then Rs_Add(i, w)
+        End If
+    Next
+End Sub
+
+Sub Rs_Add(ByVal i As Long, ByVal w As Long)
+    Dim n As Long, p As Long
+    If g_roN > RN_OCC_MAX Then g_rnErr = "too many places" : Exit Sub
+    n = g_roN
+    p = g_rsTp(i)
+    g_roFile(n) = g_rsFile
+    g_roOff(n) = g_rxTs(i)
+    g_roLine(n) = g_rsLine
+    g_roCol(n) = g_rxTs(i) - g_rsLineStart
+    g_roRole(n) = g_rsTr(i)
+    g_roProc(n) = p
+    g_roBlk(n) = g_rsBlk
+    g_roDot(n) = Rx_AfterDot(i)
+    g_roNew(n) = w
+    g_roExp(n) = 0
+    If i = g_rsExpTok Then g_roExp(n) = 1
+    Rs_Prefix(n, i)
+    g_roN = g_roN + 1
+    Rs_Flag(n, p, w)
+End Sub
+
+' . / -> の前が「名前」「名前(..)」「名前[..]」で、その前に . / -> が無ければ、その名前を取る
+Sub Rs_Prefix(ByVal n As Long, ByVal i As Long)
+    Dim j As Long
+    g_roPre(n) = -1
+    g_roPreLen(n) = 0
+    If g_roDot(n) = 0 Then Exit Sub
+    j = i - 2
+    If Rx_Is1(i - 1, 46) = 0 Then j = i - 3
+    j = Rs_GroupsBack(j)
+    If j < 0 Or Rx_Id(j) = 0 Or Rx_AfterDot(j) <> 0 Then Exit Sub
+    g_roPre(n) = g_rxTs(j)
+    g_roPreLen(n) = g_rxTl(j)
+End Sub
+
+' 字句 j が ) か ] なら、対応する開き括弧の前の字句（続けて飛ばす）
+Function Rs_GroupsBack(ByVal j As Long) As Long
+    Dim d As Long
+    While j >= 0 And Rx_Depth(Rx_C(j)) < 0
+        d = 0
+        While j >= 0
+            d = d - Rx_Depth(Rx_C(j))
+            j = j - 1
+            If d <= 0 Then Exit While
+        Wend
+    Wend
+    Rs_GroupsBack = j
+End Function
+
+' 局所の宣言なら手続きに、メンバの宣言なら塊に印を付ける
+Sub Rs_Flag(ByVal n As Long, ByVal p As Long, ByVal w As Long)
+    If g_roRole(n) = RO_LOCAL And p >= 0 Then
+        If w = 0 Then g_rpLocOld(p) = 1 Else g_rpLocNew(p) = 1
+    End If
+    If g_roRole(n) = RO_MEMBER And g_rsBlk >= 0 Then
+        If w = 0 Then g_rbMemOld(g_rsBlk) = 1 Else g_rbMemNew(g_rsBlk) = 1
+    End If
+End Sub
+
+Function Rs_SkipSp(p As *Byte, ByVal a As Long, ByVal e As Long) As Long
+    While a < e
+        If (p[a] And &HFF) <> 32 And (p[a] And &HFF) <> 9 Then Exit While
+        a = a + 1
+    Wend
+    Rs_SkipSp = a
+End Function
+
+' #include "x" / #include <x>
+Sub Rs_Include(p As *Byte, ByVal a As Long, ByVal e As Long)
+    Dim c As Long, j As Long
+    a = Rs_SkipSp(p, a + 8, e)
+    If a >= e Then Exit Sub
+    c = p[a] And &HFF
+    If c <> 34 And c <> 60 Then Exit Sub
+    j = a + 1
+    While j < e
+        If (p[j] And &HFF) = 34 Or (p[j] And &HFF) = 62 Then Exit While
+        j = j + 1
+    Wend
+    If j > a + 1 Then Rn_AddInclude(Enc_CopyBytes$(p + a + 1, j - a - 1), c, g_rsFile)
+End Sub
+
+' # で始まる行（#include は読む先に足す）は名前を取らない
+Function Rs_Directive(p As *Byte, ByVal a As Long, ByVal e As Long) As Long
+    Rs_Directive = 0
+    a = Rs_SkipSp(p, a, e)
+    If a >= e Then Exit Function
+    If p[a] <> 35 Then Exit Function
+    Rs_Directive = 1
+    If e - a < 8 Then Exit Function
+    If Rx_EqI(p + a, 8, "#include") <> 0 Then Rs_Include(p, a, e)
+End Function
+
+Sub Rs_Line(p As *Byte, ByVal a As Long, ByVal e As Long)
+    Dim s As Long, i As Long
+    If Rs_Directive(p, a, e) <> 0 Then Exit Sub
+    Rx_Line(p, a, e)
+    s = 0
+    For i = 0 To g_rxTn - 1
+        If Rx_Is1(i, 58) <> 0 Then Rs_Stmt(s, i) : s = i + 1
+    Next
+    If s < g_rxTn Then Rs_Stmt(s, g_rxTn)
+End Sub
+
+Sub Rs_File(ByVal f As Long)
+    Dim p As *Byte
+    Dim n As Long, i As Long, e As Long
+    g_rsFile = f
+    g_rsSys = g_rnSys(f)
+    g_rsBlk = -1
+    g_rsBlkKind = 0
+    g_rsProc = -1
+    g_rsLine = 1
+    n = Len(g_rnText(f))
+    p = StrPtr(g_rnText(f))
+    i = 0
+    While i < n
+        e = i
+        While e < n
+            If p[e] = 10 Then Exit While
+            e = e + 1
+        Wend
+        g_rsLineStart = i
+        Rs_Line(p, i, e)
+        i = e + 1
+        g_rsLine = g_rsLine + 1
+    Wend
+End Sub
+
+' 表のファイルを順に読む（読んでいる間に #include で増える）。システムのファイルは読んだら中身を捨てる
+Sub Rs_All()
+    Dim f As Long
+    f = 0
+    While f < g_rnFileN
+        If Rn_Load(f) <> 0 Then
+            Rs_File(f)
+            If g_rnSys(f) <> 0 Then g_rnText(f) = ""
+        End If
+        f = f + 1
+    Wend
+End Sub
