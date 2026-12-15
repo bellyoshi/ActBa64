@@ -1,0 +1,230 @@
+' RenMain - ProjectCmd -rename <file> <line> <col> <newName> [-pj <project.pj>] [-yes] [-dry]
+' <file> の <line> 行 <col> バイト目（0 から）の名前を <newName> に変える。
+' 局所変数・仮引数はその手続きの中だけ、Type / Class のメンバは宣言と . / -> の後とメソッドの中、
+' ほかは利用者のファイル全部（プロジェクトの #SOURCE とその #include の先。Include の下は除く）。
+' 終了コード: 0 = 変えた、1 = 使い方の誤り、2 = 変えられない、3 = Export の付いた手続き（-yes で変える）、
+'             4 = システムのコード（Include の下）にかかる
+
+Const RN_EXIT_OK = 0
+Const RN_EXIT_ERR = 2
+Const RN_EXIT_EXPORT = 3
+Const RN_EXIT_SYSTEM = 4
+
+Const RM_GLOBAL = 1000000
+Const RM_LOCAL = 2000000
+Const RM_MEMBER = 3000000
+Const RM_DOT = 4000000
+
+Dim g_rnTarget As Long
+Dim g_rnSite(65535) As Long      ' 変える所（g_ro* の番号。ファイルの中の順）
+Dim g_rnSiteN As Long
+Dim g_rnMsg As String
+
+Function Rn_Num$(ByVal n As Long) As String
+    Rn_Num$ = Trim$(Str$(n))
+End Function
+
+Function Rn_Loc$(ByVal o As Long) As String
+    Rn_Loc$ = g_rnPath(g_roFile(o)) + "(" + Rn_Num$(g_roLine(o)) + ")"
+End Function
+
+Function Rn_BlkLoc$(ByVal b As Long) As String
+    Rn_BlkLoc$ = g_rbName(b) + " (" + g_rnPath(g_rbFile(b)) + "(" + Rn_Num$(g_rbLine(b)) + "))"
+End Function
+
+' 塊 b に名前 w（0 = 古い、1 = 新しい）のメンバがあるか
+Function Rn_HasMem(ByVal b As Long, ByVal w As Long) As Long
+    If w = 0 Then Rn_HasMem = g_rbMemOld(b) Else Rn_HasMem = g_rbMemNew(b)
+End Function
+
+Function Rn_HasLoc(ByVal p As Long, ByVal w As Long) As Long
+    If w = 0 Then Rn_HasLoc = g_rpLocOld(p) Else Rn_HasLoc = g_rpLocNew(p)
+End Function
+
+' 字句 o が指すもの: RM_GLOBAL、RM_LOCAL + 手続き、RM_MEMBER + 塊、RM_DOT（どの型のメンバか分からない）。変えられない名前は -1
+Function Rn_Meaning(ByVal o As Long) As Long
+    Dim p As Long, w As Long, role As Long
+    role = g_roRole(o)
+    p = g_roProc(o)
+    w = g_roNew(o)
+    Rn_Meaning = -1
+    If role = RO_SKIP Then Exit Function
+    Rn_Meaning = RM_GLOBAL
+    If role = RO_LOCAL Then Rn_Meaning = RM_LOCAL + p : Exit Function
+    If role = RO_MEMBER Then Rn_Meaning = RM_MEMBER + g_roBlk(o) : Exit Function
+    If role <> RO_REF Then Exit Function
+    If g_roDot(o) <> 0 Then Rn_Meaning = Rn_DotMeaning(o) : Exit Function
+    If p < 0 Then Exit Function
+    If Rn_HasLoc(p, w) <> 0 Then Rn_Meaning = RM_LOCAL + p : Exit Function
+    If g_rpBlk(p) < 0 Then Exit Function
+    If Rn_HasMem(g_rpBlk(p), w) <> 0 Then Rn_Meaning = RM_MEMBER + g_rpBlk(p)
+End Function
+
+Function Rn_DeclIs(ByVal d As Long, ByVal f As Long, ByVal off As Long, ByVal n As Long) As Long
+    Rn_DeclIs = 0
+    If g_rdLen(d) <> n Then Exit Function
+    Rn_DeclIs = Rx_EqI(StrPtr(g_rnText(g_rdFile(d))) + g_rdOff(d), n, Enc_CopyBytes$(StrPtr(g_rnText(f)) + off, n))
+End Function
+
+' 名前（f の off から n バイト）の宣言: 手続き p の局所、p を持つ Class のメンバ、大域の順。無ければ -1
+Function Rn_FindDecl(ByVal f As Long, ByVal off As Long, ByVal n As Long, ByVal p As Long) As Long
+    Dim d As Long, pass As Long, ok As Long
+    Rn_FindDecl = -1
+    For pass = 0 To 2
+        For d = 0 To g_rdN - 1
+            ok = 0
+            If pass = 0 And p >= 0 And g_rdProc(d) = p Then ok = 1
+            If pass = 1 And p >= 0 And g_rdBlk(d) >= 0 Then
+                If g_rdBlk(d) = g_rpBlk(p) Then ok = 1
+            End If
+            If pass = 2 And g_rdProc(d) < 0 And g_rdBlk(d) < 0 Then ok = 1
+            If ok <> 0 Then
+                If Rn_DeclIs(d, f, off, n) <> 0 Then Rn_FindDecl = d : Exit Function
+            End If
+        Next
+    Next
+End Function
+
+' 名前の塊（Type / Class）。古い名前のメンバを持つものを先に。無ければ -1
+Function Rn_BlkNamed(t As String) As Long
+    Dim b As Long
+    Rn_BlkNamed = -1
+    For b = 0 To g_rbN - 1
+        If Lower$(g_rbName(b)) = Lower$(t) Then
+            Rn_BlkNamed = b
+            If g_rbMemOld(b) <> 0 Then Exit Function
+        End If
+    Next
+End Function
+
+' . / -> の前の変数の型の塊。This / Me ならメソッドの Class。分からなければ -1
+Function Rn_DotBlk(ByVal o As Long) As Long
+    Dim f As Long, d As Long, pre As String
+    Rn_DotBlk = -1
+    If g_roPre(o) < 0 Then Exit Function
+    f = g_roFile(o)
+    pre = Lower$(Enc_CopyBytes$(StrPtr(g_rnText(f)) + g_roPre(o), g_roPreLen(o)))
+    If pre = "this" Or pre = "me" Then
+        If g_roProc(o) >= 0 Then Rn_DotBlk = g_rpBlk(g_roProc(o))
+        Exit Function
+    End If
+    d = Rn_FindDecl(f, g_roPre(o), g_roPreLen(o), g_roProc(o))
+    If d < 0 Then Exit Function
+    Rn_DotBlk = Rn_BlkNamed(Enc_CopyBytes$(StrPtr(g_rnText(g_rdFile(d))) + g_rdTOff(d), g_rdTLen(d)))
+End Function
+
+' . / -> の後: 前の変数の型がその名前のメンバを持てばそのメンバ。型が分からないか持たなければ RM_DOT
+Function Rn_DotMeaning(ByVal o As Long) As Long
+    Dim b As Long
+    Rn_DotMeaning = RM_DOT
+    If g_rnSys(g_roFile(o)) <> 0 Then Exit Function
+    b = Rn_DotBlk(o)
+    If b < 0 Then Exit Function
+    If Rn_HasMem(b, g_roNew(o)) <> 0 Then Rn_DotMeaning = RM_MEMBER + b
+End Function
+
+' 字句の位置にある古い名前の番号。無ければ -1
+Function Rn_AtCursor(ByVal f As Long, ByVal lineNo As Long, ByVal col As Long) As Long
+    Dim o As Long
+    Rn_AtCursor = -1
+    For o = 0 To g_roN - 1
+        If g_roFile(o) = f And g_roLine(o) = lineNo And g_roNew(o) = 0 Then
+            If col >= g_roCol(o) And col <= g_roCol(o) + Len(g_rnOld) Then Rn_AtCursor = o : Exit Function
+        End If
+    Next
+End Function
+
+' 検査は、失敗なら g_rnMsg を置いて終了コードを返す。よければ 0
+
+Function Rn_Fail(ByVal code As Long, msg As String) As Long
+    g_rnMsg = msg
+    Rn_Fail = code
+End Function
+
+' 古い名前のメンバを持つ塊のうち、b 以外のもの（無ければ -1）
+Function Rn_OtherMemBlk(ByVal b As Long) As Long
+    Dim k As Long
+    Rn_OtherMemBlk = -1
+    For k = 0 To g_rbN - 1
+        If k <> b And g_rbMemOld(k) <> 0 Then Rn_OtherMemBlk = k : Exit Function
+    Next
+End Function
+
+' 利用者のファイルで、型の分からない . / -> の後の古い名前（無ければ -1）
+Function Rn_DotUnknown() As Long
+    Dim o As Long
+    Rn_DotUnknown = -1
+    For o = 0 To g_roN - 1
+        If g_roNew(o) = 0 And g_roDot(o) <> 0 And g_rnSys(g_roFile(o)) = 0 Then
+            If Rn_Meaning(o) = RM_DOT Then Rn_DotUnknown = o : Exit Function
+        End If
+    Next
+End Function
+
+' . / -> の後を指したとき: そのメンバを持つ塊が 1 つならそれ
+Function Rn_DotTarget() As Long
+    Dim b As Long
+    b = Rn_OtherMemBlk(-1)
+    If b < 0 Then Rn_DotTarget = Rn_Fail(RN_EXIT_ERR, "cannot find the declaration of member " + g_rnOld) : Exit Function
+    g_rnTarget = RM_MEMBER + b
+    Rn_DotTarget = 0
+End Function
+
+Function Rn_CheckMember() As Long
+    Dim b As Long, k As Long, o As Long
+    b = g_rnTarget - RM_MEMBER
+    Rn_CheckMember = 0
+    If g_rnSys(g_rbFile(b)) <> 0 Then Rn_CheckMember = Rn_Fail(RN_EXIT_SYSTEM, g_rnOld + " is a member of " + Rn_BlkLoc$(b) + " in the system Include files") : Exit Function
+    k = Rn_OtherMemBlk(b)
+    If k < 0 Then Exit Function
+    o = Rn_DotUnknown()
+    If o < 0 Then Exit Function
+    Rn_CheckMember = Rn_Fail(RN_EXIT_ERR, g_rnOld + " is also a member of " + Rn_BlkLoc$(k) + ", and the type before ." + g_rnOld + " is not known: " + Rn_Loc$(o))
+End Function
+
+' 大域の名前: 宣言がシステムのファイルにあれば変えない。利用者のファイルにも無ければ変えない
+Function Rn_CheckGlobal() As Long
+    Dim o As Long, user As Long
+    Rn_CheckGlobal = 0
+    user = -1
+    For o = 0 To g_roN - 1
+        If g_roNew(o) = 0 And g_roRole(o) = RO_GLOBAL Then
+            If g_rnSys(g_roFile(o)) <> 0 Then Rn_CheckGlobal = Rn_Fail(RN_EXIT_SYSTEM, g_rnOld + " is declared in the system Include files: " + Rn_Loc$(o)) : Exit Function
+            user = o
+        End If
+    Next
+    If user < 0 Then Rn_CheckGlobal = Rn_Fail(RN_EXIT_ERR, "cannot find the declaration of " + g_rnOld + " (a keyword or built-in name cannot be renamed)")
+End Function
+
+' Export の付いた手続き（DLL の外から呼ばれる）なら、-yes が無いと変えない
+Function Rn_CheckExport(ByVal yes As Long) As Long
+    Dim o As Long
+    Rn_CheckExport = 0
+    If yes <> 0 Or g_rnTarget <> RM_GLOBAL Then Exit Function
+    For o = 0 To g_roN - 1
+        If g_roNew(o) = 0 And g_roExp(o) <> 0 Then Rn_CheckExport = Rn_Fail(RN_EXIT_EXPORT, g_rnOld + " is exported from the DLL (Export): " + Rn_Loc$(o)) : Exit Function
+    Next
+End Function
+
+Function Rn_CheckTarget(ByVal yes As Long) As Long
+    Rn_CheckTarget = 0
+    If g_rnTarget = RM_DOT Then Rn_CheckTarget = Rn_DotTarget()
+    If Rn_CheckTarget <> 0 Then Exit Function
+    If g_rnTarget = RM_GLOBAL Then Rn_CheckTarget = Rn_CheckGlobal()
+    If g_rnTarget >= RM_MEMBER And g_rnTarget < RM_DOT Then Rn_CheckTarget = Rn_CheckMember()
+    If Rn_CheckTarget <> 0 Then Exit Function
+    Rn_CheckTarget = Rn_CheckExport(yes)
+End Function
+
+' 変える所を集める（利用者のファイルだけ）
+Sub Rn_CollectSites()
+    Dim o As Long, m As Long
+    g_rnSiteN = 0
+    For o = 0 To g_roN - 1
+        If g_roNew(o) = 0 And g_rnSys(g_roFile(o)) = 0 Then
+            m = Rn_Meaning(o)
+            If m = RM_DOT And g_rnTarget >= RM_MEMBER And g_rnTarget < RM_DOT Then m = g_rnTarget
+            If m = g_rnTarget Then g_rnSite(g_rnSiteN) = o : g_rnSiteN = g_rnSiteN + 1
+        End If
+    Next
+End Sub
