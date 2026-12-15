@@ -1,0 +1,283 @@
+' ===================================================
+'  ParserBlock - 開いているブロック（For / Do / If / Sub ...）の積み上げ
+' ===================================================
+' 閉じる語（Next / Loop / End Sub ...）が無いまま、ファイルの終わりや外側のブロックの
+' 閉じる語に来たら、ブロックを開いた行で「"For" - "Next" の相互関係が一致しません」にする。
+' 対になるブロックが開いていない閉じる語は、その語の行で同じエラーにする。
+' 積み上げは最上位の文ごとに空にする（エラーで抜けた手続きは Pop しないため）。-pN88 では使わない
+' エラーのときに開いていた外側のブロック（For の閉じていない If など）は「待ち」に残し、
+' 立て直した後に来るその閉じる語（End If など）は黙って読み飛ばす（同じ誤りを 2 度言わない）
+
+Const BLK_FOR = 1
+Const BLK_DO = 2
+Const BLK_WHILE = 3
+Const BLK_IF = 4
+Const BLK_SELECT = 5
+Const BLK_SUB = 6
+Const BLK_FUNC = 7
+Const BLK_WITH = 8
+Const BLK_TYPE = 9
+Const BLK_CLASS = 10
+Const BLK_ENUM = 11
+Const BLK_MAX = 64
+
+Dim g_blkN As Long
+Dim g_blkKind(63) As Long
+' エラーのときの積み上げの写し（最上位の文ごと）と、立て直しの後に来る閉じる語の待ち
+Dim g_blkFailN As Long
+Dim g_blkFail(63) As Long
+Dim g_blkPendN As Long
+Dim g_blkPend(63) As Long
+' 1 なら、待ちの閉じる語を黙って読み飛ばした（syntax error も出さない）
+Dim g_blkQuiet As Long
+' 1 なら、最上位の Sub / Function 自身の End が無い（呼ばれなくてもエラーのまま）
+Dim g_blkNoLazy As Long
+
+' 最上位の文ごと
+Sub BlkReset()
+    g_blkN = 0
+    g_blkFailN = 0
+    g_blkQuiet = 0
+    g_blkNoLazy = 0
+End Sub
+
+' プログラムを読み始めるとき
+Sub BlkResetAll()
+    BlkReset()
+    g_blkPendN = 0
+End Sub
+
+' 積み上げの写しを取る（文の最初のエラーのときだけ）
+Sub BlkSnapshot()
+    Dim i As Long
+    If g_blkFailN <> 0 Then Exit Sub
+    g_blkFailN = g_blkN
+    If g_blkFailN > BLK_MAX Then g_blkFailN = BLK_MAX
+    For i = 0 To g_blkFailN - 1
+        g_blkFail[i] = g_blkKind[i]
+    Next
+End Sub
+
+' 立て直した文の写しを待ちに足す（手続きごと読み飛ばしたときは呼ばない）
+Sub BlkKeepPending()
+    Dim i As Long
+    For i = 0 To g_blkFailN - 1
+        If g_blkPendN < BLK_MAX Then
+            g_blkPend[g_blkPendN] = g_blkFail[i]
+            g_blkPendN = g_blkPendN + 1
+        End If
+    Next
+    g_blkFailN = 0
+End Sub
+
+' 待ちに kind があれば、いちばん後ろの位置。無ければ -1
+Function BlkPendAt(kind As Long) As Long
+    Dim i As Long
+    BlkPendAt = -1
+    For i = 0 To g_blkPendN - 1
+        If g_blkPend[i] = kind Then BlkPendAt = i
+    Next
+End Function
+
+' 待ちの i 番目を除く
+Sub BlkPendDrop(i As Long)
+    Dim j As Long
+    For j = i To g_blkPendN - 2
+        g_blkPend[j] = g_blkPend[j + 1]
+    Next
+    g_blkPendN = g_blkPendN - 1
+End Sub
+
+Sub BlkPush(kind As Long)
+    If g_blkN < BLK_MAX Then g_blkKind[g_blkN] = kind
+    g_blkN = g_blkN + 1
+End Sub
+
+Sub BlkPop()
+    If g_blkN > 0 Then g_blkN = g_blkN - 1
+End Sub
+
+' kind のブロックが開いていれば 1
+Function BlkIsOpen(kind As Long) As Long
+    Dim i As Long, n As Long
+    BlkIsOpen = 0
+    n = g_blkN
+    If n > BLK_MAX Then n = BLK_MAX
+    For i = 0 To n - 1
+        If g_blkKind[i] = kind Then BlkIsOpen = 1
+    Next
+End Function
+
+' End の後ろの語 pos が閉じるブロック。違えば 0
+Function BlkKindOfEndAt(p As *Parser, pos As Long) As Long
+    BlkKindOfEndAt = 0
+    If ParseIdentIsAt(p, pos, "if") <> 0 Then BlkKindOfEndAt = BLK_IF
+    If ParseIdentIsAt(p, pos, "select") <> 0 Then BlkKindOfEndAt = BLK_SELECT
+    If ParseIdentIsAt(p, pos, "sub") <> 0 Then BlkKindOfEndAt = BLK_SUB
+    If ParseIdentIsAt(p, pos, "function") <> 0 Then BlkKindOfEndAt = BLK_FUNC
+    If ParseIdentIsAt(p, pos, "with") <> 0 Then BlkKindOfEndAt = BLK_WITH
+    If ParseIdentIsAt(p, pos, "type") <> 0 Then BlkKindOfEndAt = BLK_TYPE
+    If ParseIdentIsAt(p, pos, "class") <> 0 Then BlkKindOfEndAt = BLK_CLASS
+    If ParseIdentIsAt(p, pos, "enum") <> 0 Then BlkKindOfEndAt = BLK_ENUM
+End Function
+
+' 今の語が閉じる語（Next / Loop / Wend / Else / ElseIf / Case / End 何か）なら、閉じるブロック。違えば 0
+Function BlkCloserKind(p As *Parser) As Long
+    BlkCloserKind = 0
+    If p->n88Mode <> 0 Then Exit Function
+    If ParseIsKw(p, "next") <> 0 Then BlkCloserKind = BLK_FOR
+    If ParseIsKw(p, "loop") <> 0 Then BlkCloserKind = BLK_DO
+    If ParseIsKw(p, "wend") <> 0 Then BlkCloserKind = BLK_WHILE
+    If ParseIsKw(p, "else") <> 0 Or ParseIsKw(p, "elseif") <> 0 Then BlkCloserKind = BLK_IF
+    If ParseIsKw(p, "case") <> 0 Then BlkCloserKind = BLK_SELECT
+    If ParseIsKw(p, "end") = 0 Or ParseIsBareEnd(p) <> 0 Then Exit Function
+    BlkCloserKind = BlkKindOfEndAt(p, p->pos + 1)
+End Function
+
+' 今の語が外側で開いているブロックを閉じる語なら 1（文の並びはそこで止める）
+Function BlkAtOuterCloser(p As *Parser) As Long
+    Dim k As Long
+    BlkAtOuterCloser = 0
+    k = BlkCloserKind(p)
+    If k = 0 Then Exit Function
+    BlkAtOuterCloser = BlkIsOpen(k)
+End Function
+
+Function BlkOpenWord$(kind As Long) As String
+    Select Case kind
+        Case BLK_FOR
+            BlkOpenWord$ = "For"
+        Case BLK_DO
+            BlkOpenWord$ = "Do"
+        Case BLK_WHILE
+            BlkOpenWord$ = "While"
+        Case BLK_IF
+            BlkOpenWord$ = "If"
+        Case BLK_SELECT
+            BlkOpenWord$ = "Select"
+        Case BLK_SUB
+            BlkOpenWord$ = "Sub"
+        Case BLK_FUNC
+            BlkOpenWord$ = "Function"
+        Case BLK_WITH
+            BlkOpenWord$ = "With"
+        Case BLK_TYPE
+            BlkOpenWord$ = "Type"
+        Case BLK_CLASS
+            BlkOpenWord$ = "Class"
+        Case Else
+            BlkOpenWord$ = "Enum"
+    End Select
+End Function
+
+Function BlkCloseWord$(kind As Long) As String
+    Select Case kind
+        Case BLK_FOR
+            BlkCloseWord$ = "Next"
+        Case BLK_DO
+            BlkCloseWord$ = "Loop"
+        Case BLK_WHILE
+            BlkCloseWord$ = "Wend"
+        Case Else
+            BlkCloseWord$ = "End " + BlkOpenWord$(kind)
+    End Select
+End Function
+
+Sub BlkMismatch(srcLine As Long, a As String, b As String)
+    DiagError(srcLine, Tr2$(1189, "'{0}' and '{1}' do not match", a, b))
+End Sub
+
+' kind のブロックが閉じていないエラーを出した。積み上げから kind を除いて写しを取る
+Sub BlkNoteUnclosed(kind As Long)
+    If g_blkN > 0 And g_blkN <= BLK_MAX Then
+        If g_blkKind[g_blkN - 1] = kind Then BlkPop()
+    End If
+    BlkSnapshot()
+    ' 最上位の Sub / Function 自身の End が無いときは、呼ばれない手続きとして捨てない
+    If (kind = BLK_SUB Or kind = BLK_FUNC) And g_parseProcDepth <= 1 Then g_blkNoLazy = 1
+End Sub
+
+' kind のブロックが閉じていない。開いた行 openLine で報告する
+Sub BlkFailUnclosed(p As *Parser, kind As Long, openLine As Long)
+    BlkMismatch(openLine, BlkOpenWord$(kind), BlkCloseWord$(kind))
+    BlkNoteUnclosed(kind)
+    p->err = 1
+End Sub
+
+' 閉じる語が無いとき（p->err が 0 のまま閉じる語の前で止まった）に開いた行で報告する。報告したら 1
+Function BlkCheckClosed(p As *Parser, kind As Long, openLine As Long, closer As String) As Long
+    BlkCheckClosed = 0
+    If p->err <> 0 Then Exit Function
+    If ParseIsKw(p, closer) <> 0 Then Exit Function
+    BlkFailUnclosed(p, kind, openLine)
+    BlkCheckClosed = 1
+End Function
+
+' 対になるブロックが開いていない閉じる語（最上位の Next など）。その行で報告して 1
+Function BlkStrayCloser(p As *Parser) As Long
+    Dim k As Long
+    Dim w As String
+    BlkStrayCloser = 0
+    k = BlkCloserKind(p)
+    If k = 0 Then Exit Function
+    If BlkIsOpen(k) <> 0 Then Exit Function
+    BlkStrayCloser = 1
+    p->err = 1
+    If BlkTakePending(p, k) <> 0 Then Exit Function
+    If k = BLK_FOR Or k = BLK_DO Or k = BLK_WHILE Then
+        w = BlkCloseWord$(k)
+    ElseIf ParseIsKw(p, "end") <> 0 Then
+        w = BlkCloseWord$(k)
+    ElseIf k = BLK_SELECT Then
+        w = "Case"
+    ElseIf ParseIsKw(p, "else") <> 0 Then
+        w = "Else"
+    Else
+        w = "ElseIf"
+    End If
+    BlkMismatch(ParseTokLine(p), BlkOpenWord$(k), w)
+    BlkSnapshot()
+End Function
+
+' 前のエラーで閉じられなかったブロックの閉じる語なら、黙って読み飛ばす印を付けて 1。
+' Else / ElseIf / Case は待ちに残し、End If / End Select などで待ちから除く
+Function BlkTakePending(p As *Parser, k As Long) As Long
+    Dim i As Long
+    BlkTakePending = 0
+    i = BlkPendAt(k)
+    If i < 0 Then Exit Function
+    If ParseIsKw(p, "else") = 0 And ParseIsKw(p, "elseif") = 0 And ParseIsKw(p, "case") = 0 Then BlkPendDrop(i)
+    g_blkQuiet = 1
+    BlkTakePending = 1
+End Function
+
+' Sub / Function の本体に次の Sub / Function が来たら 1（End Sub / End Function が無い）
+Function BlkAtProcHead(p As *Parser, kind As Long) As Long
+    BlkAtProcHead = 0
+    If kind <> BLK_SUB And kind <> BLK_FUNC Then Exit Function
+    If ParseIsKw(p, "sub") <> 0 Or ParseIsKw(p, "function") <> 0 Then BlkAtProcHead = 1
+End Function
+
+' 字句 pos のある論理行（_ で継いだ行をまとめた行）の最初の行
+Function BlkLogLineStart(p As *Parser, pos As Long) As Long
+    Dim lx As *Lexer
+    Dim toks As *Tok
+    Dim i As Long
+    lx = p->lx
+    toks = lx->toks
+    BlkLogLineStart = 1
+    If pos < 0 Or pos >= lx->count Then Exit Function
+    i = pos
+    While i > 0
+        If toks[i - 1].logLine <> toks[pos].logLine Then Exit While
+        i = i - 1
+    Wend
+    BlkLogLineStart = toks[i].srcLine
+End Function
+
+' End の後ろの語（"sub" / "function" / "with"）が閉じるブロック
+Function BlkKindOfName(second As *Byte) As Long
+    BlkKindOfName = BLK_SUB
+    If lstrcmpi(second, "function") = 0 Then BlkKindOfName = BLK_FUNC
+    If lstrcmpi(second, "with") = 0 Then BlkKindOfName = BLK_WITH
+End Function
