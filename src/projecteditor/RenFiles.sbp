@@ -1,0 +1,218 @@
+' RenFiles - 名前の変更（ProjectCmd -rename）が読むファイルの表。
+' 根は .pj の #SOURCE（-pj のとき）と、名前を指したファイル。そこから #include をたどる。
+' Include フォルダーの下はシステムのファイル（宣言を調べるだけで変えない）。
+' Include\default の default.idx / api.idx はいつも読む（コンパイラーが黙って取り込む分）。
+
+Const RN_FILE_MAX = 1023
+Dim g_rnPath(1023) As String
+Dim g_rnSys(1023) As Long
+Dim g_rnText(1023) As String     ' 利用者のファイルの中身（UTF-8）。システムのファイルは読んだあと捨てる
+Dim g_rnEnc(1023) As Long
+Dim g_rnFileN As Long
+Dim g_rnIncDir As String         ' Include フォルダー（区切りで終わる）
+Dim g_rnErr As String
+Dim g_rnSeg(255) As String       ' Rn_Norm$ の作業用
+
+Function Rn_SepC() As Long
+#ifdef _LINUX
+    Rn_SepC = 47
+#else
+    Rn_SepC = 92
+#endif
+End Function
+
+Function Rn_Sep$() As String
+    Rn_Sep$ = Chr$(Rn_SepC())
+End Function
+
+Function Rn_IsSepC(ByVal c As Long) As Long
+    Rn_IsSepC = 0
+    If c = 47 Or c = 92 Then Rn_IsSepC = 1
+End Function
+
+Function Rn_IsAbs(path As String) As Long
+    Rn_IsAbs = 0
+    If Len(path) = 0 Then Exit Function
+    If Rn_IsSepC(Asc(Left$(path, 1))) <> 0 Then Rn_IsAbs = 1
+    If Len(path) >= 2 Then
+        If Mid$(path, 2, 1) = ":" Then Rn_IsAbs = 1
+    End If
+End Function
+
+' パスのフォルダー部分（末尾の区切りを含む。無ければ ""）
+Function Rn_DirOf$(path As String) As String
+    Dim i As Long
+    i = Len(path)
+    While i > 0
+        If Rn_IsSepC(Asc(Mid$(path, i, 1))) <> 0 Then Exit While
+        i = i - 1
+    Wend
+    Rn_DirOf$ = Left$(path, i)
+End Function
+
+' 区切りをこの OS のものにそろえ、. と .. を畳む
+Function Rn_Norm$(path As String) As String
+    Dim n As Long, i As Long, s As Long
+    Dim part As String
+    n = 0
+    s = 1
+    For i = 1 To Len(path) + 1
+        If i > Len(path) Then
+            Rn_NormPush(n, Mid$(path, s, i - s))
+        ElseIf Rn_IsSepC(Asc(Mid$(path, i, 1))) <> 0 Then
+            Rn_NormPush(n, Mid$(path, s, i - s))
+            s = i + 1
+        End If
+    Next
+    part = ""
+    For i = 0 To n - 1
+        If i > 0 Then part = part + Rn_Sep$()
+        part = part + g_rnSeg(i)
+    Next
+    Rn_Norm$ = part
+End Function
+
+' 1 つの区切りの間を積む。先頭（ドライブか、/ の前の空）は残す
+Sub Rn_NormPush(ByRef n As Long, part As String)
+    If n > 255 Then Exit Sub
+    If n > 0 Then
+        If Len(part) = 0 Or part = "." Then Exit Sub
+        If part = ".." And n > 1 Then
+            If g_rnSeg(n - 1) <> ".." Then n = n - 1 : Exit Sub
+        End If
+    End If
+    g_rnSeg(n) = part
+    n = n + 1
+End Sub
+
+Function Rn_Join$(dir As String, rel As String) As String
+    Rn_Join$ = rel
+    If Rn_IsAbs(rel) = 0 Then Rn_Join$ = dir + rel
+    Rn_Join$ = Rn_Norm$(Rn_Join$)
+End Function
+
+Function Rn_Same(a As String, b As String) As Long
+    Rn_Same = 0
+#ifdef _LINUX
+    If a = b Then Rn_Same = 1
+#else
+    If Lower$(a) = Lower$(b) Then Rn_Same = 1
+#endif
+End Function
+
+Function Rn_Exists(path As String) As Long
+    Rn_Exists = 0
+    If Len(path) = 0 Then Exit Function
+    If GetFileAttributes(StrPtr(path)) <> -1 Then Rn_Exists = 1
+End Function
+
+Function Rn_ExeDir$() As String
+    Dim buf[1023] As Byte
+    Dim dir[1023] As Byte
+    ExeModuleFile(VarPtr(buf), 1024)
+    ExeDirOf(VarPtr(buf), VarPtr(dir))
+    Rn_ExeDir$ = MakeStr(VarPtr(dir))
+End Function
+
+' Include フォルダー。ProjectCmd の隣、無ければ一つ上（src\projecteditor から動かしたとき）
+Sub Rn_FindIncDir()
+    Dim dir As String, d As String
+    dir = Rn_ExeDir$()
+    d = "default" + Rn_Sep$() + "default.idx"
+    g_rnIncDir = Rn_Norm$(dir + "Include") + Rn_Sep$()
+    If Rn_Exists(g_rnIncDir + d) <> 0 Then Exit Sub
+    g_rnIncDir = Rn_Norm$(dir + ".." + Rn_Sep$() + "Include") + Rn_Sep$()
+End Sub
+
+Function Rn_IsSysPath(path As String) As Long
+    Rn_IsSysPath = 0
+    If Len(path) < Len(g_rnIncDir) Then Exit Function
+    Rn_IsSysPath = Rn_Same(Left$(path, Len(g_rnIncDir)), g_rnIncDir)
+End Function
+
+Function Rn_FileOf(path As String) As Long
+    Dim i As Long
+    Rn_FileOf = -1
+    For i = 0 To g_rnFileN - 1
+        If Rn_Same(g_rnPath(i), path) <> 0 Then Rn_FileOf = i : Exit Function
+    Next
+End Function
+
+' 表に足して番号を返す（もうあればその番号）。無いファイルは -1
+Function Rn_AddFile(path As String) As Long
+    Dim full As String
+    full = Rn_Norm$(path)
+    Rn_AddFile = Rn_FileOf(full)
+    If Rn_AddFile >= 0 Then Exit Function
+    If g_rnFileN > RN_FILE_MAX Or Rn_Exists(full) = 0 Then Exit Function
+    Rn_AddFile = g_rnFileN
+    g_rnPath(g_rnFileN) = full
+    g_rnSys(g_rnFileN) = Rn_IsSysPath(full)
+    g_rnText(g_rnFileN) = ""
+    g_rnFileN = g_rnFileN + 1
+End Function
+
+' #include の先。c は 34（"x": 読んでいるファイルの隣、無ければ Include）か 60（<x>: Include）
+Sub Rn_AddInclude(spec As String, ByVal c As Long, ByVal from As Long)
+    Dim full As String
+    full = ""
+    If Rn_IsAbs(spec) <> 0 Then
+        full = Rn_Norm$(spec)
+    ElseIf c = 34 Then
+        full = Rn_Join$(Rn_DirOf$(g_rnPath(from)), spec)
+    End If
+    If Rn_Exists(full) = 0 Then full = Rn_Join$(g_rnIncDir, spec)
+    Rn_AddFile(full)
+End Sub
+
+' i 番のファイルを UTF-8 で読む。読めなければ 0
+Function Rn_Load(ByVal i As Long) As Long
+    Dim n As Long, p As *Byte
+    Rn_Load = 0
+    p = LoadFile(StrPtr(g_rnPath(i)), n)
+    If p = 0 Then Exit Function
+    g_rnEnc(i) = Enc_Detect(p, n)
+    g_rnText(i) = Enc_BytesToUtf8$(p, n, g_rnEnc(i))
+    free(p)
+    Rn_Load = 1
+End Function
+
+Function Rn_Save(ByVal i As Long, text As String) As Long
+    Dim n As Long
+    Dim bytes As *Byte
+    Rn_Save = 0
+    bytes = Enc_EncodeText(text, g_rnEnc(i), n)
+    If bytes = 0 Then Exit Function
+    Rn_Save = WriteAll(StrPtr(g_rnPath(i)), bytes, n)
+    free(bytes)
+End Function
+
+' .pj の #SOURCE を根に足す
+Sub Rn_AddPj(pjPath As String)
+    Dim pj As String, t As String, dir As String
+    Dim p As Long, inSrc As Long, n As Long
+    Dim raw As *Byte
+    raw = LoadFile(StrPtr(pjPath), n)
+    If raw = 0 Then g_rnErr = "cannot read " + pjPath : Exit Sub
+    pj = Enc_BytesToUtf8$(raw, n, Enc_Detect(raw, n))
+    free(raw)
+    dir = Rn_DirOf$(Rn_Norm$(pjPath))
+    p = 1
+    inSrc = 0
+    While p <= Len(pj)
+        t = RadLine$(pj, p)
+        If Left$(t, 1) = "#" Then
+            inSrc = 0
+            If Lower$(t) = "#source" Then inSrc = 1
+        ElseIf Len(t) > 0 And Left$(t, 1) <> "'" And inSrc <> 0 Then
+            Rn_AddFile(Rn_Join$(dir, t))
+        End If
+    Wend
+End Sub
+
+Sub Rn_AddDefaults()
+    Dim d As String
+    d = g_rnIncDir + "default" + Rn_Sep$()
+    Rn_AddFile(d + "default.idx")
+    Rn_AddFile(d + "api.idx")
+End Sub
