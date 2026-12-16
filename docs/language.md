@@ -261,7 +261,7 @@ actba64 old.bas -pAB2 -o old.exe
 | `Word` | 2 | 2 | 0〜65535。スカラーの変数・仮引数は Long の枠で、入れるときと読むときに下位 2 バイトへ切り詰める（`65535 + 1` は 0、70000 は 4464）。式の途中は Long と同じ 32bit |
 | `Integer` | 2 | 2 | AB4 と同じ 2 バイトの符号つき整数（-32768〜32767）。変数・仮引数（ByVal / ByRef）・`Type` / `Class` のメンバ・配列・`*Integer`・戻り値（Function / メソッド / Declare / 関数ポインタ）・`x As Integer` で、読むときは符号で広げ、書くときは下位 2 バイトに切り詰める（40000 は -25536）。演算は Long と同じ 32bit |
 | `Single` | 4 | 4 | 四則演算は Double で計算して Single に戻す。`Print` は有効 6 桁（`StrS$`） |
-| `Long` / `DWord` | 4 | 4 | 別名あり。スカラー変数・仮引数・`Type` メンバの `DWord` は、Double へ変換するとき符号なし（0〜4294967295）。整数の演算・`Print` は Long と同じ符号つき。比較は AB 4.24 と同じく、両辺とも符号なし（`DWord` の式か 0 以上の整数のリテラル・`Const`）で片方が `DWord` なら符号なし（`d > 1056`、`d1 < d2`）、`Long` の変数や負の数と比べるときは符号つき。`Type` メンバの `*DWord` / `DWordPtr` の指す先（`m.p[i]`、`m.f[i][j]`）も `DWord`（`Dim p As DWordPtr` の変数の `p[i]` はまだ符号つき） |
+| `Long` / `DWord` | 4 | 4 | 別名あり。スカラー変数・仮引数・`Type` メンバの `DWord` は、Double へ変換するとき符号なし（0〜4294967295）。整数の演算は Long と同じ 32bit。`Print` / `Str$` は AB 4.24 と同じく符号なし（`DWord` の式、2147483648 以上の 32bit のリテラル、それらと 0 以上のリテラル・`Const` の `+` `-` `*` `And` `Or` `Xor`。4000000000 は 4000000000。`Function As DWord` の戻り値はまだ符号つき）。比較は AB 4.24 と同じく、両辺とも符号なし（`DWord` の式か 0 以上の整数のリテラル・`Const`）で片方が `DWord` なら符号なし（`d > 1056`、`d1 < d2`）、`Long` の変数や負の数と比べるときは符号つき。`Type` メンバの `*DWord` / `DWordPtr` の指す先（`m.p[i]`、`m.f[i][j]`）も `DWord`（`Dim p As DWordPtr` の変数の `p[i]` はまだ符号つき） |
 | `Double` | 8 | **8** | IEEE 倍精度。加減乗除・比較・`Function As Double` / Double 仮引数、配列要素、UDT フィールドは 64bit と `-actba32` の両方。32bit の値は `edx:eax` |
 | `Enum` 名 | 4 | 4 | 列挙。メンバは整数定数（[§3.4](#34-enum)） |
 | `HANDLE` / `HWND` 等 | 4 | **8** | 64bit は `VoidPtr` / `*T`（`HFILE` は 4 のまま） |
