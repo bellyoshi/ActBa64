@@ -1,5 +1,18 @@
 # リリースノート
 
+## v0.3.3（v0.3.2 からの変更点）
+
+`TRUE` / `FALSE` を、綴りどおりにしか読まないようにした更新です。
+
+### ProjectEditor
+
+- 色付け・補完・名前の変更のキーワードから `true` / `false` を外しました。`TRUE` / `FALSE` は Include の `Const TRUE = 1` / `Const FALSE = 0` で、`common\bool.abp` の `true`（-1）/ `false`（0）とは別のものです。補完には Include とソースの定義から出ます。
+
+### コンパイラー
+
+- 組込みの `TRUE` / `FALSE` を、大文字小文字の違う綴り（`True`、`true` など）では読まないようにしました。AB4.24 と同じく `"True" 無効な識別子です` のエラーになります。v0.3.2 では `Print True` も `Print true` も 1 を書いていました。ソースで `Const true = -1` などと定義した名前は、今までどおり使えます。
+- Include の `Forms`（`CheckBox` / `RadioButton` / `Control` / `OpenFileDialog` など）とサンプルの viewer で書いていた `True` / `False` を `TRUE` / `FALSE` にしました（値は同じ 1 / 0）。
+
 ## v0.3.2（v0.3.1 からの変更点）
 
 N88 プロンプトの窓の `Input` で日本語を正しく入れられるようにし、`Byte` / `Word` / `DWord` の値を AB4.24 と同じにする更新です。
