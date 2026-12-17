@@ -1,4 +1,4 @@
-' N88 の Input。UI スレッドの WM_CHAR を 1 行に貯め、Enter まで待つ。入力中は入力位置にキャレットを出す。
+' N88 の Input。UI スレッドの WM_CHAR（UTF-16）を UTF-8 の 1 行に貯め、Enter まで待つ。入力中は入力位置にキャレットを出す。
 
 ' Windows（窓・GDI）だけ。-linux は n88tty.abp
 #ifndef _LINUX
@@ -45,44 +45,111 @@ Sub N88_OnEnter()
     SetEvent(g_n88LineEv)
 End Sub
 
-Sub N88_EchoChar(ch As Long)
-    Dim buf(1) As Byte
-    buf[0] = ch
-    buf[1] = 0
-    N88_PrintStay(VarPtr(buf))
+Dim g_n88HiSur As Long
+
+' 文字コード cp を UTF-8 にして buf へ。バイト数を返す
+Function N88_Utf8Enc(cp As Long, buf As *Byte) As Long
+    If cp < &H80 Then
+        buf[0] = cp
+        N88_Utf8Enc = 1
+        Exit Function
+    End If
+    If cp < &H800 Then
+        buf[0] = &HC0 Or (cp \ 64)
+        buf[1] = &H80 Or (cp And &H3F)
+        N88_Utf8Enc = 2
+        Exit Function
+    End If
+    If cp < &H10000 Then
+        buf[0] = &HE0 Or (cp \ 4096)
+        buf[1] = &H80 Or ((cp \ 64) And &H3F)
+        buf[2] = &H80 Or (cp And &H3F)
+        N88_Utf8Enc = 3
+        Exit Function
+    End If
+    buf[0] = &HF0 Or (cp \ 262144)
+    buf[1] = &H80 Or ((cp \ 4096) And &H3F)
+    buf[2] = &H80 Or ((cp \ 64) And &H3F)
+    buf[3] = &H80 Or (cp And &H3F)
+    N88_Utf8Enc = 4
+End Function
+
+' 消す桁を塗る色。背景が透明（-1）なら窓の地の黒
+Function N88_EraseRgb() As Long
+    N88_EraseRgb = 0
+    If g_n88BackCol >= 0 Then N88_EraseRgb = ColorCode(g_n88BackCol)
+End Function
+
+Sub N88_FillCells(hdc As HDC, cells As Long, br As HBRUSH)
+    Dim rc As RECT
+    If hdc = 0 Then Exit Sub
+    rc.left = g_n88CurX * N88_CHAR_W
+    rc.top = g_n88CurY * N88_CHAR_H
+    rc.right = rc.left + cells * N88_CHAR_W
+    rc.bottom = rc.top + N88_CHAR_H
+    FillRect(hdc, VarPtr(rc), br)
 End Sub
 
-Sub N88_EchoSpace()
-    Dim buf(1) As Byte
-    buf[0] = 32
-    buf[1] = 0
-    N88_PutText(VarPtr(buf))
-End Sub
-
-Sub N88_EchoBack()
-    If g_n88CurX <= 0 Then Exit Sub
-    g_n88CurX = g_n88CurX - 1
-    N88_EchoSpace()
+' 入力位置を cells 桁戻し、その桁を背景で塗る（空白を描くだけでは透明な背景のとき消えない）
+Sub N88_EraseCells(cells As Long)
+    Dim br As HBRUSH
+    Dim hdc As HDC
+    g_n88CurX = g_n88CurX - cells
+    If g_n88CurX < 0 Then g_n88CurX = 0
+    br = CreateSolidBrush(N88_EraseRgb())
+    If br = 0 Then Exit Sub
+    N88_Lock()
+    N88_FillCells(g_n88MemDC, cells, br)
+    hdc = GetDC(g_n88Hwnd)
+    N88_FillCells(hdc, cells, br)
+    ReleaseDC(g_n88Hwnd, hdc)
+    N88_Unlock()
+    DeleteObject(br)
 End Sub
 
 Sub N88_OnBack()
-    If N88_LineBack() = 0 Then Exit Sub
+    Dim cells As Long
+    cells = N88_LineBackChar()
+    If cells = 0 Then Exit Sub
     N88_CaretBeforeDraw()
-    N88_EchoBack()
+    N88_EraseCells(cells)
     N88_CaretAfterDraw()
 End Sub
 
-Sub N88_OnPrintable(ch As Long)
-    If N88_LineAdd(ch) = 0 Then Exit Sub
+Sub N88_OnPrintable(cp As Long)
+    Dim buf(4) As Byte
+    Dim n As Long
+    n = N88_Utf8Enc(cp, VarPtr(buf))
+    buf[n] = 0
+    If N88_LineAddBytes(VarPtr(buf), n) = 0 Then Exit Sub
     N88_CaretBeforeDraw()
-    N88_EchoChar(ch)
+    N88_PrintStay(VarPtr(buf))
     N88_CaretAfterDraw()
 End Sub
 
+' UTF-16 の下位サロゲート。前の上位とあわせて 1 文字にする
+Sub N88_OnLowSur(ch As Long)
+    Dim hi As Long
+    hi = g_n88HiSur
+    g_n88HiSur = 0
+    If hi = 0 Then Exit Sub
+    N88_OnPrintable(&H10000 + (hi - &HD800) * 1024 + (ch - &HDC00))
+End Sub
+
+' ch は WM_CHAR の UTF-16 の 1 単位（窓は Unicode の窓）
 Sub N88_OnChar(ch As Long)
     If ch = N88_CH_CR Or ch = N88_CH_LF Then N88_OnEnter()
     If ch = N88_CH_BS Then N88_OnBack()
-    If ch >= 32 Then N88_OnPrintable(ch)
+    If ch < 32 Or ch = 127 Then Exit Sub
+    If ch >= &HD800 And ch <= &HDBFF Then
+        g_n88HiSur = ch
+        Exit Sub
+    End If
+    If ch >= &HDC00 And ch <= &HDFFF Then
+        N88_OnLowSur(ch)
+        Exit Sub
+    End If
+    N88_OnPrintable(ch)
 End Sub
 
 Function N88_OnMsg(message As DWord, wParam As WPARAM) As Long
@@ -92,7 +159,7 @@ Function N88_OnMsg(message As DWord, wParam As WPARAM) As Long
     If message = WM_KEYDOWN And g_n88InputOn = 0 Then N88_TakeKey(wParam)
     If message <> WM_CHAR Then Exit Function
     If g_n88InputOn = 0 Then Exit Function
-    N88_OnChar(wParam And 255)
+    N88_OnChar(wParam And &HFFFF)
     N88_OnMsg = 1
 End Function
 #endif
