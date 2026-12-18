@@ -52,7 +52,7 @@ Print a              ' hello world（AB 4.24 / ActBa64 とも）
 
 ### 小文字 `true` / `false`
 
-AB 4.20 では **`true` / `false` は識別子として無効**。ActBa64 も **`TRUE` / `FALSE`（大文字）のみ**組み込み。小文字は未定義変数としてエラーになる。
+AB 4.20 / 4.24 では **`true` / `false` は識別子として無効**。ActBa64 も **`TRUE` / `FALSE`（大文字）のみ**組み込みで、綴りどおりにしか当たらない（v0.3.3 から）。`True` / `true` / `False` などは AB 4.24 と同じく `"True" is not a valid identifier`（無効な識別子です）のエラーになる（回帰: `test/t_true_case.abp`）。
 
 #### 解決策
 
@@ -66,4 +66,6 @@ Const false = 0
 
 ### 識別子の大小区別（AB 4.20 同様）
 
-**定数・変数・Sub/Function・Declare 名・Type/Class 名**は定義どおりの綴りで参照する（`TRUE` ≠ `true`、`Foo` ≠ `foo`）。**言語キーワード**、**組み込みランタイム**（`FillMemory` / `memcpy` / `malloc` 等）だけ大小無視。Win32 API は `api.idx` の Declare 名（および Alias の裸名）と一致させる。
+組み込みの `TRUE` / `FALSE` は定義どおりの綴りで参照する（`TRUE` ≠ `True` ≠ `true`）。**言語キーワード**、**組み込みランタイム**（`FillMemory` / `memcpy` / `malloc` 等）は大小無視。Win32 API は `api.idx` の Declare 名（および Alias の裸名）と一致させる。
+
+ActBa64 は、型・フィールド・メソッド名を大小無視で、関数・`Declare`・ソースの `Const` を完全一致のあと大小無視で探す（AB 4.20 より緩い。[different.md](./different.md) の「名前の大文字小文字」）。AB4 と両方で使うソースでは、定義どおりの綴りで書く。

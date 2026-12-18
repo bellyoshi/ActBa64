@@ -10,11 +10,11 @@ ActiveBasic 4.20 / 4.24 では動いていても（あるいは動いている�
 | `calloc` した vtable を `SetDWord(obj, vtable)` でオブジェクトの先頭へ入れる | `-actba32` は AB4 と同じに動く（捨て引数に `This` が入る）。64bit は捨て引数の分だけ引数がずれ、`DWord` で番地が切れる | `-actba32` ならそのまま。64bit も使うなら [§1](#1-vtable-を自分で埋めるコード--virtual-と-override) |
 | 引数の数が関数ポインタの型と合わないコールバック | `-actba32` でスタックの片付けがずれる。余分な引数にはごみが入る | [`cdecl` と、引数の数を合わせる](#2-引数の数が合わないコールバック--cdecl) |
 
-### v0.2.3 からそのまま動くもの
+### いまはそのまま動くもの
 
-次の AB4 の書き方は、以前の ActBa64 では直す必要がありましたが、v0.2.3 からは AB 4.24 と同じに動きます（[release-notes.md](./release-notes.md)）。直さなくてかまいません。
+次の AB4 の書き方は、以前の ActBa64 では直す必要がありましたが、いまは AB 4.24 と同じに動きます（多くは v0.2.3 から。どの版からかは [release-notes.md](./release-notes.md)）。直さなくてかまいません。
 
-| 書き方 | v0.2.2 までの ActBa64 | v0.2.3 |
+| 書き方 | 以前の ActBa64 | いま |
 |---|---|---|
 | `calloc` した vtable に `AddressOf(obj->Method)` を並べ、`SetDWord(obj, vtable)` で入れて、宣言だけの `Virtual` から呼ぶ（メソッドの先頭に `This` を受ける捨て引数） | 捨て引数に 1 つ目の実引数が入り、引数が 1 つずつずれた | `-actba32` は AB4 と同じく、捨て引数に `This` が入る（64bit は捨て引数なし。[§1](#1-vtable-を自分で埋めるコード--virtual-と-override)） |
 | `Const POF_TRNSALP&HA = &H00040000`、`Type BITMAPINFO&HEADER`、`bi&Height As Long`（`0x` を `&H` に置き換えたヘッダー） | 構文エラー | 名前に `&` を書ける。`Const` の名前はほかの `Const` の式の中で、`Type` とメンバの名前はどこでも使える（[language.md §3.1](./language.md#31-const--dim)） |
@@ -26,6 +26,10 @@ ActiveBasic 4.20 / 4.24 では動いていても（あるいは動いている�
 | `If d1 > d2 Then`（`DWord` どうしの比較） | いつも符号つきで比べた（`&HBAADF00D > 1056` が偽） | AB4 と同じく符号なし |
 | `MapData.Layer[i][j]`（メンバのポインタの配列の指す先）、`mapChip[n]`（`*HANDLE` のメンバ） | コード生成のエラー。`*HANDLE` の添字は 1 バイトずつ | 指す先の型の大きさで読み書きする |
 | `Const DX_PHI_F = 3.14159… As Single`、`/*#ifdef … #endif*/`（DxLib.sbp） | エラー | AB4 と同じに読む |
+| `b = 255: b = b + 1`（`Byte` / `Word` の変数があふれるのを当てにする） | 値の幅で切り詰めなかった（v0.3.1 まで） | AB4 と同じく 0（v0.3.2） |
+| `Print d`、`Str$(d)`（`DWord` が 2147483648 以上） | 負の数で書いた（v0.3.1 まで） | AB4 と同じく符号なし（v0.3.2） |
+| `GetByte(" A" + n)`（文字列リテラル + 数） | 型が違いますのエラー（v0.3.1） | AB4 と同じくポインタの足し算（v0.3.2） |
+| `Print True`、`x = true`（`Const` の無い `True` / `true`） | 組み込みの `TRUE` として 1（v0.3.2 まで） | AB4 と同じく「無効な識別子です」のエラー（v0.3.3）。`TRUE` と書くか、`Const true = -1` を定義する |
 
 ---
 
