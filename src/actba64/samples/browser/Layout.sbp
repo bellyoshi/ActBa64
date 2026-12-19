@@ -1,5 +1,5 @@
 ' Layout.sbp - スタイルの付いた DOM から、箱と文字の位置・大きさを決める（レイアウト）
-'   HtmlToken.sbp / Dom.sbp / CssToken.sbp / CssParse.sbp / Style.sbp を先に #include しておくこと
+'   HtmlToken.sbp / Dom.sbp / CssToken.sbp / CssParse.sbp / Style.sbp / Font.sbp を先に #include しておくこと
 '
 '   LayLayout(doc, width)   幅 width（px）の画面にページを並べる。先に StyCompute(doc) をしておく
 '
@@ -19,6 +19,7 @@
 '     高さは中身の高さ（height があればその高さ）。
 '   - インライン（文字・b・a など）は、左から右へ並べ、右の端を越えたら次の行へ
 '     折り返す。英数字は空白のところで、日本語などは 1 文字ごとに折り返せる。
+'     ただし 。、）」 などは行の始めに、（「 などは行の終わりに来ないようにする（禁則）。
 '     続いた空白は 1 つにし、行の始めと終わりの空白は捨てる（white-space: normal）。
 '   - 1 行の高さは、その行でいちばん大きい文字の 1.25 倍。文字は行の下にそろえる。
 '   - <br> で行を変える。
@@ -26,8 +27,9 @@
 '   本との違い: 本は 1 つのテキストを 1 つの箱にして折り返すが、ここでは
 '   いくつもの要素にまたがった文字を 1 つの流れとして行に詰める。
 '
-'   文字の幅（LayMeasure）: いまは決まった幅で数える（英数字は大きさの半分、
-'   それ以外は大きさと同じ）。画面に描くときに、本当のフォントの幅に替える。
+'   文字の幅（LayMeasure）: LayMeasureDC に DC を入れておくと、Font.sbp のフォントで
+'   本当の幅を測る（画面に描くとき）。0 なら決まった幅で数える（英数字は大きさの半分、
+'   それ以外は大きさと同じ。テストで使う）。
 '
 '   まだしないこと: margin / padding / border、text-align、inline-block、float、表。
 
@@ -52,6 +54,7 @@ Dim LayFragH[LAY_MAX_FRAGS] As Long
 
 Dim LayPageHeight As Long
 Dim LayError As String
+Dim LayMeasureDC As HDC        ' 0 なら決まった幅で数える
 
 ' 並べている途中の状態（今のブロックの中）
 Dim g_layLeft As Long          ' 行の左の端
@@ -82,7 +85,15 @@ End Function
 
 ' p の a バイト目から b バイト目の手前までの幅（大きさ fontSize、太字 bold）
 Function LayMeasure(p As *Byte, a As Long, b As Long, fontSize As Long, bold As Long) As Long
-    Dim i As Long, w As Long, half As Long
+    Dim i As Long, w As Long, half As Long, sz As SIZE
+    If LayMeasureDC <> 0 Then
+        ' 本当のフォントで測る
+        SelectObject(LayMeasureDC, FontGet(fontSize, bold, 0))
+        sz.cx = 0
+        GetTextExtentPoint32(LayMeasureDC, p + a, b - a, sz)
+        LayMeasure = sz.cx
+        Exit Function
+    End If
     half = fontSize \ 2
     w = 0
     i = a
@@ -96,6 +107,13 @@ Function LayMeasure(p As *Byte, a As Long, b As Long, fontSize As Long, bold As 
         End If
     Wend
     LayMeasure = w
+End Function
+
+' 空白 1 つの幅
+Function LaySpaceWidth(fontSize As Long, bold As Long) As Long
+    Dim sp As String
+    sp = " "
+    LaySpaceWidth = LayMeasure(StrPtr(sp), 0, 1, fontSize, bold)
 End Function
 
 ' --- 行 ---
@@ -129,6 +147,44 @@ End Sub
 
 ' --- 文字 ---
 
+' i から始まる 1 文字の終わり
+Function LayCharEnd(p As *Byte, i As Long, n As Long) As Long
+    LayCharEnd = i + LayCharBytes(p[i])
+    If LayCharEnd > n Then LayCharEnd = n
+End Function
+
+' p の a から b の手前まで（1 文字、4 バイトまで）を文字にする
+Function LayCharText(p As *Byte, a As Long, b As Long) As String
+    Dim r As String, i As Long
+    r = ""
+    For i = a To b - 1
+        r = r + Chr$(p[i])
+    Next i
+    LayCharText = r
+End Function
+
+' i から始まる文字は、行の始めに来てはいけない文字か（。、）」 や . , ) など）
+Function LayNoBreakBefore(p As *Byte, i As Long, n As Long) As Long
+    Dim e As Long, c As Long
+    LayNoBreakBefore = 0
+    c = p[i]
+    If c < &H80 Then
+        Select Case c
+        Case &H2E, &H2C, &H29, &H21, &H3F, &H3A, &H3B, &H5D, &H7D   ' . , ) ! ? : ; ] }
+            LayNoBreakBefore = 1
+        End Select
+        Exit Function
+    End If
+    e = LayCharEnd(p, i, n)
+    If InStr(1, "|。|、|，|．|）|」|』|】|〕|］|｝|！|？|：|；|ー|…|‥|ゃ|ゅ|ょ|っ|ャ|ュ|ョ|ッ|ぁ|ぃ|ぅ|ぇ|ぉ|ァ|ィ|ゥ|ェ|ォ|", "|" + LayCharText(p, i, e) + "|") > 0 Then LayNoBreakBefore = 1
+End Function
+
+' a から b の手前までの文字は、開きかっこ（（「『【〔［｛）か
+Function LayIsOpenBracket(p As *Byte, a As Long, b As Long) As Long
+    LayIsOpenBracket = 0
+    If InStr(1, "|（|「|『|【|〔|［|｛|", "|" + LayCharText(p, a, b) + "|") > 0 Then LayIsOpenBracket = 1
+End Function
+
 ' 1 語（a から b の手前まで）を置く
 Sub LayPlaceWord(t As Long, p As *Byte, a As Long, b As Long)
     Dim fs As Long, w As Long, spaceW As Long, lh As Long, f As Long
@@ -136,7 +192,7 @@ Sub LayPlaceWord(t As Long, p As *Byte, a As Long, b As Long)
     lh = (fs * 5) \ 4
     w = LayMeasure(p, a, b, fs, StyBold[t])
     spaceW = 0
-    If g_layPendingSpace And g_layLineUsed Then spaceW = fs \ 2
+    If g_layPendingSpace And g_layLineUsed Then spaceW = LaySpaceWidth(fs, StyBold[t])
     ' 入らなければ折り返す（行の最初の語は、はみ出しても置く）
     If g_layLineUsed And g_layPenX + spaceW + w > g_layRight Then
         LayEndLine()
@@ -201,7 +257,16 @@ Sub LayText(t As Long)
                 ' 日本語など: 1 文字ずつ
                 j = i + LayCharBytes(c)
                 If j > n Then j = n
+                ' 「（ のような開きかっこは、次の文字と離さない
+                If LayIsOpenBracket(p, i, j) And j < n Then
+                    If HtmlIsSpace(p[j]) = 0 Then j = LayCharEnd(p, j, n)
+                End If
             End If
+            ' 。、）」 のように行の始めに来てはいけない文字は、前の語にくっつける（禁則）
+            While j < n
+                If LayNoBreakBefore(p, j, n) = 0 Then Exit While
+                j = LayCharEnd(p, j, n)
+            Wend
             ' 空白なしで続く語は、同じかたまりを伸ばせる。空白があっても同じ行なら伸ばす
             LayPlaceWord(t, p, i, j)
             If Len(LayError) > 0 Then Exit Sub
