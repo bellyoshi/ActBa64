@@ -28,6 +28,11 @@
 '     続いた空白は 1 つにし、行の始めと終わりの空白は捨てる（white-space: normal）。
 '   - 1 行の高さは、その行でいちばん大きい文字の 1.25 倍。文字は行の下にそろえる。
 '   - <br> で行を変える。
+'   - <img> は、行の中に 1 つの大きな文字のように置く（下を文字の下にそろえる）。
+'     display: block ならブロックの箱になり、margin・border・padding も効く（中身は画像だけ）。大きさは CSS の width / height、なければ属性の
+'     width / height、なければ画像の大きさ（LayIntrinsicW / H。Image.sbp が入れる）。
+'     片方だけ決まっていれば縦横の比を保つ。画像がないときは alt の文字が入る大きさの箱にする。
+'     文字のかたまりと同じ LayFrag* に入り、LayFragNode がその <img> の要素になる。
 '   - 行を終えるとき、ブロックの text-align が right なら右の端に、center なら真ん中に、
 '     その行の文字をまとめてずらす。
 '
@@ -63,6 +68,8 @@ Dim LayFragH[LAY_MAX_FRAGS] As Long
 Dim LayPageHeight As Long
 Dim LayError As String
 Dim LayMeasureDC As HDC        ' 0 なら決まった幅で数える
+Dim LayIntrinsicW[DOM_MAX_NODES] As Long   ' <img> の画像の大きさ（0 ならわからない）
+Dim LayIntrinsicH[DOM_MAX_NODES] As Long
 
 ' 並べている途中の状態（今のブロックの中）
 Dim g_layLeft As Long          ' 行の左の端
@@ -305,6 +312,86 @@ Sub LayText(t As Long)
     Wend
 End Sub
 
+' --- 画像 ---
+
+' 属性の値を px の数として読む（"120" や "120px"）。読めなければ -1
+Function LayAttrPx(n As Long, name As String) As Long
+    Dim v As String, i As Long, c As String
+    LayAttrPx = -1
+    v = DomGetAttr(n, name)
+    If Right$(v, 2) = "px" Then v = Left$(v, Len(v) - 2)
+    If Len(v) = 0 Then Exit Function
+    For i = 1 To Len(v)
+        c = Mid$(v, i, 1)
+        If c < "0" Or c > "9" Then Exit Function
+    Next i
+    LayAttrPx = Val(v)
+End Function
+
+' <img> の大きさを決める。結果は g_layImgW / g_layImgH
+Dim g_layImgW As Long
+Dim g_layImgH As Long
+Sub LayImageSize(n As Long)
+    Dim w As Long, h As Long, iw As Long, ih As Long, alt As String
+    w = StyWidth[n]
+    h = StyHeight[n]
+    If w = STY_AUTO Then w = LayAttrPx(n, "width")
+    If h = STY_AUTO Then h = LayAttrPx(n, "height")
+    iw = LayIntrinsicW[n]
+    ih = LayIntrinsicH[n]
+    If iw > 0 And ih > 0 Then
+        If w < 0 And h < 0 Then
+            w = iw
+            h = ih
+        ElseIf w < 0 Then
+            w = (h * iw + ih \ 2) \ ih
+        ElseIf h < 0 Then
+            h = (w * ih + iw \ 2) \ iw
+        End If
+    Else
+        ' 画像がない: alt の文字が入る大きさ
+        alt = DomGetAttr(n, "alt")
+        If w < 0 Then w = LayMeasure(StrPtr(alt), 0, Len(alt), StyFontSize[n], 0) + 8
+        If h < 0 Then h = (StyFontSize[n] * 5) \ 4 + 4
+    End If
+    g_layImgW = w
+    g_layImgH = h
+End Sub
+
+' 大きさ w x h のもの（画像）を、行の中に 1 つ置く
+Sub LayPlaceAtom(n As Long, w As Long, h As Long)
+    Dim f As Long, spaceW As Long
+    spaceW = 0
+    If g_layPendingSpace And g_layLineUsed Then spaceW = LaySpaceWidth(StyFontSize[n], 0)
+    If g_layLineUsed And g_layPenX + spaceW + w > g_layRight Then
+        LayEndLine()
+        spaceW = 0
+    End If
+    LayStartLine()
+    g_layPenX = g_layPenX + spaceW
+    g_layPendingSpace = 0
+    If LayFragCount >= LAY_MAX_FRAGS Then
+        LayError = "文字のかたまりが多すぎます"
+        Exit Sub
+    End If
+    LayFragCount = LayFragCount + 1
+    f = LayFragCount
+    LayFragNode[f] = n
+    LayFragStart[f] = 0
+    LayFragLen[f] = 0
+    LayFragX[f] = g_layPenX
+    LayFragY[f] = g_layLineTop
+    LayFragW[f] = w
+    LayFragH[f] = h
+    g_layOpenFrag = 0
+    g_layPenX = g_layPenX + w
+    If h > g_layLineH Then g_layLineH = h
+    ' インラインの画像の行は、小さい画像でも文字 1 行ぶんの高さはある（CSS の strut）
+    If StyDisplay[n] <> STY_BLOCK Then
+        If (StyFontSize[n] * 5) \ 4 > g_layLineH Then g_layLineH = (StyFontSize[n] * 5) \ 4
+    End If
+End Sub
+
 ' --- ブロックとインライン ---
 
 ' n の子を順に並べる
@@ -315,6 +402,9 @@ Sub LayChildren(n As Long)
         If StyDisplay[c] <> STY_NONE Then
             If DomKind[c] = DOM_TEXT Then
                 LayText(c)
+            ElseIf DomTag[c] = "img" And StyDisplay[c] <> STY_BLOCK Then
+                LayImageSize(c)
+                LayPlaceAtom(c, g_layImgW, g_layImgH)
             ElseIf StyDisplay[c] = STY_BLOCK Then
                 LayEndLine()
                 LayBlock(c)
@@ -341,7 +431,7 @@ Sub LayBlock(n As Long)
     Dim b As Long, avail As Long, w As Long, ml As Long, mr As Long, free As Long
     Dim bt As Long, br As Long, bb As Long, bl As Long, pt As Long, pr As Long, pb As Long, pl As Long
     Dim contentTop As Long, contentH As Long, saveLeft As Long, saveRight As Long, resolved As Long, i As Long
-    Dim sealTop As Long, sealBottom As Long, saveAlign As Long
+    Dim sealTop As Long, sealBottom As Long, saveAlign As Long, isImg As Long, wantW As Long
 
     If LayBoxCount >= LAY_MAX_BOXES Then
         LayError = "ブロックが多すぎます"
@@ -360,10 +450,19 @@ Sub LayBlock(n As Long)
     If bt + pt > 0 Or DomKind[DomParent[n]] = DOM_DOCUMENT Then sealTop = 1
     If bb + pb > 0 Or DomKind[DomParent[n]] = DOM_DOCUMENT Then sealBottom = 1
 
+    ' display: block の画像は、画像の大きさの箱にする
+    isImg = 0
+    wantW = StyWidth[n]
+    If DomTag[n] = "img" Then
+        isImg = 1
+        LayImageSize(n)
+        wantW = g_layImgW
+    End If
+
     ' 横: 幅と左右の margin
     avail = g_layRight - g_layLeft
-    If StyWidth[n] <> STY_AUTO Then
-        w = StyWidth[n]
+    If wantW <> STY_AUTO Then
+        w = wantW
         free = avail - w - bl - br - pl - pr
         If ml = STY_AUTO And mr = STY_AUTO Then
             ml = free \ 2
@@ -407,7 +506,12 @@ Sub LayBlock(n As Long)
     g_layRight = g_layLeft + w
     LayEndLine()
     g_layAlign = StyTextAlign[n]
-    LayChildren(n)
+    If isImg Then
+        g_layAlign = STY_ALIGN_LEFT
+        LayPlaceAtom(n, g_layImgW, g_layImgH)
+    Else
+        LayChildren(n)
+    End If
     LayEndLine()
     g_layAlign = saveAlign
     g_layLeft = saveLeft
@@ -468,6 +572,11 @@ End Sub
 ' 文字のかたまりの文字（続いた空白は 1 つのスペースにする）
 Function LayFragText(f As Long) As String
     Dim s As String, r As String, i As Long, c As String, sp As Long
+    If DomKind[LayFragNode[f]] = DOM_ELEMENT Then
+        ' 画像
+        LayFragText = "<" + DomTag[LayFragNode[f]] + ">"
+        Exit Function
+    End If
     s = Mid$(DomText[LayFragNode[f]], LayFragStart[f] + 1, LayFragLen[f])
     r = ""
     sp = 0
