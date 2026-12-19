@@ -1,0 +1,288 @@
+' Http.sbp - HTTP/1.1 でページを取ってくる
+'
+'   HttpBuildRequest(host, port, path)  送るリクエストの文字列を作る
+'   HttpParseResponse(raw)              受け取ったレスポンスを部品に分ける
+'   HttpGet(host, port, path)           サーバーにつないで送り、受け取って分ける
+'
+'   HttpParseResponse と HttpGet の結果は次のグローバル変数に入る。
+'     HttpVersion     例: HTTP/1.1
+'     HttpStatus      例: 200（数）
+'     HttpReason      例: OK
+'     HttpHeaderCount ヘッダーの数。名前と値は HttpHeaderName[i] / HttpHeaderValue[i]
+'     HttpBody        空行のあとの本文
+'     HttpRaw         受け取ったそのままの文字列（HttpGet のとき）
+'     HttpError       失敗したときの理由。成功したら ""
+'   戻り値は成功なら 1、失敗なら 0。
+'
+'   本文に NUL（0 のバイト）があると、そこで切れる（HTML を読むだけなら困らない）。
+'   chunked や gzip には対応していない。リクエストで Connection: close を送り、
+'   サーバーが閉じるまで全部読む。
+
+Const HTTP_MAX_HEADERS = 64
+Const HTTP_RECV_SIZE = 4096
+
+Dim HttpVersion As String
+Dim HttpStatus As Long
+Dim HttpReason As String
+Dim HttpHeaderCount As Long
+Dim HttpHeaderName[HTTP_MAX_HEADERS - 1] As String
+Dim HttpHeaderValue[HTTP_MAX_HEADERS - 1] As String
+Dim HttpBody As String
+Dim HttpRaw As String
+Dim HttpError As String
+
+Function HttpCrLf() As String
+    HttpCrLf = Chr$(13) + Chr$(10)
+End Function
+
+' リクエストを作る
+'   GET /<path> HTTP/1.1
+'   Host: <host>          （ポートが 80 でなければ <host>:<port>）
+'   Accept: text/html
+'   Connection: close
+'   （空行）
+Function HttpBuildRequest(host As String, port As String, path As String) As String
+    Dim req As String, hostHeader As String
+    hostHeader = host
+    If port <> "80" Then hostHeader = host + ":" + port
+    req = "GET /" + path + " HTTP/1.1" + HttpCrLf()
+    req = req + "Host: " + hostHeader + HttpCrLf()
+    req = req + "Accept: text/html" + HttpCrLf()
+    req = req + "Connection: close" + HttpCrLf()
+    req = req + HttpCrLf()
+    HttpBuildRequest = req
+End Function
+
+' レスポンスを分ける
+
+' 前と後ろの空白（スペースとタブ）を取る
+Function HttpTrim(s As String) As String
+    Dim a As Long, b As Long, c As String
+    a = 1
+    b = Len(s)
+    While a <= b
+        c = Mid$(s, a, 1)
+        If c <> " " And c <> Chr$(9) Then Exit While
+        a = a + 1
+    Wend
+    While b >= a
+        c = Mid$(s, b, 1)
+        If c <> " " And c <> Chr$(9) Then Exit While
+        b = b - 1
+    Wend
+    HttpTrim = Mid$(s, a, b - a + 1)
+End Function
+
+' raw の pos 文字目から 1 行を取り出す。行の終わりは LF（前に CR があれば取る）。
+' pos は次の行の先頭に進む。行が残っていなければ 0 を返す。
+Function HttpNextLine(raw As String, ByRef pos As Long, ByRef lineText As String) As Long
+    Dim i As Long, n As Long
+    HttpNextLine = 0
+    n = Len(raw)
+    If pos > n Then Exit Function
+    i = pos
+    While i <= n
+        If Mid$(raw, i, 1) = Chr$(10) Then Exit While
+        i = i + 1
+    Wend
+    lineText = Mid$(raw, pos, i - pos)
+    If Right$(lineText, 1) = Chr$(13) Then lineText = Left$(lineText, Len(lineText) - 1)
+    pos = i + 1
+    HttpNextLine = 1
+End Function
+
+' "HTTP/1.1 200 OK" を HttpVersion / HttpStatus / HttpReason に分ける
+Function HttpParseStatusLine(s As String) As Long
+    Dim sp1 As Long, sp2 As Long, code As String, i As Long, c As String
+    HttpParseStatusLine = 0
+    If Left$(s, 5) <> "HTTP/" Then
+        HttpError = "ステータス行が HTTP/ で始まっていません: " + s
+        Exit Function
+    End If
+    sp1 = InStr(1, s, " ")
+    If sp1 = 0 Then
+        HttpError = "ステータス行にステータスコードがありません: " + s
+        Exit Function
+    End If
+    HttpVersion = Left$(s, sp1 - 1)
+    sp2 = InStr(sp1 + 1, s, " ")
+    If sp2 = 0 Then
+        code = Mid$(s, sp1 + 1)
+        HttpReason = ""
+    Else
+        code = Mid$(s, sp1 + 1, sp2 - sp1 - 1)
+        HttpReason = Mid$(s, sp2 + 1)
+    End If
+    If Len(code) <> 3 Then
+        HttpError = "ステータスコードが 3 桁ではありません: " + code
+        Exit Function
+    End If
+    HttpStatus = 0
+    For i = 1 To 3
+        c = Mid$(code, i, 1)
+        If c < "0" Or c > "9" Then
+            HttpError = "ステータスコードが数ではありません: " + code
+            Exit Function
+        End If
+        HttpStatus = HttpStatus * 10 + (Asc(c) - Asc("0"))
+    Next i
+    HttpParseStatusLine = 1
+End Function
+
+Function HttpParseResponse(raw As String) As Long
+    Dim pos As Long, lineText As String, colon As Long
+
+    HttpVersion = ""
+    HttpStatus = 0
+    HttpReason = ""
+    HttpHeaderCount = 0
+    HttpBody = ""
+    HttpError = ""
+    HttpParseResponse = 0
+
+    ' 1. ステータス行
+    pos = 1
+    If HttpNextLine(raw, pos, lineText) = 0 Then
+        HttpError = "レスポンスが空です"
+        Exit Function
+    End If
+    If HttpParseStatusLine(lineText) = 0 Then Exit Function
+
+    ' 2. ヘッダー: 空行まで "名前: 値" が続く
+    While 1
+        If HttpNextLine(raw, pos, lineText) = 0 Then
+            HttpError = "ヘッダーのあとの空行がありません"
+            Exit Function
+        End If
+        If Len(lineText) = 0 Then Exit While
+        colon = InStr(1, lineText, ":")
+        If colon = 0 Then
+            HttpError = "ヘッダーに : がありません: " + lineText
+            Exit Function
+        End If
+        If HttpHeaderCount < HTTP_MAX_HEADERS Then
+            HttpHeaderName[HttpHeaderCount] = HttpTrim(Left$(lineText, colon - 1))
+            HttpHeaderValue[HttpHeaderCount] = HttpTrim(Mid$(lineText, colon + 1))
+            HttpHeaderCount = HttpHeaderCount + 1
+        End If
+    Wend
+
+    ' 3. 残りが本文
+    HttpBody = Mid$(raw, pos)
+    HttpParseResponse = 1
+End Function
+
+' ヘッダーの値を名前で探す（名前の大文字小文字は区別しない）。なければ ""。
+Function HttpGetHeader(name As String) As String
+    Dim i As Long, key As String
+    HttpGetHeader = ""
+    key = Lower$(name)
+    For i = 0 To HttpHeaderCount - 1
+        If Lower$(HttpHeaderName[i]) = key Then
+            HttpGetHeader = HttpHeaderValue[i]
+            Exit Function
+        End If
+    Next i
+End Function
+
+' サーバーにつなぐ（WinSock）
+
+' ホスト名（または 127.0.0.1 のような数字）から IPv4 アドレスを引く。0 なら見つからない。
+Function HttpResolve(host As String) As DWord
+    Dim he As *HOSTENT
+    Dim list As *VoidPtr
+    Dim addr As *DWord
+    HttpResolve = 0
+    he = gethostbyname(StrPtr(host))
+    If he = 0 Then Exit Function
+    If he->h_addrtype <> AF_INET Or he->h_length <> 4 Then Exit Function
+    list = he->h_addr_list
+    If list[0] = 0 Then Exit Function
+    addr = list[0]
+    HttpResolve = addr[0]
+End Function
+
+Function HttpGet(host As String, port As String, path As String) As Long
+    Dim wsa As WSADATA
+    Dim sa As SOCKADDR_IN
+    Dim s As DWord
+    Dim ip As DWord
+    Dim req As String
+    Dim buf As *Byte, chunk As *Byte, grown As *Byte
+    Dim total As Long, cap As Long, n As Long
+
+    HttpGet = 0
+    HttpRaw = ""
+    HttpError = ""
+
+    If WSAStartup(&H0202, wsa) <> 0 Then
+        HttpError = "WSAStartup に失敗しました"
+        Exit Function
+    End If
+
+    ip = HttpResolve(host)
+    If ip = 0 Then
+        HttpError = "ホストが見つかりません: " + host
+        WSACleanup()
+        Exit Function
+    End If
+
+    s = socket(AF_INET, SOCK_STREAM, 0)
+    If s = &HFFFFFFFF Then
+        HttpError = "socket に失敗しました"
+        WSACleanup()
+        Exit Function
+    End If
+
+    sa.sin_family = AF_INET
+    sa.sin_port = htons(Val(port))
+    sa.sin_addr = ip
+    If connect(s, VarPtr(sa), SizeOf(SOCKADDR_IN)) <> 0 Then
+        HttpError = "つながりません: " + host + ":" + port
+        closesocket(s)
+        WSACleanup()
+        Exit Function
+    End If
+
+    req = HttpBuildRequest(host, port, path)
+    If send(s, StrPtr(req), Len(req), 0) <> Len(req) Then
+        HttpError = "リクエストを送れませんでした"
+        closesocket(s)
+        WSACleanup()
+        Exit Function
+    End If
+
+    ' サーバーが閉じる（recv が 0 を返す）まで読んで、buf にためる
+    cap = HTTP_RECV_SIZE * 4
+    buf = malloc(cap + 1)
+    chunk = malloc(HTTP_RECV_SIZE)
+    total = 0
+    While 1
+        n = recv(s, chunk, HTTP_RECV_SIZE, 0)
+        If n <= 0 Then Exit While
+        If total + n > cap Then
+            While total + n > cap
+                cap = cap * 2
+            Wend
+            grown = malloc(cap + 1)
+            memcpy(grown, buf, total)
+            free(buf)
+            buf = grown
+        End If
+        memcpy(buf + total, chunk, n)
+        total = total + n
+    Wend
+    closesocket(s)
+    WSACleanup()
+
+    buf[total] = 0
+    HttpRaw = MakeStr(buf)
+    free(chunk)
+    free(buf)
+
+    If n < 0 Then
+        HttpError = "受け取るときにエラーになりました"
+        Exit Function
+    End If
+    HttpGet = HttpParseResponse(HttpRaw)
+End Function
