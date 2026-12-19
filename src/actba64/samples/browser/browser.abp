@@ -2,13 +2,15 @@
 '   アドレス欄に http:// の URL を入れて Enter（か「移動」）で、そのページを取ってきて描く。
 '   Url → Http → HtmlToken → Dom → CssToken / CssParse → Style → Layout → ここで描く
 '   ホイールとスクロールバーで上下に動かせる。ウィンドウの幅を変えると並べ直す。
+'   リンクの上ではカーソルが手になり、下の帯に行き先を出す。クリックでそのページへ移る
+'   （#id ならそのページの中のその要素へ）。「←」か Alt+← で前のページに戻る。
 ' Build:
 '   actba64.exe samples\browser\browser.abp -o samples\browser\browser.exe
 ' 試し方（ページのあるフォルダーでローカルのサーバーを立てて）:
 '   python -m http.server 8000
 '   browser.exe のアドレス欄に http://localhost:8000/ を入れる
 '
-' まだしないこと: リンクのクリック、画像、https、margin / padding。
+' まだしないこと: 画像、https、フォーム、margin / padding。
 
 #USEWINDOW=1
 
@@ -26,20 +28,32 @@ Const START_URL = "http://localhost:8000/"
 Const APP_TITLE = "ActBa64 ブラウザ"
 Const ADDR_H = 34          ' アドレス欄の帯の高さ
 Const GO_W = 64            ' 「移動」ボタンの幅
+Const BACK_W = 36          ' 「←」ボタンの幅
+Const STATUS_H = 22        ' 下の帯（リンクの行き先）の高さ
+Const HIST_MAX = 64        ' 戻れるページの数
 Const PAGE_PAD = 8         ' ページのまわりの余白
 Const WHEEL_STEP = 48      ' ホイール 1 目盛りで動く px
 Const ID_GO = 101
+Const ID_BACK = 102
+Const IDC_HAND_CURSOR = 32649
 
 Dim g_main As HWND
 Dim g_edit As HWND
 Dim g_go As HWND
 Dim g_view As HWND
+Dim g_back As HWND
+Dim g_status As HWND
 Dim g_uiFont As HFONT
 
 Dim g_doc As Long          ' 表示している DOM（0 ならまだない）
 Dim g_scrollY As Long
 Dim g_viewW As Long
 Dim g_viewH As Long
+
+Dim g_curUrl As String     ' 表示しているページの URL
+Dim g_hist[HIST_MAX] As String
+Dim g_histCount As Long
+Dim g_hoverLink As Long    ' カーソルの下にあるリンクの a 要素（なければ 0）
 
 ' &HRRGGBB を GDI の色（&H00BBGGRR）にする
 Function ToColorRef(c As Long) As DWord
@@ -98,6 +112,11 @@ Sub ScrollTo(y As Long)
     g_scrollY = y
     UpdateScroll()
     InvalidateRect(g_view, 0, 0)
+    ' ページが動いたので、カーソルの下のリンクは次にマウスが動いたときに調べ直す
+    If g_hoverLink <> 0 Then
+        g_hoverLink = 0
+        SetWindowText(g_status, StrPtr(""))
+    End If
 End Sub
 
 ' 自分で作った HTML を見せる（エラーのときなど）
@@ -105,9 +124,35 @@ Sub ShowMessagePage(title As String, msg As String)
     g_doc = DomParse("<title>" + title + "</title><h1>" + title + "</h1><p>" + msg + "</p>")
 End Sub
 
-Sub Navigate(url As String)
-    Dim t As String
+' url のページを開く。push が 1 なら、今のページを「戻る」の履歴に積む
+Sub Navigate(target As String, push As Long)
+    Dim t As String, frag As String, hash As Long, url As String
     SetCursor(LoadCursorA(0, MAKEINTRESOURCE(IDC_WAIT)))
+    ' #id はページを読んだあとでそこへ動く
+    url = target
+    frag = ""
+    hash = InStr(1, url, "#")
+    If hash > 0 Then
+        frag = Mid$(url, hash + 1)
+        url = Left$(url, hash - 1)
+    End If
+    If push And Len(g_curUrl) > 0 Then
+        If g_histCount = HIST_MAX Then
+            ' いちばん古いものを捨てる
+            For hash = 2 To HIST_MAX
+                g_hist[hash - 1] = g_hist[hash]
+            Next hash
+            g_histCount = HIST_MAX - 1
+        End If
+        g_histCount = g_histCount + 1
+        g_hist[g_histCount] = g_curUrl
+    End If
+    g_curUrl = url
+    SetWindowTextA(g_edit, StrPtr(url))
+    EnableWindow(g_back, -(g_histCount > 0))
+    g_hoverLink = 0
+    SetWindowText(g_status, StrPtr(""))
+
     If UrlParse(url) = 0 Then
         ShowMessagePage("URL のエラー", UrlError + "（" + url + "）")
     ElseIf HttpGet(UrlHost, UrlPort, UrlPathAndSearch()) = 0 Then
@@ -118,11 +163,68 @@ Sub Navigate(url As String)
     StyCompute(g_doc)
     g_scrollY = 0
     DoLayout()
+    If Len(frag) > 0 Then ScrollToId(frag)
     t = PageTitle()
     If Len(t) = 0 Then t = url
     SetWindowText(g_main, StrPtr(t + " - " + APP_TITLE))
     InvalidateRect(g_view, 0, 0)
     SetCursor(LoadCursorA(0, MAKEINTRESOURCE(IDC_ARROW)))
+End Sub
+
+Sub GoBack()
+    Dim url As String
+    If g_histCount = 0 Then Exit Sub
+    url = g_hist[g_histCount]
+    g_histCount = g_histCount - 1
+    Navigate(url, 0)
+End Sub
+
+' このページの id の要素が見えるところまで動く
+Sub ScrollToId(id As String)
+    Dim y As Long
+    ' "#" と "#top" はページのいちばん上（id="top" の要素があればそこ）
+    If Len(id) = 0 Or (Lower$(id) = "top" And DomFindById(id) = 0) Then
+        ScrollTo(0)
+        Exit Sub
+    End If
+    y = LayNodeTop(DomFindById(id))
+    If y >= 0 Then ScrollTo(y)
+End Sub
+
+' 画面の (mx, my) にあるリンクの a 要素。なければ 0
+Function LinkAt(mx As Long, my As Long) As Long
+    Dim f As Long, a As Long
+    LinkAt = 0
+    If g_doc = 0 Then Exit Function
+    f = LayHitFrag(mx - PAGE_PAD, my - PAGE_PAD + g_scrollY)
+    If f = 0 Then Exit Function
+    a = DomClosest(LayFragNode[f], "a")
+    If a = 0 Then Exit Function
+    If Len(DomGetAttr(a, "href")) = 0 Then Exit Function
+    LinkAt = a
+End Function
+
+' リンクの行き先（今のページから見た URL）
+Function LinkUrl(a As Long) As String
+    Dim href As String
+    href = DomGetAttr(a, "href")
+    If Left$(href, 1) = "#" Then
+        LinkUrl = g_curUrl + href
+    Else
+        LinkUrl = UrlResolve(g_curUrl, href)
+        If InStr(1, href, "#") > 0 Then LinkUrl = LinkUrl + Mid$(href, InStr(1, href, "#"))
+    End If
+End Function
+
+Sub FollowLink(a As Long)
+    Dim href As String
+    href = DomGetAttr(a, "href")
+    If Left$(href, 1) = "#" Then
+        ' 同じページの中
+        ScrollToId(Mid$(href, 2))
+        Exit Sub
+    End If
+    Navigate(LinkUrl(a), 1)
 End Sub
 
 Function EditText() As String
@@ -249,8 +351,27 @@ Function ViewWndProc(hWnd As HWND, message As DWord, wParam As WPARAM, lParam As
         d = HIWORD(wParam)
         If d >= 32768 Then d = d - 65536
         ScrollTo(g_scrollY - (d \ 120) * WHEEL_STEP)
+    Case WM_MOUSEMOVE
+        d = LinkAt(LOWORD(lParam), HIWORD(lParam))
+        If d <> g_hoverLink Then
+            g_hoverLink = d
+            If d = 0 Then
+                SetWindowText(g_status, StrPtr(""))
+            Else
+                SetWindowText(g_status, StrPtr(LinkUrl(d)))
+            End If
+        End If
+    Case WM_SETCURSOR
+        If g_hoverLink <> 0 And LOWORD(lParam) = HTCLIENT Then
+            SetCursor(LoadCursorA(0, MAKEINTRESOURCE(IDC_HAND_CURSOR)))
+            ViewWndProc = 1
+        Else
+            ViewWndProc = DefWindowProcA(hWnd, message, wParam, lParam)
+        End If
     Case WM_LBUTTONDOWN
         SetFocus(hWnd)
+        d = LinkAt(LOWORD(lParam), HIWORD(lParam))
+        If d <> 0 Then FollowLink(d)
     Case Else
         ViewWndProc = DefWindowProcA(hWnd, message, wParam, lParam)
     End Select
@@ -263,11 +384,14 @@ Function MainWndProc(hWnd As HWND, message As DWord, wParam As WPARAM, lParam As
     Case WM_SIZE
         w = LOWORD(lParam)
         h = HIWORD(lParam)
-        MoveWindow(g_edit, 8, 6, w - GO_W - 24, ADDR_H - 12, 1)
+        MoveWindow(g_back, 8, 5, BACK_W, ADDR_H - 10, 1)
+        MoveWindow(g_edit, BACK_W + 16, 6, w - GO_W - BACK_W - 32, ADDR_H - 12, 1)
         MoveWindow(g_go, w - GO_W - 8, 5, GO_W, ADDR_H - 10, 1)
-        MoveWindow(g_view, 0, ADDR_H, w, h - ADDR_H, 1)
+        MoveWindow(g_view, 0, ADDR_H, w, h - ADDR_H - STATUS_H, 1)
+        MoveWindow(g_status, 4, h - STATUS_H + 3, w - 8, STATUS_H - 4, 1)
     Case WM_COMMAND
-        If LOWORD(wParam) = ID_GO Then Navigate(EditText())
+        If LOWORD(wParam) = ID_GO Then Navigate(EditText(), 1)
+        If LOWORD(wParam) = ID_BACK Then GoBack()
     Case WM_DESTROY
         PostQuitMessage(0)
     Case Else
@@ -300,7 +424,7 @@ End Sub
 Sub BrowserMain()
     Dim hInst As HINSTANCE, msg As MSG, r As Long
     Dim mainCls As String, title As String, editCls As String, btnCls As String, goText As String
-    Dim viewCls As String, startUrl As String
+    Dim viewCls As String, startUrl As String, staticCls As String, backText As String
 
     hInst = GetModuleHandleA(0)
     RegisterClasses(hInst)
@@ -310,6 +434,8 @@ Sub BrowserMain()
     btnCls = "BUTTON"
     title = APP_TITLE
     goText = "移動"
+    backText = "←"
+    staticCls = "STATIC"
     startUrl = START_URL
 
     g_main = CreateWindowExA(0, StrPtr(mainCls), StrPtr(mainCls), WS_OVERLAPPEDWINDOW Or WS_CLIPCHILDREN, 80, 60, 900, 700, 0, 0, hInst, 0)
@@ -318,11 +444,16 @@ Sub BrowserMain()
     g_edit = CreateWindowExA(WS_EX_CLIENTEDGE, StrPtr(editCls), StrPtr(startUrl), WS_CHILD Or WS_VISIBLE Or ES_AUTOHSCROLL, 0, 0, 10, 10, g_main, 0, hInst, 0)
     g_go = CreateWindowExA(0, StrPtr(btnCls), StrPtr(editCls), WS_CHILD Or WS_VISIBLE Or BS_PUSHBUTTON, 0, 0, 10, 10, g_main, ID_GO, hInst, 0)
     SetWindowText(g_go, StrPtr(goText))
+    g_back = CreateWindowExA(0, StrPtr(btnCls), StrPtr(btnCls), WS_CHILD Or WS_VISIBLE Or BS_PUSHBUTTON Or WS_DISABLED, 0, 0, 10, 10, g_main, ID_BACK, hInst, 0)
+    SetWindowText(g_back, StrPtr(backText))
+    g_status = CreateWindowExA(0, StrPtr(staticCls), 0, WS_CHILD Or WS_VISIBLE Or SS_NOPREFIX, 0, 0, 10, 10, g_main, 0, hInst, 0)
     g_view = CreateWindowExA(0, StrPtr(viewCls), 0, WS_CHILD Or WS_VISIBLE Or WS_VSCROLL, 0, 0, 10, 10, g_main, 0, hInst, 0)
 
     g_uiFont = GetStockObject(DEFAULT_GUI_FONT)
     SendMessageA(g_edit, WM_SETFONT, g_uiFont, 1)
     SendMessageA(g_go, WM_SETFONT, g_uiFont, 1)
+    SendMessageA(g_back, WM_SETFONT, g_uiFont, 1)
+    SendMessageA(g_status, WM_SETFONT, g_uiFont, 1)
 
     ShowWindow(g_main, SW_SHOW)
     UpdateWindow(g_main)
@@ -337,7 +468,10 @@ Sub BrowserMain()
         If r = 0 Or r = -1 Then Exit Do
         If msg.message = WM_KEYDOWN And msg.hwnd = g_edit And msg.wParam = VK_RETURN Then
             ' アドレス欄で Enter
-            Navigate(EditText())
+            Navigate(EditText(), 1)
+        ElseIf msg.message = WM_SYSKEYDOWN And msg.wParam = VK_LEFT Then
+            ' Alt+← で戻る
+            GoBack()
         Else
             TranslateMessage(VarPtr(msg))
             DispatchMessageA(VarPtr(msg))
