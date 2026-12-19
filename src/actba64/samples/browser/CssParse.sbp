@@ -1,0 +1,321 @@
+' CssParse.sbp - CSS を読んで、ルール（セレクターと宣言）の並びにする
+'   CssToken.sbp を先に #include しておくこと
+'
+'   CssParse(css)   CSS を読む。結果は次の配列に入る（どれも 1 から数える）
+'
+'   ルール r（1 .. CssRuleCount）    h1, p.lead { color: red; font-size: 20px }
+'     CssRuleSelFirst[r] / CssRuleSelNum[r]    セレクターの番号の範囲
+'     CssRuleDeclFirst[r] / CssRuleDeclNum[r]  宣言の番号の範囲
+'   セレクター s（1 .. CssSelCount）
+'     CssSelTag[s]      タグ名（小文字）。* や書いていなければ ""
+'     CssSelId[s]       #id の名前。なければ ""
+'     CssSelClass[s]    .class の名前。2 つ以上なら空白で区切る（"a b"）。なければ ""
+'     CssSelValid[s]    使えるセレクターなら 1。まだ扱えない書き方なら 0
+'   宣言 d（1 .. CssDeclCount）
+'     CssDeclProp[d]       プロパティ名（小文字）  color
+'     CssDeclValue[d]      値（トークンをつなげた文字）  red  20px  1px solid #ccc
+'     CssDeclImportant[d]  !important があれば 1
+'
+'   扱えるセレクター: タグ（p）・クラス（.a）・ID（#a）・全部（*）と、その組み合わせ
+'   （p.lead#top）を , で並べたもの。
+'   子孫（div p）・子（div > p）・属性（[href]）・疑似クラス（a:hover）などは
+'   CssSelValid が 0 になる（ルールは残すが、あとで当てはめに使わない）。
+'   @media などの @ ルールは、中身ごと読み飛ばす。
+'   書き間違いの宣言は、次の ; か } まで飛ばす（CSS の仕様と同じ）。
+
+Const CSS_MAX_RULES = 256
+Const CSS_MAX_SELS = 256
+Const CSS_MAX_DECLS = 512
+
+Dim CssRuleCount As Long
+Dim CssRuleSelFirst[CSS_MAX_RULES] As Long
+Dim CssRuleSelNum[CSS_MAX_RULES] As Long
+Dim CssRuleDeclFirst[CSS_MAX_RULES] As Long
+Dim CssRuleDeclNum[CSS_MAX_RULES] As Long
+
+Dim CssSelCount As Long
+Dim CssSelTag[CSS_MAX_SELS] As String
+Dim CssSelId[CSS_MAX_SELS] As String
+Dim CssSelClass[CSS_MAX_SELS] As String
+Dim CssSelValid[CSS_MAX_SELS] As Long
+
+Dim CssDeclCount As Long
+Dim CssDeclProp[CSS_MAX_DECLS] As String
+Dim CssDeclValue[CSS_MAX_DECLS] As String
+Dim CssDeclImportant[CSS_MAX_DECLS] As Long
+
+Dim CssError As String      ' 入りきらなかったときなど。なければ ""
+
+' { の中を、対応する } まで読み飛ばす（{ はもう読んだあと）
+Sub CssSkipBlock()
+    Dim depth As Long, k As Long
+    depth = 1
+    While depth > 0
+        k = CssTokNext()
+        If k = CSS_T_EOF Then Exit Sub
+        If k = CSS_T_OPEN_CURLY Then depth = depth + 1
+        If k = CSS_T_CLOSE_CURLY Then depth = depth - 1
+    Wend
+End Sub
+
+' @ ルールを読み飛ばす（@ はもう読んだあと）。; で終わるか、{ ... } を飛ばして終わる
+Sub CssSkipAtRule()
+    Dim k As Long
+    While 1
+        k = CssTokNext()
+        If k = CSS_T_EOF Or k = CSS_T_SEMICOLON Then Exit Sub
+        If k = CSS_T_OPEN_CURLY Then
+            CssSkipBlock()
+            Exit Sub
+        End If
+    Wend
+End Sub
+
+' 新しいセレクターを作る。作れなければ 0
+Function CssNewSel() As Long
+    CssNewSel = 0
+    If CssSelCount >= CSS_MAX_SELS Then
+        CssError = "セレクターが多すぎます"
+        Exit Function
+    End If
+    CssSelCount = CssSelCount + 1
+    CssSelTag[CssSelCount] = ""
+    CssSelId[CssSelCount] = ""
+    CssSelClass[CssSelCount] = ""
+    CssSelValid[CssSelCount] = 1
+    CssNewSel = CssSelCount
+End Function
+
+' 今のトークンを値の文字にする
+Function CssTokValueText() As String
+    Select Case CssTokKind
+    Case CSS_T_HASH
+        CssTokValueText = "#" + CssTokText
+    Case CSS_T_AT
+        CssTokValueText = "@" + CssTokText
+    Case CSS_T_STRING
+        CssTokValueText = Chr$(34) + CssTokText + Chr$(34)
+    Case CSS_T_NUMBER
+        CssTokValueText = CssTokText + CssTokUnit
+    Case Else
+        CssTokValueText = CssTokText
+    End Select
+End Function
+
+' 宣言を 1 つ足す
+Sub CssAddDecl(prop As String, value As String, important As Long)
+    If CssDeclCount >= CSS_MAX_DECLS Then
+        CssError = "宣言が多すぎます"
+        Exit Sub
+    End If
+    CssDeclCount = CssDeclCount + 1
+    CssDeclProp[CssDeclCount] = prop
+    CssDeclValue[CssDeclCount] = value
+    CssDeclImportant[CssDeclCount] = important
+End Sub
+
+' 書き間違いの宣言を飛ばす。; で止まれば 0、} で止まれば（ルールの終わり）1
+Function CssSkipBadDecl() As Long
+    Dim k As Long
+    CssSkipBadDecl = 1
+    k = CssTokKind
+    While 1
+        If k = CSS_T_EOF Or k = CSS_T_CLOSE_CURLY Then Exit Function
+        If k = CSS_T_SEMICOLON Then
+            CssSkipBadDecl = 0
+            Exit Function
+        End If
+        If k = CSS_T_OPEN_CURLY Then CssSkipBlock()
+        k = CssTokNext()
+    Wend
+End Function
+
+' { のあとの宣言の並びを } まで読む
+Sub CssParseDecls()
+    Dim k As Long, prop As String, value As String, important As Long
+
+    While 1
+        k = CssTokNext()
+        Select Case k
+        Case CSS_T_EOF, CSS_T_CLOSE_CURLY
+            Exit Sub
+        Case CSS_T_SEMICOLON
+            ' 空の宣言
+        Case CSS_T_IDENT
+            prop = Lower$(CssTokText)
+            k = CssTokNext()
+            If k <> CSS_T_COLON Then
+                If CssSkipBadDecl() Then Exit Sub
+            Else
+                ' 値: ; か } までのトークンをつなげる
+                value = ""
+                important = 0
+                While 1
+                    k = CssTokNext()
+                    If k = CSS_T_EOF Or k = CSS_T_SEMICOLON Or k = CSS_T_CLOSE_CURLY Then Exit While
+                    If k = CSS_T_DELIM And CssTokText = "!" Then
+                        k = CssTokNext()
+                        If k = CSS_T_IDENT And Lower$(CssTokText) = "important" Then
+                            important = 1
+                        Else
+                            value = ""      ' ! のあとが important でなければ、この宣言は捨てる
+                            important = 0
+                            If CssSkipBadDecl() Then Exit Sub
+                            Goto *CSS_NEXT_DECL
+                        End If
+                    ElseIf k = CSS_T_OPEN_CURLY Then
+                        CssSkipBlock()
+                    Else
+                        If CssTokSpaceBefore And Len(value) > 0 Then value = value + " "
+                        value = value + CssTokValueText()
+                    End If
+                Wend
+                If Len(value) > 0 Then CssAddDecl(prop, value, important)
+                If k = CSS_T_EOF Or k = CSS_T_CLOSE_CURLY Then Exit Sub
+            End If
+        Case Else
+            If CssSkipBadDecl() Then Exit Sub
+        End Select
+*CSS_NEXT_DECL
+    Wend
+End Sub
+
+' ルールを 1 つ読む。今のトークンがセレクターの最初
+Sub CssParseRule()
+    Dim k As Long, sel As Long, parts As Long, r As Long
+
+    If CssRuleCount >= CSS_MAX_RULES Then
+        CssError = "ルールが多すぎます"
+        Exit Sub
+    End If
+    CssRuleCount = CssRuleCount + 1
+    r = CssRuleCount
+    CssRuleSelFirst[r] = CssSelCount + 1
+    CssRuleSelNum[r] = 0
+    CssRuleDeclFirst[r] = CssDeclCount + 1
+    CssRuleDeclNum[r] = 0
+
+    ' セレクター: { まで。, で区切る
+    sel = CssNewSel()
+    parts = 0
+    k = CssTokKind
+    While k <> CSS_T_OPEN_CURLY
+        If k = CSS_T_EOF Then
+            ' { がないまま終わった: このルールは捨てる
+            CssSelCount = CssRuleSelFirst[r] - 1
+            CssRuleCount = r - 1
+            Exit Sub
+        End If
+        If sel <> 0 Then
+            ' 2 つ目からの部品の前に空白があれば「子孫」なので、まだ扱えない
+            If parts > 0 And CssTokSpaceBefore And k <> CSS_T_COMMA Then CssSelValid[sel] = 0
+            Select Case k
+            Case CSS_T_COMMA
+                If parts = 0 Then CssSelValid[sel] = 0
+                sel = CssNewSel()
+                parts = -1
+            Case CSS_T_IDENT
+                If parts > 0 Then CssSelValid[sel] = 0     ' p.a div のようにタグが後ろに来た
+                CssSelTag[sel] = Lower$(CssTokText)
+            Case CSS_T_HASH
+                CssSelId[sel] = CssTokText
+            Case CSS_T_DELIM
+                If CssTokText = "*" Then
+                    If parts > 0 Then CssSelValid[sel] = 0
+                ElseIf CssTokText = "." Then
+                    k = CssTokNext()
+                    If k = CSS_T_IDENT And CssTokSpaceBefore = 0 Then
+                        If Len(CssSelClass[sel]) > 0 Then CssSelClass[sel] = CssSelClass[sel] + " "
+                        CssSelClass[sel] = CssSelClass[sel] + CssTokText
+                    Else
+                        CssSelValid[sel] = 0
+                        Goto *CSS_SEL_AGAIN          ' このトークンをもう一度見る
+                    End If
+                Else
+                    CssSelValid[sel] = 0             ' > + ~ など
+                End If
+            Case Else
+                CssSelValid[sel] = 0                 ' : [ ( など
+            End Select
+            parts = parts + 1
+        End If
+        k = CssTokNext()
+*CSS_SEL_AGAIN
+    Wend
+    If sel <> 0 And parts = 0 Then CssSelValid[sel] = 0
+    CssRuleSelNum[r] = CssSelCount - CssRuleSelFirst[r] + 1
+
+    CssParseDecls()
+    CssRuleDeclNum[r] = CssDeclCount - CssRuleDeclFirst[r] + 1
+End Sub
+
+Sub CssParse(css As String)
+    Dim k As Long
+    CssRuleCount = 0
+    CssSelCount = 0
+    CssDeclCount = 0
+    CssError = ""
+    CssTokInit(css)
+    While 1
+        k = CssTokNext()
+        If k = CSS_T_EOF Then Exit While
+        If k = CSS_T_AT Then
+            CssSkipAtRule()
+        ElseIf k = CSS_T_CLOSE_CURLY Or k = CSS_T_SEMICOLON Then
+            ' 外に出てきた } や ; は無視する
+        Else
+            CssParseRule()
+        End If
+        If Len(CssError) > 0 Then Exit While
+    Wend
+End Sub
+
+' セレクターを書く: p.lead#top  *  使えないものは ?
+Function CssSelDescribe(s As Long) As String
+    Dim t As String, classes As String, i As Long, c As String
+    If CssSelValid[s] = 0 Then
+        CssSelDescribe = "?"
+        Exit Function
+    End If
+    t = CssSelTag[s]
+    If Len(CssSelId[s]) > 0 Then t = t + "#" + CssSelId[s]
+    classes = CssSelClass[s]
+    If Len(classes) > 0 Then
+        t = t + "."
+        For i = 1 To Len(classes)
+            c = Mid$(classes, i, 1)
+            If c = " " Then c = "."
+            t = t + c
+        Next i
+    End If
+    If Len(t) = 0 Then t = "*"
+    CssSelDescribe = t
+End Function
+
+' ルールを 1 行で書く（テスト用）  h1,p.lead{color:red;font-size:20px!important}
+Function CssRuleDescribe(r As Long) As String
+    Dim s As String, i As Long
+    s = ""
+    For i = CssRuleSelFirst[r] To CssRuleSelFirst[r] + CssRuleSelNum[r] - 1
+        If i > CssRuleSelFirst[r] Then s = s + ","
+        s = s + CssSelDescribe(i)
+    Next i
+    s = s + "{"
+    For i = CssRuleDeclFirst[r] To CssRuleDeclFirst[r] + CssRuleDeclNum[r] - 1
+        If i > CssRuleDeclFirst[r] Then s = s + ";"
+        s = s + CssDeclProp[i] + ":" + CssDeclValue[i]
+        If CssDeclImportant[i] Then s = s + "!important"
+    Next i
+    CssRuleDescribe = s + "}"
+End Function
+
+' 全部のルールを空白でつないで書く
+Function CssDescribe() As String
+    Dim s As String, r As Long
+    s = ""
+    For r = 1 To CssRuleCount
+        If r > 1 Then s = s + " "
+        s = s + CssRuleDescribe(r)
+    Next r
+    CssDescribe = s
+End Function
