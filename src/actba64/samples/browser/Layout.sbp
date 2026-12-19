@@ -1,0 +1,341 @@
+' Layout.sbp - スタイルの付いた DOM から、箱と文字の位置・大きさを決める（レイアウト）
+'   HtmlToken.sbp / Dom.sbp / CssToken.sbp / CssParse.sbp / Style.sbp を先に #include しておくこと
+'
+'   LayLayout(doc, width)   幅 width（px）の画面にページを並べる。先に StyCompute(doc) をしておく
+'
+'   結果（どれも 1 から数える。数だけの配列）
+'   ブロックの箱 b（1 .. LayBoxCount）  display: block の要素 1 つに 1 つ
+'     LayBoxNode[b]   DOM のノード
+'     LayBoxX[b] LayBoxY[b] LayBoxW[b] LayBoxH[b]   位置と大きさ
+'   文字のかたまり f（1 .. LayFragCount）  1 行に並んだ、1 つのテキストノードの文字
+'     LayFragNode[f]  テキストノード（色や大きさは StyColor[LayFragNode[f]] など）
+'     LayFragStart[f] LayFragLen[f]   DomText のどこからどこまでか（0 から数えるバイト）
+'     LayFragX[f] LayFragY[f] LayFragW[f] LayFragH[f]
+'     LayFragText(f)  その文字（続いた空白は 1 つにする）
+'   LayPageHeight   ページ全体の高さ
+'
+'   並べ方（本と同じ考え方）:
+'   - ブロックは親の幅いっぱい（width があればその幅）で、上から下へ積む。
+'     高さは中身の高さ（height があればその高さ）。
+'   - インライン（文字・b・a など）は、左から右へ並べ、右の端を越えたら次の行へ
+'     折り返す。英数字は空白のところで、日本語などは 1 文字ごとに折り返せる。
+'     続いた空白は 1 つにし、行の始めと終わりの空白は捨てる（white-space: normal）。
+'   - 1 行の高さは、その行でいちばん大きい文字の 1.25 倍。文字は行の下にそろえる。
+'   - <br> で行を変える。
+'
+'   本との違い: 本は 1 つのテキストを 1 つの箱にして折り返すが、ここでは
+'   いくつもの要素にまたがった文字を 1 つの流れとして行に詰める。
+'
+'   文字の幅（LayMeasure）: いまは決まった幅で数える（英数字は大きさの半分、
+'   それ以外は大きさと同じ）。画面に描くときに、本当のフォントの幅に替える。
+'
+'   まだしないこと: margin / padding / border、text-align、inline-block、float、表。
+
+Const LAY_MAX_BOXES = 20000
+Const LAY_MAX_FRAGS = 20000
+
+Dim LayBoxCount As Long
+Dim LayBoxNode[LAY_MAX_BOXES] As Long
+Dim LayBoxX[LAY_MAX_BOXES] As Long
+Dim LayBoxY[LAY_MAX_BOXES] As Long
+Dim LayBoxW[LAY_MAX_BOXES] As Long
+Dim LayBoxH[LAY_MAX_BOXES] As Long
+
+Dim LayFragCount As Long
+Dim LayFragNode[LAY_MAX_FRAGS] As Long
+Dim LayFragStart[LAY_MAX_FRAGS] As Long
+Dim LayFragLen[LAY_MAX_FRAGS] As Long
+Dim LayFragX[LAY_MAX_FRAGS] As Long
+Dim LayFragY[LAY_MAX_FRAGS] As Long
+Dim LayFragW[LAY_MAX_FRAGS] As Long
+Dim LayFragH[LAY_MAX_FRAGS] As Long
+
+Dim LayPageHeight As Long
+Dim LayError As String
+
+' 並べている途中の状態（今のブロックの中）
+Dim g_layLeft As Long          ' 行の左の端
+Dim g_layRight As Long         ' 行の右の端
+Dim g_layCurY As Long          ' 次に置く行やブロックの上の端
+Dim g_layPenX As Long          ' 次の文字を置く x
+Dim g_layLineTop As Long       ' 今の行の上の端
+Dim g_layLineH As Long         ' 今の行の高さ
+Dim g_layLineUsed As Long      ' 今の行に何か置いたら 1
+Dim g_layLineFirstFrag As Long ' 今の行の最初の文字のかたまり
+Dim g_layPendingSpace As Long  ' 次の語の前に空白を 1 つ入れるなら 1
+Dim g_layOpenFrag As Long      ' 続けて伸ばせる文字のかたまり（なければ 0）
+
+' --- 文字の幅 ---
+
+' UTF-8 の先頭バイトから、その文字のバイト数
+Function LayCharBytes(c As Long) As Long
+    If c >= &HF0 Then
+        LayCharBytes = 4
+    ElseIf c >= &HE0 Then
+        LayCharBytes = 3
+    ElseIf c >= &HC0 Then
+        LayCharBytes = 2
+    Else
+        LayCharBytes = 1
+    End If
+End Function
+
+' p の a バイト目から b バイト目の手前までの幅（大きさ fontSize、太字 bold）
+Function LayMeasure(p As *Byte, a As Long, b As Long, fontSize As Long, bold As Long) As Long
+    Dim i As Long, w As Long, half As Long
+    half = fontSize \ 2
+    w = 0
+    i = a
+    While i < b
+        If p[i] < &H80 Then
+            w = w + half
+            i = i + 1
+        Else
+            w = w + fontSize
+            i = i + LayCharBytes(p[i])
+        End If
+    Wend
+    LayMeasure = w
+End Function
+
+' --- 行 ---
+
+' 今の行を終える。文字を行の下にそろえ、次の行の上の端に進む
+Sub LayEndLine()
+    Dim f As Long
+    If g_layLineUsed Then
+        For f = g_layLineFirstFrag To LayFragCount
+            LayFragY[f] = g_layLineTop + g_layLineH - LayFragH[f]
+        Next f
+        g_layCurY = g_layLineTop + g_layLineH
+    End If
+    g_layLineUsed = 0
+    g_layLineH = 0
+    g_layPenX = g_layLeft
+    g_layPendingSpace = 0
+    g_layOpenFrag = 0
+End Sub
+
+' 行に最初のものを置く前に呼ぶ
+Sub LayStartLine()
+    If g_layLineUsed Then Exit Sub
+    g_layLineTop = g_layCurY
+    g_layPenX = g_layLeft
+    g_layLineH = 0
+    g_layLineFirstFrag = LayFragCount + 1
+    g_layLineUsed = 1
+    g_layPendingSpace = 0
+End Sub
+
+' --- 文字 ---
+
+' 1 語（a から b の手前まで）を置く
+Sub LayPlaceWord(t As Long, p As *Byte, a As Long, b As Long)
+    Dim fs As Long, w As Long, spaceW As Long, lh As Long, f As Long
+    fs = StyFontSize[t]
+    lh = (fs * 5) \ 4
+    w = LayMeasure(p, a, b, fs, StyBold[t])
+    spaceW = 0
+    If g_layPendingSpace And g_layLineUsed Then spaceW = fs \ 2
+    ' 入らなければ折り返す（行の最初の語は、はみ出しても置く）
+    If g_layLineUsed And g_layPenX + spaceW + w > g_layRight Then
+        LayEndLine()
+        spaceW = 0
+    End If
+    LayStartLine()
+    g_layPenX = g_layPenX + spaceW
+    g_layPendingSpace = 0
+
+    If g_layOpenFrag <> 0 Then
+        ' 同じテキストノードの同じ行なら、前のかたまりを伸ばす
+        f = g_layOpenFrag
+        LayFragLen[f] = b - LayFragStart[f]
+        LayFragW[f] = g_layPenX + w - LayFragX[f]
+    Else
+        If LayFragCount >= LAY_MAX_FRAGS Then
+            LayError = "文字のかたまりが多すぎます"
+            Exit Sub
+        End If
+        LayFragCount = LayFragCount + 1
+        f = LayFragCount
+        LayFragNode[f] = t
+        LayFragStart[f] = a
+        LayFragLen[f] = b - a
+        LayFragX[f] = g_layPenX
+        LayFragY[f] = g_layLineTop
+        LayFragW[f] = w
+        LayFragH[f] = lh
+        g_layOpenFrag = f
+    End If
+    g_layPenX = g_layPenX + w
+    If lh > g_layLineH Then g_layLineH = lh
+End Sub
+
+' テキストノード t を語に分けて置く
+Sub LayText(t As Long)
+    Dim s As String, p As *Byte, n As Long, i As Long, j As Long, c As Long
+    s = DomText[t]
+    p = StrPtr(s)
+    n = Len(s)
+    g_layOpenFrag = 0
+    i = 0
+    While i < n
+        c = p[i]
+        If HtmlIsSpace(c) Then
+            ' 空白: 続いたものは 1 つにする。行の始めなら捨てる
+            If g_layLineUsed Then g_layPendingSpace = 1
+            While i < n
+                If HtmlIsSpace(p[i]) = 0 Then Exit While
+                i = i + 1
+            Wend
+        Else
+            If c < &H80 Then
+                ' 英数字: 空白か ASCII でない文字まで
+                j = i
+                While j < n
+                    If p[j] >= &H80 Then Exit While
+                    If HtmlIsSpace(p[j]) Then Exit While
+                    j = j + 1
+                Wend
+            Else
+                ' 日本語など: 1 文字ずつ
+                j = i + LayCharBytes(c)
+                If j > n Then j = n
+            End If
+            ' 空白なしで続く語は、同じかたまりを伸ばせる。空白があっても同じ行なら伸ばす
+            LayPlaceWord(t, p, i, j)
+            If Len(LayError) > 0 Then Exit Sub
+            i = j
+        End If
+    Wend
+End Sub
+
+' --- ブロックとインライン ---
+
+' n の子を順に並べる
+Sub LayChildren(n As Long)
+    Dim c As Long
+    c = DomFirstChild[n]
+    While c <> 0
+        If StyDisplay[c] <> STY_NONE Then
+            If DomKind[c] = DOM_TEXT Then
+                LayText(c)
+            ElseIf StyDisplay[c] = STY_BLOCK Then
+                LayEndLine()
+                LayBlock(c)
+            ElseIf DomTag[c] = "br" Then
+                ' 行を変える。空の行なら 1 行ぶん下げる
+                If g_layLineUsed = 0 Then
+                    g_layCurY = g_layCurY + (StyFontSize[c] * 5) \ 4
+                End If
+                LayEndLine()
+            Else
+                ' インラインの要素: 中身を同じ行の流れに並べる
+                g_layOpenFrag = 0
+                LayChildren(c)
+                g_layOpenFrag = 0
+            End If
+        End If
+        If Len(LayError) > 0 Then Exit Sub
+        c = DomNext[c]
+    Wend
+End Sub
+
+Sub LayBlock(n As Long)
+    Dim b As Long, x As Long, y As Long, w As Long
+    Dim saveLeft As Long, saveRight As Long
+
+    If LayBoxCount >= LAY_MAX_BOXES Then
+        LayError = "ブロックが多すぎます"
+        Exit Sub
+    End If
+    LayBoxCount = LayBoxCount + 1
+    b = LayBoxCount
+    x = g_layLeft
+    y = g_layCurY
+    w = g_layRight - g_layLeft
+    If StyWidth[n] <> STY_AUTO Then w = StyWidth[n]
+    LayBoxNode[b] = n
+    LayBoxX[b] = x
+    LayBoxY[b] = y
+    LayBoxW[b] = w
+
+    ' この箱の中を並べる
+    saveLeft = g_layLeft
+    saveRight = g_layRight
+    g_layLeft = x
+    g_layRight = x + w
+    LayEndLine()
+    LayChildren(n)
+    LayEndLine()
+
+    LayBoxH[b] = g_layCurY - y
+    If StyHeight[n] <> STY_AUTO Then LayBoxH[b] = StyHeight[n]
+
+    ' 親の中に戻る。次のものはこの箱の下から
+    g_layLeft = saveLeft
+    g_layRight = saveRight
+    g_layCurY = y + LayBoxH[b]
+    g_layPenX = g_layLeft
+End Sub
+
+Sub LayLayout(doc As Long, width As Long)
+    LayBoxCount = 0
+    LayFragCount = 0
+    LayError = ""
+    g_layLeft = 0
+    g_layRight = width
+    g_layCurY = 0
+    g_layLineUsed = 0
+    LayEndLine()
+    LayChildren(doc)
+    LayEndLine()
+    LayPageHeight = g_layCurY
+End Sub
+
+' 文字のかたまりの文字（続いた空白は 1 つのスペースにする）
+Function LayFragText(f As Long) As String
+    Dim s As String, r As String, i As Long, c As String, sp As Long
+    s = Mid$(DomText[LayFragNode[f]], LayFragStart[f] + 1, LayFragLen[f])
+    r = ""
+    sp = 0
+    For i = 1 To Len(s)
+        c = Mid$(s, i, 1)
+        If HtmlIsSpace(Asc(c)) Then
+            sp = 1
+        Else
+            If sp Then r = r + " "
+            sp = 0
+            r = r + c
+        End If
+    Next i
+    LayFragText = r
+End Function
+
+' --- 表示用 ---
+
+Function LayRectText(x As Long, y As Long, w As Long, h As Long) As String
+    LayRectText = StyNum$(x) + "," + StyNum$(y) + " " + StyNum$(w) + "x" + StyNum$(h)
+End Function
+
+' ブロックを全部 " | " でつないで書く   body 0,0 800x40 | p 0,0 800x20
+Function LayBoxesText() As String
+    Dim s As String, b As Long
+    s = ""
+    For b = 1 To LayBoxCount
+        If b > 1 Then s = s + " | "
+        s = s + DomTag[LayBoxNode[b]] + " " + LayRectText(LayBoxX[b], LayBoxY[b], LayBoxW[b], LayBoxH[b])
+    Next b
+    LayBoxesText = s
+End Function
+
+' 文字のかたまりを全部 " | " でつないで書く   [hello world] 0,0 88x20
+Function LayFragsText() As String
+    Dim s As String, f As Long
+    s = ""
+    For f = 1 To LayFragCount
+        If f > 1 Then s = s + " | "
+        s = s + "[" + LayFragText(f) + "] " + LayRectText(LayFragX[f], LayFragY[f], LayFragW[f], LayFragH[f])
+    Next f
+    LayFragsText = s
+End Function
