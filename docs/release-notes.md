@@ -13,10 +13,13 @@
 - 組込みの `TRUE` / `FALSE` を、大文字小文字の違う綴り（`True`、`true` など）では読まないようにしました。AB4.24 と同じく `"True" 無効な識別子です` のエラーになります。v0.3.2 では `Print True` も `Print true` も 1 を書いていました。ソースで `Const true = -1` などと定義した名前は、今までどおり使えます。
 - Include の `Forms`（`CheckBox` / `RadioButton` / `Control` / `OpenFileDialog` など）とサンプルの viewer で書いていた `True` / `False` を `TRUE` / `FALSE` にしました（値は同じ 1 / 0）。
 - `-notifyansi` を足しました。`_NOTIFY_ANSI` を定義し、Include の `DefWindowProc` / `DefFrameProc` / `DefMDIChildProc` が `WM_NOTIFYFORMAT` に `NFR_ANSI` を返すので、リストビューなどの通知が AB4 と同じ A 版（`LVN_GETDISPINFO` など）で来ます。ActBa64 の窓は Unicode なので、付けなければ今までどおり W 版（`LVN_GETDISPINFOW` など）で来て、`Case LVN_GETDISPINFO` だけを待つ AB4 のソースでは仮想リストビューに何も出ません。A 版では文字列を CP932 として読むので、日本語は化けます。日本語も出す W 版の受け方は [unicode-api.md](./unicode-api.md#api-別の詳細) にあります。
+- `RGB` / `MAKELONG` / `MAKEWORD` / `LOWORD` / `HIWORD` / `LOBYTE` / `HIBYTE` に `Double` / `Single` の式（`Int(x)` など）を渡すと、値が壊れていたのを直しました。`Chr$` と同じく、整数にしてから組みます。
+- `Const` のマクロ（`Const RGB(r, g, b) = ...` など）を展開するとき、`(r) As Long` の型と、`0.5` などの実数の値が落ちていたのを直しました。`Double` を渡した `RGB` が 0 になり、`Const HALF(x) = (x) * 0.5` も 0 になっていました。
 
 ### サンプル
 
 - `samples/iconedit`: 32x32 のアイコンを 1 ドットずつ描くアイコンエディタです（Win32）。16 色のパレットと色の選択ダイアログ、透明、左右・上下の反転、等倍と 2 倍の見本があります。32 ビット（アルファ付き）の .ico で保存し、32x32 の 24 / 32 ビットの .ico を開きます。
+- `samples/Kame64Ico`: iconedit を MDI にし、「作業用」の子ウインドウを足したものです。WebP などの画像を開いて正方形の範囲を選び、32x32 に縮めてアイコンへ写します。.ico と画像は、ドラッグアンドドロップでもコマンドラインからも開けます。
 
 ## v0.3.2（v0.3.1 からの変更点）
 
