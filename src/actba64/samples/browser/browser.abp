@@ -1,0 +1,349 @@
+' browser.abp - ActBa64 で作ったブラウザ（ウィンドウ版）
+'   アドレス欄に http:// の URL を入れて Enter（か「移動」）で、そのページを取ってきて描く。
+'   Url → Http → HtmlToken → Dom → CssToken / CssParse → Style → Layout → ここで描く
+'   ホイールとスクロールバーで上下に動かせる。ウィンドウの幅を変えると並べ直す。
+' Build:
+'   actba64.exe samples\browser\browser.abp -o samples\browser\browser.exe
+' 試し方（ページのあるフォルダーでローカルのサーバーを立てて）:
+'   python -m http.server 8000
+'   browser.exe のアドレス欄に http://localhost:8000/ を入れる
+'
+' まだしないこと: リンクのクリック、画像、https、margin / padding。
+
+#USEWINDOW=1
+
+#include "Url.sbp"
+#include "Http.sbp"
+#include "HtmlToken.sbp"
+#include "Dom.sbp"
+#include "CssToken.sbp"
+#include "CssParse.sbp"
+#include "Style.sbp"
+#include "Font.sbp"
+#include "Layout.sbp"
+
+Const START_URL = "http://localhost:8000/"
+Const APP_TITLE = "ActBa64 ブラウザ"
+Const ADDR_H = 34          ' アドレス欄の帯の高さ
+Const GO_W = 64            ' 「移動」ボタンの幅
+Const PAGE_PAD = 8         ' ページのまわりの余白
+Const WHEEL_STEP = 48      ' ホイール 1 目盛りで動く px
+Const ID_GO = 101
+
+Dim g_main As HWND
+Dim g_edit As HWND
+Dim g_go As HWND
+Dim g_view As HWND
+Dim g_uiFont As HFONT
+
+Dim g_doc As Long          ' 表示している DOM（0 ならまだない）
+Dim g_scrollY As Long
+Dim g_viewW As Long
+Dim g_viewH As Long
+
+' &HRRGGBB を GDI の色（&H00BBGGRR）にする
+Function ToColorRef(c As Long) As DWord
+    ToColorRef = ((c And &HFF) << 16) Or (c And &HFF00) Or ((c >> 16) And &HFF)
+End Function
+
+' --- ページを読む ---
+
+' <title> の文字。なければ ""
+Function PageTitle() As String
+    Dim n As Long, c As Long
+    PageTitle = ""
+    For n = 1 To DomCount
+        If DomKind[n] = DOM_ELEMENT And DomTag[n] = "title" Then
+            c = DomFirstChild[n]
+            If c <> 0 Then
+                If DomKind[c] = DOM_TEXT Then PageTitle = DomText[c]
+            End If
+            Exit Function
+        End If
+    Next n
+End Function
+
+' 今の幅で並べ直して、スクロールバーを合わせる
+Sub DoLayout()
+    Dim hdc As HDC, w As Long
+    If g_doc = 0 Then Exit Sub
+    w = g_viewW - PAGE_PAD * 2
+    If w < 50 Then w = 50
+    hdc = GetDC(g_view)
+    LayMeasureDC = hdc
+    LayLayout(g_doc, w)
+    LayMeasureDC = 0
+    ReleaseDC(g_view, hdc)
+    UpdateScroll()
+End Sub
+
+Sub UpdateScroll()
+    Dim si As SCROLLINFO, total As Long, maxY As Long
+    total = LayPageHeight + PAGE_PAD * 2
+    maxY = total - g_viewH
+    If maxY < 0 Then maxY = 0
+    If g_scrollY > maxY Then g_scrollY = maxY
+    If g_scrollY < 0 Then g_scrollY = 0
+    FillMemory(VarPtr(si), SizeOf(SCROLLINFO), 0)
+    si.cbSize = SizeOf(SCROLLINFO)
+    si.fMask = SIF_RANGE Or SIF_PAGE Or SIF_POS
+    si.nMin = 0
+    si.nMax = total - 1
+    si.nPage = g_viewH
+    si.nPos = g_scrollY
+    SetScrollInfo(g_view, SB_VERT, si, 1)
+End Sub
+
+Sub ScrollTo(y As Long)
+    g_scrollY = y
+    UpdateScroll()
+    InvalidateRect(g_view, 0, 0)
+End Sub
+
+' 自分で作った HTML を見せる（エラーのときなど）
+Sub ShowMessagePage(title As String, msg As String)
+    g_doc = DomParse("<title>" + title + "</title><h1>" + title + "</h1><p>" + msg + "</p>")
+End Sub
+
+Sub Navigate(url As String)
+    Dim t As String
+    SetCursor(LoadCursorA(0, MAKEINTRESOURCE(IDC_WAIT)))
+    If UrlParse(url) = 0 Then
+        ShowMessagePage("URL のエラー", UrlError + "（" + url + "）")
+    ElseIf HttpGet(UrlHost, UrlPort, UrlPathAndSearch()) = 0 Then
+        ShowMessagePage("ページを取れません", HttpError)
+    Else
+        g_doc = DomParse(HttpBody)
+    End If
+    StyCompute(g_doc)
+    g_scrollY = 0
+    DoLayout()
+    t = PageTitle()
+    If Len(t) = 0 Then t = url
+    SetWindowText(g_main, StrPtr(t + " - " + APP_TITLE))
+    InvalidateRect(g_view, 0, 0)
+    SetCursor(LoadCursorA(0, MAKEINTRESOURCE(IDC_ARROW)))
+End Sub
+
+Function EditText() As String
+    Dim n As Long, buf As *Byte
+    n = GetWindowTextLengthA(g_edit)
+    buf = malloc(n + 1)
+    GetWindowTextA(g_edit, buf, n + 1)
+    buf[n] = 0
+    EditText = MakeStr(buf)
+    free(buf)
+End Function
+
+' --- 描く ---
+
+Sub FillBox(dc As HDC, x As Long, y As Long, w As Long, h As Long, rgbColor As Long)
+    Dim rc As RECT, br As HBRUSH
+    rc.left = x
+    rc.top = y
+    rc.right = x + w
+    rc.bottom = y + h
+    br = CreateSolidBrush(ToColorRef(rgbColor))
+    FillRect(dc, rc, br)
+    DeleteObject(br)
+End Sub
+
+' 背景の色（html か body に書いてあれば、画面全体をその色にする）
+Function CanvasColor() As Long
+    Dim b As Long, n As Long
+    CanvasColor = &HFFFFFF
+    For b = 1 To LayBoxCount
+        n = LayBoxNode[b]
+        If DomTag[n] = "html" Or DomTag[n] = "body" Then
+            If StyBg[n] <> STY_TRANSPARENT Then CanvasColor = StyBg[n]
+        Else
+            Exit Function
+        End If
+    Next b
+End Function
+
+Sub PaintPage(dc As HDC)
+    Dim b As Long, f As Long, n As Long, t As Long, x As Long, y As Long
+    Dim s As String, sz As SIZE, oy As Long
+
+    FillBox(dc, 0, 0, g_viewW, g_viewH, CanvasColor())
+    If g_doc = 0 Then Exit Sub
+    oy = PAGE_PAD - g_scrollY
+
+    ' 1. ブロックの背景（html と body は画面全体に塗ったので飛ばす）
+    For b = 1 To LayBoxCount
+        n = LayBoxNode[b]
+        If StyBg[n] <> STY_TRANSPARENT And DomTag[n] <> "html" And DomTag[n] <> "body" Then
+            y = LayBoxY[b] + oy
+            If y < g_viewH And y + LayBoxH[b] > 0 Then
+                FillBox(dc, LayBoxX[b] + PAGE_PAD, y, LayBoxW[b], LayBoxH[b], StyBg[n])
+            End If
+        End If
+    Next b
+
+    ' 2. 文字（見えるところだけ）
+    SetBkMode(dc, TRANSPARENT)
+    For f = 1 To LayFragCount
+        y = LayFragY[f] + oy
+        If y < g_viewH And y + LayFragH[f] > 0 Then
+            t = LayFragNode[f]
+            SelectObject(dc, FontGet(StyFontSize[t], StyBold[t], StyUnderline[t]))
+            SetTextColor(dc, ToColorRef(StyColor[t]))
+            s = LayFragText(f)
+            GetTextExtentPoint32(dc, StrPtr(s), Len(s), sz)
+            ' 文字の高さを行の高さの真ん中に置く
+            TextOut(dc, LayFragX[f] + PAGE_PAD, y + (LayFragH[f] - sz.cy) \ 2, StrPtr(s), Len(s))
+        End If
+    Next f
+End Sub
+
+' --- ウィンドウ ---
+
+Function ViewWndProc(hWnd As HWND, message As DWord, wParam As WPARAM, lParam As LPARAM) As LRESULT
+    Dim ps As PAINTSTRUCT, hdc As HDC, mem As HDC, bmp As HBITMAP, oldBmp As Long
+    Dim si As SCROLLINFO, d As Long
+
+    ViewWndProc = 0
+    Select Case message
+    Case WM_PAINT
+        hdc = BeginPaint(hWnd, VarPtr(ps))
+        ' ちらつかないように、裏の画面に描いてから写す
+        mem = CreateCompatibleDC(hdc)
+        bmp = CreateCompatibleBitmap(hdc, g_viewW, g_viewH)
+        oldBmp = SelectObject(mem, bmp)
+        PaintPage(mem)
+        BitBlt(hdc, 0, 0, g_viewW, g_viewH, mem, 0, 0, SRCCOPY)
+        SelectObject(mem, oldBmp)
+        DeleteObject(bmp)
+        DeleteDC(mem)
+        EndPaint(hWnd, VarPtr(ps))
+    Case WM_ERASEBKGND
+        ViewWndProc = 1
+    Case WM_SIZE
+        g_viewW = LOWORD(lParam)
+        g_viewH = HIWORD(lParam)
+        DoLayout()
+        InvalidateRect(hWnd, 0, 0)
+    Case WM_VSCROLL
+        FillMemory(VarPtr(si), SizeOf(SCROLLINFO), 0)
+        si.cbSize = SizeOf(SCROLLINFO)
+        si.fMask = SIF_ALL
+        GetScrollInfo(hWnd, SB_VERT, si)
+        Select Case LOWORD(wParam)
+        Case SB_LINEUP
+            ScrollTo(g_scrollY - WHEEL_STEP)
+        Case SB_LINEDOWN
+            ScrollTo(g_scrollY + WHEEL_STEP)
+        Case SB_PAGEUP
+            ScrollTo(g_scrollY - g_viewH)
+        Case SB_PAGEDOWN
+            ScrollTo(g_scrollY + g_viewH)
+        Case SB_THUMBTRACK, SB_THUMBPOSITION
+            ScrollTo(si.nTrackPos)
+        Case SB_TOP
+            ScrollTo(0)
+        Case SB_BOTTOM
+            ScrollTo(LayPageHeight)
+        End Select
+    Case WM_MOUSEWHEEL
+        d = HIWORD(wParam)
+        If d >= 32768 Then d = d - 65536
+        ScrollTo(g_scrollY - (d \ 120) * WHEEL_STEP)
+    Case WM_LBUTTONDOWN
+        SetFocus(hWnd)
+    Case Else
+        ViewWndProc = DefWindowProcA(hWnd, message, wParam, lParam)
+    End Select
+End Function
+
+Function MainWndProc(hWnd As HWND, message As DWord, wParam As WPARAM, lParam As LPARAM) As LRESULT
+    Dim w As Long, h As Long
+    MainWndProc = 0
+    Select Case message
+    Case WM_SIZE
+        w = LOWORD(lParam)
+        h = HIWORD(lParam)
+        MoveWindow(g_edit, 8, 6, w - GO_W - 24, ADDR_H - 12, 1)
+        MoveWindow(g_go, w - GO_W - 8, 5, GO_W, ADDR_H - 10, 1)
+        MoveWindow(g_view, 0, ADDR_H, w, h - ADDR_H, 1)
+    Case WM_COMMAND
+        If LOWORD(wParam) = ID_GO Then Navigate(EditText())
+    Case WM_DESTROY
+        PostQuitMessage(0)
+    Case Else
+        MainWndProc = DefWindowProcA(hWnd, message, wParam, lParam)
+    End Select
+End Function
+
+Sub RegisterClasses(hInst As HINSTANCE)
+    Dim wc As WNDCLASSEX, mainCls As String, viewCls As String
+    mainCls = "ActBa64Browser"
+    viewCls = "ActBa64BrowserView"
+
+    FillMemory(VarPtr(wc), SizeOf(WNDCLASSEX), 0)
+    wc.cbSize = SizeOf(WNDCLASSEX)
+    wc.lpfnWndProc = AddressOf(MainWndProc)
+    wc.hInstance = hInst
+    wc.hCursor = LoadCursorA(0, MAKEINTRESOURCE(IDC_ARROW))
+    wc.hbrBackground = GetStockObject(LTGRAY_BRUSH)
+    wc.lpszClassName = StrPtr(mainCls)
+    RegisterClassExA(VarPtr(wc))
+
+    wc.lpfnWndProc = AddressOf(ViewWndProc)
+    wc.hbrBackground = 0
+    wc.lpszClassName = StrPtr(viewCls)
+    RegisterClassExA(VarPtr(wc))
+End Sub
+
+' メッセージの輪はこの Sub の中で回す（MAIN で回すと、大きなグローバルの
+' String 配列で GC が止まる actba64 の不具合に当たるため。直ったら MAIN でもよい）
+Sub BrowserMain()
+    Dim hInst As HINSTANCE, msg As MSG, r As Long
+    Dim mainCls As String, title As String, editCls As String, btnCls As String, goText As String
+    Dim viewCls As String, startUrl As String
+
+    hInst = GetModuleHandleA(0)
+    RegisterClasses(hInst)
+    mainCls = "ActBa64Browser"
+    viewCls = "ActBa64BrowserView"
+    editCls = "EDIT"
+    btnCls = "BUTTON"
+    title = APP_TITLE
+    goText = "移動"
+    startUrl = START_URL
+
+    g_main = CreateWindowExA(0, StrPtr(mainCls), StrPtr(mainCls), WS_OVERLAPPEDWINDOW Or WS_CLIPCHILDREN, 80, 60, 900, 700, 0, 0, hInst, 0)
+    If g_main = 0 Then Exit Sub
+    SetWindowText(g_main, StrPtr(title))
+    g_edit = CreateWindowExA(WS_EX_CLIENTEDGE, StrPtr(editCls), StrPtr(startUrl), WS_CHILD Or WS_VISIBLE Or ES_AUTOHSCROLL, 0, 0, 10, 10, g_main, 0, hInst, 0)
+    g_go = CreateWindowExA(0, StrPtr(btnCls), StrPtr(editCls), WS_CHILD Or WS_VISIBLE Or BS_PUSHBUTTON, 0, 0, 10, 10, g_main, ID_GO, hInst, 0)
+    SetWindowText(g_go, StrPtr(goText))
+    g_view = CreateWindowExA(0, StrPtr(viewCls), 0, WS_CHILD Or WS_VISIBLE Or WS_VSCROLL, 0, 0, 10, 10, g_main, 0, hInst, 0)
+
+    g_uiFont = GetStockObject(DEFAULT_GUI_FONT)
+    SendMessageA(g_edit, WM_SETFONT, g_uiFont, 1)
+    SendMessageA(g_go, WM_SETFONT, g_uiFont, 1)
+
+    ShowWindow(g_main, SW_SHOW)
+    UpdateWindow(g_main)
+    ShowMessagePage(APP_TITLE, "アドレス欄に http:// で始まる URL を入れて Enter を押してください。")
+    StyCompute(g_doc)
+    DoLayout()
+    InvalidateRect(g_view, 0, 0)
+    SetFocus(g_edit)
+
+    Do
+        r = GetMessageA(VarPtr(msg), 0, 0, 0)
+        If r = 0 Or r = -1 Then Exit Do
+        If msg.message = WM_KEYDOWN And msg.hwnd = g_edit And msg.wParam = VK_RETURN Then
+            ' アドレス欄で Enter
+            Navigate(EditText())
+        Else
+            TranslateMessage(VarPtr(msg))
+            DispatchMessageA(VarPtr(msg))
+        End If
+    Loop
+    FontFreeAll()
+End Sub
+
+BrowserMain()
