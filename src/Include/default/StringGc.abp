@@ -20,6 +20,13 @@ Const STRGC_HDR_LO = 32
 Const STRGC_HDR_HI = 40
 Const STRGC_HDR_PRECISE_COUNT = 48
 Const STRGC_HDR_PRECISE_ROOTS = 56
+' 回収はこの数より塊が増えてから行う（下の StrGcDue）
+Const STRGC_MIN_COLLECT = 1024
+
+' 表の先頭から何個が base の昇順に並んでいるか。StrHeapAlloc は末尾に足すので崩れる
+Dim g_sgcSorted As Long
+' 前回の回収で残った数の 2 倍。これに届くまで回収しない
+Dim g_sgcNext As Long
 
 Type StrGcSlot
     p As VoidPtr
@@ -165,9 +172,101 @@ Function StrHeapAlloc(nbytes As Long) As VoidPtr
     StrHeapAlloc = base
 End Function
 
-Sub StrGcMarkOne(ptr As VoidPtr)
-    Dim i As Long
+' blocks[] の i 番目（8 バイト枠。32bit でも枠は 8 バイト）
+Function StrGcBlockAt(blocks As BytePtr, i As Long) As VoidPtr
+    Dim s As *StrGcSlot
+    s = VarPtr(blocks[i * STRGC_SLOT])
+    StrGcBlockAt = s[0].p
+End Function
+
+Sub StrGcSetBlockAt(blocks As BytePtr, i As Long, base As VoidPtr)
+    Dim s As *StrGcSlot
+    s = VarPtr(blocks[i * STRGC_SLOT])
+    s[0].p = base
+End Sub
+
+' a < b（符号なし）。戻り値 1 : 小さい  0 : 小さくない
+Function StrGcPtrLess(a As VoidPtr, b As VoidPtr) As Long
+    StrGcPtrLess = 0
+    If a = b Then Exit Function
+    If StrGcInRange(a, 0, b) <> 0 Then StrGcPtrLess = 1
+End Function
+
+Sub StrGcSwap(blocks As BytePtr, marks As BytePtr, i As Long, j As Long)
+    Dim t As VoidPtr
+    Dim m As Long
+    t = StrGcBlockAt(blocks, i)
+    StrGcSetBlockAt(blocks, i, StrGcBlockAt(blocks, j))
+    StrGcSetBlockAt(blocks, j, t)
+    m = marks[i]
+    marks[i] = marks[j]
+    marks[j] = m
+End Sub
+
+Sub StrGcSiftDown(blocks As BytePtr, marks As BytePtr, root As Long, n As Long)
+    Dim r As Long
+    Dim c As Long
+    r = root
+    c = r * 2 + 1
+    While c < n
+        If c + 1 < n Then
+            If StrGcPtrLess(StrGcBlockAt(blocks, c), StrGcBlockAt(blocks, c + 1)) <> 0 Then c = c + 1
+        End If
+        If StrGcPtrLess(StrGcBlockAt(blocks, r), StrGcBlockAt(blocks, c)) = 0 Then Exit Sub
+        StrGcSwap(blocks, marks, r, c)
+        r = c
+        c = r * 2 + 1
+    Wend
+End Sub
+
+' blocks[] を base の昇順に並べる（marks[] も一緒に動かす）。並んでいれば何もしない。
+' 印付けはこの並びを二分探索で引く（以前は表を頭から全部見ていたので、
+' 大きな String 配列があると 1 回の回収が 生きた数 × 走査する語数 になった）
+Sub StrGcSortBlocks()
+    Dim blocks As BytePtr
+    Dim marks As BytePtr
     Dim n As Long
+    Dim i As Long
+
+    n = StrGcGetCount()
+    If g_sgcSorted = n Then Exit Sub
+    blocks = StrGcHdrPtr(STRGC_HDR_BLOCKS)
+    marks = StrGcHdrPtr(STRGC_HDR_MARKS)
+    i = n \ 2 - 1
+    While i >= 0
+        StrGcSiftDown(blocks, marks, i, n)
+        i = i - 1
+    Wend
+    i = n - 1
+    While i > 0
+        StrGcSwap(blocks, marks, 0, i)
+        StrGcSiftDown(blocks, marks, 0, i)
+        i = i - 1
+    Wend
+    g_sgcSorted = n
+End Sub
+
+' 回収するときか。戻り値 1 : する  0 : しない
+' 塊が 前回残った数の 2 倍・STRGC_MIN_COLLECT・ユーザー BSS の 1/32（バイト）のどれにも届いたら回収する。
+' 回収は 生きた数 と 走査する語数 に比例するので、毎回のセーフポイントで回すと
+' 大きな String 配列を埋めるループが 2 乗で遅くなる
+Function StrGcDue() As Long
+    Dim t As Long
+    Dim b As Long
+    StrGcDue = 0
+    t = g_sgcNext
+    If t < STRGC_MIN_COLLECT Then t = STRGC_MIN_COLLECT
+    b = StrGcUserBssSize() \ 32
+    If t < b Then t = b
+    If StrGcGetCount() >= t Then StrGcDue = 1
+End Function
+
+Sub StrGcMarkOne(ptr As VoidPtr)
+    Dim lo As Long
+    Dim hi As Long
+    Dim mi As Long
+    Dim hit As Long
+    Dim blocks As BytePtr
     Dim base As VoidPtr
     Dim bp As BytePtr
     Dim hdr As *Long
@@ -178,30 +277,41 @@ Sub StrGcMarkOne(ptr As VoidPtr)
 
     If ptr = 0 Then Exit Sub
     If StrGcInRange(ptr, StrGcHdrPtr(STRGC_HDR_LO), StrGcHdrPtr(STRGC_HDR_HI)) = 0 Then Exit Sub
-    n = StrGcGetCount()
-    i = 0
-    While i < n
-        base = StrGcGetBlock(i)
-        If base <> 0 Then
-            bp = base
-            hdr = VarPtr(bp[0])
-            ln = hdr[0] And 2147483647
-            user = VarPtr(bp[4])
-            ub = user
-            endp = VarPtr(ub[ln])
-            If StrGcInRange(ptr, user, endp) <> 0 Then
-                StrGcSetMark(i, 1)
-                Exit Sub
-            End If
+    StrGcSortBlocks()
+    blocks = StrGcHdrPtr(STRGC_HDR_BLOCKS)
+    ' base <= ptr となる最後の塊を探す（塊は重ならないので、入りうるのはそれだけ）
+    lo = 0
+    hi = StrGcGetCount() - 1
+    hit = -1
+    While lo <= hi
+        mi = (lo + hi) \ 2
+        If StrGcInRange(StrGcBlockAt(blocks, mi), 0, ptr) <> 0 Then
+            hit = mi
+            lo = mi + 1
+        Else
+            hi = mi - 1
         End If
-        i = i + 1
     Wend
+    If hit < 0 Then Exit Sub
+    base = StrGcBlockAt(blocks, hit)
+    If base = 0 Then Exit Sub
+    bp = base
+    hdr = VarPtr(bp[0])
+    ln = hdr[0] And 2147483647
+    user = VarPtr(bp[4])
+    ub = user
+    endp = VarPtr(ub[ln])
+    If StrGcInRange(ptr, user, endp) <> 0 Then StrGcSetMark(hit, 1)
 End Sub
 
+' セーフポイントの局所ルートもここを通る。回収しないときは印を付けない
+' （付けると次の回収まで印が残る）
 Sub StrGcMarkPrecise(p As VoidPtr)
+    If StrGcDue() = 0 Then Exit Sub
     StrGcMarkOne(p)
 End Sub
 
+' BSS / スタックの conservative 走査（GcMarkUserBss / GcMarkStack）から呼ばれる
 Sub StrGcMarkCons(p As VoidPtr)
     StrGcMarkOne(p)
 End Sub
@@ -224,33 +334,40 @@ Sub StrGcMarkPrecRoots()
     Wend
 End Sub
 
-Sub StrGcSweepOne(i As Long)
-    Dim last As Long
-    Dim base As VoidPtr
-
-    base = StrGcGetBlock(i)
-    HeapFree(GetProcessHeap(), 0, base)
-    last = StrGcGetCount() - 1
-    StrGcSetBlock(i, StrGcGetBlock(last))
-    StrGcSetMark(i, StrGcGetMark(last))
-    StrGcSetCount(last)
-End Sub
-
+' 印の無い塊を解放し、残りを前へ詰める（並びは崩さない）。残した塊の印も消す
 Sub StrGcSweep()
     Dim i As Long
+    Dim j As Long
     Dim n As Long
+    Dim heap As HANDLE
+    Dim blocks As BytePtr
+    Dim marks As BytePtr
 
-    i = StrGcGetCount() - 1
-    While i >= 0
-        n = StrGcGetCount()
-        If i >= n Then
-            i = n - 1
-        ElseIf StrGcGetMark(i) = 0 Then
-            StrGcSweepOne(i)
+    n = StrGcGetCount()
+    blocks = StrGcHdrPtr(STRGC_HDR_BLOCKS)
+    marks = StrGcHdrPtr(STRGC_HDR_MARKS)
+    heap = GetProcessHeap()
+    j = 0
+    i = 0
+    While i < n
+        If marks[i] <> 0 Then
+            StrGcSetBlockAt(blocks, j, StrGcBlockAt(blocks, i))
+            marks[j] = 0
+            j = j + 1
         Else
-            i = i - 1
+            HeapFree(heap, 0, StrGcBlockAt(blocks, i))
         End If
+        i = i + 1
     Wend
+    i = j
+    While i < n
+        StrGcSetBlockAt(blocks, i, 0)
+        marks[i] = 0
+        i = i + 1
+    Wend
+    StrGcSetCount(j)
+    g_sgcSorted = j
+    g_sgcNext = j * 2
 End Sub
 
 Sub StrGcClearMarks()
@@ -266,9 +383,10 @@ Sub StrGcClearMarks()
 End Sub
 
 Sub StrCollect()
+    If StrGcDue() = 0 Then Exit Sub
+    StrGcSortBlocks()
     StrGcMarkPrecRoots()
     GcMarkUserBss()
     GcMarkStack()
     StrGcSweep()
-    StrGcClearMarks()
 End Sub
