@@ -1,0 +1,491 @@
+' Style.sbp - DOM の各ノードに CSS を当てはめて、計算済みスタイルを決める
+'   HtmlToken.sbp / Dom.sbp / CssToken.sbp / CssParse.sbp を先に #include しておくこと
+'
+'   StyCompute(doc)   ページの <style> を全部読み、全部のノードのスタイルを決める
+'   StyApply()        いま CssParse で読んであるルールで、全部のノードのスタイルを決める
+'
+'   結果はノード番号 n の配列に入る（数だけなので GC の心配はない）
+'     StyDisplay[n]    STY_BLOCK / STY_INLINE / STY_NONE
+'     StyColor[n]      文字の色 &HRRGGBB
+'     StyBg[n]         背景の色 &HRRGGBB。透明なら STY_TRANSPARENT
+'     StyFontSize[n]   文字の大きさ（px）
+'     StyBold[n]       太字なら 1
+'     StyUnderline[n]  下線なら 1
+'     StyWidth[n]      幅（px）。auto なら STY_AUTO
+'     StyHeight[n]     高さ（px）。auto なら STY_AUTO
+'
+'   決め方（本と同じ流れ）:
+'   1. 既定値: 親から受け継ぐもの（color / font-size / 太字 / 下線）は親の値、
+'      ほかは初期値。そこにブラウザーの決まり（h1 は大きく太く、a は青で下線、
+'      div や p は block、head や script は表示しない など）を重ねる。
+'   2. 当てはまるルールの宣言を、弱いものから順に上書きする（カスケード）。
+'      強さは !important → セレクターの詳しさ（ID > クラス > タグ）→ 後に書いたもの。
+'      本は書いた順だけで決めるが、ここでは詳しさも見る。
+'   テキストノードは親のスタイルをそのまま使う（display は inline）。
+'
+'   まだしないこと: style="..." 属性、margin / padding / border、% の幅、
+'   rgba の透明度、色の名前は基本の 17 色と orange だけ。
+
+Const STY_BLOCK = 1
+Const STY_INLINE = 2
+Const STY_NONE = 3
+
+Const STY_TRANSPARENT = -1
+Const STY_AUTO = -1
+
+Const STY_ROOT_FONT_SIZE = 16
+Const STY_MAX_MATCH = 256
+
+Dim StyDisplay[DOM_MAX_NODES] As Long
+Dim StyColor[DOM_MAX_NODES] As Long
+Dim StyBg[DOM_MAX_NODES] As Long
+Dim StyFontSize[DOM_MAX_NODES] As Long
+Dim StyBold[DOM_MAX_NODES] As Long
+Dim StyUnderline[DOM_MAX_NODES] As Long
+Dim StyWidth[DOM_MAX_NODES] As Long
+Dim StyHeight[DOM_MAX_NODES] As Long
+
+' 当てはまった宣言を集める場所（1 つのノードぶん）
+Dim g_styMatchDecl[STY_MAX_MATCH] As Long
+Dim g_styMatchKey[STY_MAX_MATCH] As Long
+Dim g_styMatchCount As Long
+
+' 値の読み取りの結果
+Dim g_styValue As Long
+
+' --- ページの <style> を集める ---
+
+' n とその子孫の <style> の中身を全部つなげる
+Function StyCollectCss(n As Long) As String
+    Dim s As String, c As Long
+    s = ""
+    If DomKind[n] = DOM_ELEMENT And DomTag[n] = "style" Then
+        c = DomFirstChild[n]
+        While c <> 0
+            If DomKind[c] = DOM_TEXT Then s = s + DomText[c] + Chr$(10)
+            c = DomNext[c]
+        Wend
+    Else
+        c = DomFirstChild[n]
+        While c <> 0
+            s = s + StyCollectCss(c)
+            c = DomNext[c]
+        Wend
+    End If
+    StyCollectCss = s
+End Function
+
+' --- セレクターの当てはめ ---
+
+' 空白（スペース・タブ・改行）を 1 つのスペースにそろえ、前後にスペースを付ける
+Function StySpaced(s As String) As String
+    Dim r As String, i As Long, c As Long
+    r = " "
+    For i = 1 To Len(s)
+        c = Asc(Mid$(s, i, 1))
+        If HtmlIsSpace(c) Then
+            If Right$(r, 1) <> " " Then r = r + " "
+        Else
+            r = r + Chr$(c)
+        End If
+    Next i
+    If Right$(r, 1) <> " " Then r = r + " "
+    StySpaced = r
+End Function
+
+' セレクター s が要素 n に当てはまるか
+Function StyMatches(s As Long, n As Long) As Long
+    Dim want As String, have As String, i As Long, j As Long
+    StyMatches = 0
+    If CssSelValid[s] = 0 Then Exit Function
+    If DomKind[n] <> DOM_ELEMENT Then Exit Function
+    If Len(CssSelTag[s]) > 0 Then
+        If CssSelTag[s] <> DomTag[n] Then Exit Function
+    End If
+    If Len(CssSelId[s]) > 0 Then
+        If CssSelId[s] <> DomGetAttr(n, "id") Then Exit Function
+    End If
+    If Len(CssSelClass[s]) > 0 Then
+        ' セレクターのクラスが全部、要素の class 属性にあるか
+        have = StySpaced(DomGetAttr(n, "class"))
+        want = CssSelClass[s] + " "
+        i = 1
+        j = InStr(1, want, " ")
+        While j > 0
+            If InStr(1, have, " " + Mid$(want, i, j - i) + " ") = 0 Then Exit Function
+            i = j + 1
+            j = InStr(i, want, " ")
+        Wend
+    End If
+    StyMatches = 1
+End Function
+
+' セレクターの詳しさ: ID が 1 つで 10000、クラス 1 つで 100、タグで 1
+Function StySpecificity(s As Long) As Long
+    Dim k As Long, i As Long
+    k = 0
+    If Len(CssSelId[s]) > 0 Then k = k + 10000
+    If Len(CssSelClass[s]) > 0 Then
+        k = k + 100
+        For i = 1 To Len(CssSelClass[s])
+            If Mid$(CssSelClass[s], i, 1) = " " Then k = k + 100
+        Next i
+    End If
+    If Len(CssSelTag[s]) > 0 Then k = k + 1
+    StySpecificity = k
+End Function
+
+' 要素 n に当てはまる宣言を集めて、弱いものから強いものの順に並べる
+Sub StyCollectMatches(n As Long)
+    Dim r As Long, s As Long, d As Long, best As Long, key As Long, i As Long
+    g_styMatchCount = 0
+    For r = 1 To CssRuleCount
+        ' ルールのセレクターのうち、当てはまるものでいちばん詳しいもの
+        best = -1
+        For s = CssRuleSelFirst[r] To CssRuleSelFirst[r] + CssRuleSelNum[r] - 1
+            If StyMatches(s, n) Then
+                If StySpecificity(s) > best Then best = StySpecificity(s)
+            End If
+        Next s
+        If best >= 0 Then
+            For d = CssRuleDeclFirst[r] To CssRuleDeclFirst[r] + CssRuleDeclNum[r] - 1
+                If g_styMatchCount < STY_MAX_MATCH Then
+                    key = best
+                    If CssDeclImportant[d] Then key = key + 1000000
+                    ' key の小さい順に入れる。同じ key なら後に書いたものを後ろに
+                    i = g_styMatchCount
+                    While i > 0
+                        If g_styMatchKey[i] <= key Then Exit While
+                        g_styMatchKey[i + 1] = g_styMatchKey[i]
+                        g_styMatchDecl[i + 1] = g_styMatchDecl[i]
+                        i = i - 1
+                    Wend
+                    g_styMatchKey[i + 1] = key
+                    g_styMatchDecl[i + 1] = d
+                    g_styMatchCount = g_styMatchCount + 1
+                End If
+            Next d
+        End If
+    Next r
+End Sub
+
+' --- 値を読む ---
+
+Function StyIsHex(s As String) As Long
+    Dim i As Long, c As String
+    StyIsHex = 0
+    If Len(s) = 0 Then Exit Function
+    For i = 1 To Len(s)
+        c = Lower$(Mid$(s, i, 1))
+        If (c < "0" Or c > "9") And (c < "a" Or c > "f") Then Exit Function
+    Next i
+    StyIsHex = 1
+End Function
+
+Function StyClamp255(v As Long) As Long
+    StyClamp255 = v
+    If v < 0 Then StyClamp255 = 0
+    If v > 255 Then StyClamp255 = 255
+End Function
+
+' 色を読む。読めたら 1 で、値は g_styValue（&HRRGGBB か STY_TRANSPARENT）
+Function StyParseColor(value As String) As Long
+    Dim v As String, h As String, inner As String, p1 As Long, p2 As Long
+    Dim r As Long, g As Long, b As Long
+    StyParseColor = 1
+    v = Lower$(value)
+    Select Case v
+    Case "black":   g_styValue = &H000000
+    Case "silver":  g_styValue = &HC0C0C0
+    Case "gray", "grey": g_styValue = &H808080
+    Case "white":   g_styValue = &HFFFFFF
+    Case "maroon":  g_styValue = &H800000
+    Case "red":     g_styValue = &HFF0000
+    Case "purple":  g_styValue = &H800080
+    Case "fuchsia": g_styValue = &HFF00FF
+    Case "green":   g_styValue = &H008000
+    Case "lime":    g_styValue = &H00FF00
+    Case "olive":   g_styValue = &H808000
+    Case "yellow":  g_styValue = &HFFFF00
+    Case "navy":    g_styValue = &H000080
+    Case "blue":    g_styValue = &H0000FF
+    Case "teal":    g_styValue = &H008080
+    Case "aqua":    g_styValue = &H00FFFF
+    Case "orange":  g_styValue = &HFFA500
+    Case "transparent": g_styValue = STY_TRANSPARENT
+    Case Else
+        If Left$(v, 1) = "#" Then
+            h = Mid$(v, 2)
+            If StyIsHex(h) = 0 Then
+                StyParseColor = 0
+            ElseIf Len(h) = 3 Then
+                ' #abc は #aabbcc
+                h = Mid$(h, 1, 1) + Mid$(h, 1, 1) + Mid$(h, 2, 1) + Mid$(h, 2, 1) + Mid$(h, 3, 1) + Mid$(h, 3, 1)
+                g_styValue = Val("&H" + h)
+            ElseIf Len(h) = 6 Then
+                g_styValue = Val("&H" + h)
+            Else
+                StyParseColor = 0
+            End If
+        ElseIf (Left$(v, 4) = "rgb(" Or Left$(v, 5) = "rgba(") And Right$(v, 1) = ")" Then
+            ' rgb(r, g, b)  rgba(r, g, b, a) の a は使わない
+            inner = Mid$(v, InStr(1, v, "(") + 1)
+            inner = Left$(inner, Len(inner) - 1)
+            p1 = InStr(1, inner, ",")
+            If p1 = 0 Then
+                StyParseColor = 0
+                Exit Function
+            End If
+            p2 = InStr(p1 + 1, inner, ",")
+            If p2 = 0 Then
+                StyParseColor = 0
+                Exit Function
+            End If
+            r = StyClamp255(Val(Left$(inner, p1 - 1)))
+            g = StyClamp255(Val(Mid$(inner, p1 + 1, p2 - p1 - 1)))
+            b = StyClamp255(Val(Mid$(inner, p2 + 1)))
+            g_styValue = r * &H10000 + g * &H100 + b
+        Else
+            StyParseColor = 0
+        End If
+    End Select
+End Function
+
+' 文字の大きさを読む。読めたら 1 で、値（px）は g_styValue。parentSize は親の大きさ
+Function StyParseFontSize(value As String, parentSize As Long) As Long
+    Dim v As String, num As Double
+    StyParseFontSize = 1
+    v = Lower$(value)
+    Select Case v
+    Case "xx-small":  g_styValue = 9
+    Case "x-small":   g_styValue = 10
+    Case "small":     g_styValue = 13
+    Case "medium":    g_styValue = 16
+    Case "large":     g_styValue = 18
+    Case "x-large":   g_styValue = 24
+    Case "xx-large":  g_styValue = 32
+    Case "xxx-large": g_styValue = 48
+    Case "smaller":   g_styValue = Int(parentSize * 5 / 6 + 0.5)
+    Case "larger":    g_styValue = Int(parentSize * 6 / 5 + 0.5)
+    Case Else
+        num = Val(v)
+        If Right$(v, 2) = "px" Then
+            g_styValue = Int(num + 0.5)
+        ElseIf Right$(v, 3) = "rem" Then
+            g_styValue = Int(num * STY_ROOT_FONT_SIZE + 0.5)
+        ElseIf Right$(v, 2) = "em" Then
+            g_styValue = Int(num * parentSize + 0.5)
+        ElseIf Right$(v, 1) = "%" Then
+            g_styValue = Int(num * parentSize / 100 + 0.5)
+        ElseIf Right$(v, 2) = "pt" Then
+            g_styValue = Int(num * 4 / 3 + 0.5)
+        Else
+            StyParseFontSize = 0
+            Exit Function
+        End If
+        If Left$(v, 1) = "-" Then StyParseFontSize = 0
+    End Select
+End Function
+
+' 幅・高さを読む。読めたら 1 で、値（px か STY_AUTO）は g_styValue。fontSize は em 用
+Function StyParseLength(value As String, fontSize As Long) As Long
+    Dim v As String, num As Double
+    StyParseLength = 1
+    v = Lower$(value)
+    num = Val(v)
+    If v = "auto" Then
+        g_styValue = STY_AUTO
+    ElseIf v = "0" Then
+        g_styValue = 0
+    ElseIf Right$(v, 2) = "px" Then
+        g_styValue = Int(num + 0.5)
+    ElseIf Right$(v, 3) = "rem" Then
+        g_styValue = Int(num * STY_ROOT_FONT_SIZE + 0.5)
+    ElseIf Right$(v, 2) = "em" Then
+        g_styValue = Int(num * fontSize + 0.5)
+    Else
+        StyParseLength = 0
+    End If
+    If StyParseLength = 1 And g_styValue < 0 And v <> "auto" Then StyParseLength = 0
+End Function
+
+' --- 既定値（ブラウザーの決まり） ---
+
+Function StyDefaultDisplay(tag As String) As Long
+    StyDefaultDisplay = STY_INLINE
+    Select Case tag
+    Case "html", "body", "div", "p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "dl", "dt", "dd", "pre", "blockquote", "header", "footer", "section", "article", "nav", "main", "aside", "form", "table", "hr", "address", "figure", "figcaption", "fieldset", "details", "summary", "center", "menu", "dir", "listing", "hgroup", "dialog"
+        StyDefaultDisplay = STY_BLOCK
+    Case "head", "style", "script", "title", "meta", "link", "base", "noscript", "template"
+        StyDefaultDisplay = STY_NONE
+    End Select
+End Function
+
+' 既定値を入れる。parent は親のノード（ドキュメントなら 0）
+Sub StyDefaults(n As Long, parent As Long)
+    Dim tag As String, ps As Long
+    If parent = 0 Then
+        StyColor[n] = &H000000
+        StyFontSize[n] = STY_ROOT_FONT_SIZE
+        StyBold[n] = 0
+        StyUnderline[n] = 0
+    Else
+        StyColor[n] = StyColor[parent]
+        StyFontSize[n] = StyFontSize[parent]
+        StyBold[n] = StyBold[parent]
+        StyUnderline[n] = StyUnderline[parent]
+    End If
+    StyBg[n] = STY_TRANSPARENT
+    StyWidth[n] = STY_AUTO
+    StyHeight[n] = STY_AUTO
+
+    If DomKind[n] <> DOM_ELEMENT Then
+        StyDisplay[n] = STY_INLINE
+        If DomKind[n] = DOM_DOCUMENT Then StyDisplay[n] = STY_BLOCK
+        Exit Sub
+    End If
+
+    tag = DomTag[n]
+    StyDisplay[n] = StyDefaultDisplay(tag)
+    ps = StyFontSize[n]
+    Select Case tag
+    Case "h1"
+        StyFontSize[n] = ps * 2
+    Case "h2"
+        StyFontSize[n] = Int(ps * 1.5 + 0.5)
+    Case "h3"
+        StyFontSize[n] = Int(ps * 1.17 + 0.5)
+    Case "h5"
+        StyFontSize[n] = Int(ps * 0.83 + 0.5)
+    Case "h6"
+        StyFontSize[n] = Int(ps * 0.67 + 0.5)
+    Case "small"
+        StyFontSize[n] = Int(ps * 0.83 + 0.5)
+    End Select
+    Select Case tag
+    Case "h1", "h2", "h3", "h4", "h5", "h6", "b", "strong", "th"
+        StyBold[n] = 1
+    Case "a"
+        If Len(DomGetAttr(n, "href")) > 0 Then
+            StyColor[n] = &H0000EE
+            StyUnderline[n] = 1
+        End If
+    Case "u", "ins"
+        StyUnderline[n] = 1
+    End Select
+End Sub
+
+' --- 宣言を当てる ---
+
+Sub StySetProp(n As Long, parent As Long, prop As String, value As String)
+    Dim v As String, ps As Long
+    v = Lower$(value)
+    If parent = 0 Then
+        ps = STY_ROOT_FONT_SIZE
+    Else
+        ps = StyFontSize[parent]
+    End If
+    Select Case prop
+    Case "display"
+        Select Case v
+        Case "none"
+            StyDisplay[n] = STY_NONE
+        Case "inline"
+            StyDisplay[n] = STY_INLINE
+        Case "block", "list-item", "flex", "grid", "table", "inline-block", "flow-root"
+            StyDisplay[n] = STY_BLOCK         ' まだ block と同じに扱う
+        End Select
+    Case "color"
+        If StyParseColor(value) Then
+            If g_styValue <> STY_TRANSPARENT Then StyColor[n] = g_styValue
+        End If
+    Case "background-color", "background"
+        ' background は色だけが書いてあるときだけ読む
+        If StyParseColor(value) Then StyBg[n] = g_styValue
+    Case "font-size"
+        If StyParseFontSize(value, ps) Then StyFontSize[n] = g_styValue
+    Case "font-weight"
+        Select Case v
+        Case "bold", "bolder", "600", "700", "800", "900"
+            StyBold[n] = 1
+        Case "normal", "lighter", "100", "200", "300", "400", "500"
+            StyBold[n] = 0
+        End Select
+    Case "text-decoration", "text-decoration-line"
+        If InStr(1, v, "underline") > 0 Then
+            StyUnderline[n] = 1
+        ElseIf v = "none" Then
+            StyUnderline[n] = 0
+        End If
+    Case "width"
+        If StyParseLength(value, StyFontSize[n]) Then StyWidth[n] = g_styValue
+    Case "height"
+        If StyParseLength(value, StyFontSize[n]) Then StyHeight[n] = g_styValue
+    End Select
+End Sub
+
+' 全部のノードのスタイルを決める。親は子より先に作られている（番号が小さい）ので、番号の順に決めればよい
+Sub StyApply()
+    Dim n As Long, parent As Long, i As Long, d As Long
+    For n = 1 To DomCount
+        parent = DomParent[n]
+        StyDefaults(n, parent)
+        If DomKind[n] = DOM_ELEMENT Then
+            StyCollectMatches(n)
+            For i = 1 To g_styMatchCount
+                d = g_styMatchDecl[i]
+                StySetProp(n, parent, CssDeclProp[d], CssDeclValue[d])
+            Next i
+        End If
+        ' 表示しない要素の子孫も表示しない
+        If parent <> 0 Then
+            If StyDisplay[parent] = STY_NONE Then StyDisplay[n] = STY_NONE
+        End If
+    Next n
+End Sub
+
+Sub StyCompute(doc As Long)
+    CssParse(StyCollectCss(doc))
+    StyApply()
+End Sub
+
+' --- 表示用 ---
+
+Function StyColorText(c As Long) As String
+    If c = STY_TRANSPARENT Then
+        StyColorText = "transparent"
+    Else
+        StyColorText = "#" + Lower$(Right$("000000" + Hex$(c), 6))
+    End If
+End Function
+
+Function StyDisplayText(v As Long) As String
+    Select Case v
+    Case STY_BLOCK:  StyDisplayText = "block"
+    Case STY_INLINE: StyDisplayText = "inline"
+    Case Else:       StyDisplayText = "none"
+    End Select
+End Function
+
+' 数を前の空白なしの文字にする（Str$ は正の数の前に空白を付ける）
+Function StyNum$(v As Long) As String
+    Dim s As String
+    s = Str$(v)
+    If Left$(s, 1) = " " Then s = Mid$(s, 2)
+    StyNum$ = s
+End Function
+
+' ノード n のスタイルを 1 行で書く。初期値と同じものは書かない（テストと表示用）
+'   block color:#336699 size:32 bold underline bg:#f0f0ff width:100px height:auto
+Function StyDescribe(n As Long) As String
+    Dim s As String
+    s = StyDisplayText(StyDisplay[n])
+    If StyColor[n] <> &H000000 Then s = s + " color:" + StyColorText(StyColor[n])
+    s = s + " size:" + StyNum$(StyFontSize[n])
+    If StyBold[n] Then s = s + " bold"
+    If StyUnderline[n] Then s = s + " underline"
+    If StyBg[n] <> STY_TRANSPARENT Then s = s + " bg:" + StyColorText(StyBg[n])
+    If StyWidth[n] <> STY_AUTO Then s = s + " width:" + StyNum$(StyWidth[n])
+    If StyHeight[n] <> STY_AUTO Then s = s + " height:" + StyNum$(StyHeight[n])
+    StyDescribe = s
+End Function
