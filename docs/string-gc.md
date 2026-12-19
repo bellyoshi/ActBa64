@@ -25,7 +25,7 @@ C ランタイムや別 DLL は使わない。`HeapAlloc` / `HeapFree`（`kernel
 | `Function StrHeapAlloc(nbytes As Long) As VoidPtr` | HeapAlloc + `blocks[]` 登録。戻りは **ヘッダ先頭**（呼び出し側が +4） |
 | `Sub StrGcMarkPrecise(p As VoidPtr)` | precise マーク |
 | `Sub StrGcMarkCons(p As VoidPtr)` | conservative マーク（現行実装はタグ必須にしない） |
-| `Sub StrCollect()` | グローバル precise → `GcMarkUserBss` → `GcMarkStack` → sweep |
+| `Sub StrCollect()` | 回収する数に届いていれば（`StrGcDue`）、表を並べ → グローバル precise → `GcMarkUserBss` → `GcMarkStack` → sweep |
 
 コンパイラが注入する組込（AST 無し・`LowAddFunc`）:
 
@@ -35,8 +35,8 @@ C ランタイムや別 DLL は使わない。`HeapAlloc` / `HeapFree`（`kernel
 | `Function StrGcGlobals() As VoidPtr` | ユーザ BSS 先頭 |
 | `Function StrGcUserBssSize() As Long` | ユーザ BSS バイト数（= `g_gcBaseOff`） |
 | `Function StrGcInRange(p, lo, hi As VoidPtr) As Long` | 符号なし `lo <= p <= hi`（32bit stdcall は `ret 12`） |
-| `Sub GcMarkUserBss()` | ユーザ BSS の conservative 走査（IR Cons） |
-| `Sub GcMarkStack()` | RSP〜TEB StackBase の conservative 走査（IR Cons） |
+| `Sub GcMarkUserBss()` | ユーザ BSS の conservative 走査（1 語ごとに Include の `StrGcMarkCons`。無ければ IR Cons） |
+| `Sub GcMarkStack()` | RSP〜TEB StackBase の conservative 走査（同上） |
 
 コンパイラが残す手助け: precise ルート表、セーフポイント挿入、BSS `GC_REGION_SIZE` 追記、上記スタブ。
 
@@ -100,13 +100,14 @@ ActiveBasic と同じレイアウト。
             │
             ▼
      セーフポイント
-       1. ローカル precise ルートを marks[] に付ける
-       2. StrCollect
+       1. ローカル precise ルートを marks[] に付ける（回収しないときは付けない）
+       2. StrCollect（塊が回収する数に届いていなければ何もしない）
+            blocks[] を base の昇順に並べる
             グローバル precise ルート
             ユーザ BSS の conservative 走査
             スタックの conservative 走査
-            未マーク塊を HeapFree + swap-remove
-            marks[] を 0 クリア
+            未マーク塊を HeapFree、残りを前へ詰める（並びは崩さない）
+            残した塊の marks[] を 0 に
 ```
 
 GC は **String ヒープだけ** を見る。`malloc` したバッファは対象外。UDT や `*Byte` もルートとしては登録しない。
@@ -140,7 +141,7 @@ g_globDataSize = g_globDataSize + GC_REGION_SIZE   ' 2104
 
 `blocks[]` と `marks[]` はヒープに置く。IR（マーク・回収）は見出しからポインタを読み（`LEA` のあと `LOAD_PTR`）、そこに添字を足す。数に上限は無く、満ちたら `StrHeapAlloc` が `StrGcGrow` で倍にする（最初は 1024）。
 
-`StrHeapAlloc` は表に載せるたびに `[lo, hi]` を広げる（縮めない）。マーク（IR と `StrGcMarkOne`）はポインタがこの範囲の外なら表を探さずに抜ける。スタックやコードのアドレスはほとんどここで落ちるので、conservative 走査の多くが表の線形探索をしない。以前は BSS に `blocks[4096]` を置き、4096 個を超えた塊は表に載らず二度と解放されなかった（回帰: `t_strgc_many.abp`）。
+`StrHeapAlloc` は表に載せるたびに `[lo, hi]` を広げる（縮めない）。マーク（IR と `StrGcMarkOne`）はポインタがこの範囲の外なら表を探さずに抜ける。スタックやコードのアドレスはほとんどここで落ちるので、conservative 走査の多くが表を探さない。以前は BSS に `blocks[4096]` を置き、4096 個を超えた塊は表に載らず二度と解放されなかった（回帰: `t_strgc_many.abp`）。
 
 ---
 
@@ -164,20 +165,23 @@ Include の `StrHeapAlloc` が無いとき（`default.idx` が見つからない
 
 [`StringGc.abp`](../src/Include/default/StringGc.abp) の `StrGcMarkOne`。ポインタ範囲判定は組込 `StrGcInRange`（符号なし）。
 
-入力は候補ポインタ `p`。
+入力は候補ポインタ `p`。`blocks[]` は base の昇順に並べてあり（`StrGcSortBlocks`。並んでいなければヒープソートで並べる。`marks[]` も一緒に動かす）、二分探索で引く。
 
 ```
 if ptr == 0: return
-for i in 0 .. count-1:
-    base = blocks[i]
-    if base == 0: continue
-    len  = [base] & 0x7FFFFFFF
-    user = base + 4
-    end  = user + len
-    if not StrGcInRange(ptr, user, end): continue
-    marks[i] = 1
-    return
+if ptr が [lo, hi] の外: return
+StrGcSortBlocks()
+i = base <= ptr となる最後の添字（二分探索）。無ければ return
+base = blocks[i]
+len  = [base] & 0x7FFFFFFF
+user = base + 4
+end  = user + len
+if StrGcInRange(ptr, user, end): marks[i] = 1
 ```
+
+塊は重ならないので、`ptr` が入りうるのは base <= ptr となる最後の塊だけ。以前は表を頭から全部見ていたので、1 回の回収が 生きた数 × 走査する語数（precise ルート + ユーザ BSS の語 + スタックの語）になり、`Dim a[480] As String` を MAIN のループで埋めると終わらなくなっていた（回帰: `t_strgc_bigarr.abp`）。
+
+`StrHeapAlloc` は表の末尾に足すので、並びは崩れる。どこまで並んでいるかは Include の大域 `g_sgcSorted` が覚える。
 
 ### 6.2 Precise: グローバル
 
@@ -216,7 +220,7 @@ x64 の第 5 引数以降は `LowAddSym` 時点の負オフセットから、実
 
 ### 6.4 Conservative: ユーザ BSS
 
-`offset = 0` から `g_gcBaseOff` 直前まで、ポインタ幅刻みで `LOAD_PTR` → `StrGcMarkConservative`。GC 領域自身は走査しない。
+`offset = 0` から `g_gcBaseOff` 直前まで、ポインタ幅刻みで `LOAD_PTR` → `StrGcMarkCons`（Include。無いときは IR Cons で、表を頭から見る）。GC 領域自身は走査しない。
 
 ここに UDT 内 String、`*Byte` に残ったユーザポインタ、誤って載った整数が混ざる。ヒープ印と範囲判定で、登録塊に当たらない値は無視される。
 
@@ -232,7 +236,9 @@ Collect フレーム内の RSP から、TEB の **StackBase**（x64: `gs:[8]`、
 
 ## 7. 掃き出しと marks クリア
 
-[`StringGc.abp`](../src/Include/default/StringGc.abp) の `StrCollect` 後半。`i = count-1` から 0 方向へ swap-remove。marks クリアは掃き出しの後。
+[`StringGc.abp`](../src/Include/default/StringGc.abp) の `StrGcSweep`。頭から見て、印の無い塊は `HeapFree`、印のある塊は前へ詰めて印を 0 に戻す。並びを崩さないので、次の回収で並べ直すのは新しく足した塊のぶんだけで済む（`g_sgcSorted = count`）。最後に `g_sgcNext = 残った数 × 2` とする。
+
+IR の回収本体（Include が無いとき）は今も `i = count-1` から 0 方向へ swap-remove し、marks クリアは掃き出しの後。
 
 ---
 
@@ -246,6 +252,14 @@ CALL StrCollect                 ' Include（無ければ IR Collect）
 ```
 
 `g_strGcArmed = 0` なら何もしない。`LowEmitCallStrHeapAlloc` が初めて成功すると武装する。
+
+**回収する数（`StrGcDue`）:** セーフポイントは MAIN のループの先頭ごとに来るが、Include の `StrCollect` は、表の塊の数が次のどれにも届いたときだけ回収する。
+
+- 前回の回収で残った数の 2 倍（`g_sgcNext`）
+- `STRGC_MIN_COLLECT = 1024`
+- ユーザ BSS のバイト数の 1/32（大きな大域配列があると 1 回の走査が重いので、間を空ける）
+
+届いていなければ `StrCollect` は何もせず、`StrGcMarkPrecise`（ローカル precise ルート）も印を付けない。印を付けて回収しないと、その印が次の回収まで残るため。回収を飛ばすのは塊を長く持つだけで、安全側。以前は毎回回収していたので、生きた String が多いとループ 1 回ごとに表全体を走査し、全体で 2 乗の手間になっていた。
 
 **MAIN ループは例外:** セーフポイントは本体 lower **前**に出すため、その時点ではまだ武装していないことがある。`LowMaybeLoopStrCollect` が AST 上で確保（Cat / Mid$ 等）を見つけたら、先に武装してから Collect を出す（出さないとループ内の一時 String が `blocks[]` 上限まで溜まる）。
 
@@ -311,7 +325,7 @@ StrGcRegion / Globals / UserBssSize / InRange / GcMarkUserBss / GcMarkStack
    `MakeStr` は複製する。元バッファは GC 対象外。`free` は手動。
 
 6. **4096 塊を超える確保（修正済）**  
-   以前は表が 4096 個で満ち、超えた分はリークした。いまは表を倍にする。範囲 `[lo, hi]` の中のポインタは塊ごとの線形探索になるので、生きている塊が多いとマークが遅くなる。
+   以前は表が 4096 個で満ち、超えた分はリークした。いまは表を倍にする。範囲 `[lo, hi]` の中のポインタは、Include の `StrGcMarkOne` では並べた表の二分探索で引く（IR のマークは今も線形探索）。
 
 7. **関数ラベル ID と戻り型の衝突（修正済）**  
    `AST_FUNC.extra` をラベルで上書きすると `TY_STRING` と衝突し、戻りが precise から外れた。extra は Parser の戻り型のまま。
@@ -341,7 +355,8 @@ StrGcRegion / Globals / UserBssSize / InRange / GcMarkUserBss / GcMarkStack
 | `t_gc_trim_mid.abp` | `TrimCode$(Mid$(t, 10))` + `Chr$` 圧力でも `"ja"` が残る |
 | `t_gc_param.abp` | ByVal String 引数が callee 内ループ後も残る |
 | `t_gc_udt.abp` | UDT の String メンバ（precise 外）がグローバル/ローカルとも残る |
-| `t_gc_blocks.abp` | 3000 回 Cat 後も `StrGcGetCount` が小さく、掃き出しが効いている（`Skip32`: 32bit MAIN ループ Collect は未） |
+| `t_gc_blocks.abp` | 3000 回 Cat 後も `StrGcGetCount` が回収を始める数（1024）ほどで止まり、掃き出しが効いている（`Skip32`: 32bit MAIN ループ Collect は未） |
+| `t_strgc_bigarr.abp` | 5000 要素の大域 String 配列を MAIN のループで 3 周埋めても止まらず、値が残り、表も膨らまない（`Skip32`） |
 | `t_gc_str_hdr.abp` | `Str$` の塊がヒープのゴミの上に取られても、あとの String の印を横取りしない |
 | `t_str_ret.abp` | String 戻りが、先行する Cat で有効になった Collect に潰されない |
 | `t_malloc_makestr.abp` | UDT の `*Byte` + `malloc` + `MakeStr`。ヒープが高位でも複製が残る |
@@ -360,5 +375,6 @@ CUI で `Expect: 0`。GUI の描画ループまではカバーしない。
 - [ ] 関数エピローグは Collect のあとで戻り値をロードする。
 - [ ] x64 の第 5 引数以降の String は precise オフセットを付け替える。
 - [ ] `blocks[]` の添字は常に `i * 8`。`HeapFree` 前後でスタックの PUSH/POP が対になる。
-- [ ] 掃き出しは swap-remove で `i` を進めない。
+- [ ] Include の掃き出しは前へ詰めて並びを崩さない（`g_sgcSorted`）。IR の掃き出しは swap-remove で `i` を進めない。
+- [ ] 回収しないセーフポイントでは印を付けない（`StrGcMarkPrecise` も `StrGcDue` を見る）。
 - [ ] 静的リテラルを `blocks[]` に載せない、ヒープ印も付けない。
