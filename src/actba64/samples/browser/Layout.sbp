@@ -17,6 +17,11 @@
 '   並べ方（本と同じ考え方）:
 '   - ブロックは親の幅いっぱい（width があればその幅）で、上から下へ積む。
 '     高さは中身の高さ（height があればその高さ）。
+'     箱（LayBox*）は枠線の外側の大きさ。その外に margin、内側に border と padding があり、
+'     中身はさらにその内側に並べる。width は中身の幅（box-sizing: content-box）。
+'     width があって左右の margin が auto なら、真ん中に置く。
+'   - 上下の margin は相殺する（CSS の margin collapsing）: となりのブロックどうしは大きい方だけ、
+'     親と最初の子（最後の子）のあいだに border も padding もなければ、親と子の margin も 1 つにまとめる。
 '   - インライン（文字・b・a など）は、左から右へ並べ、右の端を越えたら次の行へ
 '     折り返す。英数字は空白のところで、日本語などは 1 文字ごとに折り返せる。
 '     ただし 。、）」 などは行の始めに、（「 などは行の終わりに来ないようにする（禁則）。
@@ -31,7 +36,8 @@
 '   本当の幅を測る（画面に描くとき）。0 なら決まった幅で数える（英数字は大きさの半分、
 '   それ以外は大きさと同じ。テストで使う）。
 '
-'   まだしないこと: margin / padding / border、text-align、inline-block、float、表。
+'   まだしないこと: text-align、inline-block、float、表、インライン要素の margin / padding / border、
+'   負の margin、min-height / max-width など。
 
 Const LAY_MAX_BOXES = 20000
 Const LAY_MAX_FRAGS = 20000
@@ -67,6 +73,9 @@ Dim g_layLineUsed As Long      ' 今の行に何か置いたら 1
 Dim g_layLineFirstFrag As Long ' 今の行の最初の文字のかたまり
 Dim g_layPendingSpace As Long  ' 次の語の前に空白を 1 つ入れるなら 1
 Dim g_layOpenFrag As Long      ' 続けて伸ばせる文字のかたまり（なければ 0）
+Dim g_layMargin As Long        ' まだ足していない（相殺しているところの）上下の margin
+Dim g_layUnres[512] As Long    ' 上の端がまだ決まっていない箱（margin が相殺で通り抜けている）
+Dim g_layUnresCount As Long
 
 ' --- 文字の幅 ---
 
@@ -134,9 +143,21 @@ Sub LayEndLine()
     g_layOpenFrag = 0
 End Sub
 
+' たまっている margin を足して、上の端が決まっていない箱の上の端をそこに決める
+Sub LayResolveMargin()
+    Dim i As Long
+    g_layCurY = g_layCurY + g_layMargin
+    g_layMargin = 0
+    For i = 1 To g_layUnresCount
+        LayBoxY[g_layUnres[i]] = g_layCurY
+    Next i
+    g_layUnresCount = 0
+End Sub
+
 ' 行に最初のものを置く前に呼ぶ
 Sub LayStartLine()
     If g_layLineUsed Then Exit Sub
+    LayResolveMargin()
     g_layLineTop = g_layCurY
     g_layPenX = g_layLeft
     g_layLineH = 0
@@ -291,6 +312,7 @@ Sub LayChildren(n As Long)
             ElseIf DomTag[c] = "br" Then
                 ' 行を変える。空の行なら 1 行ぶん下げる
                 If g_layLineUsed = 0 Then
+                    LayResolveMargin()
                     g_layCurY = g_layCurY + (StyFontSize[c] * 5) \ 4
                 End If
                 LayEndLine()
@@ -307,8 +329,10 @@ Sub LayChildren(n As Long)
 End Sub
 
 Sub LayBlock(n As Long)
-    Dim b As Long, x As Long, y As Long, w As Long
-    Dim saveLeft As Long, saveRight As Long
+    Dim b As Long, avail As Long, w As Long, ml As Long, mr As Long, free As Long
+    Dim bt As Long, br As Long, bb As Long, bl As Long, pt As Long, pr As Long, pb As Long, pl As Long
+    Dim contentTop As Long, contentH As Long, saveLeft As Long, saveRight As Long, resolved As Long, i As Long
+    Dim sealTop As Long, sealBottom As Long
 
     If LayBoxCount >= LAY_MAX_BOXES Then
         LayError = "ブロックが多すぎます"
@@ -316,31 +340,97 @@ Sub LayBlock(n As Long)
     End If
     LayBoxCount = LayBoxCount + 1
     b = LayBoxCount
-    x = g_layLeft
-    y = g_layCurY
-    w = g_layRight - g_layLeft
-    If StyWidth[n] <> STY_AUTO Then w = StyWidth[n]
     LayBoxNode[b] = n
-    LayBoxX[b] = x
-    LayBoxY[b] = y
-    LayBoxW[b] = w
+
+    bt = StyBorderT(n) : br = StyBorderR(n) : bb = StyBorderB(n) : bl = StyBorderL(n)
+    pt = StyPT[n] : pr = StyPR[n] : pb = StyPB[n] : pl = StyPL[n]
+    ml = StyML[n] : mr = StyMR[n]
+    ' 枠線・padding があるか、いちばん外の要素（html）なら、子の margin はこの箱を通り抜けない
+    sealTop = 0
+    sealBottom = 0
+    If bt + pt > 0 Or DomKind[DomParent[n]] = DOM_DOCUMENT Then sealTop = 1
+    If bb + pb > 0 Or DomKind[DomParent[n]] = DOM_DOCUMENT Then sealBottom = 1
+
+    ' 横: 幅と左右の margin
+    avail = g_layRight - g_layLeft
+    If StyWidth[n] <> STY_AUTO Then
+        w = StyWidth[n]
+        free = avail - w - bl - br - pl - pr
+        If ml = STY_AUTO And mr = STY_AUTO Then
+            ml = free \ 2
+            If ml < 0 Then ml = 0
+        ElseIf ml = STY_AUTO Then
+            If mr = STY_AUTO Then mr = 0
+            ml = free - mr
+            If ml < 0 Then ml = 0
+        End If
+        If mr = STY_AUTO Then mr = 0
+    Else
+        If ml = STY_AUTO Then ml = 0
+        If mr = STY_AUTO Then mr = 0
+        w = avail - ml - mr - bl - br - pl - pr
+        If w < 0 Then w = 0
+    End If
+    LayBoxX[b] = g_layLeft + ml
+    LayBoxW[b] = bl + pl + w + pr + br
+
+    ' 縦: 上の margin は、前の margin と相殺する
+    If StyMT[n] > g_layMargin Then g_layMargin = StyMT[n]
+    If sealTop Then
+        ' 枠線か padding があれば、ここで上の端が決まる（子の margin は中に入る）
+        LayResolveMargin()
+        LayBoxY[b] = g_layCurY
+        g_layCurY = g_layCurY + bt + pt
+    Else
+        ' 子の上の margin と相殺するかもしれないので、上の端は中身を置くときに決める
+        LayBoxY[b] = -1
+        If g_layUnresCount < 512 Then
+            g_layUnresCount = g_layUnresCount + 1
+            g_layUnres[g_layUnresCount] = b
+        End If
+    End If
 
     ' この箱の中を並べる
     saveLeft = g_layLeft
     saveRight = g_layRight
-    g_layLeft = x
-    g_layRight = x + w
+    g_layLeft = LayBoxX[b] + bl + pl
+    g_layRight = g_layLeft + w
     LayEndLine()
     LayChildren(n)
     LayEndLine()
-
-    LayBoxH[b] = g_layCurY - y
-    If StyHeight[n] <> STY_AUTO Then LayBoxH[b] = StyHeight[n]
-
-    ' 親の中に戻る。次のものはこの箱の下から
     g_layLeft = saveLeft
     g_layRight = saveRight
-    g_layCurY = y + LayBoxH[b]
+
+    ' 下の端
+    resolved = 1
+    For i = 1 To g_layUnresCount
+        If g_layUnres[i] = b Then resolved = 0
+    Next i
+    If sealBottom Or StyHeight[n] <> STY_AUTO Or sealTop Then
+        ' 下の枠線・padding・高さがあれば、子の下の margin はここで止まる
+        If resolved = 0 Then LayResolveMargin()
+        contentTop = LayBoxY[b] + bt + pt
+        If StyHeight[n] <> STY_AUTO Then
+            contentH = StyHeight[n]
+        Else
+            If sealBottom Then LayResolveMargin()
+            contentH = g_layCurY - contentTop
+        End If
+        LayBoxH[b] = bt + pt + contentH + pb + bb
+        g_layCurY = LayBoxY[b] + LayBoxH[b]
+        If StyHeight[n] <> STY_AUTO Or sealBottom Then g_layMargin = 0
+    ElseIf resolved = 0 Then
+        ' 中身がなかった: 上と下の margin が 1 つになる（高さ 0）
+        LayBoxY[b] = g_layCurY
+        LayBoxH[b] = 0
+        For i = 1 To g_layUnresCount
+            If g_layUnres[i] = b Then g_layUnresCount = i - 1
+        Next i
+    Else
+        ' 最後の子の下の margin は、この箱の下の margin と相殺する
+        LayBoxH[b] = g_layCurY - LayBoxY[b]
+    End If
+    If StyMB[n] > g_layMargin Then g_layMargin = StyMB[n]
     g_layPenX = g_layLeft
 End Sub
 
@@ -351,10 +441,14 @@ Sub LayLayout(doc As Long, width As Long)
     g_layLeft = 0
     g_layRight = width
     g_layCurY = 0
+    g_layMargin = 0
+    g_layUnresCount = 0
     g_layLineUsed = 0
     LayEndLine()
     LayChildren(doc)
     LayEndLine()
+    ' 最後の margin もページの高さに入れる
+    LayResolveMargin()
     LayPageHeight = g_layCurY
 End Sub
 
