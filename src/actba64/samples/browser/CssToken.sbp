@@ -1,0 +1,281 @@
+' CssToken.sbp - CSS をトークンに分ける（トークナイザー）
+'
+'   CssTokInit(css)   分ける CSS を渡す
+'   CssTokNext()      次のトークンを 1 つ読み、種類を返す
+'
+'   トークンの種類（CssTokNext の戻り値と CssTokKind）
+'     CSS_T_IDENT       名前            color  h1  -webkit-box
+'     CSS_T_HASH        # のあとの名前  #main → main   #ff0000 → ff0000
+'     CSS_T_AT          @ のあとの名前  @media → media
+'     CSS_T_STRING      "..." '...' の中身
+'     CSS_T_NUMBER      数と単位        20px → 20 と px   50% → 50 と %   1.5 → 1.5 と ""
+'     CSS_T_COLON       :       CSS_T_SEMICOLON  ;      CSS_T_COMMA  ,
+'     CSS_T_OPEN_CURLY  {       CSS_T_CLOSE_CURLY }
+'     CSS_T_OPEN_PAREN  (       CSS_T_CLOSE_PAREN )
+'     CSS_T_OPEN_SQUARE [       CSS_T_CLOSE_SQUARE ]
+'     CSS_T_DELIM       それ以外の 1 文字（. * > + ~ ! など）
+'     CSS_T_EOF         おわり
+'
+'   トークンの中身
+'     CssTokText        名前・文字列・数の文字・DELIM の文字
+'     CssTokNum         数の値（Double）       CSS_T_NUMBER
+'     CssTokUnit        単位（px % em など。なければ ""）  CSS_T_NUMBER
+'     CssTokSpaceBefore 前に空白（かコメント）があれば 1
+'
+'   本との違い:
+'   - 空白はトークンにせず、次のトークンの CssTokSpaceBefore に残す
+'     （セレクターの「子孫」の空白を、あとで見分けられるように）。
+'   - 単位は数のトークンに付ける（本では数のあとに名前のトークンが続く）。
+'   - /* コメント */ は空白と同じに扱う。
+'   - \ のエスケープ（\31 など）は扱わない。
+
+Const CSS_T_EOF = 0
+Const CSS_T_IDENT = 1
+Const CSS_T_HASH = 2
+Const CSS_T_AT = 3
+Const CSS_T_STRING = 4
+Const CSS_T_NUMBER = 5
+Const CSS_T_COLON = 6
+Const CSS_T_SEMICOLON = 7
+Const CSS_T_COMMA = 8
+Const CSS_T_OPEN_CURLY = 9
+Const CSS_T_CLOSE_CURLY = 10
+Const CSS_T_OPEN_PAREN = 11
+Const CSS_T_CLOSE_PAREN = 12
+Const CSS_T_OPEN_SQUARE = 13
+Const CSS_T_CLOSE_SQUARE = 14
+Const CSS_T_DELIM = 15
+
+Dim CssTokKind As Long
+Dim CssTokText As String
+Dim CssTokNum As Double
+Dim CssTokUnit As String
+Dim CssTokSpaceBefore As Long
+
+Dim g_cssSrc As String
+Dim g_cssP As *Byte
+Dim g_cssLen As Long
+Dim g_cssPos As Long
+
+Sub CssTokInit(css As String)
+    g_cssSrc = css
+    g_cssP = StrPtr(g_cssSrc)
+    g_cssLen = Len(g_cssSrc)
+    g_cssPos = 0
+End Sub
+
+Function CssCh(i As Long) As Long
+    If i < 0 Or i >= g_cssLen Then
+        CssCh = -1
+    Else
+        CssCh = g_cssP[i]
+    End If
+End Function
+
+Function CssSlice(a As Long, b As Long) As String
+    CssSlice = Mid$(g_cssSrc, a + 1, b - a)
+End Function
+
+Function CssIsDigit(c As Long) As Long
+    CssIsDigit = 0
+    If c >= &H30 And c <= &H39 Then CssIsDigit = 1
+End Function
+
+' 名前の最初に使える文字（英字・_・ASCII でない文字）
+Function CssIsNameStart(c As Long) As Long
+    CssIsNameStart = 0
+    If c >= &H41 And c <= &H5A Then CssIsNameStart = 1
+    If c >= &H61 And c <= &H7A Then CssIsNameStart = 1
+    If c = &H5F Or c >= &H80 Then CssIsNameStart = 1
+End Function
+
+' 名前の 2 文字目から使える文字（それに数字と -）
+Function CssIsName(c As Long) As Long
+    CssIsName = CssIsNameStart(c)
+    If CssIsDigit(c) Or c = &H2D Then CssIsName = 1
+End Function
+
+' i から名前が始まるか（-foo や --x も名前）
+Function CssNameStartsAt(i As Long) As Long
+    Dim c As Long
+    CssNameStartsAt = 0
+    c = CssCh(i)
+    If CssIsNameStart(c) Then
+        CssNameStartsAt = 1
+    ElseIf c = &H2D Then
+        If CssIsNameStart(CssCh(i + 1)) Or CssCh(i + 1) = &H2D Then CssNameStartsAt = 1
+    End If
+End Function
+
+' i から数が始まるか（1  .5  -2  +3  -.5）
+Function CssNumberStartsAt(start As Long) As Long
+    Dim c As Long, i As Long
+    CssNumberStartsAt = 0
+    i = start
+    c = CssCh(i)
+    If c = &H2B Or c = &H2D Then
+        i = i + 1
+        c = CssCh(i)
+    End If
+    If CssIsDigit(c) Then
+        CssNumberStartsAt = 1
+    ElseIf c = &H2E Then
+        If CssIsDigit(CssCh(i + 1)) Then CssNumberStartsAt = 1
+    End If
+End Function
+
+' g_cssPos から名前を読む
+Function CssReadName() As String
+    Dim start As Long
+    start = g_cssPos
+    While g_cssPos < g_cssLen
+        If CssIsName(CssCh(g_cssPos)) = 0 Then Exit While
+        g_cssPos = g_cssPos + 1
+    Wend
+    CssReadName = CssSlice(start, g_cssPos)
+End Function
+
+' 空白とコメントを飛ばす。飛ばしたら 1
+Function CssSkipSpace() As Long
+    Dim c As Long, skipped As Long
+    skipped = 0
+    While g_cssPos < g_cssLen
+        c = CssCh(g_cssPos)
+        If c = 32 Or c = 9 Or c = 10 Or c = 12 Or c = 13 Then
+            g_cssPos = g_cssPos + 1
+            skipped = 1
+        ElseIf c = &H2F And CssCh(g_cssPos + 1) = &H2A Then
+            ' /* ... */
+            g_cssPos = g_cssPos + 2
+            While g_cssPos < g_cssLen
+                If CssCh(g_cssPos) = &H2A And CssCh(g_cssPos + 1) = &H2F Then Exit While
+                g_cssPos = g_cssPos + 1
+            Wend
+            g_cssPos = g_cssPos + 2
+            If g_cssPos > g_cssLen Then g_cssPos = g_cssLen
+            skipped = 1
+        Else
+            Exit While
+        End If
+    Wend
+    CssSkipSpace = skipped
+End Function
+
+Function CssTokNext() As Long
+    Dim c As Long, start As Long, q As Long, k As Long
+
+    CssTokText = ""
+    CssTokNum = 0
+    CssTokUnit = ""
+    CssTokSpaceBefore = CssSkipSpace()
+
+    If g_cssPos >= g_cssLen Then
+        CssTokKind = CSS_T_EOF
+        CssTokNext = CssTokKind
+        Exit Function
+    End If
+
+    c = CssCh(g_cssPos)
+    k = CSS_T_DELIM
+
+    If CssNumberStartsAt(g_cssPos) Then
+        ' 数: 符号・整数・小数部。そのあとに単位（名前か %）
+        start = g_cssPos
+        If c = &H2B Or c = &H2D Then g_cssPos = g_cssPos + 1
+        While CssIsDigit(CssCh(g_cssPos))
+            g_cssPos = g_cssPos + 1
+        Wend
+        If CssCh(g_cssPos) = &H2E And CssIsDigit(CssCh(g_cssPos + 1)) Then
+            g_cssPos = g_cssPos + 1
+            While CssIsDigit(CssCh(g_cssPos))
+                g_cssPos = g_cssPos + 1
+            Wend
+        End If
+        CssTokText = CssSlice(start, g_cssPos)
+        CssTokNum = Val(CssTokText)
+        If CssCh(g_cssPos) = &H25 Then
+            CssTokUnit = "%"
+            g_cssPos = g_cssPos + 1
+        ElseIf CssNameStartsAt(g_cssPos) Then
+            CssTokUnit = Lower$(CssReadName())
+        End If
+        k = CSS_T_NUMBER
+    ElseIf CssNameStartsAt(g_cssPos) Then
+        CssTokText = CssReadName()
+        k = CSS_T_IDENT
+    ElseIf c = &H23 And CssIsName(CssCh(g_cssPos + 1)) Then
+        ' #id  #ff0000
+        g_cssPos = g_cssPos + 1
+        CssTokText = CssReadName()
+        k = CSS_T_HASH
+    ElseIf c = &H40 And CssNameStartsAt(g_cssPos + 1) Then
+        g_cssPos = g_cssPos + 1
+        CssTokText = Lower$(CssReadName())
+        k = CSS_T_AT
+    ElseIf c = &H22 Or c = &H27 Then
+        ' "..." '...'（閉じなければ終わりまで）
+        q = c
+        g_cssPos = g_cssPos + 1
+        start = g_cssPos
+        While g_cssPos < g_cssLen
+            If CssCh(g_cssPos) = q Then Exit While
+            g_cssPos = g_cssPos + 1
+        Wend
+        CssTokText = CssSlice(start, g_cssPos)
+        If g_cssPos < g_cssLen Then g_cssPos = g_cssPos + 1
+        k = CSS_T_STRING
+    Else
+        Select Case c
+        Case &H3A
+            k = CSS_T_COLON
+        Case &H3B
+            k = CSS_T_SEMICOLON
+        Case &H2C
+            k = CSS_T_COMMA
+        Case &H7B
+            k = CSS_T_OPEN_CURLY
+        Case &H7D
+            k = CSS_T_CLOSE_CURLY
+        Case &H28
+            k = CSS_T_OPEN_PAREN
+        Case &H29
+            k = CSS_T_CLOSE_PAREN
+        Case &H5B
+            k = CSS_T_OPEN_SQUARE
+        Case &H5D
+            k = CSS_T_CLOSE_SQUARE
+        End Select
+        CssTokText = Chr$(c)
+        g_cssPos = g_cssPos + 1
+    End If
+
+    CssTokKind = k
+    CssTokNext = k
+End Function
+
+' 今のトークンを 1 語で書く（テスト用）
+'   Ident(color) Hash(main) At(media) Str(abc) Num(20,px) : ; , { } ( ) [ ] Delim(.)
+'   前に空白があれば先頭に _ を付ける
+Function CssTokDescribe() As String
+    Dim s As String
+    Select Case CssTokKind
+    Case CSS_T_IDENT
+        s = "Ident(" + CssTokText + ")"
+    Case CSS_T_HASH
+        s = "Hash(" + CssTokText + ")"
+    Case CSS_T_AT
+        s = "At(" + CssTokText + ")"
+    Case CSS_T_STRING
+        s = "Str(" + CssTokText + ")"
+    Case CSS_T_NUMBER
+        s = "Num(" + CssTokText + "," + CssTokUnit + ")"
+    Case CSS_T_DELIM
+        s = "Delim(" + CssTokText + ")"
+    Case CSS_T_EOF
+        s = "EOF"
+    Case Else
+        s = CssTokText
+    End Select
+    If CssTokSpaceBefore Then s = "_" + s
+    CssTokDescribe = s
+End Function

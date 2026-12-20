@@ -1,0 +1,439 @@
+' HtmlToken.sbp - HTML をトークンに分ける（トークナイザー）
+'
+'   HtmlTokInit(html)   分ける HTML を渡す
+'   HtmlTokNext()       次のトークンを 1 つ読み、種類を返す
+'
+'   トークンの種類（HtmlTokNext の戻り値と HtmlTokKind）
+'     HTML_TOK_START  開始タグ  <p class="x">  <br/>
+'     HTML_TOK_END    終了タグ  </p>
+'     HTML_TOK_TEXT   文字      タグとタグのあいだの文字
+'     HTML_TOK_EOF    おわり
+'
+'   トークンの中身は次のグローバル変数に入る。
+'     HtmlTokTag          タグ名（小文字にする）       START / END
+'     HtmlTokSelfClosing  <br/> のように / で閉じたら 1  START
+'     HtmlAttrCount       属性の数。名前と値は HtmlAttrName[i] / HtmlAttrValue[i]
+'     HtmlTokText         文字                         TEXT
+'
+'   しくみ: HTML の仕様（WHATWG）のトークナイザーと同じく「状態」を持ち、
+'   1 文字読むたびに今の状態と文字で次の状態を決める。タグの中は
+'     タグ名 → 属性名の前 → 属性名 → 属性名の後 → 属性値の前
+'     → 属性値（"..." / '...' / 引用符なし） → 属性値の後 → 自己終了タグ
+'   の状態を行き来する。
+'
+'   本や仕様との違い:
+'   - 文字は 1 文字ずつではなく、次のタグまでをまとめて 1 つの TEXT にする。
+'   - <script> と <style> の中身は、終了タグまでをそのまま TEXT にする
+'     （仕様ではツリー構築の側が状態を切り替えるが、ここではトークナイザーが自分でする）。
+'   - <!-- コメント --> と <!DOCTYPE ...> は読み飛ばす（トークンにしない）。
+'   - &amp; などの文字参照はまだそのまま残す。
+'   - 「<」のあとが英字・/・! でなければ、ただの文字として扱う（a < b など）。
+
+Const HTML_TOK_EOF = 0
+Const HTML_TOK_START = 1
+Const HTML_TOK_END = 2
+Const HTML_TOK_TEXT = 3
+
+Const HTML_MAX_ATTRS = 32
+
+' タグの中の状態
+Const HTS_TAG_NAME = 1
+Const HTS_BEFORE_ATTR_NAME = 2
+Const HTS_ATTR_NAME = 3
+Const HTS_AFTER_ATTR_NAME = 4
+Const HTS_BEFORE_ATTR_VALUE = 5
+Const HTS_ATTR_VALUE_DQ = 6
+Const HTS_ATTR_VALUE_SQ = 7
+Const HTS_ATTR_VALUE_UNQ = 8
+Const HTS_AFTER_ATTR_VALUE_Q = 9
+Const HTS_SELF_CLOSING = 10
+
+Dim HtmlTokKind As Long
+Dim HtmlTokTag As String
+Dim HtmlTokSelfClosing As Long
+Dim HtmlTokText As String
+Dim HtmlAttrCount As Long
+Dim HtmlAttrName[HTML_MAX_ATTRS - 1] As String
+Dim HtmlAttrValue[HTML_MAX_ATTRS - 1] As String
+
+Dim g_htmlSrc As String
+Dim g_htmlP As *Byte
+Dim g_htmlLen As Long
+Dim g_htmlPos As Long          ' 次に読む位置（0 から）
+Dim g_htmlRawTag As String     ' script / style の中なら、そのタグ名
+
+Sub HtmlTokInit(html As String)
+    g_htmlSrc = html
+    g_htmlP = StrPtr(g_htmlSrc)
+    g_htmlLen = Len(g_htmlSrc)
+    g_htmlPos = 0
+    g_htmlRawTag = ""
+End Sub
+
+' i バイト目（0 から）。範囲の外なら -1
+Function HtmlCh(i As Long) As Long
+    If i < 0 Or i >= g_htmlLen Then
+        HtmlCh = -1
+    Else
+        HtmlCh = g_htmlP[i]
+    End If
+End Function
+
+' a から b の手前まで（0 から数える）
+Function HtmlSlice(a As Long, b As Long) As String
+    HtmlSlice = Mid$(g_htmlSrc, a + 1, b - a)
+End Function
+
+Function HtmlIsSpace(c As Long) As Long
+    HtmlIsSpace = 0
+    If c = 32 Or c = 9 Or c = 10 Or c = 12 Or c = 13 Then HtmlIsSpace = 1
+End Function
+
+Function HtmlIsAlpha(c As Long) As Long
+    HtmlIsAlpha = 0
+    If c >= &H41 And c <= &H5A Then HtmlIsAlpha = 1
+    If c >= &H61 And c <= &H7A Then HtmlIsAlpha = 1
+End Function
+
+' i の「<」からタグ（またはコメントなど）が始まるか
+Function HtmlTagStartsAt(i As Long) As Long
+    Dim d As Long
+    HtmlTagStartsAt = 0
+    If HtmlCh(i) <> &H3C Then Exit Function
+    d = HtmlCh(i + 1)
+    If HtmlIsAlpha(d) Or d = &H21 Then HtmlTagStartsAt = 1
+    If d = &H2F And HtmlIsAlpha(HtmlCh(i + 2)) Then HtmlTagStartsAt = 1
+End Function
+
+' 属性を 1 つ足す（値はあとで HtmlSetAttrValue で入れる）
+Sub HtmlAddAttr(nameText As String)
+    If HtmlAttrCount >= HTML_MAX_ATTRS Then Exit Sub
+    HtmlAttrName[HtmlAttrCount] = Lower$(nameText)
+    HtmlAttrValue[HtmlAttrCount] = ""
+    HtmlAttrCount = HtmlAttrCount + 1
+End Sub
+
+Sub HtmlSetAttrValue(v As String)
+    If HtmlAttrCount = 0 Then Exit Sub
+    If HtmlAttrCount > HTML_MAX_ATTRS Then Exit Sub
+    HtmlAttrValue[HtmlAttrCount - 1] = v
+End Sub
+
+' 属性の値を名前で探す。なければ ""
+Function HtmlGetAttr(name As String) As String
+    Dim i As Long, key As String
+    HtmlGetAttr = ""
+    key = Lower$(name)
+    For i = 0 To HtmlAttrCount - 1
+        If HtmlAttrName[i] = key Then
+            HtmlGetAttr = HtmlAttrValue[i]
+            Exit Function
+        End If
+    Next i
+End Function
+
+' <! で始まるもの（コメント・DOCTYPE）を読み飛ばす
+Sub HtmlSkipMarkup()
+    Dim i As Long
+    i = g_htmlPos + 2
+    If HtmlCh(i) = &H2D And HtmlCh(i + 1) = &H2D Then
+        ' <!-- ... -->
+        i = i + 2
+        While i < g_htmlLen
+            If HtmlCh(i) = &H2D And HtmlCh(i + 1) = &H2D And HtmlCh(i + 2) = &H3E Then
+                g_htmlPos = i + 3
+                Exit Sub
+            End If
+            i = i + 1
+        Wend
+        g_htmlPos = g_htmlLen
+        Exit Sub
+    End If
+    ' <!DOCTYPE ...> など: > まで
+    While i < g_htmlLen
+        If HtmlCh(i) = &H3E Then
+            g_htmlPos = i + 1
+            Exit Sub
+        End If
+        i = i + 1
+    Wend
+    g_htmlPos = g_htmlLen
+End Sub
+
+' 開始タグを読む。g_htmlPos は「<」。読めたら 1、途中で HTML が終わったら 0
+Function HtmlReadStartTag() As Long
+    Dim state As Long, i As Long, c As Long, start As Long
+
+    HtmlReadStartTag = 0
+    i = g_htmlPos + 1
+    start = i
+    state = HTS_TAG_NAME
+    While i < g_htmlLen
+        c = HtmlCh(i)
+        Select Case state
+        Case HTS_TAG_NAME
+            If HtmlIsSpace(c) Then
+                HtmlTokTag = Lower$(HtmlSlice(start, i))
+                state = HTS_BEFORE_ATTR_NAME
+            ElseIf c = &H2F Then
+                HtmlTokTag = Lower$(HtmlSlice(start, i))
+                state = HTS_SELF_CLOSING
+            ElseIf c = &H3E Then
+                HtmlTokTag = Lower$(HtmlSlice(start, i))
+                Goto *HTML_TAG_DONE
+            End If
+            i = i + 1
+
+        Case HTS_BEFORE_ATTR_NAME
+            If HtmlIsSpace(c) Then
+                i = i + 1
+            ElseIf c = &H2F Then
+                state = HTS_SELF_CLOSING
+                i = i + 1
+            ElseIf c = &H3E Then
+                Goto *HTML_TAG_DONE
+            Else
+                start = i
+                state = HTS_ATTR_NAME
+                i = i + 1
+            End If
+
+        Case HTS_ATTR_NAME
+            If HtmlIsSpace(c) Or c = &H2F Or c = &H3E Then
+                HtmlAddAttr(HtmlSlice(start, i))
+                state = HTS_AFTER_ATTR_NAME      ' この文字はそこでもう一度読む
+            ElseIf c = &H3D Then
+                HtmlAddAttr(HtmlSlice(start, i))
+                state = HTS_BEFORE_ATTR_VALUE
+                i = i + 1
+            Else
+                i = i + 1
+            End If
+
+        Case HTS_AFTER_ATTR_NAME
+            If HtmlIsSpace(c) Then
+                i = i + 1
+            ElseIf c = &H2F Then
+                state = HTS_SELF_CLOSING
+                i = i + 1
+            ElseIf c = &H3D Then
+                state = HTS_BEFORE_ATTR_VALUE
+                i = i + 1
+            ElseIf c = &H3E Then
+                Goto *HTML_TAG_DONE
+            Else
+                start = i
+                state = HTS_ATTR_NAME
+                i = i + 1
+            End If
+
+        Case HTS_BEFORE_ATTR_VALUE
+            If HtmlIsSpace(c) Then
+                i = i + 1
+            ElseIf c = &H22 Then
+                start = i + 1
+                state = HTS_ATTR_VALUE_DQ
+                i = i + 1
+            ElseIf c = &H27 Then
+                start = i + 1
+                state = HTS_ATTR_VALUE_SQ
+                i = i + 1
+            ElseIf c = &H3E Then
+                Goto *HTML_TAG_DONE
+            Else
+                start = i
+                state = HTS_ATTR_VALUE_UNQ
+                i = i + 1
+            End If
+
+        Case HTS_ATTR_VALUE_DQ
+            If c = &H22 Then
+                HtmlSetAttrValue(HtmlSlice(start, i))
+                state = HTS_AFTER_ATTR_VALUE_Q
+            End If
+            i = i + 1
+
+        Case HTS_ATTR_VALUE_SQ
+            If c = &H27 Then
+                HtmlSetAttrValue(HtmlSlice(start, i))
+                state = HTS_AFTER_ATTR_VALUE_Q
+            End If
+            i = i + 1
+
+        Case HTS_ATTR_VALUE_UNQ
+            If HtmlIsSpace(c) Then
+                HtmlSetAttrValue(HtmlSlice(start, i))
+                state = HTS_BEFORE_ATTR_NAME
+                i = i + 1
+            ElseIf c = &H3E Then
+                HtmlSetAttrValue(HtmlSlice(start, i))
+                Goto *HTML_TAG_DONE
+            Else
+                i = i + 1
+            End If
+
+        Case HTS_AFTER_ATTR_VALUE_Q
+            If HtmlIsSpace(c) Then
+                state = HTS_BEFORE_ATTR_NAME
+                i = i + 1
+            ElseIf c = &H2F Then
+                state = HTS_SELF_CLOSING
+                i = i + 1
+            ElseIf c = &H3E Then
+                Goto *HTML_TAG_DONE
+            Else
+                state = HTS_BEFORE_ATTR_NAME   ' 空白なしで次の属性が続いた
+            End If
+
+        Case HTS_SELF_CLOSING
+            If c = &H3E Then
+                HtmlTokSelfClosing = 1
+                Goto *HTML_TAG_DONE
+            End If
+            state = HTS_BEFORE_ATTR_NAME       ' / のあとに > 以外: / は無視する
+        End Select
+    Wend
+    ' > が来ないまま HTML が終わった
+    g_htmlPos = g_htmlLen
+    Exit Function
+
+*HTML_TAG_DONE
+    g_htmlPos = i + 1
+    HtmlReadStartTag = 1
+End Function
+
+' 終了タグを読む。g_htmlPos は「</」の「<」
+Function HtmlReadEndTag() As Long
+    Dim i As Long, start As Long, c As Long
+    HtmlReadEndTag = 0
+    i = g_htmlPos + 2
+    start = i
+    While i < g_htmlLen
+        c = HtmlCh(i)
+        If HtmlIsSpace(c) Or c = &H2F Or c = &H3E Then Exit While
+        i = i + 1
+    Wend
+    HtmlTokTag = Lower$(HtmlSlice(start, i))
+    ' 名前のあとは > まで読み飛ばす
+    While i < g_htmlLen
+        If HtmlCh(i) = &H3E Then
+            g_htmlPos = i + 1
+            HtmlReadEndTag = 1
+            Exit Function
+        End If
+        i = i + 1
+    Wend
+    g_htmlPos = g_htmlLen
+End Function
+
+' i から </tag が始まり、そのあとが空白・/・> か（大文字小文字は区別しない）
+Function HtmlRawEndAt(i As Long) As Long
+    Dim n As Long, c As Long
+    HtmlRawEndAt = 0
+    If HtmlCh(i) <> &H3C Or HtmlCh(i + 1) <> &H2F Then Exit Function
+    n = Len(g_htmlRawTag)
+    If Lower$(HtmlSlice(i + 2, i + 2 + n)) <> g_htmlRawTag Then Exit Function
+    c = HtmlCh(i + 2 + n)
+    If HtmlIsSpace(c) Or c = &H2F Or c = &H3E Then HtmlRawEndAt = 1
+End Function
+
+Function HtmlTokNext() As Long
+    Dim start As Long, i As Long
+
+    HtmlTokTag = ""
+    HtmlTokSelfClosing = 0
+    HtmlTokText = ""
+    HtmlAttrCount = 0
+
+    ' script / style の中: 終了タグの手前までをそのまま文字にする
+    If Len(g_htmlRawTag) > 0 Then
+        start = g_htmlPos
+        i = start
+        While i < g_htmlLen
+            If HtmlRawEndAt(i) Then Exit While
+            i = i + 1
+        Wend
+        g_htmlRawTag = ""
+        If i > start Then
+            g_htmlPos = i
+            HtmlTokText = HtmlSlice(start, i)
+            HtmlTokKind = HTML_TOK_TEXT
+            HtmlTokNext = HtmlTokKind
+            Exit Function
+        End If
+    End If
+
+    While g_htmlPos < g_htmlLen
+        If HtmlTagStartsAt(g_htmlPos) Then
+            If HtmlCh(g_htmlPos + 1) = &H21 Then
+                HtmlSkipMarkup()
+            ElseIf HtmlCh(g_htmlPos + 1) = &H2F Then
+                If HtmlReadEndTag() Then
+                    HtmlTokKind = HTML_TOK_END
+                    HtmlTokNext = HtmlTokKind
+                    Exit Function
+                End If
+            Else
+                If HtmlReadStartTag() Then
+                    If HtmlTokSelfClosing = 0 Then
+                        If HtmlTokTag = "script" Or HtmlTokTag = "style" Then g_htmlRawTag = HtmlTokTag
+                    End If
+                    HtmlTokKind = HTML_TOK_START
+                    HtmlTokNext = HtmlTokKind
+                    Exit Function
+                End If
+            End If
+        Else
+            ' 次のタグの手前までが文字
+            start = g_htmlPos
+            i = start + 1
+            While i < g_htmlLen
+                If HtmlTagStartsAt(i) Then Exit While
+                i = i + 1
+            Wend
+            g_htmlPos = i
+            HtmlTokText = HtmlSlice(start, i)
+            HtmlTokKind = HTML_TOK_TEXT
+            HtmlTokNext = HtmlTokKind
+            Exit Function
+        End If
+    Wend
+
+    HtmlTokKind = HTML_TOK_EOF
+    HtmlTokNext = HtmlTokKind
+End Function
+
+' 今のトークンを 1 行で書く（テストと表示用）
+'   Start(p class="x")  Start(br/)  End(p)  Text("hi\n")  EOF
+Function HtmlTokDescribe() As String
+    Dim s As String, i As Long, c As String
+    Select Case HtmlTokKind
+    Case HTML_TOK_START
+        s = "Start(" + HtmlTokTag
+        For i = 0 To HtmlAttrCount - 1
+            s = s + " " + HtmlAttrName[i] + "=" + Chr$(34) + HtmlAttrValue[i] + Chr$(34)
+        Next i
+        If HtmlTokSelfClosing Then s = s + "/"
+        s = s + ")"
+    Case HTML_TOK_END
+        s = "End(" + HtmlTokTag + ")"
+    Case HTML_TOK_TEXT
+        s = "Text(" + Chr$(34)
+        For i = 1 To Len(HtmlTokText)
+            c = Mid$(HtmlTokText, i, 1)
+            If c = Chr$(10) Then
+                s = s + "\n"
+            ElseIf c = Chr$(13) Then
+                s = s + "\r"
+            ElseIf c = Chr$(9) Then
+                s = s + "\t"
+            Else
+                s = s + c
+            End If
+        Next i
+        s = s + Chr$(34) + ")"
+    Case Else
+        s = "EOF"
+    End Select
+    HtmlTokDescribe = s
+End Function

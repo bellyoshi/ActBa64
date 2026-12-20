@@ -1,0 +1,591 @@
+' JsRegex.sbp - JavaScript の正規表現（小さなバックトラックの照合）
+'   JsParse.sbp を先に #include しておくこと（JsUtf8Char・JsHexValue を使う）
+'
+'   JsRxCompile(pattern, flags)   パターンを読んで、根のノードを返す（読めなければ 0。理由は JsRxError）
+'   JsRxSearch(root, flags, s, from)   s の中で、文字の番号 from から一致を探す。
+'                                 見つかれば始まりの番号を返し、終わりは g_jsRxEnd。なければ -1
+'
+'   使えるもの: 文字、.、[abc] [^a-z]（中で \d \w \s も）、\d \D \w \W \s \S \b \B、
+'   \n \r \t \f \v \0 \xHH \uXXXX、\. のような記号のエスケープ、^ $、( ) (?: )、|、
+'   * + ? {n} {n,} {n,m} と、そのあとの ?（できるだけ短く）。フラグ i（大文字小文字を区別しない）・
+'   g・m（^ $ を行ごとに）・s（. が改行にも一致）。
+'   まだないもの: 後方参照（\1）、先読み・後読み、名前付きグループ、置きかえの $1。
+'   文字は文字の番号（UTF-8 の 1 文字が 1 つ）で数える。
+
+Const RX_CHAR = 1
+Const RX_ANY = 2
+Const RX_CLASS = 3       ' A=範囲のはじめ B=範囲の数 Neg=1 なら [^ ]
+Const RX_BOL = 4
+Const RX_EOL = 5
+Const RX_GROUP = 6       ' A=最初の RX_ALT
+Const RX_ALT = 7         ' A=並びの最初
+Const RX_WORDB = 8
+Const RX_NWORDB = 9
+
+Const RX_MAX_NODES = 20000
+Const RX_MAX_RANGES = 20000
+Const RX_MAX_CONT = 20000
+Const RX_INF = -1
+
+Dim g_rxCount As Long
+Dim RxKind[RX_MAX_NODES] As Long
+Dim RxA[RX_MAX_NODES] As Long
+Dim RxB[RX_MAX_NODES] As Long
+Dim RxNext[RX_MAX_NODES] As Long
+Dim RxMin[RX_MAX_NODES] As Long
+Dim RxMax[RX_MAX_NODES] As Long
+Dim RxLazy[RX_MAX_NODES] As Long
+Dim RxCode[RX_MAX_NODES] As Long
+Dim RxNeg[RX_MAX_NODES] As Long
+Dim g_rxRangeCount As Long
+Dim RxLo[RX_MAX_RANGES] As Long
+Dim RxHi[RX_MAX_RANGES] As Long
+Dim JsRxError As String
+
+' パターンを読むところ
+Dim g_rxPat As *Long
+Dim g_rxPatLen As Long
+Dim g_rxPatPos As Long
+
+' 照合するところ
+Dim g_rxText As *Long
+Dim g_rxTextLen As Long
+Dim g_rxIgnoreCase As Long
+Dim g_rxMultiline As Long
+Dim g_rxDotAll As Long
+Dim g_rxContType[RX_MAX_CONT] As Long
+Dim g_rxContA[RX_MAX_CONT] As Long
+Dim g_rxContB[RX_MAX_CONT] As Long
+Dim g_rxContC[RX_MAX_CONT] As Long
+Dim g_rxContTop As Long
+Dim g_rxSteps As Long
+Dim g_jsRxEnd As Long
+
+Sub JsRxReset()
+    g_rxCount = 0
+    g_rxRangeCount = 0
+End Sub
+
+' UTF-8 の s を、文字のコードの並び（malloc）にする。n に数を入れる
+Function JsRxCodes(s As String, ByRef n As Long) As *Long
+    Dim p As *Byte, i As Long, k As Long, c As Long, r As *Long
+    p = StrPtr(s)
+    r = malloc((Len(s) + 1) * 4)
+    k = 0
+    i = 0
+    While i < Len(s)
+        c = p[i]
+        If c < &H80 Then
+            r[k] = c
+            i = i + 1
+        ElseIf c < &HE0 Then
+            r[k] = ((c And &H1F) << 6) Or (p[i + 1] And &H3F)
+            i = i + 2
+        ElseIf c < &HF0 Then
+            r[k] = ((c And &H0F) << 12) Or ((p[i + 1] And &H3F) << 6) Or (p[i + 2] And &H3F)
+            i = i + 3
+        Else
+            r[k] = ((c And &H07) << 18) Or ((p[i + 1] And &H3F) << 12) Or ((p[i + 2] And &H3F) << 6) Or (p[i + 3] And &H3F)
+            i = i + 4
+        End If
+        k = k + 1
+    Wend
+    n = k
+    JsRxCodes = r
+End Function
+
+Function JsRxNewNode(kind As Long) As Long
+    If g_rxCount >= RX_MAX_NODES - 1 Then
+        JsRxError = "正規表現が大きすぎます"
+        JsRxNewNode = RX_MAX_NODES - 1
+        Exit Function
+    End If
+    g_rxCount = g_rxCount + 1
+    RxKind[g_rxCount] = kind
+    RxA[g_rxCount] = 0
+    RxB[g_rxCount] = 0
+    RxNext[g_rxCount] = 0
+    RxMin[g_rxCount] = 1
+    RxMax[g_rxCount] = 1
+    RxLazy[g_rxCount] = 0
+    RxCode[g_rxCount] = 0
+    RxNeg[g_rxCount] = 0
+    JsRxNewNode = g_rxCount
+End Function
+
+Sub JsRxAddRange(lo As Long, hi As Long)
+    If g_rxRangeCount >= RX_MAX_RANGES - 1 Then Exit Sub
+    g_rxRangeCount = g_rxRangeCount + 1
+    RxLo[g_rxRangeCount] = lo
+    RxHi[g_rxRangeCount] = hi
+End Sub
+
+' \d \w \s の範囲を足す
+Sub JsRxAddShorthand(c As Long)
+    Select Case c
+    Case &H64          ' d
+        JsRxAddRange(&H30, &H39)
+    Case &H77          ' w
+        JsRxAddRange(&H61, &H7A)
+        JsRxAddRange(&H41, &H5A)
+        JsRxAddRange(&H30, &H39)
+        JsRxAddRange(&H5F, &H5F)
+    Case &H73          ' s
+        JsRxAddRange(9, 13)
+        JsRxAddRange(32, 32)
+        JsRxAddRange(&HA0, &HA0)
+        JsRxAddRange(&H3000, &H3000)
+        JsRxAddRange(&HFEFF, &HFEFF)
+    End Select
+End Sub
+
+Function JsRxPeek() As Long
+    If g_rxPatPos < g_rxPatLen Then
+        JsRxPeek = g_rxPat[g_rxPatPos]
+    Else
+        JsRxPeek = -1
+    End If
+End Function
+
+' \ のあとの 1 文字（クラスの中でも外でも同じもの）を読む。\d などなら -2 を返し、which にその文字
+Function JsRxEscape(ByRef which As Long) As Long
+    Dim c As Long, k As Long, v As Long
+    c = JsRxPeek()
+    g_rxPatPos = g_rxPatPos + 1
+    which = c
+    Select Case c
+    Case &H64, &H77, &H73, &H44, &H57, &H53
+        JsRxEscape = -2
+    Case &H6E: JsRxEscape = 10
+    Case &H72: JsRxEscape = 13
+    Case &H74: JsRxEscape = 9
+    Case &H66: JsRxEscape = 12
+    Case &H76: JsRxEscape = 11
+    Case &H30: JsRxEscape = 0
+    Case &H78, &H75
+        v = 0
+        For k = 1 To 2 + 2 * -(c = &H75)
+            If JsHexValue(JsRxPeek()) >= 0 Then
+                v = v * 16 + JsHexValue(JsRxPeek())
+                g_rxPatPos = g_rxPatPos + 1
+            End If
+        Next k
+        JsRxEscape = v
+    Case -1
+        JsRxEscape = &H5C
+    Case Else
+        JsRxEscape = c
+    End Select
+End Function
+
+' [ ... ]（[ は読んだあと）
+Function JsRxParseClass() As Long
+    Dim n As Long, c As Long, lo As Long, hi As Long, which As Long
+    n = JsRxNewNode(RX_CLASS)
+    RxA[n] = g_rxRangeCount + 1
+    If JsRxPeek() = &H5E Then
+        RxNeg[n] = 1
+        g_rxPatPos = g_rxPatPos + 1
+    End If
+    While g_rxPatPos < g_rxPatLen
+        c = JsRxPeek()
+        If c = &H5D And g_rxRangeCount >= RxA[n] Then Exit While
+        If c = &H5D And g_rxRangeCount < RxA[n] Then
+            ' [] は何にも一致しない（ここでは ] を文字として読む）
+        End If
+        g_rxPatPos = g_rxPatPos + 1
+        If c = &H5C Then
+            lo = JsRxEscape(which)
+            If lo = -2 Then
+                JsRxAddShorthand(which Or &H20)
+                Continue While
+            End If
+        Else
+            lo = c
+        End If
+        hi = lo
+        If JsRxPeek() = &H2D And g_rxPatPos + 1 < g_rxPatLen Then
+            If g_rxPat[g_rxPatPos + 1] <> &H5D Then
+                g_rxPatPos = g_rxPatPos + 1
+                c = JsRxPeek()
+                g_rxPatPos = g_rxPatPos + 1
+                If c = &H5C Then
+                    hi = JsRxEscape(which)
+                Else
+                    hi = c
+                End If
+            End If
+        End If
+        JsRxAddRange(lo, hi)
+    Wend
+    If JsRxPeek() <> &H5D Then
+        JsRxError = "[ が閉じていません"
+    Else
+        g_rxPatPos = g_rxPatPos + 1
+    End If
+    RxB[n] = g_rxRangeCount - RxA[n] + 1
+    JsRxParseClass = n
+End Function
+
+' 数を読む（{n,m} 用）。なければ -1
+Function JsRxNumber() As Long
+    Dim v As Long, any As Long
+    v = 0
+    any = 0
+    While JsRxPeek() >= &H30 And JsRxPeek() <= &H39
+        v = v * 10 + (JsRxPeek() - &H30)
+        g_rxPatPos = g_rxPatPos + 1
+        any = 1
+    Wend
+    If any Then
+        JsRxNumber = v
+    Else
+        JsRxNumber = -1
+    End If
+End Function
+
+' 1 つの部品（とあとの数のしるし）を読む
+Function JsRxParseItem(depth As Long) As Long
+    Dim c As Long, n As Long, which As Long, save As Long, a As Long, b As Long
+    c = JsRxPeek()
+    g_rxPatPos = g_rxPatPos + 1
+    Select Case c
+    Case &H28
+        ' ( ... ) / (?: ... )
+        If JsRxPeek() = &H3F Then
+            If g_rxPatPos + 1 < g_rxPatLen Then
+                If g_rxPat[g_rxPatPos + 1] = &H3A Then
+                    g_rxPatPos = g_rxPatPos + 2
+                Else
+                    JsRxError = "先読み・後読みはまだ使えません"
+                End If
+            End If
+        End If
+        n = JsRxParseGroup(depth + 1)
+        If JsRxPeek() <> &H29 Then
+            JsRxError = "( が閉じていません"
+        Else
+            g_rxPatPos = g_rxPatPos + 1
+        End If
+    Case &H5B
+        n = JsRxParseClass()
+    Case &H2E
+        n = JsRxNewNode(RX_ANY)
+    Case &H5E
+        n = JsRxNewNode(RX_BOL)
+    Case &H24
+        n = JsRxNewNode(RX_EOL)
+    Case &H5C
+        a = JsRxEscape(which)
+        If a = -2 Then
+            n = JsRxNewNode(RX_CLASS)
+            RxA[n] = g_rxRangeCount + 1
+            JsRxAddShorthand(which Or &H20)
+            RxB[n] = g_rxRangeCount - RxA[n] + 1
+            If which < &H60 Then RxNeg[n] = 1        ' \D \W \S
+        ElseIf which = &H62 Then
+            n = JsRxNewNode(RX_WORDB)
+        ElseIf which = &H42 Then
+            n = JsRxNewNode(RX_NWORDB)
+        Else
+            n = JsRxNewNode(RX_CHAR)
+            RxCode[n] = a
+        End If
+    Case Else
+        n = JsRxNewNode(RX_CHAR)
+        RxCode[n] = c
+    End Select
+    ' 数のしるし
+    c = JsRxPeek()
+    If c = &H2A Then
+        RxMin[n] = 0
+        RxMax[n] = RX_INF
+        g_rxPatPos = g_rxPatPos + 1
+    ElseIf c = &H2B Then
+        RxMin[n] = 1
+        RxMax[n] = RX_INF
+        g_rxPatPos = g_rxPatPos + 1
+    ElseIf c = &H3F Then
+        RxMin[n] = 0
+        RxMax[n] = 1
+        g_rxPatPos = g_rxPatPos + 1
+    ElseIf c = &H7B Then
+        save = g_rxPatPos
+        g_rxPatPos = g_rxPatPos + 1
+        a = JsRxNumber()
+        b = a
+        If JsRxPeek() = &H2C Then
+            g_rxPatPos = g_rxPatPos + 1
+            b = JsRxNumber()
+            If b < 0 Then b = RX_INF
+        End If
+        If a >= 0 And JsRxPeek() = &H7D Then
+            g_rxPatPos = g_rxPatPos + 1
+            RxMin[n] = a
+            RxMax[n] = b
+        Else
+            g_rxPatPos = save      ' { は文字
+        End If
+    End If
+    If RxMin[n] <> 1 Or RxMax[n] <> 1 Then
+        If JsRxPeek() = &H3F Then
+            RxLazy[n] = 1
+            g_rxPatPos = g_rxPatPos + 1
+        End If
+    End If
+    JsRxParseItem = n
+End Function
+
+' a|b|c（) か終わりまで）。RX_GROUP を返す
+Function JsRxParseGroup(depth As Long) As Long
+    Dim g As Long, alt As Long, lastAlt As Long, item As Long, lastItem As Long
+    g = JsRxNewNode(RX_GROUP)
+    If depth > 100 Then
+        JsRxError = "正規表現の入れ子が深すぎます"
+        JsRxParseGroup = g
+        Exit Function
+    End If
+    lastAlt = 0
+    Do
+        alt = JsRxNewNode(RX_ALT)
+        If lastAlt = 0 Then
+            RxA[g] = alt
+        Else
+            RxNext[lastAlt] = alt
+        End If
+        lastAlt = alt
+        lastItem = 0
+        While g_rxPatPos < g_rxPatLen And Len(JsRxError) = 0
+            If JsRxPeek() = &H7C Or JsRxPeek() = &H29 Then Exit While
+            item = JsRxParseItem(depth)
+            If lastItem = 0 Then
+                RxA[alt] = item
+            Else
+                RxNext[lastItem] = item
+            End If
+            lastItem = item
+        Wend
+        If JsRxPeek() <> &H7C Then Exit Do
+        g_rxPatPos = g_rxPatPos + 1
+    Loop
+    JsRxParseGroup = g
+End Function
+
+Function JsRxCompile(pattern As String, flags As String) As Long
+    Dim root As Long
+    JsRxError = ""
+    g_rxPat = JsRxCodes(pattern, g_rxPatLen)
+    g_rxPatPos = 0
+    root = JsRxParseGroup(0)
+    If g_rxPatPos < g_rxPatLen And Len(JsRxError) = 0 Then JsRxError = ") が多すぎます"
+    free(g_rxPat)
+    g_rxPat = 0
+    If Len(JsRxError) > 0 Then root = 0
+    JsRxCompile = root
+End Function
+
+' --- 照合 ---
+
+Function JsRxLowerCode(c As Long) As Long
+    If c >= &H41 And c <= &H5A Then
+        JsRxLowerCode = c + 32
+    Else
+        JsRxLowerCode = c
+    End If
+End Function
+
+Function JsRxIsWord(c As Long) As Long
+    JsRxIsWord = 0
+    If (c >= &H61 And c <= &H7A) Or (c >= &H41 And c <= &H5A) Or (c >= &H30 And c <= &H39) Or c = &H5F Then JsRxIsWord = 1
+End Function
+
+' 1 文字の部品 n が、文字 c に一致するか
+Function JsRxAtom(n As Long, c As Long) As Long
+    Dim i As Long, hit As Long, lc As Long
+    JsRxAtom = 0
+    Select Case RxKind[n]
+    Case RX_CHAR
+        If c = RxCode[n] Then
+            JsRxAtom = 1
+        ElseIf g_rxIgnoreCase Then
+            If JsRxLowerCode(c) = JsRxLowerCode(RxCode[n]) Then JsRxAtom = 1
+        End If
+    Case RX_ANY
+        If g_rxDotAll Or (c <> 10 And c <> 13) Then JsRxAtom = 1
+    Case RX_CLASS
+        hit = 0
+        lc = JsRxLowerCode(c)
+        For i = RxA[n] To RxA[n] + RxB[n] - 1
+            If c >= RxLo[i] And c <= RxHi[i] Then
+                hit = 1
+                Exit For
+            End If
+            If g_rxIgnoreCase Then
+                If (lc >= RxLo[i] And lc <= RxHi[i]) Or (lc - 32 >= RxLo[i] And lc - 32 <= RxHi[i] And lc >= &H61 And lc <= &H7A) Then
+                    hit = 1
+                    Exit For
+                End If
+            End If
+        Next i
+        If RxNeg[n] Then hit = 1 - hit
+        JsRxAtom = hit
+    End Select
+End Function
+
+Sub JsRxPush(kind As Long, a As Long, b As Long, c As Long)
+    If g_rxContTop >= RX_MAX_CONT - 1 Then Exit Sub
+    g_rxContTop = g_rxContTop + 1
+    g_rxContType[g_rxContTop] = kind
+    g_rxContA[g_rxContTop] = a
+    g_rxContB[g_rxContTop] = b
+    g_rxContC[g_rxContTop] = c
+End Sub
+
+' 部品 item から、文字の番号 t で照合を続ける。一致したら終わりの番号、しなければ -1
+Function JsRxMatch(item As Long, t As Long) As Long
+    Dim k As Long, j As Long, r As Long, mx As Long, ty As Long, ca As Long, cb As Long, cc As Long, a As Long, b As Long
+    g_rxSteps = g_rxSteps + 1
+    If g_rxSteps > 2000000 Then
+        JsRxMatch = -1
+        Exit Function
+    End If
+    If item = 0 Then
+        ' この並びは終わった: 続き（グループのあと）へ
+        If g_rxContTop = 0 Then
+            JsRxMatch = t
+            Exit Function
+        End If
+        ty = g_rxContType[g_rxContTop]
+        ca = g_rxContA[g_rxContTop]
+        cb = g_rxContB[g_rxContTop]
+        cc = g_rxContC[g_rxContTop]
+        g_rxContTop = g_rxContTop - 1
+        ' グループを 1 回まわった（ca=グループ cb=回数 cc=まわりはじめた位置）
+        If t = cc And cb > RxMin[ca] Then
+            r = -1          ' 空の 1 回で止まらなくなるのを防ぐ
+        Else
+            r = JsRxGroup(ca, t, cb)
+        End If
+        JsRxPush(ty, ca, cb, cc)
+        JsRxMatch = r
+        Exit Function
+    End If
+    Select Case RxKind[item]
+    Case RX_CHAR, RX_ANY, RX_CLASS
+        mx = RxMax[item]
+        If mx = RX_INF Then mx = g_rxTextLen - t
+        ' 何文字まで一致するか
+        k = 0
+        While k < mx And t + k < g_rxTextLen
+            If JsRxAtom(item, g_rxText[t + k]) = 0 Then Exit While
+            k = k + 1
+        Wend
+        If k < RxMin[item] Then
+            JsRxMatch = -1
+            Exit Function
+        End If
+        If RxLazy[item] Then
+            For j = RxMin[item] To k
+                r = JsRxMatch(RxNext[item], t + j)
+                If r >= 0 Then
+                    JsRxMatch = r
+                    Exit Function
+                End If
+            Next j
+        Else
+            For j = k To RxMin[item] Step -1
+                r = JsRxMatch(RxNext[item], t + j)
+                If r >= 0 Then
+                    JsRxMatch = r
+                    Exit Function
+                End If
+            Next j
+        End If
+        JsRxMatch = -1
+    Case RX_BOL
+        If t = 0 Then
+            JsRxMatch = JsRxMatch(RxNext[item], t)
+        ElseIf g_rxMultiline And g_rxText[t - 1] = 10 Then
+            JsRxMatch = JsRxMatch(RxNext[item], t)
+        Else
+            JsRxMatch = -1
+        End If
+    Case RX_EOL
+        If t = g_rxTextLen Then
+            JsRxMatch = JsRxMatch(RxNext[item], t)
+        ElseIf g_rxMultiline And g_rxText[t] = 10 Then
+            JsRxMatch = JsRxMatch(RxNext[item], t)
+        Else
+            JsRxMatch = -1
+        End If
+    Case RX_WORDB, RX_NWORDB
+        a = 0
+        b = 0
+        If t > 0 Then a = JsRxIsWord(g_rxText[t - 1])
+        If t < g_rxTextLen Then b = JsRxIsWord(g_rxText[t])
+        If (a <> b) = (RxKind[item] = RX_WORDB) Then
+            JsRxMatch = JsRxMatch(RxNext[item], t)
+        Else
+            JsRxMatch = -1
+        End If
+    Case RX_GROUP
+        JsRxMatch = JsRxGroup(item, t, 0)
+    Case Else
+        JsRxMatch = -1
+    End Select
+End Function
+
+' グループ g を、もう count 回まわったところから続ける
+Function JsRxGroup(g As Long, t As Long, count As Long) As Long
+    Dim alt As Long, r As Long, canMore As Long
+    canMore = 0
+    If RxMax[g] = RX_INF Or count < RxMax[g] Then canMore = 1
+    If RxLazy[g] And count >= RxMin[g] Then
+        r = JsRxMatch(RxNext[g], t)
+        If r >= 0 Then
+            JsRxGroup = r
+            Exit Function
+        End If
+    End If
+    If canMore Then
+        alt = RxA[g]
+        While alt <> 0
+            JsRxPush(1, g, count + 1, t)
+            r = JsRxMatch(RxA[alt], t)
+            g_rxContTop = g_rxContTop - 1
+            If r >= 0 Then
+                JsRxGroup = r
+                Exit Function
+            End If
+            alt = RxNext[alt]
+        Wend
+    End If
+    If RxLazy[g] = 0 And count >= RxMin[g] Then
+        JsRxGroup = JsRxMatch(RxNext[g], t)
+        Exit Function
+    End If
+    JsRxGroup = -1
+End Function
+
+' s の中で、文字の番号 from から一致を探す
+Function JsRxSearch(root As Long, flags As String, s As String, from As Long) As Long
+    Dim i As Long, r As Long
+    JsRxSearch = -1
+    g_rxIgnoreCase = -(InStr(1, flags, "i") > 0)
+    g_rxMultiline = -(InStr(1, flags, "m") > 0)
+    g_rxDotAll = -(InStr(1, flags, "s") > 0)
+    g_rxText = JsRxCodes(s, g_rxTextLen)
+    g_rxSteps = 0
+    For i = from To g_rxTextLen
+        g_rxContTop = 0
+        r = JsRxGroup(root, i, 0)
+        If r >= 0 Then
+            g_jsRxEnd = r
+            JsRxSearch = i
+            Exit For
+        End If
+        If InStr(1, flags, "y") > 0 Then Exit For
+    Next i
+    free(g_rxText)
+    g_rxText = 0
+End Function

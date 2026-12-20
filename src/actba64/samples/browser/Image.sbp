@@ -1,0 +1,151 @@
+' Image.sbp - <img> の画像を HTTP で取ってきて、GDI+ で読む
+'   Url.sbp / Http.sbp / Dom.sbp / Layout.sbp を先に #include しておくこと
+'
+'   ImgStartup()             GDI+ を使えるようにする（起動時に 1 度）
+'   ImgShutdown()            終わるとき
+'   ImgLoadAll(doc, base)    ページの <img> の src を全部読む（base は今のページの URL）。
+'                            読めた画像の大きさを LayIntrinsicW / LayIntrinsicH に入れる
+'   ImgOfNode[n]             <img> の要素 n の画像の番号（0 ならない・読めなかった）
+'   ImgDraw(hdc, i, x, y, w, h)  画像 i を描く
+'   ImgClear()               読んだ画像を全部捨てる（次のページを開く前に）
+'
+'   GDI+ は PNG・JPEG・GIF・BMP などを読める。HTTP で受け取ったバイト列から
+'   SHCreateMemStream でストリームを作り、GdipCreateBitmapFromStream で読む。
+'   同じ URL の画像は 1 度だけ取ってくる。
+
+Const IMG_MAX = 64
+
+Type ImgGdiplusStartupInput
+    GdiplusVersion As DWord
+    DebugEventCallback As VoidPtr
+    SuppressBackgroundThread As Long
+    SuppressExternalCodecs As Long
+End Type
+
+' COM のオブジェクト（IStream）を Release するためだけの形
+Class ImgComObject
+Public
+    Virtual Function QueryInterface(riid As VoidPtr, ppvObject As VoidPtr) As DWord
+    Virtual Function AddRef() As DWord
+    Virtual Function Release() As DWord
+End Class
+
+Declare Function ImgGdiplusStartup Lib "gdiplus.dll" Alias "GdiplusStartup" (ByRef token As ULONG_PTR, ByRef input As ImgGdiplusStartupInput, output As VoidPtr) As Long
+Declare Sub ImgGdiplusShutdown Lib "gdiplus.dll" Alias "GdiplusShutdown" (token As ULONG_PTR)
+Declare Function ImgGdipCreateBitmapFromStream Lib "gdiplus.dll" Alias "GdipCreateBitmapFromStream" (stream As VoidPtr, ByRef bitmap As VoidPtr) As Long
+Declare Function ImgGdipDisposeImage Lib "gdiplus.dll" Alias "GdipDisposeImage" (image As VoidPtr) As Long
+Declare Function ImgGdipGetImageWidth Lib "gdiplus.dll" Alias "GdipGetImageWidth" (image As VoidPtr, ByRef w As DWord) As Long
+Declare Function ImgGdipGetImageHeight Lib "gdiplus.dll" Alias "GdipGetImageHeight" (image As VoidPtr, ByRef h As DWord) As Long
+Declare Function ImgGdipCreateFromHDC Lib "gdiplus.dll" Alias "GdipCreateFromHDC" (hdc As HDC, ByRef graphics As VoidPtr) As Long
+Declare Function ImgGdipDeleteGraphics Lib "gdiplus.dll" Alias "GdipDeleteGraphics" (graphics As VoidPtr) As Long
+Declare Function ImgGdipSetInterpolationMode Lib "gdiplus.dll" Alias "GdipSetInterpolationMode" (graphics As VoidPtr, mode As Long) As Long
+Declare Function ImgGdipDrawImageRectI Lib "gdiplus.dll" Alias "GdipDrawImageRectI" (graphics As VoidPtr, image As VoidPtr, x As Long, y As Long, w As Long, h As Long) As Long
+Declare Function SHCreateMemStream Lib "shlwapi.dll" (pInit As *Byte, cbInit As DWord) As VoidPtr
+
+Const IMG_INTERP_HQ_BICUBIC = 7
+
+Dim g_imgToken As ULONG_PTR
+Dim ImgCount As Long
+Dim ImgUrl[IMG_MAX] As String
+Dim ImgBitmap[IMG_MAX] As VoidPtr
+Dim ImgStream[IMG_MAX] As VoidPtr
+Dim ImgW[IMG_MAX] As Long
+Dim ImgH[IMG_MAX] As Long
+Dim ImgOfNode[DOM_MAX_NODES] As Long
+
+Sub ImgStartup()
+    Dim si As ImgGdiplusStartupInput
+    FillMemory(VarPtr(si), SizeOf(ImgGdiplusStartupInput), 0)
+    si.GdiplusVersion = 1
+    ImgGdiplusStartup(g_imgToken, si, 0)
+End Sub
+
+Sub ImgShutdown()
+    ImgClear()
+    If g_imgToken <> 0 Then ImgGdiplusShutdown(g_imgToken)
+    g_imgToken = 0
+End Sub
+
+Sub ImgClear()
+    Dim i As Long, st As *ImgComObject
+    For i = 1 To ImgCount
+        If ImgBitmap[i] <> 0 Then ImgGdipDisposeImage(ImgBitmap[i])
+        If ImgStream[i] <> 0 Then
+            st = ImgStream[i]
+            st->Release()
+        End If
+        ImgBitmap[i] = 0
+        ImgStream[i] = 0
+    Next i
+    ImgCount = 0
+End Sub
+
+' url の画像を読む。番号を返す。読めなければ 0
+Function ImgLoad(url As String) As Long
+    Dim i As Long, stream As VoidPtr, bmp As VoidPtr, w As DWord, h As DWord, st As *ImgComObject
+    ImgLoad = 0
+    For i = 1 To ImgCount
+        If ImgUrl[i] = url Then
+            If ImgBitmap[i] <> 0 Then ImgLoad = i
+            Exit Function
+        End If
+    Next i
+    If ImgCount >= IMG_MAX Then Exit Function
+    ImgCount = ImgCount + 1
+    i = ImgCount
+    ImgUrl[i] = url
+    ImgBitmap[i] = 0
+    ImgStream[i] = 0
+    If g_imgToken = 0 Then Exit Function
+    If UrlParse(url) = 0 Then Exit Function
+    If HttpGet(UrlHost, UrlPort, UrlPathAndSearch()) = 0 Then Exit Function
+    If HttpStatus <> 200 Then Exit Function
+    If HttpBodyLen() = 0 Then Exit Function
+
+    ' 受け取ったバイト列からストリームを作り（中身は写される）、GDI+ で読む
+    stream = SHCreateMemStream(HttpBodyBytes(), HttpBodyLen())
+    If stream = 0 Then Exit Function
+    bmp = 0
+    If ImgGdipCreateBitmapFromStream(stream, bmp) <> 0 Or bmp = 0 Then
+        st = stream
+        st->Release()
+        Exit Function
+    End If
+    ImgGdipGetImageWidth(bmp, w)
+    ImgGdipGetImageHeight(bmp, h)
+    ImgBitmap[i] = bmp
+    ImgStream[i] = stream       ' GDI+ の画像が使っているあいだは残す
+    ImgW[i] = w
+    ImgH[i] = h
+    ImgLoad = i
+End Function
+
+Sub ImgLoadAll(doc As Long, base As String)
+    Dim n As Long, src As String, i As Long
+    ImgClear()
+    For n = 1 To DomCount
+        ImgOfNode[n] = 0
+        LayIntrinsicW[n] = 0
+        LayIntrinsicH[n] = 0
+        If DomKind[n] = DOM_ELEMENT And DomTag[n] = "img" Then
+            src = DomGetAttr(n, "src")
+            If Len(src) > 0 Then
+                i = ImgLoad(UrlResolve(base, src))
+                ImgOfNode[n] = i
+                If i <> 0 Then
+                    LayIntrinsicW[n] = ImgW[i]
+                    LayIntrinsicH[n] = ImgH[i]
+                End If
+            End If
+        End If
+    Next n
+End Sub
+
+Sub ImgDraw(hdc As HDC, i As Long, x As Long, y As Long, w As Long, h As Long)
+    Dim g As VoidPtr
+    If i = 0 Or ImgBitmap[i] = 0 Then Exit Sub
+    If ImgGdipCreateFromHDC(hdc, g) <> 0 Then Exit Sub
+    ImgGdipSetInterpolationMode(g, IMG_INTERP_HQ_BICUBIC)
+    ImgGdipDrawImageRectI(g, ImgBitmap[i], x, y, w, h)
+    ImgGdipDeleteGraphics(g)
+End Sub
