@@ -536,7 +536,17 @@ function api(dll, name) {
   return function () { throw new Error('actba64 -js: API not implemented: ' + dll + ' ' + name); };
 }
 
+// 2 回目からは、メモリーと状態を最初と同じにしてから動かす（ブラウザーのページで何度もコンパイルするため）
+var runCount = 0;
 function run(main) {
+  if (runCount++ > 0) {
+    U8.fill(0, 0, heapTop > HEAPB ? heapTop : HEAPB);
+    U8.fill(0, SPLIM, MEMSIZE);
+    smallFree = []; bigFree = []; liveBytes = 0; allocCalls = 0;
+    files = {}; nextHandle = 0x100; lastError = 0; cmdLinePtr = 0; cmdLineWPtr = 0;
+    ax = ah = cx = ch = dx = dh = r8 = r8h = r9 = r9h = 0; x0 = 0; HI = 0;
+    zf = lt = ltu = false;
+  }
   for (var i = 0; i < STRDATA.length; i++) U8[STRB + i] = STRDATA.charCodeAt(i);
   heapTop = HEAPB;
   sp = STKTOP; bp = 0;
@@ -546,5 +556,11 @@ function run(main) {
   } catch (e) {
     if (e !== EXIT) throw e;
   }
+}
+// JSRT_NORUN が真なら、すぐには動かさず JSRT_MAIN に入れておく（ページから run(JSRT_MAIN) で動かす）
+var JSRT_MAIN = null;
+function start(main) {
+  if (typeof JSRT_NORUN !== 'undefined' && JSRT_NORUN) { JSRT_MAIN = main; return; }
+  run(main);
 }
 // ---- ここまで actba64_jsrt.js ----
