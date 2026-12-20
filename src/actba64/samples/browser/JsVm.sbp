@@ -113,13 +113,15 @@ Dim g_vmCellNode As *Long       ' セルの名前のノード
 Dim g_vmCellSlot As *Long       ' セルの変数のスロット（0 ならまだ）
 Dim g_vmCellN As Long
 
-' --- 関数ごと（構文木のノードの番号で引く）---
+' --- 関数ごとの覚え書き。番号は関数のノードの JsNC に入れておく（関数のノードは C を使わないので）---
+'     case のノードの JsNC には、その本体の pc を入れる
+Const VM_FNREC = 262144
+Dim g_vmRecN As Long
 Dim g_vmFnState As *Long
 Dim g_vmFnPc As *Long
 Dim g_vmFnNLoc As *Long         ' 変数のレジスターの数（仮引数を含む）
 Dim g_vmFnNPar As *Long
 Dim g_vmFnFrame As *Long        ' レジスターの数（変数と一時の値）
-Dim g_vmCasePc As *Long         ' case のノード → その本体の pc
 Dim g_vmGen As Long             ' 作ったときの g_jsParseGen
 
 ' --- 動かすとき ---
@@ -182,12 +184,11 @@ Sub VmInit()
     g_vmKSmall = calloc(70000 * 4)
     g_vmCellNode = calloc((VM_CELLS + 1) * 4)
     g_vmCellSlot = calloc((VM_CELLS + 1) * 4)
-    g_vmFnState = calloc((JS_MAX_NODES + 1) * 4)
-    g_vmFnPc = calloc((JS_MAX_NODES + 1) * 4)
-    g_vmFnNLoc = calloc((JS_MAX_NODES + 1) * 4)
-    g_vmFnNPar = calloc((JS_MAX_NODES + 1) * 4)
-    g_vmFnFrame = calloc((JS_MAX_NODES + 1) * 4)
-    g_vmCasePc = calloc((JS_MAX_NODES + 1) * 4)
+    g_vmFnState = calloc((VM_FNREC + 1) * 4)
+    g_vmFnPc = calloc((VM_FNREC + 1) * 4)
+    g_vmFnNLoc = calloc((VM_FNREC + 1) * 4)
+    g_vmFnNPar = calloc((VM_FNREC + 1) * 4)
+    g_vmFnFrame = calloc((VM_FNREC + 1) * 4)
     g_vmN = calloc((VM_REGS + 1) * 8)
     g_vmT = calloc((VM_REGS + 1) * 4)
     g_vmS = calloc((VM_REGS + 1) * 4)
@@ -210,7 +211,8 @@ Sub VmReset()
     g_vmKN = 0
     g_vmCellN = 0
     RtlFillMemory(g_vmKSmall, 70000 * 4, 0)
-    RtlFillMemory(g_vmFnState, (JS_MAX_NODES + 1) * 4, 0)
+    RtlFillMemory(g_vmFnState, (VM_FNREC + 1) * 4, 0)
+    g_vmRecN = 0
     g_vmGen = g_jsParseGen
     g_vmRegTop = 0
     g_vmSlotTop = JS_SLOTS
@@ -321,7 +323,7 @@ End Function
 ' セルの変数のスロット（なければ 0。make = 1 ならグローバルに作る）
 Function VmCellResolve(cell As Long, make As Long) As Long
     Dim v As Long, name As String
-    name = JsNText[g_vmCellNode[cell]]
+    name = JsStrTab[JsNText[g_vmCellNode[cell]]]
     v = JsFindVarIn(1, name)
     If v = 0 And make <> 0 Then
         JsDeclare(name, 1, 0)
@@ -409,16 +411,23 @@ Function VmReady(fn As Long) As Long
     Dim st As Long
     VmReady = 0
     If fn <= 0 Then Exit Function
-    st = g_vmFnState[fn]
+    If JsNC[fn] = 0 Then
+        ' 初めて見る関数: 覚え書きの番号を割り当てる
+        If g_vmRecN >= VM_FNREC - 1 Then Exit Function
+        g_vmRecN = g_vmRecN + 1
+        g_vmFnState[g_vmRecN] = VF_UNKNOWN
+        JsNC[fn] = g_vmRecN
+    End If
+    st = g_vmFnState[JsNC[fn]]
     If st = VF_OK Then
         VmReady = 1
     ElseIf st = VF_UNKNOWN Then
         If VmCompileFn(fn) Then
-            g_vmFnState[fn] = VF_OK
+            g_vmFnState[JsNC[fn]] = VF_OK
             g_vmFnOk = g_vmFnOk + 1
             VmReady = 1
         Else
-            g_vmFnState[fn] = VF_NO
+            g_vmFnState[JsNC[fn]] = VF_NO
             g_vmFnNo = g_vmFnNo + 1
         End If
     End If
@@ -535,8 +544,8 @@ Sub VmRun(fn0 As Long, args As Long, result As Long)
     If g_jsMaxSteps > lim Then lim = g_jsMaxSteps
 
     fn = fn0
-    nloc = g_vmFnNLoc[fn]
-    frame = g_vmFnFrame[fn]
+    nloc = g_vmFnNLoc[JsNC[fn]]
+    frame = g_vmFnFrame[JsNC[fn]]
     base = g_vmRegTop
     lsl = g_vmSlotTop - nloc
     If base + frame >= VM_REGS Or lsl <= JS_SLOTS - VM_SLOTS Then
@@ -552,14 +561,14 @@ Sub VmRun(fn0 As Long, args As Long, result As Long)
     For i = 0 To nloc - 1
         g_vmT[base + i] = VT_UNDEF
     Next i
-    n = g_vmFnNPar[fn]
+    n = g_vmFnNPar[JsNC[fn]]
     If n > JsOLen[args] Then n = JsOLen[args]
     For i = 0 To n - 1
         VmPut(i, JsOBase[args] + i)
     Next i
     ftop = g_jsTop
     csEntry = g_vmCsN
-    pc = g_vmFnPc[fn]
+    pc = g_vmFnPc[JsNC[fn]]
     stopped = 0
 
     Do
@@ -606,7 +615,7 @@ Sub VmRun(fn0 As Long, args As Long, result As Long)
                 s = g_vmCellSlot[g_vmB[pc]]
                 If s = 0 Then s = VmCellResolve(g_vmB[pc], 0)
                 If s = 0 Then
-                    s = JsGetName(JsNText[g_vmCellNode[g_vmB[pc]]])
+                    s = JsGetName(JsStrTab[JsNText[g_vmCellNode[g_vmB[pc]]]])
                     If JsStop() Then
                         stopped = 1
                         Exit Do
@@ -676,7 +685,7 @@ Sub VmRun(fn0 As Long, args As Long, result As Long)
                     s = g_vmCellSlot[b]
                     If s = 0 Then s = VmCellResolve(b, 0)
                     If s = 0 Then
-                        s = JsGetName(JsNText[g_vmCellNode[b]])
+                        s = JsGetName(JsStrTab[JsNText[g_vmCellNode[b]]])
                         If JsStop() Then
                             stopped = 1
                             Exit Do
@@ -810,7 +819,7 @@ Sub VmRun(fn0 As Long, args As Long, result As Long)
                     s = g_vmCellSlot[a]
                     If s = 0 Then s = VmCellResolve(a, 0)
                     If s = 0 Then
-                        s = JsGetName(JsNText[g_vmCellNode[a]])
+                        s = JsGetName(JsStrTab[JsNText[g_vmCellNode[a]]])
                         If JsStop() Then
                             stopped = 1
                             Exit Do
@@ -942,7 +951,7 @@ Sub VmRun(fn0 As Long, args As Long, result As Long)
                     f = g_vmCellSlot[b]
                     If f = 0 Then f = VmCellResolve(b, 0)
                     If f = 0 Then
-                        f = JsGetName(JsNText[g_vmCellNode[b]])
+                        f = JsGetName(JsStrTab[JsNText[g_vmCellNode[b]]])
                         If JsStop() Then
                             stopped = 1
                             Exit Do
@@ -954,7 +963,7 @@ Sub VmRun(fn0 As Long, args As Long, result As Long)
                 Else
                     thisv = VmBox(b)
                     depth = VmSlowBegin()
-                    f = JsGetMember(thisv, JsNText[g_vmE[pc]])
+                    f = JsGetMember(thisv, JsStrTab[JsNText[g_vmE[pc]]])
                     f = VmSlowEnd(f, depth)
                     If JsStop() Then
                         stopped = 1
@@ -968,22 +977,22 @@ Sub VmRun(fn0 As Long, args As Long, result As Long)
                     If JsOKind[o] = JO_FUNC Then
                         If (JsOFlags[o] And 1) = 0 And JsOScope[o] = 1 Then
                             f2 = JsOFn[o]
-                            If g_vmFnState[f2] <> VF_OK Then
+                            If g_vmFnState[JsNC[f2]] <> VF_OK Then
                                 If VmReady(f2) = 0 Then f2 = 0
                             End If
                         End If
                     End If
                 End If
                 If f2 <> 0 Then
-                    nl2 = g_vmFnNLoc[f2]
+                    nl2 = g_vmFnNLoc[JsNC[f2]]
                     b2 = base + frame
                     l2 = g_vmSlotTop - nl2
-                    If b2 + g_vmFnFrame[f2] >= VM_REGS Or l2 <= JS_SLOTS - VM_SLOTS Or g_vmCsN >= VM_CALLS - 1 Then
+                    If b2 + g_vmFnFrame[JsNC[f2]] >= VM_REGS Or l2 <= JS_SLOTS - VM_SLOTS Or g_vmCsN >= VM_CALLS - 1 Then
                         JsAbortRun("呼び出しが深すぎます（再帰が止まらない？）")
                         stopped = 1
                         Exit Do
                     End If
-                    np2 = g_vmFnNPar[f2]
+                    np2 = g_vmFnNPar[JsNC[f2]]
                     If np2 > d Then np2 = d
                     For i = 0 To np2 - 1
                         k = g_vmArg[c + i]
@@ -1025,7 +1034,7 @@ Sub VmRun(fn0 As Long, args As Long, result As Long)
                     g_vcsTop[g_vmCsN] = ftop
                     g_vcsDst[g_vmCsN] = a
                     base = b2
-                    frame = g_vmFnFrame[f2]
+                    frame = g_vmFnFrame[JsNC[f2]]
                     nloc = nl2
                     lsl = l2
                     ftop = g_jsTop
@@ -1034,7 +1043,7 @@ Sub VmRun(fn0 As Long, args As Long, result As Long)
                     g_vmNLoc = nloc
                     g_vmLsl = lsl
                     g_vmRegTop = base + frame
-                    pc = g_vmFnPc[f2]
+                    pc = g_vmFnPc[JsNC[f2]]
                     g_jsSteps = g_jsSteps + 1
                 Else
                     ' JsRun の関数・組み込みの関数
@@ -1195,7 +1204,7 @@ Sub VmRun(fn0 As Long, args As Long, result As Long)
                     End If
                 End If
                 If v <> 0 Then
-                    pc = g_vmCasePc[v]
+                    pc = JsNC[v]
                 Else
                     pc = g_vmD[pc]
                 End If
@@ -1363,7 +1372,7 @@ Sub VmRun(fn0 As Long, args As Long, result As Long)
                 End If
             Else
                 If op = VO_GBIN Then
-                    v = JsBinary(JsNText[g_vmE[pc]], VmBox(b), VmBox(c))
+                    v = JsBinary(JsStrTab[JsNText[g_vmE[pc]]], VmBox(b), VmBox(c))
                 Else
                     v = JsBinary(VmOpText(op), VmBox(b), VmBox(c))
                 End If
@@ -1449,7 +1458,7 @@ Sub VmRun(fn0 As Long, args As Long, result As Long)
             Case VO_LDNULL
                 VmPut(a, JsMakeNull())
             Case VO_LDSTR
-                VmPut(a, JsMakeStr(JsNText[g_vmE[pc]]))
+                VmPut(a, JsMakeStr(JsStrTab[JsNText[g_vmE[pc]]]))
             Case VO_GETM
                 thisv = VmBox(b)
                 ' 型付き配列・配列の length はここで
@@ -1458,7 +1467,7 @@ Sub VmRun(fn0 As Long, args As Long, result As Long)
                     o = JsSR[thisv]
                     k = JsOKind[o]
                     If k = JO_ARRAY Or k = JO_BYTES Or JsIsTyped(k) Then
-                        If JsNText[g_vmE[pc]] = "length" Then
+                        If JsStrTab[JsNText[g_vmE[pc]]] = "length" Then
                             VmSetTN(a, VT_NUM, JsOLen[o])
                             v = 1
                         End If
@@ -1466,7 +1475,7 @@ Sub VmRun(fn0 As Long, args As Long, result As Long)
                 End If
                 If v = 0 Then
                     depth = VmSlowBegin()
-                    v = JsGetMember(thisv, JsNText[g_vmE[pc]])
+                    v = JsGetMember(thisv, JsStrTab[JsNText[g_vmE[pc]]])
                     v = VmSlowEnd(v, depth)
                     If JsStop() Then
                         stopped = 1
@@ -1475,7 +1484,7 @@ Sub VmRun(fn0 As Long, args As Long, result As Long)
                     VmPut(a, v)
                 End If
             Case VO_SETM
-                JsSetMember(VmBox(a), JsNText[g_vmE[pc]], VmBox(g_vmC[pc]))
+                JsSetMember(VmBox(a), JsStrTab[JsNText[g_vmE[pc]]], VmBox(g_vmC[pc]))
                 If JsStop() Then
                     stopped = 1
                     Exit Do
@@ -1635,7 +1644,7 @@ End Sub
 Function VmCell(nameNode As Long) As Long
     Dim i As Long, v As Long
     For i = g_vcCellStart + 1 To g_vmCellN
-        If JsNText[g_vmCellNode[i]] = JsNText[nameNode] Then
+        If JsStrTab[JsNText[g_vmCellNode[i]]] = JsStrTab[JsNText[nameNode]] Then
             VmCell = i
             Exit Function
         End If
@@ -1648,7 +1657,7 @@ Function VmCell(nameNode As Long) As Long
     g_vmCellN = g_vmCellN + 1
     g_vmCellNode[g_vmCellN] = nameNode
     g_vmCellSlot[g_vmCellN] = 0
-    v = JsFindVarIn(1, JsNText[nameNode])
+    v = JsFindVarIn(1, JsStrTab[JsNText[nameNode]])
     If v <> 0 Then g_vmCellSlot[g_vmCellN] = JsVarSlot[v]
     VmCell = g_vmCellN
 End Function
@@ -1657,8 +1666,8 @@ End Function
 Function VmIsGlobalName(n As Long) As Long
     VmIsGlobalName = 0
     If JsNKind[n] <> JN_NAME Then Exit Function
-    If VmLookup(JsNText[n]) >= 0 Then Exit Function
-    If JsNText[n] = "arguments" Then Exit Function
+    If VmLookup(JsStrTab[JsNText[n]]) >= 0 Then Exit Function
+    If JsStrTab[JsNText[n]] = "arguments" Then Exit Function
     VmIsGlobalName = 1
 End Function
 
@@ -1673,7 +1682,7 @@ Function VmTreeBad(n As Long) As Long
         Exit Function
     End If
     If k = JN_NAME Then
-        If VmLookup(JsNText[n]) >= 0 Or JsNText[n] = "arguments" Then VmTreeBad = 1
+        If VmLookup(JsStrTab[JsNText[n]]) >= 0 Or JsStrTab[JsNText[n]] = "arguments" Then VmTreeBad = 1
         Exit Function
     End If
     For i = 0 To 3
@@ -1699,13 +1708,13 @@ Function VmWrites(n As Long) As Long
     k = JsNKind[n]
     If k = JN_ASSIGN Or k = JN_UPDATE Then
         If JsNKind[JsNA[n]] = JN_NAME Then
-            If VmLookup(JsNText[JsNA[n]]) >= 0 Then
+            If VmLookup(JsStrTab[JsNText[JsNA[n]]]) >= 0 Then
                 VmWrites = 1
                 Exit Function
             End If
         End If
     End If
-    If k = JN_NAME Or k = JN_NUM Or k = JN_STR Then Exit Function
+    If k = JN_NAME Or k = JN_NUM Or k = JN_STR Or k = JN_FUNCEXPR Or k = JN_FUNCDECL Or k = JN_CLASS Then Exit Function
     For i = 0 To 3
         If i = 0 Then c = JsNA[n]
         If i = 1 Then c = JsNB[n]
@@ -1744,11 +1753,11 @@ Function VmImpure(n As Long) As Long
         VmImpure = 1
         Exit Function
     End If
-    If k = JN_UNARY And JsNText[n] = "delete" Then
+    If k = JN_UNARY And JsStrTab[JsNText[n]] = "delete" Then
         VmImpure = 1
         Exit Function
     End If
-    If k = JN_NAME Or k = JN_NUM Or k = JN_STR Then Exit Function
+    If k = JN_NAME Or k = JN_NUM Or k = JN_STR Or k = JN_FUNCEXPR Or k = JN_FUNCDECL Or k = JN_CLASS Then Exit Function
     For i = 0 To 3
         If i = 0 Then c = JsNA[n]
         If i = 1 Then c = JsNB[n]
@@ -1825,13 +1834,13 @@ Function VmExpr(n As Long) As Long
         Exit Function
     End If
     If JsNKind[n] = JN_UNARY Then
-        If JsNText[n] = "-" And JsNKind[JsNA[n]] = JN_NUM Then
+        If JsStrTab[JsNText[n]] = "-" And JsNKind[JsNA[n]] = JN_NUM Then
             VmExpr = VmKon(0 - JsNNum[JsNA[n]])
             Exit Function
         End If
     End If
     If JsNKind[n] = JN_NAME Then
-        r = VmLookup(JsNText[n])
+        r = VmLookup(JsStrTab[JsNText[n]])
         If r >= 0 Then
             VmExpr = r
             Exit Function
@@ -1885,10 +1894,10 @@ Function VmIndexFuse(n As Long, ByRef dd As Long, ByRef ee As Long) As Long
     sh = -1
     off = 0
     If JsNKind[e] = JN_BINARY Then
-        If JsNText[e] = "+" And VmIntConst(JsNB[e], 0, 65536, c) Then
+        If JsStrTab[JsNText[e]] = "+" And VmIntConst(JsNB[e], 0, 65536, c) Then
             f = JsNA[e]
             If JsNKind[f] = JN_BINARY Then
-                If JsNText[f] = ">>" And VmIntConst(JsNB[f], 0, 8, sh) Then
+                If JsStrTab[JsNText[f]] = ">>" And VmIntConst(JsNB[f], 0, 8, sh) Then
                     off = c << sh
                     e = JsNA[f]
                 Else
@@ -1898,7 +1907,7 @@ Function VmIndexFuse(n As Long, ByRef dd As Long, ByRef ee As Long) As Long
         End If
     End If
     If sh < 0 And JsNKind[e] = JN_BINARY Then
-        If JsNText[e] = ">>" And VmIntConst(JsNB[e], 0, 31, sh) Then
+        If JsStrTab[JsNText[e]] = ">>" And VmIntConst(JsNB[e], 0, 31, sh) Then
             e = JsNA[e]
         Else
             sh = -1
@@ -1911,10 +1920,10 @@ Function VmIndexFuse(n As Long, ByRef dd As Long, ByRef ee As Long) As Long
     dd = sh + 1
     If off = 0 And JsNKind[e] = JN_BINARY Then
         If VmIntConst(JsNB[e], 0, 1048576, k) Then
-            If JsNText[e] = "-" Then
+            If JsStrTab[JsNText[e]] = "-" Then
                 off = 0 - k
                 e = JsNA[e]
-            ElseIf JsNText[e] = "+" Then
+            ElseIf JsStrTab[JsNText[e]] = "+" Then
                 off = k
                 e = JsNA[e]
                 dd = dd + 64
@@ -1946,7 +1955,7 @@ Sub VmExprTo(n As Long, dst As Long)
     Case JN_STR
         VmEmitE(VO_LDSTR, dst, 0, 0, 0, n)
     Case JN_NAME
-        nm = JsNText[n]
+        nm = JsStrTab[JsNText[n]]
         If nm = "arguments" Then
             g_vcFail = 1
             Exit Sub
@@ -1963,12 +1972,12 @@ Sub VmExprTo(n As Long, dst As Long)
     Case JN_UPDATE
         VmUpdate(n, dst)
     Case JN_BINARY
-        If JsNText[n] = "," Then
+        If JsStrTab[JsNText[n]] = "," Then
             VmExprDiscard(JsNA[n])
             VmExprTo(JsNB[n], dst)
             Exit Sub
         End If
-        op = VmBinOp(JsNText[n])
+        op = VmBinOp(JsStrTab[JsNText[n]])
         ra = VmExpr(JsNA[n])
         ra = VmProtect(ra, JsNB[n], 0)
         rb = VmExpr(JsNB[n])
@@ -1982,9 +1991,9 @@ Sub VmExprTo(n As Long, dst As Long)
         If dst < g_vcLocMax Or dst >= VM_GB Then t = VmTemp()
         VmExprTo(JsNA[n], t)
         ch = 0
-        If JsNText[n] = "&&" Then
+        If JsStrTab[JsNText[n]] = "&&" Then
             ch = VmEmit(VO_JF, 0, t, 0, 0)
-        ElseIf JsNText[n] = "||" Then
+        ElseIf JsStrTab[JsNText[n]] = "||" Then
             ch = VmEmit(VO_JT, 0, t, 0, 0)
         Else
             ch = VmEmit(VO_JNN, 0, t, 0, 0)
@@ -2004,7 +2013,7 @@ Sub VmExprTo(n As Long, dst As Long)
         VmPatch(ch2, VmHere())
         If t <> dst Then VmEmit(VO_MOV, dst, t, 0, 0)
     Case JN_UNARY
-        nm = JsNText[n]
+        nm = JsStrTab[JsNText[n]]
         If nm = "-" Then
             If JsNKind[JsNA[n]] = JN_NUM Then
                 VmEmit(VO_MOV, dst, VmKon(0 - JsNNum[JsNA[n]]), 0, 0)
@@ -2076,7 +2085,7 @@ Sub VmExprDiscard(n As Long)
         VmCall(n, VM_NOREG)
     Case JN_NUM, JN_STR, JN_BOOL, JN_NULL, JN_UNDEF
     Case Else
-        If JsNKind[n] = JN_BINARY And JsNText[n] = "," Then
+        If JsNKind[n] = JN_BINARY And JsStrTab[JsNText[n]] = "," Then
             VmExprDiscard(JsNA[n])
             VmExprDiscard(JsNB[n])
         Else
@@ -2089,13 +2098,13 @@ End Sub
 '   比べる式は 1 つの命令（VO_JCMP）に、! と && と || は飛び先を組みかえる
 Sub VmCondJump(n As Long, jumpIf As Long, ByRef chain As Long)
     Dim r As Long, op As Long, rb As Long, rc As Long, other As Long
-    If JsNKind[n] = JN_UNARY And JsNText[n] = "!" Then
+    If JsNKind[n] = JN_UNARY And JsStrTab[JsNText[n]] = "!" Then
         VmCondJump(JsNA[n], 1 - jumpIf, chain)
         Exit Sub
     End If
     If JsNKind[n] = JN_LOGICAL Then
-        If JsNText[n] = "&&" Or JsNText[n] = "||" Then
-            If (JsNText[n] = "&&") = (jumpIf = 0) Then
+        If JsStrTab[JsNText[n]] = "&&" Or JsStrTab[JsNText[n]] = "||" Then
+            If (JsStrTab[JsNText[n]] = "&&") = (jumpIf = 0) Then
                 ' && で偽なら飛ぶ / || で真なら飛ぶ: どちらも同じ飛び先へ
                 VmCondJump(JsNA[n], jumpIf, chain)
                 VmCondJump(JsNB[n], jumpIf, chain)
@@ -2110,7 +2119,7 @@ Sub VmCondJump(n As Long, jumpIf As Long, ByRef chain As Long)
         End If
     End If
     If JsNKind[n] = JN_BINARY Then
-        op = VmBinOp(JsNText[n])
+        op = VmBinOp(JsStrTab[JsNText[n]])
         If op >= VO_SEQ And op <= VO_NE Then
             rb = VmExpr(JsNA[n])
             rb = VmProtect(rb, JsNB[n], 0)
@@ -2129,7 +2138,7 @@ End Sub
 Sub VmAssign(n As Long, dst As Long)
     Dim op As String, tgt As Long, rhs As Long, bop As Long, r As Long, cell As Long, t As Long
     Dim ra As Long, ri As Long, rv As Long, rb As Long, fd As Long, fe As Long
-    op = JsNText[n]
+    op = JsStrTab[JsNText[n]]
     tgt = JsNA[n]
     rhs = JsNB[n]
     bop = 0
@@ -2143,11 +2152,11 @@ Sub VmAssign(n As Long, dst As Long)
     End If
     Select Case JsNKind[tgt]
     Case JN_NAME
-        If JsNText[tgt] = "arguments" Then
+        If JsStrTab[JsNText[tgt]] = "arguments" Then
             g_vcFail = 1
             Exit Sub
         End If
-        r = VmLookup(JsNText[tgt])
+        r = VmLookup(JsStrTab[JsNText[tgt]])
         If r >= 0 Then
             If bop = 0 Then
                 VmExprTo(rhs, r)
@@ -2247,15 +2256,15 @@ Sub VmUpdate(n As Long, dst As Long)
     Dim tgt As Long, dlt As Long, pre As Long, r As Long, t As Long, old As Long, cell As Long, ra As Long, ri As Long
     tgt = JsNA[n]
     dlt = 1
-    If JsNText[n] = "--" Then dlt = -1
+    If JsStrTab[JsNText[n]] = "--" Then dlt = -1
     pre = 0
     If JsNNum[n] <> 0 Or dst = VM_NOREG Then pre = 1
     If JsNKind[tgt] = JN_NAME Then
-        If JsNText[tgt] = "arguments" Then
+        If JsStrTab[JsNText[tgt]] = "arguments" Then
             g_vcFail = 1
             Exit Sub
         End If
-        r = VmLookup(JsNText[tgt])
+        r = VmLookup(JsStrTab[JsNText[tgt]])
         If r >= 0 Then
             If pre Then
                 VmEmit(VO_INC, r, r, 0, dlt)
@@ -2369,8 +2378,8 @@ Sub VmCall(n As Long, dst As Long)
     If JsNKind[callee] = JN_MEMBER Then
         ob = JsNA[callee]
         If VmIsGlobalName(ob) Then
-            If JsNText[ob] = "Math" And JsFindVarIn(1, "Math") = 0 Then
-                m = JsNText[callee]
+            If JsStrTab[JsNText[ob]] = "Math" And JsFindVarIn(1, "Math") = 0 Then
+                m = JsStrTab[JsNText[callee]]
                 If m = "imul" And argc = 2 Then
                     ro = VmExpr(first)
                     ro = VmProtect(ro, JsNNext[first], 0)
@@ -2395,11 +2404,11 @@ Sub VmCall(n As Long, dst As Long)
         mode = VO_CALLG
         cell = VmCell(callee)
     ElseIf JsNKind[callee] = JN_NAME Then
-        If JsNText[callee] = "arguments" Then
+        If JsStrTab[JsNText[callee]] = "arguments" Then
             g_vcFail = 1
             Exit Sub
         End If
-        rf = VmProtect(VmLookup(JsNText[callee]), first, 1)
+        rf = VmProtect(VmLookup(JsStrTab[JsNText[callee]]), first, 1)
     ElseIf JsNKind[callee] = JN_MEMBER Then
         mode = VO_CALLM
         ro = VmExpr(JsNA[callee])
@@ -2457,7 +2466,7 @@ Sub VmDeclareLex(first As Long)
     s = first
     While s <> 0
         If JsNKind[s] = JN_VAR And JsNNum[s] <> 0 Then
-            VmAddName(JsNText[s], g_vcNLoc)
+            VmAddName(JsStrTab[JsNText[s]], g_vcNLoc)
             g_vcNLoc = g_vcNLoc + 1
             If g_vcNLoc > g_vcLocMax Then g_vcFail = 1
         End If
@@ -2518,7 +2527,7 @@ Sub VmSwitch(n As Long)
             If JsNNum[cs] = 0 Then
                 rc = VmExpr(JsNA[cs])
                 VmEmit(VO_SEQ, t, r, rc, 0)
-                g_vmCasePc[cs] = VmEmit(VO_JT, 0, t, 0, 0)
+                JsNC[cs] = VmEmit(VO_JT, 0, t, 0, 0)
             End If
             cs = JsNNext[cs]
         Wend
@@ -2529,9 +2538,9 @@ Sub VmSwitch(n As Long)
     While cs <> 0 And g_vcFail = 0
         here = VmHere()
         If isTable Then
-            g_vmCasePc[cs] = here
+            JsNC[cs] = here
         ElseIf JsNNum[cs] = 0 Then
-            g_vmA[g_vmCasePc[cs]] = here
+            g_vmA[JsNC[cs]] = here
         End If
         If JsNNum[cs] <> 0 Then dflt = here
         VmStmtList(JsNB[cs])
@@ -2557,7 +2566,7 @@ Sub VmStmt(n As Long)
     Case JN_EXPRSTMT
         VmExprDiscard(JsNA[n])
     Case JN_VAR
-        r = VmLookup(JsNText[n])
+        r = VmLookup(JsStrTab[JsNText[n]])
         If r < 0 Then
             g_vcFail = 1
         ElseIf JsNA[n] <> 0 Then
@@ -2674,8 +2683,8 @@ Sub VmScanStmt(n As Long)
     Case JN_VAR
         If JsNNum[n] <> 0 Then
             g_vcLex = g_vcLex + 1
-        ElseIf VmLookup(JsNText[n]) < 0 Then
-            VmAddName(JsNText[n], g_vcLocMax)
+        ElseIf VmLookup(JsStrTab[JsNText[n]]) < 0 Then
+            VmAddName(JsStrTab[JsNText[n]], g_vcLocMax)
             g_vcLocMax = g_vcLocMax + 1
         End If
     Case JN_BLOCK
@@ -2727,7 +2736,7 @@ Function VmCompileFn(fn As Long) As Long
     npar = 0
     While p <> 0
         If JsNNum[p] <> 0 Or JsNA[p] <> 0 Then Exit Function     ' ...rest や既定の値はあきらめる
-        VmAddName(JsNText[p], npar)
+        VmAddName(JsStrTab[JsNText[p]], npar)
         npar = npar + 1
         p = JsNNext[p]
     Wend
@@ -2746,9 +2755,9 @@ Function VmCompileFn(fn As Long) As Long
         g_vmCodeN = startPc - 1
         Exit Function
     End If
-    g_vmFnPc[fn] = startPc
-    g_vmFnNLoc[fn] = g_vcLocMax
-    g_vmFnNPar[fn] = npar
-    g_vmFnFrame[fn] = g_vcTmpMax + 1
+    g_vmFnPc[JsNC[fn]] = startPc
+    g_vmFnNLoc[JsNC[fn]] = g_vcLocMax
+    g_vmFnNPar[JsNC[fn]] = npar
+    g_vmFnFrame[JsNC[fn]] = g_vcTmpMax + 1
     VmCompileFn = 1
 End Function
