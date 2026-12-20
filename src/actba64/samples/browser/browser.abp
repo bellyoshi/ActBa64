@@ -16,6 +16,10 @@
 ' （日本語入力もできる）。ボタン・チェックボックス・ラジオボタンは自分で描く。
 ' 送信ボタンか、文字の欄で Enter で、GET か POST で送る。Tab で次の欄へ（Shift+Tab で前へ）。
 '
+' JavaScript: ページの <script> を、ページを全部読んだあとに順に実行する（JsRun.sbp）。
+' クリックで addEventListener("click") と onclick を呼び、書きかわった DOM を並べ直して描く。
+' console.log の最後の行と誤りは、下の帯に出す。alert はメッセージボックス。
+'
 ' まだしないこと: https、CSS の background-image、<label> のクリック、ファイルの送信。
 
 #USEWINDOW=1
@@ -29,6 +33,8 @@
 #include "Style.sbp"
 #include "Font.sbp"
 #include "Form.sbp"
+#include "JsParse.sbp"
+#include "JsRun.sbp"
 #include "Layout.sbp"
 #include "Image.sbp"
 
@@ -182,12 +188,18 @@ Sub NavigateEx(target As String, push As Long, method As String, body As String)
     Else
         g_doc = DomParse(HttpBody)
     End If
+    ' フォームの部品を集めてから、ページの JavaScript を実行する
+    FormScan(g_doc)
+    g_knownNodes = DomCount
+    JsAlertWnd = g_main
+    JsRunPage(g_doc, url)
+    ClearNewNodes()
     StyCompute(g_doc)
     ' 画像を読む（ページの URL から見た src）
     ImgLoadAll(g_doc, url)
-    ' フォームの部品を集めて、文字の欄などの画面の部品を作る
-    FormScan(g_doc)
+    ' 文字の欄などの画面の部品を作る
     FormCreateControls()
+    ShowConsole()
     g_scrollY = 0
     DoLayout()
     If Len(frag) > 0 Then ScrollToId(frag)
@@ -262,6 +274,64 @@ Function EditText() As String
     buf[n] = 0
     EditText = MakeStr(buf)
     free(buf)
+End Function
+
+' --- JavaScript ---
+
+Dim g_knownNodes As Long       ' 部品や画像の表を作ったときのノードの数
+
+' JavaScript が作ったノードの、部品・画像の表の場所を空にする（前のページの値が残らないように）
+Sub ClearNewNodes()
+    Dim n As Long
+    For n = g_knownNodes + 1 To DomCount
+        FormCtlOfNode[n] = 0
+        ImgOfNode[n] = 0
+        LayIntrinsicW[n] = 0
+        LayIntrinsicH[n] = 0
+    Next n
+    g_knownNodes = DomCount
+End Sub
+
+' console の最後の行を下の帯に出す
+Sub ShowConsole()
+    Dim s As String, i As Long
+    s = JsConsole
+    If Right$(s, 1) = Chr$(10) Then s = Left$(s, Len(s) - 1)
+    If Len(s) = 0 Then Exit Sub
+    For i = Len(s) To 1 Step -1
+        If Mid$(s, i, 1) = Chr$(10) Then
+            s = Mid$(s, i + 1)
+            Exit For
+        End If
+    Next i
+    SetWindowText(g_status, StrPtr("JS: " + s))
+End Sub
+
+' 要素 target のクリックを JavaScript に渡す。何か呼べば、ページを並べ直して描き直す
+Function RunClickHandlers(target As Long) As Long
+    Dim i As Long, t As String
+    RunClickHandlers = 0
+    If target = 0 Then Exit Function
+    FormReadControls()
+    If JsDispatchClick(target) = 0 Then Exit Function
+    RunClickHandlers = 1
+    ' JavaScript が入れた値を画面の部品に戻す
+    For i = 1 To FormCtlCount
+        If FormCtlHwnd[i] <> 0 Then
+            If FormCtlKind[i] = FORM_K_SELECT Then
+                FormWriteControls(FormCtlForm[i])
+            Else
+                SetWindowTextUtf8(FormCtlHwnd[i], ToCrLf(FormCtlText[i]))
+            End If
+        End If
+    Next i
+    ClearNewNodes()
+    StyCompute(g_doc)
+    DoLayout()
+    t = PageTitle()
+    If Len(t) > 0 Then SetWindowText(g_main, StrPtr(t + " - " + APP_TITLE))
+    InvalidateRect(g_view, 0, 0)
+    ShowConsole()
 End Function
 
 ' --- 描く ---
@@ -781,8 +851,19 @@ Function ViewWndProc(hWnd As HWND, message As DWord, wParam As WPARAM, lParam As
         End If
     Case WM_LBUTTONDOWN
         SetFocus(hWnd)
-        ' フォームのボタンなど
         If g_doc <> 0 Then
+            ' JavaScript のクリック（文字ならその要素、なければいちばん内側のブロック）
+            d = LayHitFrag(LOWORD(lParam) - PAGE_PAD, HIWORD(lParam) - PAGE_PAD + g_scrollY)
+            If d <> 0 Then
+                If DomKind[LayFragNode[d]] = DOM_ELEMENT Then
+                    RunClickHandlers(LayFragNode[d])
+                Else
+                    RunClickHandlers(DomParent[LayFragNode[d]])
+                End If
+            Else
+                RunClickHandlers(LayHitBox(LOWORD(lParam) - PAGE_PAD, HIWORD(lParam) - PAGE_PAD + g_scrollY))
+            End If
+            ' フォームのボタンなど（並べ直したかもしれないので、もう一度探す）
             d = LayHitFrag(LOWORD(lParam) - PAGE_PAD, HIWORD(lParam) - PAGE_PAD + g_scrollY)
             If d <> 0 Then
                 If DomKind[LayFragNode[d]] = DOM_ELEMENT Then
@@ -842,8 +923,8 @@ Sub RegisterClasses(hInst As HINSTANCE)
     RegisterClassExA(VarPtr(wc))
 End Sub
 
-' メッセージの輪はこの Sub の中で回す（MAIN で回すと、大きなグローバルの
-' String 配列で GC が止まる actba64 の不具合に当たるため。直ったら MAIN でもよい）
+' メッセージの輪はこの Sub の中で回す（前は、MAIN で回すと大きなグローバルの String 配列で
+' GC がとても遅くなる不具合があった。ad93810 の修正のあとは、MAIN で回してもよい）
 Sub BrowserMain()
     Dim hInst As HINSTANCE, msg As MSG, r As Long, fi As Long
     Dim mainCls As String, title As String, editCls As String, btnCls As String, goText As String

@@ -1,0 +1,1378 @@
+' JsRun.sbp - JavaScript の構文木を実行する（インタプリタ）と、DOM の API
+'   Url.sbp / Http.sbp / HtmlToken.sbp / Dom.sbp / Form.sbp / JsParse.sbp を先に #include しておくこと
+'
+'   JsReset()               ページを開くたびに呼ぶ（変数・関数・イベントを全部消す）
+'   JsRunScript(code)       スクリプトを読んで実行する。失敗は JsConsole に書く
+'   JsRunPage(doc, base)    ページの <script> を順に全部実行する（src は HTTP で取る）
+'   JsDispatchClick(n)      要素 n のクリック: n から親へ、addEventListener("click") と onclick を呼ぶ
+'   JsConsole               console.log と誤りの出力（1 行ずつ LF で区切る）
+'   JsAlertWnd              0 でなければ alert をメッセージボックスで出す（そのウィンドウの上に）
+'
+'   値: undefined・null・真偽・数（Double）・文字列・関数・DOM の要素・ブラウザーのもの（document など）
+'   使えるもの:
+'     document.getElementById / createElement / createTextNode / body / title
+'     要素の textContent / innerHTML（入れるだけ）/ id / className / tagName / value /
+'       style.xxx（入れるだけ。backgroundColor は background-color になる）/ parentNode /
+'       getAttribute / setAttribute / appendChild / addEventListener("click", 関数)
+'     console.log、alert、parseInt、parseFloat、String、Number、isNaN、
+'     Math.floor / ceil / round / abs / max / min / sqrt / random / PI、文字列の length
+'     onclick="..." 属性、this（イベントのときはその要素）
+'
+'   本と同じく、木を上から順にたどって実行する（バイトコードにはしない）。
+'   <script> はページを全部読んでから順に実行する（defer と同じ）。
+'   まだないもの: 配列・オブジェクト、クロージャー（関数の外の、呼び出しが終わった変数を覚える）、
+'   例外、setTimeout、click 以外のイベント、document.write。
+
+' 値の種類
+Const JV_UNDEF = 0
+Const JV_NULL = 1
+Const JV_BOOL = 2
+Const JV_NUM = 3
+Const JV_STR = 4
+Const JV_FUNC = 5        ' R=関数のノード（JN_FUNCDECL / JN_FUNCEXPR） R2=作られたスコープ
+Const JV_NODE = 6        ' R=DOM のノード
+Const JV_HOST = 7        ' R=JH_*  R2=style のときはその要素
+Const JV_NATIVE = 8      ' R=JF_*（組み込みの関数） R2=this の値（要素なら DOM のノード、ほかは JH_*）
+                         ' R3 は this が要素か（1）か、ブラウザーのものか（0）
+
+' ブラウザーのもの
+Const JH_DOCUMENT = 1
+Const JH_CONSOLE = 2
+Const JH_MATH = 3
+Const JH_STYLE = 4
+Const JH_WINDOW = 5
+
+' 組み込みの関数
+Const JF_GET_BY_ID = 1
+Const JF_CREATE_ELEMENT = 2
+Const JF_CREATE_TEXT = 3
+Const JF_LOG = 4
+Const JF_ALERT = 5
+Const JF_PARSE_INT = 6
+Const JF_PARSE_FLOAT = 7
+Const JF_STRING = 8
+Const JF_NUMBER = 9
+Const JF_IS_NAN = 10
+Const JF_GET_ATTR = 11
+Const JF_SET_ATTR = 12
+Const JF_APPEND = 13
+Const JF_ADD_LISTENER = 14
+Const JF_FLOOR = 20
+Const JF_CEIL = 21
+Const JF_ROUND = 22
+Const JF_ABS = 23
+Const JF_MAX = 24
+Const JF_MIN = 25
+Const JF_SQRT = 26
+Const JF_RANDOM = 27
+Const JF_TO_UPPER = 28
+Const JF_TO_LOWER = 29
+
+' 文の終わり方
+Const JC_NORMAL = 0
+Const JC_RETURN = 1
+Const JC_BREAK = 2
+Const JC_CONTINUE = 3
+
+Const JS_MAX_VALS = 100000
+Const JS_MAX_VARS = 20000
+Const JS_MAX_SCOPES = 5000
+Const JS_MAX_ARGS = 4000
+Const JS_MAX_LISTENERS = 1000
+Const JS_MAX_STEPS = 5000000
+Const JS_MAX_CALL_DEPTH = 100       ' ActBa64 のスタック（1 MB）では 150 段くらいまでしか呼べないので、余裕を見て 100
+
+' 値（一時の値はここに作り、文が終わるたびに捨てる）
+Dim JsVK[JS_MAX_VALS] As Long
+Dim JsVN[JS_MAX_VALS] As Double
+Dim JsVS[JS_MAX_VALS] As String
+Dim JsVR[JS_MAX_VALS] As Long
+Dim JsVR2[JS_MAX_VALS] As Long
+Dim JsVR3[JS_MAX_VALS] As Long
+Dim g_jsTop As Long
+
+' 変数（スコープごと）
+Dim JsVarCount As Long
+Dim JsVarName[JS_MAX_VARS] As String
+Dim JsVarScope[JS_MAX_VARS] As Long
+Dim JsVarK[JS_MAX_VARS] As Long
+Dim JsVarN[JS_MAX_VARS] As Double
+Dim JsVarS[JS_MAX_VARS] As String
+Dim JsVarR[JS_MAX_VARS] As Long
+Dim JsVarR2[JS_MAX_VARS] As Long
+Dim JsVarR3[JS_MAX_VARS] As Long
+
+Dim JsScopeCount As Long
+Dim JsScopeParent[JS_MAX_SCOPES] As Long
+Dim g_jsScope As Long          ' 今のスコープ
+
+' 引数（呼び出しのたびに積む）
+Dim g_jsArgs[JS_MAX_ARGS] As Long
+Dim g_jsArgTop As Long
+
+' イベント
+Dim JsLisCount As Long
+Dim JsLisNode[JS_MAX_LISTENERS] As Long
+Dim JsLisFunc[JS_MAX_LISTENERS] As Long
+Dim JsLisScope[JS_MAX_LISTENERS] As Long
+
+Dim JsConsole As String
+Dim JsAlertWnd As HWND
+Dim g_jsAbort As Long
+Dim g_jsSteps As Long
+Dim g_jsCallDepth As Long
+Dim g_jsRetSlot As Long        ' 今の関数の戻り値を入れる値
+Dim g_jsThisNode As Long       ' this（要素。なければ 0）
+Dim g_jsNaN As Double
+Dim g_jsRandSeed As Long
+
+' --- 値 ---
+
+Function JsNewVal() As Long
+    If g_jsTop >= JS_MAX_VALS Then
+        JsFailRun("値が多すぎます")
+        JsNewVal = JS_MAX_VALS
+        Exit Function
+    End If
+    g_jsTop = g_jsTop + 1
+    JsVK[g_jsTop] = JV_UNDEF
+    JsVN[g_jsTop] = 0
+    JsVS[g_jsTop] = ""
+    JsVR[g_jsTop] = 0
+    JsVR2[g_jsTop] = 0
+    JsVR3[g_jsTop] = 0
+    JsNewVal = g_jsTop
+End Function
+
+Function JsMakeNum(x As Double) As Long
+    Dim v As Long
+    v = JsNewVal()
+    JsVK[v] = JV_NUM
+    JsVN[v] = x
+    JsMakeNum = v
+End Function
+
+Function JsMakeStr(s As String) As Long
+    Dim v As Long
+    v = JsNewVal()
+    JsVK[v] = JV_STR
+    JsVS[v] = s
+    JsMakeStr = v
+End Function
+
+Function JsMakeBool(b As Long) As Long
+    Dim v As Long
+    v = JsNewVal()
+    JsVK[v] = JV_BOOL
+    JsVN[v] = 0
+    If b Then JsVN[v] = 1
+    JsMakeBool = v
+End Function
+
+Function JsMakeKind(kind As Long, r As Long, r2 As Long) As Long
+    Dim v As Long
+    v = JsNewVal()
+    JsVK[v] = kind
+    JsVR[v] = r
+    JsVR2[v] = r2
+    JsMakeKind = v
+End Function
+
+Function JsMakeNode(n As Long) As Long
+    If n = 0 Then
+        JsMakeNode = JsMakeKind(JV_NULL, 0, 0)
+    Else
+        JsMakeNode = JsMakeKind(JV_NODE, n, 0)
+    End If
+End Function
+
+' 組み込みの関数（this が要素なら thisIsNode = 1）
+Function JsMakeNative(id As Long, thisRef As Long, thisIsNode As Long) As Long
+    Dim v As Long
+    v = JsMakeKind(JV_NATIVE, id, thisRef)
+    JsVR3[v] = thisIsNode
+    JsMakeNative = v
+End Function
+
+Sub JsCopyVal(dst As Long, src As Long)
+    JsVK[dst] = JsVK[src]
+    JsVN[dst] = JsVN[src]
+    JsVS[dst] = JsVS[src]
+    JsVR[dst] = JsVR[src]
+    JsVR2[dst] = JsVR2[src]
+    JsVR3[dst] = JsVR3[src]
+End Sub
+
+Sub JsFailRun(msg As String)
+    If g_jsAbort = 0 Then
+        g_jsAbort = 1
+        JsError = msg
+    End If
+End Sub
+
+' NaN か（x <> x では見分けられないので、ビットを見る: 指数が全部 1 で、仮数が 0 でない）
+Function JsIsNaN(x As Double) As Long
+    Dim d As Double, q As *QWord, bits As QWord
+    JsIsNaN = 0
+    d = x
+    q = VarPtr(d)
+    bits = q[0]
+    If ((bits >> 52) And &H7FF) = &H7FF And (bits And &HFFFFFFFFFFFFF) <> 0 Then JsIsNaN = 1
+End Function
+
+' NaN の値を作る
+Function JsMakeNaNValue() As Double
+    Dim d As Double, q As *QWord
+    q = VarPtr(d)
+    q[0] = &H7FF8000000000000
+    JsMakeNaNValue = d
+End Function
+
+' 文字列を数にする（前後の空白は捨てる。読めなければ NaN、空なら 0）
+Function JsStrToNum(s As String) As Double
+    Dim t As String, i As Long, c As String, digits As Long, dots As Long
+    t = s
+    While Len(t) > 0 And (Left$(t, 1) = " " Or Left$(t, 1) = Chr$(9) Or Left$(t, 1) = Chr$(10) Or Left$(t, 1) = Chr$(13))
+        t = Mid$(t, 2)
+    Wend
+    While Len(t) > 0 And (Right$(t, 1) = " " Or Right$(t, 1) = Chr$(9) Or Right$(t, 1) = Chr$(10) Or Right$(t, 1) = Chr$(13))
+        t = Left$(t, Len(t) - 1)
+    Wend
+    If Len(t) = 0 Then
+        JsStrToNum = 0
+        Exit Function
+    End If
+    digits = 0
+    dots = 0
+    For i = 1 To Len(t)
+        c = Mid$(t, i, 1)
+        If c >= "0" And c <= "9" Then
+            digits = digits + 1
+        ElseIf c = "." Then
+            dots = dots + 1
+        ElseIf (c = "-" Or c = "+") And i = 1 Then
+        Else
+            JsStrToNum = g_jsNaN
+            Exit Function
+        End If
+    Next i
+    If digits = 0 Or dots > 1 Then
+        JsStrToNum = g_jsNaN
+        Exit Function
+    End If
+    JsStrToNum = Val(t)
+End Function
+
+Function JsToNumber(v As Long) As Double
+    Select Case JsVK[v]
+    Case JV_NUM
+        JsToNumber = JsVN[v]
+    Case JV_BOOL
+        JsToNumber = JsVN[v]
+    Case JV_NULL
+        JsToNumber = 0
+    Case JV_STR
+        JsToNumber = JsStrToNum(JsVS[v])
+    Case Else
+        JsToNumber = g_jsNaN
+    End Select
+End Function
+
+Function JsNumToText(x As Double) As String
+    If JsIsNaN(x) Then
+        JsNumToText = "NaN"
+    ElseIf x > 1E308 Then
+        JsNumToText = "Infinity"
+    ElseIf x < -1E308 Then
+        JsNumToText = "-Infinity"
+    Else
+        JsNumToText = JsNumText(x)
+    End If
+End Function
+
+Function JsToString(v As Long) As String
+    Select Case JsVK[v]
+    Case JV_UNDEF
+        JsToString = "undefined"
+    Case JV_NULL
+        JsToString = "null"
+    Case JV_BOOL
+        If JsVN[v] <> 0 Then
+            JsToString = "true"
+        Else
+            JsToString = "false"
+        End If
+    Case JV_NUM
+        JsToString = JsNumToText(JsVN[v])
+    Case JV_STR
+        JsToString = JsVS[v]
+    Case JV_FUNC, JV_NATIVE
+        JsToString = "function"
+    Case JV_NODE
+        JsToString = "[object HTMLElement]"
+    Case Else
+        JsToString = "[object]"
+    End Select
+End Function
+
+Function JsTruthy(v As Long) As Long
+    JsTruthy = 1
+    Select Case JsVK[v]
+    Case JV_UNDEF, JV_NULL
+        JsTruthy = 0
+    Case JV_BOOL
+        If JsVN[v] = 0 Then JsTruthy = 0
+    Case JV_NUM
+        If JsVN[v] = 0 Or JsIsNaN(JsVN[v]) Then JsTruthy = 0
+    Case JV_STR
+        If Len(JsVS[v]) = 0 Then JsTruthy = 0
+    End Select
+End Function
+
+Function JsTypeOf(v As Long) As String
+    Select Case JsVK[v]
+    Case JV_UNDEF
+        JsTypeOf = "undefined"
+    Case JV_BOOL
+        JsTypeOf = "boolean"
+    Case JV_NUM
+        JsTypeOf = "number"
+    Case JV_STR
+        JsTypeOf = "string"
+    Case JV_FUNC, JV_NATIVE
+        JsTypeOf = "function"
+    Case Else
+        JsTypeOf = "object"
+    End Select
+End Function
+
+' === と同じか
+Function JsStrictEq(a As Long, b As Long) As Long
+    JsStrictEq = 0
+    If JsVK[a] <> JsVK[b] Then Exit Function
+    Select Case JsVK[a]
+    Case JV_UNDEF, JV_NULL
+        JsStrictEq = 1
+    Case JV_BOOL, JV_NUM
+        If JsIsNaN(JsVN[a]) Or JsIsNaN(JsVN[b]) Then Exit Function
+        If JsVN[a] = JsVN[b] Then JsStrictEq = 1
+    Case JV_STR
+        If JsVS[a] = JsVS[b] Then JsStrictEq = 1
+    Case Else
+        If JsVR[a] = JsVR[b] And JsVR2[a] = JsVR2[b] Then JsStrictEq = 1
+    End Select
+End Function
+
+' == と同じか（null と undefined は同じ、数と文字列・真偽は数にして比べる）
+Function JsLooseEq(a As Long, b As Long) As Long
+    Dim ka As Long, kb As Long
+    ka = JsVK[a]
+    kb = JsVK[b]
+    If ka = kb Then
+        JsLooseEq = JsStrictEq(a, b)
+        Exit Function
+    End If
+    JsLooseEq = 0
+    If (ka = JV_UNDEF Or ka = JV_NULL) And (kb = JV_UNDEF Or kb = JV_NULL) Then
+        JsLooseEq = 1
+        Exit Function
+    End If
+    If ka = JV_UNDEF Or ka = JV_NULL Or kb = JV_UNDEF Or kb = JV_NULL Then Exit Function
+    If (ka = JV_NUM Or ka = JV_STR Or ka = JV_BOOL) And (kb = JV_NUM Or kb = JV_STR Or kb = JV_BOOL) Then
+        If JsIsNaN(JsToNumber(a)) Or JsIsNaN(JsToNumber(b)) Then Exit Function
+        If JsToNumber(a) = JsToNumber(b) Then JsLooseEq = 1
+    End If
+End Function
+
+' --- 変数 ---
+
+Function JsNewScope(parent As Long) As Long
+    If JsScopeCount >= JS_MAX_SCOPES Then
+        JsFailRun("スコープが多すぎます")
+        JsNewScope = 1
+        Exit Function
+    End If
+    JsScopeCount = JsScopeCount + 1
+    JsScopeParent[JsScopeCount] = parent
+    JsNewScope = JsScopeCount
+End Function
+
+' 今のスコープから外へ向かって name の変数を探す。なければ 0
+Function JsFindVar(name As String) As Long
+    Dim s As Long, v As Long
+    JsFindVar = 0
+    s = g_jsScope
+    While s <> 0
+        For v = JsVarCount To 1 Step -1
+            If JsVarScope[v] = s Then
+                If JsVarName[v] = name Then
+                    JsFindVar = v
+                    Exit Function
+                End If
+            End If
+        Next v
+        s = JsScopeParent[s]
+    Wend
+End Function
+
+Sub JsVarSet(v As Long, val As Long)
+    JsVarK[v] = JsVK[val]
+    JsVarN[v] = JsVN[val]
+    JsVarS[v] = JsVS[val]
+    JsVarR[v] = JsVR[val]
+    JsVarR2[v] = JsVR2[val]
+    JsVarR3[v] = JsVR3[val]
+End Sub
+
+Function JsVarGet(v As Long) As Long
+    Dim r As Long
+    r = JsNewVal()
+    JsVK[r] = JsVarK[v]
+    JsVN[r] = JsVarN[v]
+    JsVS[r] = JsVarS[v]
+    JsVR[r] = JsVarR[v]
+    JsVR2[r] = JsVarR2[v]
+    JsVR3[r] = JsVarR3[v]
+    JsVarGet = r
+End Function
+
+' スコープ scope に変数を作る（同じスコープにあれば、そこに入れる）
+Sub JsDeclare(name As String, scope As Long, val As Long)
+    Dim v As Long
+    For v = JsVarCount To 1 Step -1
+        If JsVarScope[v] = scope Then
+            If JsVarName[v] = name Then
+                JsVarSet(v, val)
+                Exit Sub
+            End If
+        End If
+    Next v
+    If JsVarCount >= JS_MAX_VARS Then
+        JsFailRun("変数が多すぎます")
+        Exit Sub
+    End If
+    JsVarCount = JsVarCount + 1
+    JsVarName[JsVarCount] = name
+    JsVarScope[JsVarCount] = scope
+    JsVarSet(JsVarCount, val)
+End Sub
+
+' --- メンバー ---
+
+' 要素 n の、属性で表すプロパティの名前（id → id、className → class）。なければ ""
+Function JsAttrProp(name As String) As String
+    JsAttrProp = ""
+    Select Case name
+    Case "id", "title", "href", "src", "alt", "name", "type"
+        JsAttrProp = name
+    Case "className"
+        JsAttrProp = "class"
+    End Select
+End Function
+
+' backgroundColor → background-color
+Function JsCssName(name As String) As String
+    Dim r As String, i As Long, c As String
+    r = ""
+    For i = 1 To Len(name)
+        c = Mid$(name, i, 1)
+        If c >= "A" And c <= "Z" Then
+            r = r + "-" + Chr$(Asc(c) + 32)
+        Else
+            r = r + c
+        End If
+    Next i
+    JsCssName = r
+End Function
+
+' obj.name を読む
+Function JsGetMember(obj As Long, name As String) As Long
+    Dim n As Long, i As Long, ap As String
+    Select Case JsVK[obj]
+    Case JV_NODE
+        n = JsVR[obj]
+        Select Case name
+        Case "textContent", "innerText"
+            JsGetMember = JsMakeStr(DomRawText(n))
+        Case "innerHTML"
+            JsGetMember = JsMakeStr(DomRawText(n))
+        Case "tagName", "nodeName"
+            JsGetMember = JsMakeStr(JsUpper(DomTag[n]))
+        Case "value"
+            i = FormCtlOfNode[n]
+            If i <> 0 Then
+                JsGetMember = JsMakeStr(FormCtlText[i])
+            Else
+                JsGetMember = JsMakeStr(DomGetAttr(n, "value"))
+            End If
+        Case "checked"
+            i = FormCtlOfNode[n]
+            If i <> 0 Then
+                JsGetMember = JsMakeBool(FormCtlChecked[i])
+            Else
+                JsGetMember = JsMakeBool(DomHasAttr(n, "checked"))
+            End If
+        Case "style"
+            JsGetMember = JsMakeKind(JV_HOST, JH_STYLE, n)
+        Case "parentNode", "parentElement"
+            If DomKind[DomParent[n]] = DOM_ELEMENT Then
+                JsGetMember = JsMakeNode(DomParent[n])
+            Else
+                JsGetMember = JsMakeNode(0)
+            End If
+        Case "getAttribute"
+            JsGetMember = JsMakeNative(JF_GET_ATTR, n, 1)
+        Case "setAttribute"
+            JsGetMember = JsMakeNative(JF_SET_ATTR, n, 1)
+        Case "appendChild"
+            JsGetMember = JsMakeNative(JF_APPEND, n, 1)
+        Case "addEventListener"
+            JsGetMember = JsMakeNative(JF_ADD_LISTENER, n, 1)
+        Case Else
+            ap = JsAttrProp(name)
+            If Len(ap) > 0 Then
+                JsGetMember = JsMakeStr(DomGetAttr(n, ap))
+            Else
+                JsGetMember = JsNewVal()
+            End If
+        End Select
+    Case JV_HOST
+        Select Case JsVR[obj]
+        Case JH_DOCUMENT
+            Select Case name
+            Case "getElementById"
+                JsGetMember = JsMakeNative(JF_GET_BY_ID, JH_DOCUMENT, 0)
+            Case "createElement"
+                JsGetMember = JsMakeNative(JF_CREATE_ELEMENT, JH_DOCUMENT, 0)
+            Case "createTextNode"
+                JsGetMember = JsMakeNative(JF_CREATE_TEXT, JH_DOCUMENT, 0)
+            Case "body"
+                JsGetMember = JsMakeNode(JsFindTag("body"))
+            Case "title"
+                JsGetMember = JsMakeStr(DomTextContent(JsFindTag("title")))
+            Case Else
+                JsGetMember = JsNewVal()
+            End Select
+        Case JH_CONSOLE
+            If name = "log" Or name = "info" Or name = "warn" Or name = "error" Then
+                JsGetMember = JsMakeNative(JF_LOG, JH_CONSOLE, 0)
+            Else
+                JsGetMember = JsNewVal()
+            End If
+        Case JH_MATH
+            Select Case name
+            Case "floor": JsGetMember = JsMakeNative(JF_FLOOR, JH_MATH, 0)
+            Case "ceil": JsGetMember = JsMakeNative(JF_CEIL, JH_MATH, 0)
+            Case "round": JsGetMember = JsMakeNative(JF_ROUND, JH_MATH, 0)
+            Case "abs": JsGetMember = JsMakeNative(JF_ABS, JH_MATH, 0)
+            Case "max": JsGetMember = JsMakeNative(JF_MAX, JH_MATH, 0)
+            Case "min": JsGetMember = JsMakeNative(JF_MIN, JH_MATH, 0)
+            Case "sqrt": JsGetMember = JsMakeNative(JF_SQRT, JH_MATH, 0)
+            Case "random": JsGetMember = JsMakeNative(JF_RANDOM, JH_MATH, 0)
+            Case "PI": JsGetMember = JsMakeNum(3.14159265358979)
+            Case Else: JsGetMember = JsNewVal()
+            End Select
+        Case Else
+            JsGetMember = JsNewVal()
+        End Select
+    Case JV_STR
+        Select Case name
+        Case "length"
+            JsGetMember = JsMakeNum(JsStrLength(JsVS[obj]))
+        Case "toUpperCase"
+            JsGetMember = JsMakeNative(JF_TO_UPPER, obj, 2)
+        Case "toLowerCase"
+            JsGetMember = JsMakeNative(JF_TO_LOWER, obj, 2)
+        Case Else
+            JsGetMember = JsNewVal()
+        End Select
+    Case JV_UNDEF, JV_NULL
+        JsFailRun(JsToString(obj) + " の " + name + " は読めません")
+        JsGetMember = JsNewVal()
+    Case Else
+        JsGetMember = JsNewVal()
+    End Select
+End Function
+
+' obj.name = val
+Sub JsSetMember(obj As Long, name As String, val As Long)
+    Dim n As Long, i As Long, ap As String
+    Select Case JsVK[obj]
+    Case JV_NODE
+        n = JsVR[obj]
+        Select Case name
+        Case "textContent", "innerText"
+            DomSetTextContent(n, JsToString(val))
+        Case "innerHTML"
+            DomSetInnerHtml(n, JsToString(val))
+        Case "value"
+            i = FormCtlOfNode[n]
+            If i <> 0 Then
+                FormCtlText[i] = JsToString(val)
+            Else
+                DomSetAttr(n, "value", JsToString(val))
+            End If
+        Case "checked"
+            i = FormCtlOfNode[n]
+            If i <> 0 Then FormCtlChecked[i] = JsTruthy(val)
+        Case Else
+            ap = JsAttrProp(name)
+            If Len(ap) > 0 Then DomSetAttr(n, ap, JsToString(val))
+        End Select
+    Case JV_HOST
+        If JsVR[obj] = JH_STYLE Then
+            ' style 属性の終わりに足す（あとに書いたものが勝つ）
+            n = JsVR2[obj]
+            DomSetAttr(n, "style", DomGetAttr(n, "style") + "; " + JsCssName(name) + ": " + JsToString(val))
+        ElseIf JsVR[obj] = JH_DOCUMENT And name = "title" Then
+            n = JsFindTag("title")
+            If n <> 0 Then DomSetTextContent(n, JsToString(val))
+        End If
+    Case JV_UNDEF, JV_NULL
+        JsFailRun(JsToString(obj) + " の " + name + " には入れられません")
+    End Select
+End Sub
+
+' 最初の tag の要素。なければ 0
+Function JsFindTag(tag As String) As Long
+    Dim n As Long
+    JsFindTag = 0
+    For n = 1 To DomCount
+        If DomKind[n] = DOM_ELEMENT And DomTag[n] = tag And DomParent[n] <> 0 Then
+            JsFindTag = n
+            Exit Function
+        End If
+    Next n
+End Function
+
+Function JsUpper(s As String) As String
+    Dim r As String, i As Long, c As String
+    r = ""
+    For i = 1 To Len(s)
+        c = Mid$(s, i, 1)
+        If c >= "a" And c <= "z" Then c = Chr$(Asc(c) - 32)
+        r = r + c
+    Next i
+    JsUpper = r
+End Function
+
+' 文字列の長さ（UTF-16 の数。ASCII でない文字も 1 つ、4 バイトの文字は 2 つ）
+Function JsStrLength(s As String) As Long
+    Dim p As *Byte, i As Long, n As Long
+    p = StrPtr(s)
+    n = 0
+    For i = 0 To Len(s) - 1
+        If (p[i] And &HC0) <> &H80 Then
+            n = n + 1
+            If p[i] >= &HF0 Then n = n + 1
+        End If
+    Next i
+    JsStrLength = n
+End Function
+
+' --- 式 ---
+
+' 名前の値を読む（なければ ReferenceError と同じく止める）
+Function JsGetName(name As String) As Long
+    Dim v As Long
+    v = JsFindVar(name)
+    If v <> 0 Then
+        JsGetName = JsVarGet(v)
+        Exit Function
+    End If
+    Select Case name
+    Case "document"
+        JsGetName = JsMakeKind(JV_HOST, JH_DOCUMENT, 0)
+    Case "console"
+        JsGetName = JsMakeKind(JV_HOST, JH_CONSOLE, 0)
+    Case "Math"
+        JsGetName = JsMakeKind(JV_HOST, JH_MATH, 0)
+    Case "window"
+        JsGetName = JsMakeKind(JV_HOST, JH_WINDOW, 0)
+    Case "alert"
+        JsGetName = JsMakeNative(JF_ALERT, 0, 0)
+    Case "parseInt"
+        JsGetName = JsMakeNative(JF_PARSE_INT, 0, 0)
+    Case "parseFloat"
+        JsGetName = JsMakeNative(JF_PARSE_FLOAT, 0, 0)
+    Case "String"
+        JsGetName = JsMakeNative(JF_STRING, 0, 0)
+    Case "Number"
+        JsGetName = JsMakeNative(JF_NUMBER, 0, 0)
+    Case "isNaN"
+        JsGetName = JsMakeNative(JF_IS_NAN, 0, 0)
+    Case "NaN"
+        JsGetName = JsMakeNum(g_jsNaN)
+    Case "this"
+        If g_jsThisNode <> 0 Then
+            JsGetName = JsMakeNode(g_jsThisNode)
+        Else
+            JsGetName = JsMakeKind(JV_HOST, JH_WINDOW, 0)
+        End If
+    Case Else
+        JsFailRun(name + " は定義されていません")
+        JsGetName = JsNewVal()
+    End Select
+End Function
+
+' 代入する（target は JN_NAME / JN_MEMBER / JN_INDEX）
+Sub JsAssignTo(target As Long, val As Long)
+    Dim v As Long, obj As Long
+    Select Case JsNKind[target]
+    Case JN_NAME
+        v = JsFindVar(JsNText[target])
+        If v <> 0 Then
+            JsVarSet(v, val)
+        Else
+            JsDeclare(JsNText[target], 1, val)     ' 宣言のない名前はグローバルに作る
+        End If
+    Case JN_MEMBER
+        obj = JsEval(JsNA[target])
+        If g_jsAbort Then Exit Sub
+        JsSetMember(obj, JsNText[target], val)
+    Case JN_INDEX
+        obj = JsEval(JsNA[target])
+        If g_jsAbort Then Exit Sub
+        JsSetMember(obj, JsToString(JsEval(JsNB[target])), val)
+    End Select
+End Sub
+
+' 2 つの値の演算
+Function JsBinary(op As String, a As Long, b As Long) As Long
+    Dim x As Double, y As Double
+    Select Case op
+    Case "+"
+        If JsVK[a] = JV_STR Or JsVK[b] = JV_STR Or JsVK[a] = JV_NODE Or JsVK[b] = JV_NODE Then
+            JsBinary = JsMakeStr(JsToString(a) + JsToString(b))
+        Else
+            JsBinary = JsMakeNum(JsToNumber(a) + JsToNumber(b))
+        End If
+        Exit Function
+    Case "==", "!="
+        x = JsLooseEq(a, b)
+        If op = "!=" Then x = 1 - x
+        JsBinary = JsMakeBool(x)
+        Exit Function
+    Case "===", "!=="
+        x = JsStrictEq(a, b)
+        If op = "!==" Then x = 1 - x
+        JsBinary = JsMakeBool(x)
+        Exit Function
+    Case "<", ">", "<=", ">="
+        If JsVK[a] = JV_STR And JsVK[b] = JV_STR Then
+            ' 文字列どうしは辞書の順
+            Select Case op
+            Case "<": JsBinary = JsMakeBool(-(JsVS[a] < JsVS[b]))
+            Case ">": JsBinary = JsMakeBool(-(JsVS[a] > JsVS[b]))
+            Case "<=": JsBinary = JsMakeBool(-(JsVS[a] <= JsVS[b]))
+            Case Else: JsBinary = JsMakeBool(-(JsVS[a] >= JsVS[b]))
+            End Select
+            Exit Function
+        End If
+        x = JsToNumber(a)
+        y = JsToNumber(b)
+        If JsIsNaN(x) Or JsIsNaN(y) Then
+            JsBinary = JsMakeBool(0)
+            Exit Function
+        End If
+        Select Case op
+        Case "<": JsBinary = JsMakeBool(-(x < y))
+        Case ">": JsBinary = JsMakeBool(-(x > y))
+        Case "<=": JsBinary = JsMakeBool(-(x <= y))
+        Case Else: JsBinary = JsMakeBool(-(x >= y))
+        End Select
+        Exit Function
+    End Select
+    x = JsToNumber(a)
+    y = JsToNumber(b)
+    Select Case op
+    Case "-"
+        JsBinary = JsMakeNum(x - y)
+    Case "*"
+        JsBinary = JsMakeNum(x * y)
+    Case "/"
+        If y = 0 Then
+            If x = 0 Or JsIsNaN(x) Then
+                JsBinary = JsMakeNum(g_jsNaN)
+            ElseIf x > 0 Then
+                JsBinary = JsMakeNum(1E308 * 10)
+            Else
+                JsBinary = JsMakeNum(-1E308 * 10)
+            End If
+        Else
+            JsBinary = JsMakeNum(x / y)
+        End If
+    Case "%"
+        If y = 0 Then
+            JsBinary = JsMakeNum(g_jsNaN)
+        Else
+            JsBinary = JsMakeNum(x - Fix(x / y) * y)
+        End If
+    Case Else
+        JsFailRun("演算子 " + op + " はまだ使えません")
+        JsBinary = JsNewVal()
+    End Select
+End Function
+
+Function JsEval(n As Long) As Long
+    Dim v As Long, a As Long, b As Long, op As String, x As Double
+
+    If g_jsAbort Then
+        JsEval = JsNewVal()
+        Exit Function
+    End If
+    Select Case JsNKind[n]
+    Case JN_NUM
+        JsEval = JsMakeNum(JsNNum[n])
+    Case JN_STR
+        JsEval = JsMakeStr(JsNText[n])
+    Case JN_BOOL
+        JsEval = JsMakeBool(-(JsNNum[n] <> 0))
+    Case JN_NULL
+        JsEval = JsMakeKind(JV_NULL, 0, 0)
+    Case JN_UNDEF
+        JsEval = JsNewVal()
+    Case JN_NAME
+        JsEval = JsGetName(JsNText[n])
+    Case JN_FUNCEXPR
+        JsEval = JsMakeKind(JV_FUNC, n, g_jsScope)
+    Case JN_ASSIGN
+        op = JsNText[n]
+        If op = "=" Then
+            v = JsEval(JsNB[n])
+        Else
+            a = JsEval(JsNA[n])
+            b = JsEval(JsNB[n])
+            v = JsBinary(Left$(op, 1), a, b)
+        End If
+        If g_jsAbort = 0 Then JsAssignTo(JsNA[n], v)
+        JsEval = v
+    Case JN_BINARY
+        a = JsEval(JsNA[n])
+        b = JsEval(JsNB[n])
+        JsEval = JsBinary(JsNText[n], a, b)
+    Case JN_LOGICAL
+        ' && と || は、左で決まれば右を計算しない（値は左か右そのもの）
+        a = JsEval(JsNA[n])
+        If (JsNText[n] = "&&" And JsTruthy(a) = 0) Or (JsNText[n] = "||" And JsTruthy(a) <> 0) Then
+            JsEval = a
+        Else
+            JsEval = JsEval(JsNB[n])
+        End If
+    Case JN_COND
+        a = JsEval(JsNA[n])
+        If JsTruthy(a) Then
+            JsEval = JsEval(JsNB[n])
+        Else
+            JsEval = JsEval(JsNC[n])
+        End If
+    Case JN_UNARY
+        op = JsNText[n]
+        If op = "typeof" And JsNKind[JsNA[n]] = JN_NAME Then
+            ' typeof は、ない名前でも止めない
+            If JsFindVar(JsNText[JsNA[n]]) = 0 And JsNText[JsNA[n]] <> "document" And JsNText[JsNA[n]] <> "console" And JsNText[JsNA[n]] <> "Math" Then
+                JsEval = JsMakeStr("undefined")
+                Exit Function
+            End If
+        End If
+        a = JsEval(JsNA[n])
+        Select Case op
+        Case "-"
+            JsEval = JsMakeNum(-JsToNumber(a))
+        Case "+"
+            JsEval = JsMakeNum(JsToNumber(a))
+        Case "!"
+            JsEval = JsMakeBool(1 - JsTruthy(a))
+        Case Else
+            JsEval = JsMakeStr(JsTypeOf(a))
+        End Select
+    Case JN_UPDATE
+        a = JsEval(JsNA[n])
+        x = JsToNumber(a)
+        If JsNText[n] = "++" Then
+            v = JsMakeNum(x + 1)
+        Else
+            v = JsMakeNum(x - 1)
+        End If
+        If g_jsAbort = 0 Then JsAssignTo(JsNA[n], v)
+        If JsNNum[n] <> 0 Then
+            JsEval = v                  ' ++i は新しい値
+        Else
+            JsEval = JsMakeNum(x)       ' i++ は前の値
+        End If
+    Case JN_MEMBER
+        a = JsEval(JsNA[n])
+        JsEval = JsGetMember(a, JsNText[n])
+    Case JN_INDEX
+        a = JsEval(JsNA[n])
+        b = JsEval(JsNB[n])
+        JsEval = JsGetMember(a, JsToString(b))
+    Case JN_CALL
+        JsEval = JsEvalCall(n)
+    Case Else
+        JsFailRun("この式はまだ使えません")
+        JsEval = JsNewVal()
+    End Select
+End Function
+
+' 呼び出し f(a, b)
+Function JsEvalCall(n As Long) As Long
+    Dim callee As Long, base As Long, argc As Long, c As Long, v As Long
+    callee = JsEval(JsNA[n])
+    If g_jsAbort Then
+        JsEvalCall = JsNewVal()
+        Exit Function
+    End If
+    ' 引数を計算して積む
+    base = g_jsArgTop
+    argc = 0
+    c = JsNB[n]
+    While c <> 0
+        v = JsEval(c)
+        If g_jsArgTop >= JS_MAX_ARGS Then
+            JsFailRun("引数が多すぎます")
+            Exit While
+        End If
+        g_jsArgTop = g_jsArgTop + 1
+        g_jsArgs[g_jsArgTop] = v
+        argc = argc + 1
+        c = JsNNext[c]
+    Wend
+    If g_jsAbort Then
+        g_jsArgTop = base
+        JsEvalCall = JsNewVal()
+        Exit Function
+    End If
+    Select Case JsVK[callee]
+    Case JV_FUNC
+        JsEvalCall = JsCallFunction(JsVR[callee], JsVR2[callee], base, argc, g_jsThisNode)
+    Case JV_NATIVE
+        JsEvalCall = JsCallNative(callee, base, argc)
+    Case Else
+        JsFailRun(JsTreeText(JsNA[n]) + " は関数ではありません")
+        JsEvalCall = JsNewVal()
+    End Select
+    g_jsArgTop = base
+End Function
+
+' i 番目（1 から）の引数。なければ undefined
+Function JsArg(base As Long, argc As Long, i As Long) As Long
+    If i > argc Then
+        JsArg = JsNewVal()
+    Else
+        JsArg = g_jsArgs[base + i]
+    End If
+End Function
+
+' 関数 f（構文木のノード）を呼ぶ。scope は関数が作られたスコープ
+Function JsCallFunction(f As Long, scope As Long, base As Long, argc As Long, thisNode As Long) As Long
+    Dim result As Long, saveScope As Long, saveVars As Long, saveScopes As Long, saveRet As Long, saveThis As Long
+    Dim p As Long, i As Long, completion As Long
+    result = JsNewVal()
+    JsCallFunction = result
+    If g_jsCallDepth >= JS_MAX_CALL_DEPTH Then
+        JsFailRun("呼び出しが深すぎます（再帰が止まらない？）")
+        Exit Function
+    End If
+    g_jsCallDepth = g_jsCallDepth + 1
+    saveScope = g_jsScope
+    saveVars = JsVarCount
+    saveScopes = JsScopeCount
+    saveRet = g_jsRetSlot
+    saveThis = g_jsThisNode
+
+    g_jsScope = JsNewScope(scope)
+    g_jsRetSlot = result
+    g_jsThisNode = thisNode
+    ' 仮引数に引数を入れる
+    p = JsNA[f]
+    i = 1
+    While p <> 0
+        JsDeclare(JsNText[p], g_jsScope, JsArg(base, argc, i))
+        i = i + 1
+        p = JsNNext[p]
+    Wend
+    completion = JsExecList(JsNA[JsNB[f]])
+
+    ' 呼び出しが終わったら、この関数の変数とスコープを捨てる（クロージャーはまだない）。
+    ' 関数の中で作ったグローバルの変数（宣言のない代入）は残す
+    JsPopVars(saveVars, saveScopes)
+    JsScopeCount = saveScopes
+    g_jsScope = saveScope
+    g_jsRetSlot = saveRet
+    g_jsThisNode = saveThis
+    g_jsCallDepth = g_jsCallDepth - 1
+End Function
+
+' saveVars より後の変数のうち、まだあるスコープ（saveScopes 以下）のものだけ残して詰める
+Sub JsPopVars(saveVars As Long, saveScopes As Long)
+    Dim v As Long, k As Long
+    k = saveVars
+    For v = saveVars + 1 To JsVarCount
+        If JsVarScope[v] <= saveScopes Then
+            k = k + 1
+            If k <> v Then
+                JsVarName[k] = JsVarName[v]
+                JsVarScope[k] = JsVarScope[v]
+                JsVarK[k] = JsVarK[v]
+                JsVarN[k] = JsVarN[v]
+                JsVarS[k] = JsVarS[v]
+                JsVarR[k] = JsVarR[v]
+                JsVarR2[k] = JsVarR2[v]
+                JsVarR3[k] = JsVarR3[v]
+            End If
+        End If
+    Next v
+    JsVarCount = k
+End Sub
+
+Function JsCallNative(fv As Long, base As Long, argc As Long) As Long
+    Dim id As Long, n As Long, a As Long, x As Double, y As Double, i As Long, s As String, msg As String
+    id = JsVR[fv]
+    Select Case id
+    Case JF_GET_BY_ID
+        JsCallNative = JsMakeNode(DomFindById(JsToString(JsArg(base, argc, 1))))
+    Case JF_CREATE_ELEMENT
+        JsCallNative = JsMakeNode(DomCreateElement(JsToString(JsArg(base, argc, 1))))
+    Case JF_CREATE_TEXT
+        JsCallNative = JsMakeNode(DomCreateText(JsToString(JsArg(base, argc, 1))))
+    Case JF_LOG
+        s = ""
+        For i = 1 To argc
+            If i > 1 Then s = s + " "
+            s = s + JsToString(JsArg(base, argc, i))
+        Next i
+        JsConsole = JsConsole + s + Chr$(10)
+        JsCallNative = JsNewVal()
+    Case JF_ALERT
+        msg = JsToString(JsArg(base, argc, 1))
+        JsConsole = JsConsole + "alert: " + msg + Chr$(10)
+        If JsAlertWnd <> 0 Then MessageBox(JsAlertWnd, msg, "ActBa64 ブラウザ", MB_OK)
+        JsCallNative = JsNewVal()
+    Case JF_PARSE_INT, JF_PARSE_FLOAT
+        s = JsToString(JsArg(base, argc, 1))
+        ' 頭の数の部分だけ読む
+        i = 1
+        While i <= Len(s) And (Mid$(s, i, 1) = " ")
+            i = i + 1
+        Wend
+        n = i
+        If Mid$(s, i, 1) = "-" Or Mid$(s, i, 1) = "+" Then i = i + 1
+        While i <= Len(s) And ((Mid$(s, i, 1) >= "0" And Mid$(s, i, 1) <= "9") Or (id = JF_PARSE_FLOAT And Mid$(s, i, 1) = "."))
+            i = i + 1
+        Wend
+        x = JsStrToNum(Mid$(s, n, i - n))
+        If i = n Then x = g_jsNaN
+        If id = JF_PARSE_INT And JsIsNaN(x) = 0 Then x = Fix(x)
+        JsCallNative = JsMakeNum(x)
+    Case JF_STRING
+        JsCallNative = JsMakeStr(JsToString(JsArg(base, argc, 1)))
+    Case JF_NUMBER
+        JsCallNative = JsMakeNum(JsToNumber(JsArg(base, argc, 1)))
+    Case JF_IS_NAN
+        JsCallNative = JsMakeBool(JsIsNaN(JsToNumber(JsArg(base, argc, 1))))
+    Case JF_GET_ATTR
+        n = JsVR2[fv]
+        s = JsToString(JsArg(base, argc, 1))
+        If DomHasAttr(n, s) Then
+            JsCallNative = JsMakeStr(DomGetAttr(n, s))
+        Else
+            JsCallNative = JsMakeNode(0)
+        End If
+    Case JF_SET_ATTR
+        DomSetAttr(JsVR2[fv], JsToString(JsArg(base, argc, 1)), JsToString(JsArg(base, argc, 2)))
+        JsCallNative = JsNewVal()
+    Case JF_APPEND
+        a = JsArg(base, argc, 1)
+        If JsVK[a] <> JV_NODE Then
+            JsFailRun("appendChild には要素を渡してください")
+            JsCallNative = JsNewVal()
+            Exit Function
+        End If
+        DomAppend(JsVR2[fv], JsVR[a])
+        JsCallNative = a
+    Case JF_ADD_LISTENER
+        a = JsArg(base, argc, 2)
+        If JsToString(JsArg(base, argc, 1)) = "click" And JsVK[a] = JV_FUNC And JsLisCount < JS_MAX_LISTENERS Then
+            JsLisCount = JsLisCount + 1
+            JsLisNode[JsLisCount] = JsVR2[fv]
+            JsLisFunc[JsLisCount] = JsVR[a]
+            JsLisScope[JsLisCount] = JsVR2[a]
+        End If
+        JsCallNative = JsNewVal()
+    Case JF_FLOOR
+        JsCallNative = JsMakeNum(Int(JsToNumber(JsArg(base, argc, 1))))
+    Case JF_CEIL
+        x = JsToNumber(JsArg(base, argc, 1))
+        y = Int(x)
+        If y < x Then y = y + 1
+        JsCallNative = JsMakeNum(y)
+    Case JF_ROUND
+        JsCallNative = JsMakeNum(Int(JsToNumber(JsArg(base, argc, 1)) + 0.5))
+    Case JF_ABS
+        x = JsToNumber(JsArg(base, argc, 1))
+        If x < 0 Then x = -x
+        JsCallNative = JsMakeNum(x)
+    Case JF_MAX, JF_MIN
+        If argc = 0 Then
+            If id = JF_MAX Then
+                JsCallNative = JsMakeNum(-1E308 * 10)
+            Else
+                JsCallNative = JsMakeNum(1E308 * 10)
+            End If
+            Exit Function
+        End If
+        x = JsToNumber(JsArg(base, argc, 1))
+        For i = 2 To argc
+            y = JsToNumber(JsArg(base, argc, i))
+            If (id = JF_MAX And y > x) Or (id = JF_MIN And y < x) Then x = y
+        Next i
+        JsCallNative = JsMakeNum(x)
+    Case JF_SQRT
+        JsCallNative = JsMakeNum(Sqr(JsToNumber(JsArg(base, argc, 1))))
+    Case JF_RANDOM
+        ' 線形合同法（0 以上 1 未満）
+        g_jsRandSeed = (g_jsRandSeed * 1103515245 + 12345) And &H7FFFFFFF
+        JsCallNative = JsMakeNum(g_jsRandSeed / 2147483648.0)
+    Case JF_TO_UPPER
+        JsCallNative = JsMakeStr(JsUpper(JsVS[JsVR2[fv]]))
+    Case JF_TO_LOWER
+        JsCallNative = JsMakeStr(Lower$(JsVS[JsVR2[fv]]))
+    Case Else
+        JsCallNative = JsNewVal()
+    End Select
+End Function
+
+' --- 文 ---
+
+' 並んだ文（JsNNext でつながる）の中の function 宣言を、先に変数にしておく（巻き上げ）
+Sub JsHoistFunctions(first As Long)
+    Dim s As Long, v As Long
+    s = first
+    While s <> 0
+        If JsNKind[s] = JN_FUNCDECL Then
+            v = JsMakeKind(JV_FUNC, s, g_jsScope)
+            JsDeclare(JsNText[s], g_jsScope, v)
+        End If
+        s = JsNNext[s]
+    Wend
+End Sub
+
+Function JsExecList(first As Long) As Long
+    Dim s As Long, c As Long
+    JsExecList = JC_NORMAL
+    JsHoistFunctions(first)
+    s = first
+    While s <> 0
+        c = JsExec(s)
+        If c <> JC_NORMAL Or g_jsAbort Then
+            JsExecList = c
+            Exit Function
+        End If
+        s = JsNNext[s]
+    Wend
+End Function
+
+Function JsExec(n As Long) As Long
+    Dim saveTop As Long, v As Long, c As Long, k As Long
+
+    JsExec = JC_NORMAL
+    If g_jsAbort Then Exit Function
+    g_jsSteps = g_jsSteps + 1
+    If g_jsSteps > JS_MAX_STEPS Then
+        JsFailRun("スクリプトが長く動きすぎたので止めました（終わらないループ？）")
+        Exit Function
+    End If
+    saveTop = g_jsTop
+    k = JsNKind[n]
+    Select Case k
+    Case JN_EXPRSTMT
+        JsEval(JsNA[n])
+    Case JN_VAR
+        If JsNA[n] <> 0 Then
+            v = JsEval(JsNA[n])
+        Else
+            v = JsNewVal()
+            ' 初期値なしの var は、もうあればそのまま
+            If JsFindVar(JsNText[n]) <> 0 Then
+                g_jsTop = saveTop
+                Exit Function
+            End If
+        End If
+        If g_jsAbort = 0 Then JsDeclare(JsNText[n], g_jsScope, v)
+    Case JN_FUNCDECL
+        ' 巻き上げで済んでいる
+    Case JN_RETURN
+        If JsNA[n] <> 0 Then
+            v = JsEval(JsNA[n])
+            If g_jsRetSlot <> 0 Then JsCopyVal(g_jsRetSlot, v)
+        End If
+        JsExec = JC_RETURN
+    Case JN_IF
+        v = JsEval(JsNA[n])
+        If g_jsAbort = 0 Then
+            If JsTruthy(v) Then
+                g_jsTop = saveTop
+                JsExec = JsExec(JsNB[n])
+            ElseIf JsNC[n] <> 0 Then
+                g_jsTop = saveTop
+                JsExec = JsExec(JsNC[n])
+            End If
+        End If
+    Case JN_BLOCK
+        JsExec = JsExecList(JsNA[n])
+    Case JN_WHILE
+        While g_jsAbort = 0
+            g_jsTop = saveTop
+            v = JsEval(JsNA[n])
+            If JsTruthy(v) = 0 Then Exit While
+            g_jsTop = saveTop
+            c = JsExec(JsNB[n])
+            If c = JC_BREAK Then Exit While
+            If c = JC_RETURN Then
+                JsExec = JC_RETURN
+                Exit While
+            End If
+        Wend
+    Case JN_FOR
+        If JsNA[n] <> 0 Then
+            If JsNKind[JsNA[n]] = JN_VAR Then
+                JsExecList(JsNA[n])
+            Else
+                JsExec(JsNA[n])
+            End If
+        End If
+        While g_jsAbort = 0
+            g_jsTop = saveTop
+            If JsNB[n] <> 0 Then
+                v = JsEval(JsNB[n])
+                If JsTruthy(v) = 0 Then Exit While
+            End If
+            g_jsTop = saveTop
+            c = JsExec(JsND[n])
+            If c = JC_BREAK Then Exit While
+            If c = JC_RETURN Then
+                JsExec = JC_RETURN
+                Exit While
+            End If
+            g_jsTop = saveTop
+            If JsNC[n] <> 0 Then JsEval(JsNC[n])
+            g_jsSteps = g_jsSteps + 1
+        Wend
+    Case JN_BREAK
+        JsExec = JC_BREAK
+    Case JN_CONTINUE
+        JsExec = JC_CONTINUE
+    Case JN_EMPTY
+    Case Else
+        JsFailRun("この文はまだ使えません")
+    End Select
+    g_jsTop = saveTop
+End Function
+
+' --- 外から使う ---
+
+Sub JsReset()
+    g_jsNaN = JsMakeNaNValue()
+    JsNCount = 0
+    g_jsTop = 0
+    JsVarCount = 0
+    JsScopeCount = 1
+    JsScopeParent[1] = 0
+    g_jsScope = 1
+    g_jsArgTop = 0
+    JsLisCount = 0
+    JsConsole = ""
+    g_jsRetSlot = 0
+    g_jsThisNode = 0
+    g_jsCallDepth = 0
+    g_jsRandSeed = GetTickCount() And &H7FFFFFFF
+End Sub
+
+' スクリプトを 1 つ実行する。this は要素（0 ならなし）。うまくいけば 1
+Function JsRunScriptThis(code As String, thisNode As Long) As Long
+    Dim prog As Long
+    JsRunScriptThis = 0
+    ' 前のスクリプトの関数がまだ使われるかもしれないので、構文木は消さずに足していく
+    prog = JsParseAppend(code)
+    If prog = 0 Then
+        JsConsole = JsConsole + "エラー: " + JsError + Chr$(10)
+        Exit Function
+    End If
+    g_jsAbort = 0
+    g_jsSteps = 0
+    JsError = ""
+    g_jsScope = 1
+    g_jsThisNode = thisNode
+    JsExecList(JsNA[prog])
+    g_jsThisNode = 0
+    g_jsTop = 0
+    g_jsArgTop = 0
+    If g_jsAbort Then
+        JsConsole = JsConsole + "エラー: " + JsError + Chr$(10)
+        Exit Function
+    End If
+    JsRunScriptThis = 1
+End Function
+
+Function JsRunScript(code As String) As Long
+    JsRunScript = JsRunScriptThis(code, 0)
+End Function
+
+' ページの <script> を順に実行する。src のあるものは base から見た URL を HTTP で取る
+Sub JsRunPage(doc As Long, base As String)
+    Dim n As Long, count As Long, code As String, src As String, url As String, t As String
+    JsReset()
+    count = DomCount          ' スクリプトが足した要素は数えない
+    For n = 1 To count
+        If DomKind[n] = DOM_ELEMENT And DomTag[n] = "script" And DomParent[n] <> 0 Then
+            t = Lower$(DomGetAttr(n, "type"))
+            If Len(t) = 0 Or t = "text/javascript" Or t = "module" Or t = "application/javascript" Then
+                src = DomGetAttr(n, "src")
+                If Len(src) > 0 Then
+                    url = UrlResolve(base, src)
+                    code = ""
+                    If UrlParse(url) Then
+                        If HttpGet(UrlHost, UrlPort, UrlPathAndSearch()) Then
+                            If HttpStatus = 200 Then code = HttpBody
+                        End If
+                    End If
+                    If Len(code) = 0 Then JsConsole = JsConsole + "エラー: スクリプトを取れません " + url + Chr$(10)
+                Else
+                    code = DomRawText(n)
+                End If
+                If Len(code) > 0 Then JsRunScript(code)
+            End If
+        End If
+    Next n
+End Sub
+
+' 要素 n のクリック。n から親へたどり、click の関数と onclick を呼ぶ。何か呼べば 1
+Function JsDispatchClick(target As Long) As Long
+    Dim n As Long, i As Long, code As String
+    JsDispatchClick = 0
+    n = target
+    While n <> 0
+        If DomKind[n] = DOM_ELEMENT Then
+            For i = 1 To JsLisCount
+                If JsLisNode[i] = n Then
+                    g_jsAbort = 0
+                    g_jsSteps = 0
+                    JsError = ""
+                    g_jsTop = 0
+                    g_jsArgTop = 0
+                    JsCallFunction(JsLisFunc[i], JsLisScope[i], 0, 0, n)
+                    If g_jsAbort Then JsConsole = JsConsole + "エラー: " + JsError + Chr$(10)
+                    JsDispatchClick = 1
+                End If
+            Next i
+            If DomHasAttr(n, "onclick") Then
+                code = DomGetAttr(n, "onclick")
+                JsRunScriptThis(code, n)
+                JsDispatchClick = 1
+            End If
+        End If
+        n = DomParent[n]
+    Wend
+    g_jsTop = 0
+End Function
