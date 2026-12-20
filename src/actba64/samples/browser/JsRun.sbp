@@ -46,6 +46,9 @@ Const JO_DVIEW = 6       ' DataView: Aux=ArrayBuffer Off Len
 Const JO_REGEX = 7       ' Str=パターン Str2=フラグ Fn=照合の根のノード Len=lastIndex
 Const JO_BLOB = 8        ' Ptr Len Str=type
 Const JO_HOST = 9        ' Aux=JH_*（document・console・Math など）Off=要素（style・dataset のとき）
+Const JO_I32 = 10        ' Int32Array: Aux=ArrayBuffer Off=はじめ（バイト） Len=要素の数
+Const JO_F64 = 11        ' Float64Array: 同じ
+Const JO_F32 = 12        ' Float32Array: 同じ
 
 ' ブラウザーなどのもの（JO_HOST の Aux）
 Const JH_DOCUMENT = 1
@@ -56,9 +59,11 @@ Const JH_DATASET = 5
 Const JH_URL = 6
 Const JH_JSON = 7
 Const JH_WINDOW = 8
+Const JH_DATE = 9
 
 Const JS_POOL = 60000
 Const JS_SLOTS = 3000000
+Const VM_SLOTS = 400000         ' スロットの上の端は、速い小道（JsVm.sbp）の関数の変数の箱に使う
 Const JS_MAX_OBJS = 200000
 Const JS_MAX_PROPS = 300000
 Const JS_MAX_VARS = 300000
@@ -66,6 +71,7 @@ Const JS_MAX_SCOPES = 300000
 Const JS_MAX_LISTENERS = 2000
 Const JS_MAX_TIMERS = 200
 Const JS_MAX_STEPS = 20000000
+Dim g_jsMaxSteps As Long      ' 0 なら JS_MAX_STEPS。長い計算を走らせるホストは大きくする
 Const JS_MAX_CALL_DEPTH = 100       ' ActBa64 のスタック（1 MB）では 150 段くらいまでなので、余裕を見て 100
 
 ' 文の終わり方
@@ -120,6 +126,30 @@ Dim JsVarCount As Long
 Dim JsVarName[JS_MAX_VARS] As String
 Dim JsVarNext[JS_MAX_VARS] As Long
 Dim JsVarSlot[JS_MAX_VARS] As Long
+Dim JsVarSc[JS_MAX_VARS] As Long          ' 変数のあるスコープ
+
+' 大域変数の名前の表（ハッシュ）。中身は確かめてから使うので、巻き戻しで古くなってもよい
+'   g_jsGhVar > 0: その変数  -1: 大域にない（g_jsGhGen が g_jsGlobGen と同じあいだ）
+Const JS_GH_SIZE = 65536
+Dim g_jsGhVar[JS_GH_SIZE] As Long
+Dim g_jsGhGen[JS_GH_SIZE] As Long
+Dim g_jsGhName[JS_GH_SIZE] As String
+Dim g_jsGlobGen As Long
+
+' ノードの覚え書き（JsNFlag）
+Const JSF_LIST_DONE = 1       ' 文の並び: 調べた
+Const JSF_LIST_FUNCS = 2      '   function の宣言がある
+Const JSF_LIST_VARS = 4       '   var / let / const / class がある
+Const JSF_SW_DONE = 8         ' switch: 調べた
+Const JSF_SW_TABLE = 16       '   case がみな整数の定数（表で飛ぶ）
+Const JSF_SW_SCOPE = 32       '   スコープが要る（let / const / class / function）
+
+' switch の表: (switch のノード, 値) → case のノード。開番地法
+Const JS_SW_SIZE = 1048576
+Dim g_jsSwNode As *Long
+Dim g_jsSwVal As *Long
+Dim g_jsSwCase As *Long
+Dim g_jsSwGen As Long          ' 表を作ったときの g_jsParseGen（ちがえば表を空にする）
 Dim g_jsScope As Long
 
 ' 組み込みのプロトタイプ
@@ -194,9 +224,9 @@ End Function
 ' 長く使うスロットを n 個続けて取る。最初の番号を返す
 Function JsHeapAlloc(n As Long) As Long
     Dim i As Long
-    If g_jsHeapTop + n >= JS_SLOTS - 1 Then
+    If g_jsHeapTop + n >= JS_SLOTS - VM_SLOTS - 1 Then
         JsAbortRun("メモリーが足りません（値が多すぎます）")
-        JsHeapAlloc = JS_SLOTS - n - 1
+        JsHeapAlloc = JS_SLOTS - VM_SLOTS - n - 1
         Exit Function
     End If
     JsHeapAlloc = g_jsHeapTop + 1
@@ -239,6 +269,7 @@ Sub JsFramePop()
         g_jsHeapTop = g_fmHeap[d]
         JsOCount = g_fmObj[d]
         JsPCount = g_fmProp[d]
+        If JsVarCount <> g_fmVar[d] Then g_jsGlobGen = g_jsGlobGen + 1
         JsVarCount = g_fmVar[d]
         JsScCount = g_fmSc[d]
         g_jsFreedFrames = g_jsFreedFrames + 1
@@ -536,6 +567,14 @@ End Function
 
 ' 数を 32 bit の整数にする（ビットの演算用）。0 の方へ切り捨てて、2^32 で割った余りを符号付きにする
 '   （&HFFFFFFFF のような 16 進の定数は 32 bit の -1 として読まれることがあるので、定数は Int64 で作る）
+' Math.imul: 32 ビットの掛け算の下位
+Function JsImul(a As Long, b As Long) As Long
+    Dim q As Int64
+    q = a
+    q = q * b
+    JsImul = q And &HFFFFFFFF
+End Function
+
 Function JsToInt32(x As Double) As Long
     Dim q As Int64, mask As Int64, half As Int64
     JsToInt32 = 0
@@ -1314,6 +1353,77 @@ Sub JsBytesSet(o As Long, i As Long, x As Double)
     p[i] = JsToInt32(x) And &HFF
 End Sub
 
+' --- Int32Array / Float64Array / Float32Array（ArrayBuffer を共有する見方）---
+Function JsIsTyped(kind As Long) As Long
+    JsIsTyped = 0
+    If kind = JO_I32 Or kind = JO_F64 Or kind = JO_F32 Then JsIsTyped = 1
+End Function
+
+Function JsTypedSize(kind As Long) As Long
+    JsTypedSize = 4
+    If kind = JO_F64 Then JsTypedSize = 8
+End Function
+
+Function JsTypedGet(o As Long, i As Long) As Double
+    Dim p As *Byte, pl As *Long, pd As *Double, ps As *Single
+    JsTypedGet = 0
+    If i < 0 Or i >= JsOLen[o] Then Exit Function
+    p = JsOPtr[JsOAux[o]] + JsOOff[o]
+    Select Case JsOKind[o]
+    Case JO_I32
+        pl = p
+        JsTypedGet = pl[i]
+    Case JO_F64
+        pd = p
+        JsTypedGet = pd[i]
+    Case JO_F32
+        ps = p
+        JsTypedGet = ps[i]
+    End Select
+End Function
+
+Sub JsTypedSet(o As Long, i As Long, x As Double)
+    Dim p As *Byte, pl As *Long, pd As *Double, ps As *Single
+    If i < 0 Or i >= JsOLen[o] Then Exit Sub
+    p = JsOPtr[JsOAux[o]] + JsOOff[o]
+    Select Case JsOKind[o]
+    Case JO_I32
+        pl = p
+        pl[i] = JsToInt32(x)
+    Case JO_F64
+        pd = p
+        pd[i] = x
+    Case JO_F32
+        ps = p
+        ps[i] = x
+    End Select
+End Sub
+
+' new Int32Array(n) / (ArrayBuffer, はじめ, 長さ)
+Function JsNewTyped(kind As Long, args As Long) As Long
+    Dim a As Long, b As Long, o As Long, sz As Long, n As Long
+    sz = JsTypedSize(kind)
+    a = JsArg(args, 1)
+    If JsSK[a] = JV_OBJ Then
+        If JsOKind[JsSR[a]] = JO_ABUF Then
+            b = JsSR[a]
+            o = JsNewObjOfKind(kind, 0)
+            JsOAux[o] = b
+            JsOOff[o] = JsArgIndex(args, 2, JsOLen[b], 0)
+            JsOLen[o] = JsArgIndex(args, 3, (JsOLen[b] - JsOOff[o]) \ sz, (JsOLen[b] - JsOOff[o]) \ sz)
+            JsNewTyped = JsMakeObjVal(o)
+            Exit Function
+        End If
+    End If
+    n = JsArgNum(args, 1)
+    If n < 0 Then n = 0
+    o = JsNewObjOfKind(kind, 0)
+    JsOAux[o] = JsNewArrayBuffer(n * sz)
+    JsOOff[o] = 0
+    JsOLen[o] = n
+    JsNewTyped = JsMakeObjVal(o)
+End Function
+
 ' v を配列にして返す（for-of・広げる・Array.from 用）。並んだものでなければ投げて 0
 Function JsToList(v As Long) As Long
     Dim o As Long, a As Long, i As Long, n As Long, t As Long
@@ -1366,13 +1476,58 @@ Function JsNewScope(parent As Long) As Long
     JsNewScope = JsScCount
 End Function
 
+Function JsNameHash(name As String) As Long
+    Dim p As *Byte, n As Long, i As Long, h As Long
+    p = StrPtr(name)
+    n = Len(name)
+    h = n
+    For i = 0 To n - 1
+        h = (h * 31 + p[i]) And &HFFFFFF
+    Next i
+    JsNameHash = h And (JS_GH_SIZE - 1)
+End Function
+
 Function JsFindVarIn(scope As Long, name As String) As Long
-    Dim v As Long
+    Dim v As Long, h As Long
     JsFindVarIn = 0
+    If scope = 1 Then
+        h = JsNameHash(name)
+        If g_jsGhName[h] = name Then
+            v = g_jsGhVar[h]
+            If v > 0 Then
+                If v <= JsVarCount Then
+                    If JsVarSc[v] = 1 Then
+                        If JsVarName[v] = name Then
+                            JsFindVarIn = v
+                            Exit Function
+                        End If
+                    End If
+                End If
+            ElseIf g_jsGhGen[h] = g_jsGlobGen Then
+                Exit Function
+            End If
+        End If
+        v = JsFindVarScan(scope, name)
+        g_jsGhName[h] = name
+        If v > 0 Then
+            g_jsGhVar[h] = v
+        Else
+            g_jsGhVar[h] = -1
+            g_jsGhGen[h] = g_jsGlobGen
+        End If
+        JsFindVarIn = v
+        Exit Function
+    End If
+    JsFindVarIn = JsFindVarScan(scope, name)
+End Function
+
+Function JsFindVarScan(scope As Long, name As String) As Long
+    Dim v As Long
+    JsFindVarScan = 0
     v = JsScFirst[scope]
     While v <> 0
         If JsVarName[v] = name Then
-            JsFindVarIn = v
+            JsFindVarScan = v
             Exit Function
         End If
         v = JsVarNext[v]
@@ -1405,6 +1560,8 @@ Sub JsDeclare(name As String, scope As Long, val As Long)
         JsVarCount = JsVarCount + 1
         v = JsVarCount
         JsVarName[v] = name
+        JsVarSc[v] = scope
+        If scope = 1 Then g_jsGlobGen = g_jsGlobGen + 1
         JsVarSlot[v] = JsHeapAlloc(1)
         JsVarNext[v] = JsScFirst[scope]
         JsScFirst[scope] = v
@@ -1550,6 +1707,13 @@ Const JF_OBJ_HASOWN = 182
 Const JF_E_TOSTRING = 183
 Const JF_BIG_TOSTRING = 184
 Const JF_F_CALL = 185
+Const JF_INT32ARRAY = 186
+Const JF_FLOAT64ARRAY = 187
+Const JF_FLOAT32ARRAY = 188
+Const JF_IMUL = 189
+Const JF_B_FILL = 190
+Const JF_B_COPYWITHIN = 191
+Const JF_DATE_NOW = 192
 
 ' 名前の値を読む（なければ投げる）
 Function JsGetName(name As String) As Long
@@ -1574,6 +1738,7 @@ Function JsGlobalBuiltin(name As String) As Long
     Case "document": JsGlobalBuiltin = JsMakeHost(JH_DOCUMENT, 0)
     Case "console": JsGlobalBuiltin = JsMakeHost(JH_CONSOLE, 0)
     Case "Math": JsGlobalBuiltin = JsMakeHost(JH_MATH, 0)
+    Case "Date": JsGlobalBuiltin = JsMakeHost(JH_DATE, 0)
     Case "JSON": JsGlobalBuiltin = JsMakeHost(JH_JSON, 0)
     Case "URL": JsGlobalBuiltin = JsMakeHost(JH_URL, 0)
     Case "window", "globalThis", "self": JsGlobalBuiltin = JsMakeHost(JH_WINDOW, 0)
@@ -1593,6 +1758,9 @@ Function JsGlobalBuiltin(name As String) As Long
     Case "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError"
         JsGlobalBuiltin = JsMakeObjVal(g_jsErrorCtor)
     Case "Uint8Array": JsGlobalBuiltin = JsMakeNative(JF_UINT8ARRAY, 0)
+    Case "Int32Array": JsGlobalBuiltin = JsMakeNative(JF_INT32ARRAY, 0)
+    Case "Float64Array": JsGlobalBuiltin = JsMakeNative(JF_FLOAT64ARRAY, 0)
+    Case "Float32Array": JsGlobalBuiltin = JsMakeNative(JF_FLOAT32ARRAY, 0)
     Case "ArrayBuffer": JsGlobalBuiltin = JsMakeNative(JF_ARRAYBUFFER, 0)
     Case "DataView": JsGlobalBuiltin = JsMakeNative(JF_DATAVIEW, 0)
     Case "Blob": JsGlobalBuiltin = JsMakeNative(JF_BLOB, 0)
@@ -1723,6 +1891,12 @@ Function JsGetIndex(obj As Long, i As Long) As Long
             Else
                 JsGetIndex = JsNewVal()
             End If
+        ElseIf JsIsTyped(JsOKind[o]) <> 0 Then
+            If i < JsOLen[o] Then
+                JsGetIndex = JsMakeNum(JsTypedGet(o, i))
+            Else
+                JsGetIndex = JsNewVal()
+            End If
         End If
     ElseIf JsSK[obj] = JV_STR Then
         c = JsCharCode(JsSS[obj], i)
@@ -1746,6 +1920,9 @@ Function JsSetIndex(obj As Long, i As Long, val As Long) As Long
         JsSetIndex = 1
     ElseIf JsOKind[o] = JO_BYTES Then
         JsBytesSet(o, i, JsToNumber(val))
+        JsSetIndex = 1
+    ElseIf JsIsTyped(JsOKind[o]) <> 0 Then
+        JsTypedSet(o, i, JsToNumber(val))
         JsSetIndex = 1
     End If
 End Function
@@ -1773,6 +1950,22 @@ Function JsGetMember(obj As Long, name As String) As Long
                 JsGetMember = JsMakeNative(i, obj)
                 Exit Function
             End If
+        Case JO_I32, JO_F64, JO_F32
+            If name = "length" Then
+                JsGetMember = JsMakeNum(JsOLen[o])
+                Exit Function
+            End If
+            If name = "buffer" Then
+                JsGetMember = JsMakeObjVal(JsOAux[o])
+                Exit Function
+            End If
+            i = JsIndexOfName(name)
+            If i >= 0 Then
+                JsGetMember = JsMakeNum(JsTypedGet(o, i))
+            Else
+                JsGetMember = JsNewVal()
+            End If
+            Exit Function
         Case JO_BYTES
             If name = "length" Or name = "byteLength" Then
                 JsGetMember = JsMakeNum(JsOLen[o])
@@ -1797,6 +1990,8 @@ Function JsGetMember(obj As Long, name As String) As Long
             End If
             Select Case name
             Case "set": JsGetMember = JsMakeNative(JF_B_SET, obj)
+            Case "fill": JsGetMember = JsMakeNative(JF_B_FILL, obj)
+            Case "copyWithin": JsGetMember = JsMakeNative(JF_B_COPYWITHIN, obj)
             Case "subarray": JsGetMember = JsMakeNative(JF_B_SUBARRAY, obj)
             Case "slice": JsGetMember = JsMakeNative(JF_B_SLICE, obj)
             Case Else
@@ -2038,6 +2233,12 @@ Function JsGetHostMember(o As Long, name As String) As Long
         Else
             JsGetHostMember = JsNewVal()
         End If
+    Case JH_DATE
+        If name = "now" Then
+            JsGetHostMember = JsMakeNative(JF_DATE_NOW, 0)
+        Else
+            JsGetHostMember = JsNewVal()
+        End If
     Case JH_MATH
         Select Case name
         Case "floor": JsGetHostMember = JsMakeNative(JF_FLOOR, 0)
@@ -2049,6 +2250,7 @@ Function JsGetHostMember(o As Long, name As String) As Long
         Case "sqrt": JsGetHostMember = JsMakeNative(JF_SQRT, 0)
         Case "random": JsGetHostMember = JsMakeNative(JF_RANDOM, 0)
         Case "trunc": JsGetHostMember = JsMakeNative(JF_TRUNC, 0)
+        Case "imul": JsGetHostMember = JsMakeNative(JF_IMUL, 0)
         Case "pow": JsGetHostMember = JsMakeNative(JF_POW, 0)
         Case "sign": JsGetHostMember = JsMakeNative(JF_SIGN, 0)
         Case "PI": JsGetHostMember = JsMakeNum(3.14159265358979)
@@ -2184,6 +2386,12 @@ Sub JsSetMember(obj As Long, name As String, val As Long)
             i = JsIndexOfName(name)
             If i >= 0 Then
                 JsBytesSet(o, i, JsToNumber(val))
+                Exit Sub
+            End If
+        Case JO_I32, JO_F64, JO_F32
+            i = JsIndexOfName(name)
+            If i >= 0 Then
+                JsTypedSet(o, i, JsToNumber(val))
                 Exit Sub
             End If
         Case JO_REGEX
@@ -2470,6 +2678,8 @@ Function JsInstanceOf(a As Long, b As Long) As Long
             If JsOKind[JsSR[a]] = JO_ARRAY Then JsInstanceOf = 1
         Case JF_UINT8ARRAY
             If JsOKind[JsSR[a]] = JO_BYTES Then JsInstanceOf = 1
+        Case JF_INT32ARRAY
+            If JsOKind[JsSR[a]] = JO_I32 Then JsInstanceOf = 1
         Case JF_OBJECT
             JsInstanceOf = 1
         End Select
@@ -2868,6 +3078,8 @@ Function JsCallFunction(fo As Long, thisVal As Long, args As Long) As Long
         Exit Function
     End If
     node = JsOFn[fo]
+    ' 本体をバイトコードにできる関数なら、速い小道で動かす（JsVm.sbp）
+    If JsVmCall(fo, args, result) Then Exit Function
     g_jsCallDepth = g_jsCallDepth + 1
     saveScope = g_jsScope
     saveRet = g_jsRetSlot
@@ -3269,6 +3481,31 @@ Function JsCallNative(fv As Long, args As Long, isNew As Long) As Long
         If i >= 1 And i <= JsTimerCount Then JsSK[JsTimerSlot[i]] = JV_UNDEF
     Case JF_UINT8ARRAY
         JsCallNative = JsNewUint8Array(args)
+    Case JF_INT32ARRAY
+        JsCallNative = JsNewTyped(JO_I32, args)
+    Case JF_FLOAT64ARRAY
+        JsCallNative = JsNewTyped(JO_F64, args)
+    Case JF_FLOAT32ARRAY
+        JsCallNative = JsNewTyped(JO_F32, args)
+    Case JF_DATE_NOW
+        JsCallNative = JsMakeNum(GetTickCount())
+    Case JF_IMUL
+        JsCallNative = JsMakeNum(JsImul(JsToInt32(JsArgNum(args, 1)), JsToInt32(JsArgNum(args, 2))))
+    Case JF_B_FILL
+        o = JsSR[thisVal]
+        x = JsArgNum(args, 1)
+        i = JsArgIndex(args, 2, JsOLen[o], 0)
+        j = JsArgIndex(args, 3, JsOLen[o], JsOLen[o])
+        If j > i Then RtlFillMemory(JsBytesPtr(o) + i, j - i, JsToInt32(x) And &HFF)
+        JsCallNative = thisVal
+    Case JF_B_COPYWITHIN
+        o = JsSR[thisVal]
+        k = JsArgIndex(args, 1, JsOLen[o], 0)
+        i = JsArgIndex(args, 2, JsOLen[o], 0)
+        j = JsArgIndex(args, 3, JsOLen[o], JsOLen[o])
+        If j - i > JsOLen[o] - k Then j = i + JsOLen[o] - k
+        If j > i Then RtlMoveMemory(JsBytesPtr(o) + k, JsBytesPtr(o) + i, j - i)
+        JsCallNative = thisVal
     Case JF_ARRAYBUFFER
         n = JsArgNum(args, 1)
         If n < 0 Then n = 0
@@ -4440,14 +4677,31 @@ Sub JsHoistVars(first As Long, scope As Long)
     Wend
 End Sub
 
+' 並んだ文に巻き上げるものがあるかを調べて、最初の文の覚え書きにする
+Sub JsScanList(first As Long)
+    Dim s As Long, f As Long, k As Long
+    f = JSF_LIST_DONE
+    s = first
+    While s <> 0
+        k = JsNKind[s]
+        If k = JN_FUNCDECL Then f = f Or JSF_LIST_FUNCS
+        If k = JN_VAR Or k = JN_CLASS Then f = f Or JSF_LIST_VARS
+        s = JsNNext[s]
+    Wend
+    JsNFlag[first] = JsNFlag[first] Or f
+End Sub
+
 ' 並んだ文を scope で実行する
 Function JsExecList(first As Long, scope As Long) As Long
     Dim s As Long, c As Long, saveScope As Long
     JsExecList = JC_NORMAL
     saveScope = g_jsScope
     g_jsScope = scope
-    JsHoistFunctions(first, scope)
-    JsHoistVars(first, scope)
+    If first <> 0 Then
+        If (JsNFlag[first] And JSF_LIST_DONE) = 0 Then JsScanList(first)
+        If (JsNFlag[first] And JSF_LIST_FUNCS) <> 0 Then JsHoistFunctions(first, scope)
+        If (JsNFlag[first] And JSF_LIST_VARS) <> 0 Then JsHoistVars(first, scope)
+    End If
     s = first
     While s <> 0
         c = JsExec(s)
@@ -4501,6 +4755,110 @@ Function JsTmpName(name As String) As Long
     JsTmpName = g_jsTmpNameNode
 End Function
 
+' case の値が整数の定数か（-1 のような符号つきも）。そうなら 1 で値を x に
+Function JsCaseConst(e As Long, ByRef x As Long) As Long
+    Dim d As Double
+    JsCaseConst = 0
+    If e = 0 Then Exit Function
+    If JsNKind[e] = JN_NUM Then
+        d = JsNNum[e]
+    ElseIf JsNKind[e] = JN_UNARY And JsNText[e] = "-" And JsNKind[JsNA[e]] = JN_NUM Then
+        d = 0 - JsNNum[JsNA[e]]
+    Else
+        Exit Function
+    End If
+    If d < -2147483648 Or d > 2147483647 Then Exit Function
+    x = d
+    If x <> d Then Exit Function
+    JsCaseConst = 1
+End Function
+
+Function JsSwHash(n As Long, x As Long) As Long
+    JsSwHash = ((n * 40503) Xor (x * 2654435) Xor (x >> 13)) And (JS_SW_SIZE - 1)
+End Function
+
+' switch を調べる: case がみな整数の定数なら表に入れる。スコープが要るかも見る
+Sub JsSwitchPrepare(n As Long)
+    Dim cs As Long, x As Long, f As Long, ok As Long, h As Long, s As Long, k As Long
+    f = JSF_SW_DONE
+    ok = 1
+    cs = JsNB[n]
+    While cs <> 0
+        If JsNNum[cs] = 0 Then
+            If JsCaseConst(JsNA[cs], x) = 0 Then ok = 0
+        End If
+        s = JsNB[cs]
+        While s <> 0
+            k = JsNKind[s]
+            If (k = JN_VAR And JsNNum[s] <> 0) Or k = JN_CLASS Or k = JN_FUNCDECL Then f = f Or JSF_SW_SCOPE
+            s = JsNNext[s]
+        Wend
+        cs = JsNNext[cs]
+    Wend
+    If ok <> 0 And g_jsSwNode = 0 Then
+        g_jsSwNode = calloc(JS_SW_SIZE * 4)
+        g_jsSwVal = calloc(JS_SW_SIZE * 4)
+        g_jsSwCase = calloc(JS_SW_SIZE * 4)
+        If g_jsSwNode = 0 Or g_jsSwVal = 0 Or g_jsSwCase = 0 Then ok = 0
+    End If
+    If ok <> 0 And g_jsSwGen <> g_jsParseGen Then
+        RtlFillMemory(g_jsSwNode, JS_SW_SIZE * 4, 0)
+        g_jsSwGen = g_jsParseGen
+    End If
+    If ok <> 0 Then
+        cs = JsNB[n]
+        While cs <> 0
+            If JsNNum[cs] = 0 Then
+                JsCaseConst(JsNA[cs], x)
+                h = JsSwHash(n, x)
+                ' 開番地法。同じ値がもうあれば最初の case のまま
+                While g_jsSwNode[h] <> 0 And Not (g_jsSwNode[h] = n And g_jsSwVal[h] = x)
+                    h = (h + 1) And (JS_SW_SIZE - 1)
+                Wend
+                If g_jsSwNode[h] = 0 Then
+                    g_jsSwNode[h] = n
+                    g_jsSwVal[h] = x
+                    g_jsSwCase[h] = cs
+                End If
+            End If
+            cs = JsNNext[cs]
+        Wend
+        f = f Or JSF_SW_TABLE
+    End If
+    JsNFlag[n] = JsNFlag[n] Or f
+End Sub
+
+' 表で case を探す。見つかればその case、なければ default（それもなければ 0）
+Function JsSwitchLookup(n As Long, v As Long) As Long
+    Dim x As Long, h As Long, cs As Long
+    JsSwitchLookup = -1
+    If JsSK[v] = JV_NUM Then
+        If JsSN[v] >= -2147483648 And JsSN[v] <= 2147483647 Then
+            x = JsSN[v]
+            If x = JsSN[v] Then
+                h = JsSwHash(n, x)
+                While g_jsSwNode[h] <> 0
+                    If g_jsSwNode[h] = n And g_jsSwVal[h] = x Then
+                        JsSwitchLookup = g_jsSwCase[h]
+                        Exit Function
+                    End If
+                    h = (h + 1) And (JS_SW_SIZE - 1)
+                Wend
+            End If
+        End If
+    End If
+    ' 当たらない: default へ
+    cs = JsNB[n]
+    While cs <> 0
+        If JsNNum[cs] <> 0 Then
+            JsSwitchLookup = cs
+            Exit Function
+        End If
+        cs = JsNNext[cs]
+    Wend
+    JsSwitchLookup = 0
+End Function
+
 ' 文を 1 つ実行する。文ごとに区切りを作る
 Function JsExec(n As Long) As Long
     JsFramePush()
@@ -4514,7 +4872,7 @@ Function JsExecStmt(n As Long) As Long
     JsExecStmt = JC_NORMAL
     If JsStop() Then Exit Function
     g_jsSteps = g_jsSteps + 1
-    If g_jsSteps > JS_MAX_STEPS Then
+    If g_jsSteps > JS_MAX_STEPS And (g_jsMaxSteps = 0 Or g_jsSteps > g_jsMaxSteps) Then
         JsAbortRun("スクリプトが長く動きすぎたので止めました（終わらないループ？）")
         Exit Function
     End If
@@ -4661,8 +5019,15 @@ Function JsExecStmt(n As Long) As Long
         v = JsEval(JsNA[n])
         If JsStop() = 0 Then
             ' 当てはまる case を探し、そこから下へ（break まで）実行する
-            matched = 0
-            cs = JsNB[n]
+            If (JsNFlag[n] And JSF_SW_DONE) = 0 Then JsSwitchPrepare(n)
+            matched = -1
+            If (JsNFlag[n] And JSF_SW_TABLE) <> 0 Then matched = JsSwitchLookup(n, v)
+            If matched >= 0 Then
+                cs = 0
+            Else
+                matched = 0
+                cs = JsNB[n]
+            End If
             While cs <> 0 And JsStop() = 0
                 If JsNNum[cs] = 0 Then
                     If JsStrictEq(v, JsEval(JsNA[cs])) Then
@@ -4684,7 +5049,7 @@ Function JsExecStmt(n As Long) As Long
             End If
             cs = matched
             saveScope = g_jsScope
-            g_jsScope = JsNewScope(g_jsScope)
+            If (JsNFlag[n] And JSF_SW_SCOPE) <> 0 Then g_jsScope = JsNewScope(g_jsScope)
             While cs <> 0 And JsStop() = 0
                 c = JsExecList(JsNB[cs], g_jsScope)
                 If c = JC_BREAK Then Exit While
@@ -4771,6 +5136,7 @@ Sub JsReset()
     JsPCount = 0
     JsVarCount = 0
     JsScCount = 0
+    g_jsGlobGen = g_jsGlobGen + 1
     For i = 0 To 15
         g_jsHostObj[i] = 0
     Next i
@@ -4787,6 +5153,8 @@ Sub JsReset()
     JsOFlags[g_jsErrorCtor] = 1
     JsSetPropObj(g_jsErrorCtor, "prototype", g_jsErrorProto)
     JsNCount = 0
+    g_jsParseGen = g_jsParseGen + 1
+    VmReset()
     g_jsTmpNameNode = 0
     JsLisCount = 0
     JsTimerCount = 0
@@ -4972,3 +5340,5 @@ Function JsTimersPending() As Long
         If JsSK[JsTimerSlot[i]] <> JV_UNDEF Then JsTimersPending = 1
     Next i
 End Function
+
+#include "JsVm.sbp"
