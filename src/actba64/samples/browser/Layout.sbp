@@ -1,0 +1,807 @@
+' Layout.sbp - スタイルの付いた DOM から、箱と文字の位置・大きさを決める（レイアウト）
+'   Url.sbp / HtmlToken.sbp / Dom.sbp / CssToken.sbp / CssParse.sbp / Style.sbp / Font.sbp / Form.sbp を
+'   先に #include しておくこと
+'
+'   LayLayout(doc, width)   幅 width（px）の画面にページを並べる。先に StyCompute(doc) をしておく
+'
+'   結果（どれも 1 から数える。数だけの配列）
+'   ブロックの箱 b（1 .. LayBoxCount）  display: block の要素 1 つに 1 つ
+'     LayBoxNode[b]   DOM のノード
+'     LayBoxX[b] LayBoxY[b] LayBoxW[b] LayBoxH[b]   位置と大きさ
+'   文字のかたまり f（1 .. LayFragCount）  1 行に並んだ、1 つのテキストノードの文字
+'     LayFragNode[f]  テキストノード（色や大きさは StyColor[LayFragNode[f]] など）
+'     LayFragStart[f] LayFragLen[f]   DomText のどこからどこまでか（0 から数えるバイト）
+'     LayFragX[f] LayFragY[f] LayFragW[f] LayFragH[f]
+'     LayFragText(f)  その文字（続いた空白は 1 つにする）
+'   LayPageHeight   ページ全体の高さ
+'
+'   並べ方（本と同じ考え方）:
+'   - ブロックは親の幅いっぱい（width があればその幅）で、上から下へ積む。
+'     高さは中身の高さ（height があればその高さ）。
+'     箱（LayBox*）は枠線の外側の大きさ。その外に margin、内側に border と padding があり、
+'     中身はさらにその内側に並べる。width は中身の幅（box-sizing: content-box）。
+'     width があって左右の margin が auto なら、真ん中に置く。
+'   - 上下の margin は相殺する（CSS の margin collapsing）: となりのブロックどうしは大きい方だけ、
+'     親と最初の子（最後の子）のあいだに border も padding もなければ、親と子の margin も 1 つにまとめる。
+'   - インライン（文字・b・a など）は、左から右へ並べ、右の端を越えたら次の行へ
+'     折り返す。英数字は空白のところで、日本語などは 1 文字ごとに折り返せる。
+'     ただし 。、）」 などは行の始めに、（「 などは行の終わりに来ないようにする（禁則）。
+'     続いた空白は 1 つにし、行の始めと終わりの空白は捨てる（white-space: normal）。
+'   - 1 行の高さは、その行でいちばん大きい文字の 1.25 倍。文字は行の下にそろえる。
+'   - <br> で行を変える。
+'   - white-space: pre / pre-wrap（<pre> など）は、空白をそのまま残し、改行のところで行を変え、
+'     折り返さない。nowrap は空白を 1 つにするが折り返さない。
+'   - <img> は、行の中に 1 つの大きな文字のように置く（下を文字の下にそろえる）。
+'     display: block ならブロックの箱になり、margin・border・padding も効く（中身は画像だけ）。大きさは CSS の width / height、なければ属性の
+'     width / height、なければ画像の大きさ（LayIntrinsicW / H。Image.sbp が入れる）。
+'     片方だけ決まっていれば縦横の比を保つ。画像がないときは alt の文字が入る大きさの箱にする。
+'     文字のかたまりと同じ LayFrag* に入り、LayFragNode がその <img> の要素になる。
+'   - フォームの部品（<input> <textarea> <select> <button>）も、画像と同じように 1 つのかたまり
+'     として置く。大きさは、文字の欄は size（なければ 20 文字）、textarea は cols と rows、
+'     ボタンは出す文字、select はいちばん長い <option>、チェックボックスなどは 1 文字くらい。
+'     CSS の width / height があればそれにする。
+'   - 行を終えるとき、ブロックの text-align が right なら右の端に、center なら真ん中に、
+'     その行の文字をまとめてずらす。
+'
+'   本との違い: 本は 1 つのテキストを 1 つの箱にして折り返すが、ここでは
+'   いくつもの要素にまたがった文字を 1 つの流れとして行に詰める。
+'
+'   文字の幅（LayMeasure）: LayMeasureDC に DC を入れておくと、Font.sbp のフォントで
+'   本当の幅を測る（画面に描くとき）。0 なら決まった幅で数える（英数字は大きさの半分、
+'   それ以外は大きさと同じ。テストで使う）。
+'
+'   まだしないこと: text-align: justify、inline-block、float、表、インライン要素の margin / padding / border、
+'   負の margin、min-height / max-width など。
+
+Const LAY_MAX_BOXES = 20000
+Const LAY_MAX_FRAGS = 20000
+
+Dim LayBoxCount As Long
+Dim LayBoxNode[LAY_MAX_BOXES] As Long
+Dim LayBoxX[LAY_MAX_BOXES] As Long
+Dim LayBoxY[LAY_MAX_BOXES] As Long
+Dim LayBoxW[LAY_MAX_BOXES] As Long
+Dim LayBoxH[LAY_MAX_BOXES] As Long
+
+Dim LayFragCount As Long
+Dim LayFragNode[LAY_MAX_FRAGS] As Long
+Dim LayFragStart[LAY_MAX_FRAGS] As Long
+Dim LayFragLen[LAY_MAX_FRAGS] As Long
+Dim LayFragX[LAY_MAX_FRAGS] As Long
+Dim LayFragY[LAY_MAX_FRAGS] As Long
+Dim LayFragW[LAY_MAX_FRAGS] As Long
+Dim LayFragH[LAY_MAX_FRAGS] As Long
+Dim LayFragPre[LAY_MAX_FRAGS] As Long     ' white-space: pre の文字なら 1（空白を 1 つにしない）
+
+Dim LayPageHeight As Long
+Dim LayError As String
+Dim LayMeasureDC As HDC        ' 0 なら決まった幅で数える
+Dim LayIntrinsicW[DOM_MAX_NODES] As Long   ' <img> の画像の大きさ（0 ならわからない）
+Dim LayIntrinsicH[DOM_MAX_NODES] As Long
+
+' 並べている途中の状態（今のブロックの中）
+Dim g_layLeft As Long          ' 行の左の端
+Dim g_layRight As Long         ' 行の右の端
+Dim g_layCurY As Long          ' 次に置く行やブロックの上の端
+Dim g_layPenX As Long          ' 次の文字を置く x
+Dim g_layLineTop As Long       ' 今の行の上の端
+Dim g_layLineH As Long         ' 今の行の高さ
+Dim g_layLineUsed As Long      ' 今の行に何か置いたら 1
+Dim g_layLineFirstFrag As Long ' 今の行の最初の文字のかたまり
+Dim g_layPendingSpace As Long  ' 次の語の前に空白を 1 つ入れるなら 1
+Dim g_layOpenFrag As Long      ' 続けて伸ばせる文字のかたまり（なければ 0）
+Dim g_layAlign As Long         ' 今のブロックの text-align
+Dim g_layNoWrap As Long        ' 1 なら折り返さない（white-space: pre / nowrap）
+Dim g_layPre As Long           ' 1 なら pre の文字を置いている
+Dim g_layMargin As Long        ' まだ足していない（相殺しているところの）上下の margin
+Dim g_layUnres[512] As Long    ' 上の端がまだ決まっていない箱（margin が相殺で通り抜けている）
+Dim g_layUnresCount As Long
+
+' --- 文字の幅 ---
+
+' UTF-8 の先頭バイトから、その文字のバイト数
+Function LayCharBytes(c As Long) As Long
+    If c >= &HF0 Then
+        LayCharBytes = 4
+    ElseIf c >= &HE0 Then
+        LayCharBytes = 3
+    ElseIf c >= &HC0 Then
+        LayCharBytes = 2
+    Else
+        LayCharBytes = 1
+    End If
+End Function
+
+' p の a バイト目から b バイト目の手前までの幅（大きさ fontSize、flags: 1=太字 2=等幅）
+Function LayMeasure(p As *Byte, a As Long, b As Long, fontSize As Long, bold As Long) As Long
+    Dim i As Long, w As Long, half As Long, sz As SIZE
+    If LayMeasureDC <> 0 Then
+        ' 本当のフォントで測る
+        SelectObject(LayMeasureDC, FontGet(fontSize, bold, 0))
+        sz.cx = 0
+        GetTextExtentPoint32(LayMeasureDC, p + a, b - a, sz)
+        LayMeasure = sz.cx
+        Exit Function
+    End If
+    half = fontSize \ 2
+    w = 0
+    i = a
+    While i < b
+        If p[i] < &H80 Then
+            w = w + half
+            i = i + 1
+        Else
+            w = w + fontSize
+            i = i + LayCharBytes(p[i])
+        End If
+    Wend
+    LayMeasure = w
+End Function
+
+' 空白 1 つの幅
+Function LaySpaceWidth(fontSize As Long, bold As Long) As Long
+    Dim sp As String
+    sp = " "
+    LaySpaceWidth = LayMeasure(StrPtr(sp), 0, 1, fontSize, bold)
+End Function
+
+' --- 行 ---
+
+' 今の行を終える。文字を行の下にそろえ、次の行の上の端に進む
+Sub LayEndLine()
+    Dim f As Long, shift As Long
+    If g_layLineUsed Then
+        ' 右寄せ・真ん中: 行の余りのぶんだけ右へ
+        shift = 0
+        If g_layAlign = STY_ALIGN_RIGHT Then shift = g_layRight - g_layPenX
+        If g_layAlign = STY_ALIGN_CENTER Then shift = (g_layRight - g_layPenX) \ 2
+        If shift < 0 Then shift = 0
+        For f = g_layLineFirstFrag To LayFragCount
+            LayFragY[f] = g_layLineTop + g_layLineH - LayFragH[f]
+            LayFragX[f] = LayFragX[f] + shift
+        Next f
+        g_layCurY = g_layLineTop + g_layLineH
+    End If
+    g_layLineUsed = 0
+    g_layLineH = 0
+    g_layPenX = g_layLeft
+    g_layPendingSpace = 0
+    g_layOpenFrag = 0
+End Sub
+
+' たまっている margin を足して、上の端が決まっていない箱の上の端をそこに決める
+Sub LayResolveMargin()
+    Dim i As Long
+    g_layCurY = g_layCurY + g_layMargin
+    g_layMargin = 0
+    For i = 1 To g_layUnresCount
+        LayBoxY[g_layUnres[i]] = g_layCurY
+    Next i
+    g_layUnresCount = 0
+End Sub
+
+' 行に最初のものを置く前に呼ぶ
+Sub LayStartLine()
+    If g_layLineUsed Then Exit Sub
+    LayResolveMargin()
+    g_layLineTop = g_layCurY
+    g_layPenX = g_layLeft
+    g_layLineH = 0
+    g_layLineFirstFrag = LayFragCount + 1
+    g_layLineUsed = 1
+    g_layPendingSpace = 0
+End Sub
+
+' --- 文字 ---
+
+' i から始まる 1 文字の終わり
+Function LayCharEnd(p As *Byte, i As Long, n As Long) As Long
+    LayCharEnd = i + LayCharBytes(p[i])
+    If LayCharEnd > n Then LayCharEnd = n
+End Function
+
+' p の a から b の手前まで（1 文字、4 バイトまで）を文字にする
+Function LayCharText(p As *Byte, a As Long, b As Long) As String
+    Dim r As String, i As Long
+    r = ""
+    For i = a To b - 1
+        r = r + Chr$(p[i])
+    Next i
+    LayCharText = r
+End Function
+
+' i から始まる文字は、行の始めに来てはいけない文字か（。、）」 や . , ) など）
+Function LayNoBreakBefore(p As *Byte, i As Long, n As Long) As Long
+    Dim e As Long, c As Long
+    LayNoBreakBefore = 0
+    c = p[i]
+    If c < &H80 Then
+        Select Case c
+        Case &H2E, &H2C, &H29, &H21, &H3F, &H3A, &H3B, &H5D, &H7D   ' . , ) ! ? : ; ] }
+            LayNoBreakBefore = 1
+        End Select
+        Exit Function
+    End If
+    e = LayCharEnd(p, i, n)
+    If InStr(1, "|。|、|，|．|）|」|』|】|〕|］|｝|！|？|：|；|ー|…|‥|ゃ|ゅ|ょ|っ|ャ|ュ|ョ|ッ|ぁ|ぃ|ぅ|ぇ|ぉ|ァ|ィ|ゥ|ェ|ォ|", "|" + LayCharText(p, i, e) + "|") > 0 Then LayNoBreakBefore = 1
+End Function
+
+' a から b の手前までの文字は、開きかっこ（（「『【〔［｛）か
+Function LayIsOpenBracket(p As *Byte, a As Long, b As Long) As Long
+    LayIsOpenBracket = 0
+    If InStr(1, "|（|「|『|【|〔|［|｛|", "|" + LayCharText(p, a, b) + "|") > 0 Then LayIsOpenBracket = 1
+End Function
+
+' 1 語（a から b の手前まで）を置く
+Sub LayPlaceWord(t As Long, p As *Byte, a As Long, b As Long)
+    Dim fs As Long, w As Long, spaceW As Long, lh As Long, f As Long
+    fs = StyFontSize[t]
+    lh = (fs * 5) \ 4
+    w = LayMeasure(p, a, b, fs, StyBold[t] + 2 * StyMono[t])
+    spaceW = 0
+    If g_layPendingSpace And g_layLineUsed Then spaceW = LaySpaceWidth(fs, StyBold[t] + 2 * StyMono[t])
+    ' 入らなければ折り返す（行の最初の語は、はみ出しても置く。pre / nowrap は折り返さない）
+    If g_layLineUsed And g_layPenX + spaceW + w > g_layRight And g_layNoWrap = 0 Then
+        LayEndLine()
+        spaceW = 0
+    End If
+    LayStartLine()
+    g_layPenX = g_layPenX + spaceW
+    g_layPendingSpace = 0
+
+    If g_layOpenFrag <> 0 Then
+        ' 同じテキストノードの同じ行なら、前のかたまりを伸ばす
+        f = g_layOpenFrag
+        LayFragLen[f] = b - LayFragStart[f]
+        LayFragW[f] = g_layPenX + w - LayFragX[f]
+    Else
+        If LayFragCount >= LAY_MAX_FRAGS Then
+            LayError = "文字のかたまりが多すぎます"
+            Exit Sub
+        End If
+        LayFragCount = LayFragCount + 1
+        f = LayFragCount
+        LayFragNode[f] = t
+        LayFragStart[f] = a
+        LayFragLen[f] = b - a
+        LayFragX[f] = g_layPenX
+        LayFragY[f] = g_layLineTop
+        LayFragW[f] = w
+        LayFragH[f] = lh
+        LayFragPre[f] = g_layPre
+        g_layOpenFrag = f
+    End If
+    g_layPenX = g_layPenX + w
+    If lh > g_layLineH Then g_layLineH = lh
+End Sub
+
+' white-space: pre のテキスト: 改行で行を変え、1 行をそのまま 1 つのかたまりにする
+Sub LayTextPre(t As Long)
+    Dim s As String, p As *Byte, n As Long, i As Long, j As Long, e As Long
+    s = DomText[t]
+    p = StrPtr(s)
+    n = Len(s)
+    g_layOpenFrag = 0
+    g_layNoWrap = 1
+    g_layPre = 1
+    i = 0
+    While i < n
+        j = i
+        While j < n
+            If p[j] = 10 Then Exit While
+            j = j + 1
+        Wend
+        e = j
+        If e > i Then
+            If p[e - 1] = 13 Then e = e - 1
+        End If
+        If e > i Then
+            g_layPendingSpace = 0
+            LayPlaceWord(t, p, i, e)
+        End If
+        If j < n Then
+            ' 改行: 空の行なら 1 行ぶん下げる
+            If g_layLineUsed = 0 Then
+                LayResolveMargin()
+                g_layCurY = g_layCurY + (StyFontSize[t] * 5) \ 4
+            End If
+            LayEndLine()
+        End If
+        g_layOpenFrag = 0
+        i = j + 1
+        If Len(LayError) > 0 Then Exit While
+    Wend
+    g_layNoWrap = 0
+    g_layPre = 0
+End Sub
+
+' テキストノード t を語に分けて置く
+Sub LayText(t As Long)
+    Dim s As String, p As *Byte, n As Long, i As Long, j As Long, c As Long
+    If StyWhiteSpace[t] = STY_WS_PRE Or StyWhiteSpace[t] = STY_WS_PREWRAP Then
+        LayTextPre(t)
+        Exit Sub
+    End If
+    g_layNoWrap = 0
+    If StyWhiteSpace[t] = STY_WS_NOWRAP Then g_layNoWrap = 1
+    s = DomText[t]
+    p = StrPtr(s)
+    n = Len(s)
+    g_layOpenFrag = 0
+    i = 0
+    While i < n
+        c = p[i]
+        If HtmlIsSpace(c) Then
+            ' 空白: 続いたものは 1 つにする。行の始めなら捨てる
+            If g_layLineUsed Then g_layPendingSpace = 1
+            While i < n
+                If HtmlIsSpace(p[i]) = 0 Then Exit While
+                i = i + 1
+            Wend
+        Else
+            If c < &H80 Then
+                ' 英数字: 空白か ASCII でない文字まで
+                j = i
+                While j < n
+                    If p[j] >= &H80 Then Exit While
+                    If HtmlIsSpace(p[j]) Then Exit While
+                    j = j + 1
+                Wend
+            Else
+                ' 日本語など: 1 文字ずつ
+                j = i + LayCharBytes(c)
+                If j > n Then j = n
+                ' 「（ のような開きかっこは、次の文字と離さない
+                If LayIsOpenBracket(p, i, j) And j < n Then
+                    If HtmlIsSpace(p[j]) = 0 Then j = LayCharEnd(p, j, n)
+                End If
+            End If
+            ' 。、）」 のように行の始めに来てはいけない文字は、前の語にくっつける（禁則）
+            While j < n
+                If LayNoBreakBefore(p, j, n) = 0 Then Exit While
+                j = LayCharEnd(p, j, n)
+            Wend
+            ' 空白なしで続く語は、同じかたまりを伸ばせる。空白があっても同じ行なら伸ばす
+            LayPlaceWord(t, p, i, j)
+            If Len(LayError) > 0 Then Exit Sub
+            i = j
+        End If
+    Wend
+    g_layNoWrap = 0
+End Sub
+
+' --- 画像 ---
+
+' 属性の値を px の数として読む（"120" や "120px"）。読めなければ -1
+Function LayAttrPx(n As Long, name As String) As Long
+    Dim v As String, i As Long, c As String
+    LayAttrPx = -1
+    v = DomGetAttr(n, name)
+    If Right$(v, 2) = "px" Then v = Left$(v, Len(v) - 2)
+    If Len(v) = 0 Then Exit Function
+    For i = 1 To Len(v)
+        c = Mid$(v, i, 1)
+        If c < "0" Or c > "9" Then Exit Function
+    Next i
+    LayAttrPx = Val(v)
+End Function
+
+' <img> の大きさを決める。結果は g_layImgW / g_layImgH
+Dim g_layImgW As Long
+Dim g_layImgH As Long
+Sub LayImageSize(n As Long)
+    Dim w As Long, h As Long, iw As Long, ih As Long, alt As String
+    w = StyWidth[n]
+    h = StyHeight[n]
+    If w = STY_AUTO Then w = LayAttrPx(n, "width")
+    If h = STY_AUTO Then h = LayAttrPx(n, "height")
+    iw = LayIntrinsicW[n]
+    ih = LayIntrinsicH[n]
+    If iw > 0 And ih > 0 Then
+        If w < 0 And h < 0 Then
+            w = iw
+            h = ih
+        ElseIf w < 0 Then
+            w = (h * iw + ih \ 2) \ ih
+        ElseIf h < 0 Then
+            h = (w * ih + iw \ 2) \ iw
+        End If
+    Else
+        ' 画像がない: alt の文字が入る大きさ
+        alt = DomGetAttr(n, "alt")
+        If w < 0 Then w = LayMeasure(StrPtr(alt), 0, Len(alt), StyFontSize[n], 0) + 8
+        If h < 0 Then h = (StyFontSize[n] * 5) \ 4 + 4
+    End If
+    g_layImgW = w
+    g_layImgH = h
+End Sub
+
+' 画像かフォームの部品（行の中に 1 つのかたまりとして置くもの）か
+Function LayIsReplaced(n As Long) As Long
+    LayIsReplaced = 0
+    If DomKind[n] <> DOM_ELEMENT Then Exit Function
+    If DomTag[n] = "img" Or FormKindOf(n) <> 0 Then LayIsReplaced = 1
+End Function
+
+' 文字列 s の幅（大きさ fs）
+Function LayTextWidth(s As String, fs As Long) As Long
+    LayTextWidth = LayMeasure(StrPtr(s), 0, Len(s), fs, 0)
+End Function
+
+' 画像かフォームの部品の大きさ。結果は g_layImgW / g_layImgH
+Sub LayReplacedSize(n As Long)
+    Dim k As Long, fs As Long, lh As Long, w As Long, h As Long, cols As Long, rows As Long
+    Dim opt As Long, i As Long, ow As Long
+    If DomTag[n] = "img" Then
+        LayImageSize(n)
+        Exit Sub
+    End If
+    k = FormKindOf(n)
+    fs = StyFontSize[n]
+    lh = (fs * 5) \ 4
+    w = 0
+    h = lh + 8
+    Select Case k
+    Case FORM_K_TEXT, FORM_K_PASSWORD
+        cols = LayAttrPx(n, "size")
+        If cols <= 0 Then cols = 20
+        w = cols * (fs \ 2) + 8
+    Case FORM_K_TEXTAREA
+        cols = LayAttrPx(n, "cols")
+        If cols <= 0 Then cols = 20
+        rows = LayAttrPx(n, "rows")
+        If rows <= 0 Then rows = 2
+        w = cols * (fs \ 2) + 8
+        h = rows * lh + 8
+    Case FORM_K_CHECKBOX, FORM_K_RADIO
+        w = fs + 4
+        h = fs
+    Case FORM_K_SUBMIT, FORM_K_RESET, FORM_K_BUTTON
+        w = LayTextWidth(FormLabelOfNode(n), fs) + 16
+    Case FORM_K_SELECT
+        ow = 0
+        i = 0
+        opt = FormOptionAt(n, 0)
+        While opt <> 0
+            If LayTextWidth(DomTextContent(opt), fs) > ow Then ow = LayTextWidth(DomTextContent(opt), fs)
+            i = i + 1
+            opt = FormOptionAt(n, i)
+        Wend
+        w = ow + 32
+    Case FORM_K_HIDDEN
+        w = 0
+        h = 0
+    End Select
+    If StyWidth[n] <> STY_AUTO Then w = StyWidth[n]
+    If StyWidthPct[n] > 0 Then w = ((g_layRight - g_layLeft) * StyWidthPct[n]) \ 10000
+    If StyMaxWidth[n] <> STY_AUTO And w > StyMaxWidth[n] Then w = StyMaxWidth[n]
+    If StyHeight[n] <> STY_AUTO Then h = StyHeight[n]
+    g_layImgW = w
+    g_layImgH = h
+End Sub
+
+' 大きさ w x h のもの（画像やフォームの部品）を、行の中に 1 つ置く
+Sub LayPlaceAtom(n As Long, w As Long, h As Long)
+    Dim f As Long, spaceW As Long
+    spaceW = 0
+    If g_layPendingSpace And g_layLineUsed Then spaceW = LaySpaceWidth(StyFontSize[n], 0)
+    If g_layLineUsed And g_layPenX + spaceW + w > g_layRight Then
+        LayEndLine()
+        spaceW = 0
+    End If
+    LayStartLine()
+    g_layPenX = g_layPenX + spaceW
+    g_layPendingSpace = 0
+    If LayFragCount >= LAY_MAX_FRAGS Then
+        LayError = "文字のかたまりが多すぎます"
+        Exit Sub
+    End If
+    LayFragCount = LayFragCount + 1
+    f = LayFragCount
+    LayFragNode[f] = n
+    LayFragStart[f] = 0
+    LayFragLen[f] = 0
+    LayFragX[f] = g_layPenX
+    LayFragY[f] = g_layLineTop
+    LayFragW[f] = w
+    LayFragH[f] = h
+    g_layOpenFrag = 0
+    g_layPenX = g_layPenX + w
+    If h > g_layLineH Then g_layLineH = h
+    LayFragPre[f] = 0
+    ' インラインの画像の行は、小さい画像でも文字 1 行ぶんの高さはある（CSS の strut）
+    If StyDisplay[n] <> STY_BLOCK Then
+        If (StyFontSize[n] * 5) \ 4 > g_layLineH Then g_layLineH = (StyFontSize[n] * 5) \ 4
+    End If
+End Sub
+
+' --- ブロックとインライン ---
+
+' n の子を順に並べる
+Sub LayChildren(n As Long)
+    Dim c As Long
+    c = DomFirstChild[n]
+    While c <> 0
+        If StyDisplay[c] <> STY_NONE Then
+            If DomKind[c] = DOM_TEXT Then
+                LayText(c)
+            ElseIf LayIsReplaced(c) And StyDisplay[c] <> STY_BLOCK Then
+                LayReplacedSize(c)
+                LayPlaceAtom(c, g_layImgW, g_layImgH)
+            ElseIf StyDisplay[c] = STY_BLOCK Then
+                LayEndLine()
+                LayBlock(c)
+            ElseIf DomTag[c] = "br" Then
+                ' 行を変える。空の行なら 1 行ぶん下げる
+                If g_layLineUsed = 0 Then
+                    LayResolveMargin()
+                    g_layCurY = g_layCurY + (StyFontSize[c] * 5) \ 4
+                End If
+                LayEndLine()
+            Else
+                ' インラインの要素: 中身を同じ行の流れに並べる
+                g_layOpenFrag = 0
+                LayChildren(c)
+                g_layOpenFrag = 0
+            End If
+        End If
+        If Len(LayError) > 0 Then Exit Sub
+        c = DomNext[c]
+    Wend
+End Sub
+
+Sub LayBlock(n As Long)
+    Dim b As Long, avail As Long, w As Long, ml As Long, mr As Long, free As Long
+    Dim bt As Long, br As Long, bb As Long, bl As Long, pt As Long, pr As Long, pb As Long, pl As Long
+    Dim contentTop As Long, contentH As Long, saveLeft As Long, saveRight As Long, resolved As Long, i As Long
+    Dim sealTop As Long, sealBottom As Long, saveAlign As Long, isImg As Long, wantW As Long
+
+    If LayBoxCount >= LAY_MAX_BOXES Then
+        LayError = "ブロックが多すぎます"
+        Exit Sub
+    End If
+    LayBoxCount = LayBoxCount + 1
+    b = LayBoxCount
+    LayBoxNode[b] = n
+
+    bt = StyBorderT(n) : br = StyBorderR(n) : bb = StyBorderB(n) : bl = StyBorderL(n)
+    pt = StyPT[n] : pr = StyPR[n] : pb = StyPB[n] : pl = StyPL[n]
+    ml = StyML[n] : mr = StyMR[n]
+    ' 枠線・padding があるか、いちばん外の要素（html）なら、子の margin はこの箱を通り抜けない
+    sealTop = 0
+    sealBottom = 0
+    If bt + pt > 0 Or DomKind[DomParent[n]] = DOM_DOCUMENT Then sealTop = 1
+    If bb + pb > 0 Or DomKind[DomParent[n]] = DOM_DOCUMENT Then sealBottom = 1
+
+    ' display: block の画像は、画像の大きさの箱にする
+    isImg = 0
+    wantW = StyWidth[n]
+    If LayIsReplaced(n) Then
+        isImg = 1
+        LayReplacedSize(n)
+        wantW = g_layImgW
+    End If
+
+    ' 横: 幅と左右の margin
+    avail = g_layRight - g_layLeft
+    If isImg = 0 And StyWidthPct[n] > 0 Then wantW = (avail * StyWidthPct[n]) \ 10000
+    ' max-width: 広すぎれば max-width の幅にする（左右の margin: auto なら真ん中に）
+    If StyMaxWidth[n] <> STY_AUTO And isImg = 0 Then
+        If wantW = STY_AUTO Then
+            w = avail - bl - br - pl - pr
+            If ml <> STY_AUTO Then w = w - ml
+            If mr <> STY_AUTO Then w = w - mr
+            If w > StyMaxWidth[n] Then wantW = StyMaxWidth[n]
+        ElseIf wantW > StyMaxWidth[n] Then
+            wantW = StyMaxWidth[n]
+        End If
+    End If
+    If wantW <> STY_AUTO Then
+        w = wantW
+        free = avail - w - bl - br - pl - pr
+        If ml = STY_AUTO And mr = STY_AUTO Then
+            ml = free \ 2
+            If ml < 0 Then ml = 0
+        ElseIf ml = STY_AUTO Then
+            If mr = STY_AUTO Then mr = 0
+            ml = free - mr
+            If ml < 0 Then ml = 0
+        End If
+        If mr = STY_AUTO Then mr = 0
+    Else
+        If ml = STY_AUTO Then ml = 0
+        If mr = STY_AUTO Then mr = 0
+        w = avail - ml - mr - bl - br - pl - pr
+        If w < 0 Then w = 0
+    End If
+    LayBoxX[b] = g_layLeft + ml
+    LayBoxW[b] = bl + pl + w + pr + br
+
+    ' 縦: 上の margin は、前の margin と相殺する
+    If StyMT[n] > g_layMargin Then g_layMargin = StyMT[n]
+    If sealTop Then
+        ' 枠線か padding があれば、ここで上の端が決まる（子の margin は中に入る）
+        LayResolveMargin()
+        LayBoxY[b] = g_layCurY
+        g_layCurY = g_layCurY + bt + pt
+    Else
+        ' 子の上の margin と相殺するかもしれないので、上の端は中身を置くときに決める
+        LayBoxY[b] = -1
+        If g_layUnresCount < 512 Then
+            g_layUnresCount = g_layUnresCount + 1
+            g_layUnres[g_layUnresCount] = b
+        End If
+    End If
+
+    ' この箱の中を並べる
+    saveLeft = g_layLeft
+    saveRight = g_layRight
+    saveAlign = g_layAlign
+    g_layLeft = LayBoxX[b] + bl + pl
+    g_layRight = g_layLeft + w
+    LayEndLine()
+    g_layAlign = StyTextAlign[n]
+    If isImg Then
+        g_layAlign = STY_ALIGN_LEFT
+        LayPlaceAtom(n, g_layImgW, g_layImgH)
+    Else
+        LayChildren(n)
+    End If
+    LayEndLine()
+    g_layAlign = saveAlign
+    g_layLeft = saveLeft
+    g_layRight = saveRight
+
+    ' 下の端
+    resolved = 1
+    For i = 1 To g_layUnresCount
+        If g_layUnres[i] = b Then resolved = 0
+    Next i
+    If sealBottom Or StyHeight[n] <> STY_AUTO Or sealTop Then
+        ' 下の枠線・padding・高さがあれば、子の下の margin はここで止まる
+        If resolved = 0 Then LayResolveMargin()
+        contentTop = LayBoxY[b] + bt + pt
+        If StyHeight[n] <> STY_AUTO Then
+            contentH = StyHeight[n]
+        Else
+            If sealBottom Then LayResolveMargin()
+            contentH = g_layCurY - contentTop
+        End If
+        LayBoxH[b] = bt + pt + contentH + pb + bb
+        g_layCurY = LayBoxY[b] + LayBoxH[b]
+        If StyHeight[n] <> STY_AUTO Or sealBottom Then g_layMargin = 0
+    ElseIf resolved = 0 Then
+        ' 中身がなかった: 上と下の margin が 1 つになる（高さ 0）
+        LayBoxY[b] = g_layCurY
+        LayBoxH[b] = 0
+        For i = 1 To g_layUnresCount
+            If g_layUnres[i] = b Then g_layUnresCount = i - 1
+        Next i
+    Else
+        ' 最後の子の下の margin は、この箱の下の margin と相殺する
+        LayBoxH[b] = g_layCurY - LayBoxY[b]
+    End If
+    If StyMB[n] > g_layMargin Then g_layMargin = StyMB[n]
+    g_layPenX = g_layLeft
+End Sub
+
+Sub LayLayout(doc As Long, width As Long)
+    LayBoxCount = 0
+    LayFragCount = 0
+    LayError = ""
+    g_layLeft = 0
+    g_layRight = width
+    g_layCurY = 0
+    g_layMargin = 0
+    g_layUnresCount = 0
+    g_layAlign = STY_ALIGN_LEFT
+    g_layLineUsed = 0
+    LayEndLine()
+    LayChildren(doc)
+    LayEndLine()
+    ' 最後の margin もページの高さに入れる
+    LayResolveMargin()
+    LayPageHeight = g_layCurY
+End Sub
+
+' 文字のかたまりの文字（続いた空白は 1 つのスペースにする）
+Function LayFragText(f As Long) As String
+    Dim s As String, r As String, i As Long, c As String, sp As Long
+    If DomKind[LayFragNode[f]] = DOM_ELEMENT Then
+        ' 画像
+        LayFragText = "<" + DomTag[LayFragNode[f]] + ">"
+        Exit Function
+    End If
+    s = Mid$(DomText[LayFragNode[f]], LayFragStart[f] + 1, LayFragLen[f])
+    If LayFragPre[f] Then
+        LayFragText = s
+        Exit Function
+    End If
+    r = ""
+    sp = 0
+    For i = 1 To Len(s)
+        c = Mid$(s, i, 1)
+        If HtmlIsSpace(Asc(c)) Then
+            sp = 1
+        Else
+            If sp Then r = r + " "
+            sp = 0
+            r = r + c
+        End If
+    Next i
+    LayFragText = r
+End Function
+
+' --- 表示用 ---
+
+Function LayRectText(x As Long, y As Long, w As Long, h As Long) As String
+    LayRectText = StyNum$(x) + "," + StyNum$(y) + " " + StyNum$(w) + "x" + StyNum$(h)
+End Function
+
+' ブロックを全部 " | " でつないで書く   body 0,0 800x40 | p 0,0 800x20
+Function LayBoxesText() As String
+    Dim s As String, b As Long
+    s = ""
+    For b = 1 To LayBoxCount
+        If b > 1 Then s = s + " | "
+        s = s + DomTag[LayBoxNode[b]] + " " + LayRectText(LayBoxX[b], LayBoxY[b], LayBoxW[b], LayBoxH[b])
+    Next b
+    LayBoxesText = s
+End Function
+
+' 文字のかたまりを全部 " | " でつないで書く   [hello world] 0,0 88x20
+Function LayFragsText() As String
+    Dim s As String, f As Long
+    s = ""
+    For f = 1 To LayFragCount
+        If f > 1 Then s = s + " | "
+        s = s + "[" + LayFragText(f) + "] " + LayRectText(LayFragX[f], LayFragY[f], LayFragW[f], LayFragH[f])
+    Next f
+    LayFragsText = s
+End Function
+
+' --- 位置から探す ---
+
+' ページの (x, y) にある文字のかたまり。なければ 0
+Function LayHitFrag(x As Long, y As Long) As Long
+    Dim f As Long
+    LayHitFrag = 0
+    For f = 1 To LayFragCount
+        If x >= LayFragX[f] And x < LayFragX[f] + LayFragW[f] Then
+            If y >= LayFragY[f] And y < LayFragY[f] + LayFragH[f] Then
+                LayHitFrag = f
+                Exit Function
+            End If
+        End If
+    Next f
+End Function
+
+' 要素 n がページのどの高さから始まるか（ブロックならその箱、インラインなら中の最初の文字）。
+' 見つからなければ -1
+Function LayNodeTop(n As Long) As Long
+    Dim b As Long, f As Long
+    LayNodeTop = -1
+    For b = 1 To LayBoxCount
+        If LayBoxNode[b] = n Then
+            LayNodeTop = LayBoxY[b]
+            Exit Function
+        End If
+    Next b
+    For f = 1 To LayFragCount
+        If DomIsInside(LayFragNode[f], n) Then
+            LayNodeTop = LayFragY[f]
+            Exit Function
+        End If
+    Next f
+End Function
+
+' ページの (x, y) を含む、いちばん内側のブロックの要素。なければ 0
+Function LayHitBox(x As Long, y As Long) As Long
+    Dim b As Long
+    LayHitBox = 0
+    For b = 1 To LayBoxCount
+        If x >= LayBoxX[b] And x < LayBoxX[b] + LayBoxW[b] And y >= LayBoxY[b] And y < LayBoxY[b] + LayBoxH[b] Then
+            LayHitBox = LayBoxNode[b]       ' 後の箱ほど内側（親より子が後に作られる）
+        End If
+    Next b
+End Function
