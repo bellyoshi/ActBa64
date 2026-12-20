@@ -1,0 +1,353 @@
+' Form.sbp - フォームの部品を集め、送る中身を作る
+'   Url.sbp / HtmlToken.sbp / Dom.sbp を先に #include しておくこと
+'   （ウィンドウには触らない。画面の部品は browser.abp が作る）
+'
+'   FormKindOf(n)          要素 n がフォームの部品なら、その種類（FORM_K_*）。違えば 0
+'   FormScan(doc)          ページの部品を DOM の順に集める（部品 i = 1 .. FormCtlCount）
+'     FormCtlNode[i]       部品の要素        FormCtlKind[i]  種類
+'     FormCtlForm[i]       入っている <form>（なければ 0）
+'     FormCtlText[i]       文字の欄の今の値（textarea も）
+'     FormCtlChecked[i]    チェックボックス・ラジオボタンが選ばれていれば 1
+'     FormCtlSelected[i]   <select> で選んでいる <option> の要素
+'     FormCtlOfNode[n]     要素 n の部品の番号（部品でなければ 0）
+'   FormLabel(i)           ボタンに出す文字
+'   FormSetRadio(i)        ラジオボタン i を選ぶ（同じ name の、同じフォームのほかは外す）
+'   FormReset(form)        フォームの部品を最初の値に戻す
+'   FormBuildQuery(form, submitter)   送る中身 "name=value&..."（URL エンコード、UTF-8）
+'   FormPrepare(form, submitter, base)  送り先を決める。結果は FormMethod / FormUrl / FormBody
+'
+'   部品: <input>（text / password / search / email / url / tel / number / checkbox /
+'   radio / submit / reset / button / hidden）、<textarea>、<select>（<option>）、<button>。
+'   送るのは name のある部品だけ。チェックボックス・ラジオボタンは選ばれているものだけ、
+'   送信ボタンは押したものだけ。disabled の部品は送らない。
+
+Const FORM_K_TEXT = 1
+Const FORM_K_PASSWORD = 2
+Const FORM_K_TEXTAREA = 3
+Const FORM_K_CHECKBOX = 4
+Const FORM_K_RADIO = 5
+Const FORM_K_SUBMIT = 6
+Const FORM_K_RESET = 7
+Const FORM_K_BUTTON = 8
+Const FORM_K_HIDDEN = 9
+Const FORM_K_SELECT = 10
+
+Const FORM_MAX = 256
+
+Dim FormCtlCount As Long
+Dim FormCtlNode[FORM_MAX] As Long
+Dim FormCtlKind[FORM_MAX] As Long
+Dim FormCtlForm[FORM_MAX] As Long
+Dim FormCtlText[FORM_MAX] As String
+Dim FormCtlChecked[FORM_MAX] As Long
+Dim FormCtlSelected[FORM_MAX] As Long
+Dim FormCtlHwnd[FORM_MAX] As HWND      ' browser.abp が作った画面の部品（なければ 0）
+Dim FormCtlOfNode[DOM_MAX_NODES] As Long
+
+Dim FormMethod As String
+Dim FormUrl As String
+Dim FormBody As String
+
+Function FormKindOf(n As Long) As Long
+    Dim t As String
+    FormKindOf = 0
+    If n = 0 Then Exit Function
+    If DomKind[n] <> DOM_ELEMENT Then Exit Function
+    Select Case DomTag[n]
+    Case "textarea"
+        FormKindOf = FORM_K_TEXTAREA
+    Case "select"
+        FormKindOf = FORM_K_SELECT
+    Case "button"
+        t = Lower$(DomGetAttr(n, "type"))
+        If t = "button" Then
+            FormKindOf = FORM_K_BUTTON
+        ElseIf t = "reset" Then
+            FormKindOf = FORM_K_RESET
+        Else
+            FormKindOf = FORM_K_SUBMIT
+        End If
+    Case "input"
+        t = Lower$(DomGetAttr(n, "type"))
+        Select Case t
+        Case "", "text", "search", "email", "url", "tel", "number"
+            FormKindOf = FORM_K_TEXT
+        Case "password"
+            FormKindOf = FORM_K_PASSWORD
+        Case "checkbox"
+            FormKindOf = FORM_K_CHECKBOX
+        Case "radio"
+            FormKindOf = FORM_K_RADIO
+        Case "submit"
+            FormKindOf = FORM_K_SUBMIT
+        Case "reset"
+            FormKindOf = FORM_K_RESET
+        Case "button"
+            FormKindOf = FORM_K_BUTTON
+        Case "hidden"
+            FormKindOf = FORM_K_HIDDEN
+        Case Else
+            FormKindOf = FORM_K_TEXT       ' date などは、まだ文字の欄にする
+        End Select
+    End Select
+End Function
+
+' 文字の欄（1 行・パスワード・複数行）か
+Function FormIsTextKind(k As Long) As Long
+    FormIsTextKind = 0
+    If k = FORM_K_TEXT Or k = FORM_K_PASSWORD Or k = FORM_K_TEXTAREA Then FormIsTextKind = 1
+End Function
+
+' ボタン（自分で描くもの）か
+Function FormIsButtonKind(k As Long) As Long
+    FormIsButtonKind = 0
+    If k = FORM_K_SUBMIT Or k = FORM_K_RESET Or k = FORM_K_BUTTON Then FormIsButtonKind = 1
+End Function
+
+' <select> の i 番目（0 から）の <option>（<optgroup> の中も数える）。なければ 0
+Function FormOptionAt(sel As Long, index As Long) As Long
+    Dim c As Long, g As Long, k As Long
+    FormOptionAt = 0
+    k = 0
+    c = DomFirstChild[sel]
+    While c <> 0
+        If DomKind[c] = DOM_ELEMENT Then
+            If DomTag[c] = "option" Then
+                If k = index Then
+                    FormOptionAt = c
+                    Exit Function
+                End If
+                k = k + 1
+            ElseIf DomTag[c] = "optgroup" Then
+                g = DomFirstChild[c]
+                While g <> 0
+                    If DomKind[g] = DOM_ELEMENT And DomTag[g] = "option" Then
+                        If k = index Then
+                            FormOptionAt = g
+                            Exit Function
+                        End If
+                        k = k + 1
+                    End If
+                    g = DomNext[g]
+                Wend
+            End If
+        End If
+        c = DomNext[c]
+    Wend
+End Function
+
+' <option> の送る値（value 属性、なければ中の文字）
+Function FormOptionValue(opt As Long) As String
+    If DomHasAttr(opt, "value") Then
+        FormOptionValue = DomGetAttr(opt, "value")
+    Else
+        FormOptionValue = DomTextContent(opt)
+    End If
+End Function
+
+' 部品 i を最初の値にする
+Sub FormInitValue(i As Long)
+    Dim n As Long, k As Long, opt As Long
+    n = FormCtlNode[i]
+    FormCtlText[i] = ""
+    FormCtlChecked[i] = 0
+    FormCtlSelected[i] = 0
+    Select Case FormCtlKind[i]
+    Case FORM_K_TEXTAREA
+        FormCtlText[i] = DomRawText(n)
+        ' 最初の改行は捨てる（HTML の決まり）
+        If Left$(FormCtlText[i], 1) = Chr$(10) Then FormCtlText[i] = Mid$(FormCtlText[i], 2)
+    Case FORM_K_CHECKBOX, FORM_K_RADIO
+        FormCtlChecked[i] = DomHasAttr(n, "checked")
+    Case FORM_K_SELECT
+        ' selected の付いた option、なければ最初の option
+        FormCtlSelected[i] = FormOptionAt(n, 0)
+        k = 0
+        opt = FormOptionAt(n, 0)
+        While opt <> 0
+            If DomHasAttr(opt, "selected") Then FormCtlSelected[i] = opt
+            k = k + 1
+            opt = FormOptionAt(n, k)
+        Wend
+    Case Else
+        FormCtlText[i] = DomGetAttr(n, "value")
+    End Select
+End Sub
+
+Sub FormScan(doc As Long)
+    Dim n As Long, k As Long, i As Long
+    FormCtlCount = 0
+    For n = 1 To DomCount
+        FormCtlOfNode[n] = 0
+        k = FormKindOf(n)
+        If k <> 0 And FormCtlCount < FORM_MAX Then
+            FormCtlCount = FormCtlCount + 1
+            i = FormCtlCount
+            FormCtlNode[i] = n
+            FormCtlKind[i] = k
+            FormCtlForm[i] = DomClosest(n, "form")
+            FormCtlHwnd[i] = 0
+            FormCtlOfNode[n] = i
+            FormInitValue(i)
+        End If
+    Next n
+    ' ラジオボタンは同じ name で 1 つだけ（checked が 2 つあれば、あとのものが勝つ）
+    For i = 1 To FormCtlCount
+        If FormCtlKind[i] = FORM_K_RADIO And DomHasAttr(FormCtlNode[i], "checked") Then FormSetRadio(i)
+    Next i
+End Sub
+
+Function FormLabel(i As Long) As String
+    FormLabel = FormLabelOfNode(FormCtlNode[i])
+End Function
+
+' ボタンの要素 n に出す文字（<button> は中の文字、<input> は value か既定の文字）
+Function FormLabelOfNode(n As Long) As String
+    Dim k As Long
+    If DomTag[n] = "button" Then
+        FormLabelOfNode = DomTextContent(n)
+        Exit Function
+    End If
+    k = FormKindOf(n)
+    If DomHasAttr(n, "value") Then
+        FormLabelOfNode = DomGetAttr(n, "value")
+    ElseIf k = FORM_K_SUBMIT Then
+        FormLabelOfNode = "送信"
+    ElseIf k = FORM_K_RESET Then
+        FormLabelOfNode = "リセット"
+    Else
+        FormLabelOfNode = ""
+    End If
+End Function
+
+Sub FormSetRadio(i As Long)
+    Dim j As Long, name As String
+    name = DomGetAttr(FormCtlNode[i], "name")
+    For j = 1 To FormCtlCount
+        If FormCtlKind[j] = FORM_K_RADIO And FormCtlForm[j] = FormCtlForm[i] Then
+            If DomGetAttr(FormCtlNode[j], "name") = name Then FormCtlChecked[j] = 0
+        End If
+    Next j
+    FormCtlChecked[i] = 1
+End Sub
+
+Sub FormReset(form As Long)
+    Dim i As Long
+    For i = 1 To FormCtlCount
+        If FormCtlForm[i] = form Then FormInitValue(i)
+    Next i
+    For i = 1 To FormCtlCount
+        If FormCtlForm[i] = form And FormCtlKind[i] = FORM_K_RADIO And DomHasAttr(FormCtlNode[i], "checked") Then FormSetRadio(i)
+    Next i
+End Sub
+
+' application/x-www-form-urlencoded にする: 英数字と * - . _ はそのまま、空白は +、
+' ほかは UTF-8 のバイトごとに %XX。改行は CRLF にそろえる
+Function FormEncode(s As String) As String
+    Dim r As String, p As *Byte, i As Long, c As Long, h As String
+    r = ""
+    p = StrPtr(s)
+    For i = 0 To Len(s) - 1
+        c = p[i]
+        If (c >= &H30 And c <= &H39) Or (c >= &H41 And c <= &H5A) Or (c >= &H61 And c <= &H7A) Or c = &H2A Or c = &H2D Or c = &H2E Or c = &H5F Then
+            r = r + Chr$(c)
+        ElseIf c = 32 Then
+            r = r + "+"
+        ElseIf c = 10 Then
+            ' LF は CRLF に（前に CR があればそのまま）
+            If i = 0 Then
+                r = r + "%0D%0A"
+            ElseIf p[i - 1] <> 13 Then
+                r = r + "%0D%0A"
+            Else
+                r = r + "%0A"
+            End If
+        Else
+            h = Hex$(c)
+            If Len(h) < 2 Then h = "0" + h
+            r = r + "%" + h
+        End If
+    Next i
+    FormEncode = r
+End Function
+
+Function FormBuildQuery(form As Long, submitter As Long) As String
+    Dim q As String, i As Long, n As Long, k As Long, name As String, value As String, include As Long
+    q = ""
+    For i = 1 To FormCtlCount
+        n = FormCtlNode[i]
+        k = FormCtlKind[i]
+        name = DomGetAttr(n, "name")
+        include = 0
+        If FormCtlForm[i] = form And Len(name) > 0 And DomHasAttr(n, "disabled") = 0 Then
+            Select Case k
+            Case FORM_K_TEXT, FORM_K_PASSWORD, FORM_K_TEXTAREA, FORM_K_HIDDEN
+                value = FormCtlText[i]
+                include = 1
+            Case FORM_K_CHECKBOX, FORM_K_RADIO
+                If FormCtlChecked[i] Then
+                    value = "on"
+                    If DomHasAttr(n, "value") Then value = DomGetAttr(n, "value")
+                    include = 1
+                End If
+            Case FORM_K_SELECT
+                If FormCtlSelected[i] <> 0 Then
+                    value = FormOptionValue(FormCtlSelected[i])
+                    include = 1
+                End If
+            Case FORM_K_SUBMIT
+                If n = submitter Then
+                    value = FormLabel(i)
+                    If DomTag[n] = "button" Then value = DomGetAttr(n, "value")
+                    include = 1
+                End If
+            End Select
+        End If
+        If include Then
+            If Len(q) > 0 Then q = q + "&"
+            q = q + FormEncode(name) + "=" + FormEncode(value)
+        End If
+    Next i
+    FormBuildQuery = q
+End Function
+
+' フォームの送り先を決める。base は今のページの URL
+Sub FormPrepare(form As Long, submitter As Long, base As String)
+    Dim action As String, q As Long, query As String
+    FormMethod = "GET"
+    If Lower$(DomGetAttr(form, "method")) = "post" Then FormMethod = "POST"
+    ' 押したボタンの formaction / formmethod が先
+    If submitter <> 0 Then
+        If DomHasAttr(submitter, "formmethod") Then
+            FormMethod = "GET"
+            If Lower$(DomGetAttr(submitter, "formmethod")) = "post" Then FormMethod = "POST"
+        End If
+    End If
+    action = DomGetAttr(form, "action")
+    If submitter <> 0 Then
+        If DomHasAttr(submitter, "formaction") Then action = DomGetAttr(submitter, "formaction")
+    End If
+    FormUrl = UrlResolve(base, action)
+    query = FormBuildQuery(form, submitter)
+    If FormMethod = "GET" Then
+        ' GET は action の ? のあとを、フォームの中身に入れ替える
+        q = InStr(1, FormUrl, "?")
+        If q > 0 Then FormUrl = Left$(FormUrl, q - 1)
+        FormUrl = FormUrl + "?" + query
+        FormBody = ""
+    Else
+        FormBody = query
+    End If
+End Sub
+
+' フォームの最初の送信ボタン（Enter で送るとき）。なければ 0
+Function FormDefaultButton(form As Long) As Long
+    Dim i As Long
+    FormDefaultButton = 0
+    For i = 1 To FormCtlCount
+        If FormCtlForm[i] = form And FormCtlKind[i] = FORM_K_SUBMIT Then
+            FormDefaultButton = FormCtlNode[i]
+            Exit Function
+        End If
+    Next i
+End Function
