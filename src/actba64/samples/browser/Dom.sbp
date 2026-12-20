@@ -1,0 +1,789 @@
+' Dom.sbp - HTML のトークンから DOM のツリーを作る（ツリー構築）
+'   HtmlToken.sbp を先に #include しておくこと
+'
+'   DomParse(html)  HTML を読んで DOM を作り、ドキュメントのノード番号を返す
+'
+'   ノードは番号（1 から）で表す。0 は「ない」。ノードの中身は配列に入る。
+'     DomKind[n]        DOM_DOCUMENT / DOM_ELEMENT / DOM_TEXT
+'     DomTag[n]         要素のタグ名（小文字）
+'     DomText[n]        テキストノードの文字
+'     DomParent[n]      親
+'     DomFirstChild[n]  最初の子    DomLastChild[n]  最後の子
+'     DomPrev[n]        前の兄弟    DomNext[n]       次の兄弟
+'     DomGetAttr(n, name)  要素の属性の値（なければ ""）
+'   New で作ったオブジェクトの中の String は GC に消されることがあるので、
+'   オブジェクトではなくグローバルの配列にしている。
+'
+'   しくみ（本や HTML の仕様と同じ考え方）:
+'   - 「挿入モード」を持ち、トークンが来るたびに今のモードで扱いを決める。
+'       INITIAL → BEFORE_HTML → BEFORE_HEAD → IN_HEAD → AFTER_HEAD
+'       → IN_BODY → AFTER_BODY → AFTER_AFTER_BODY
+'     <html> <head> <body> が書いていなくても、ここで補って作る。
+'   - 「開いている要素のスタック」を持つ。開始タグで要素を作って積み、
+'     終了タグで同じ名前の要素までを下ろす。新しいノードはスタックの
+'     いちばん上（今の要素）の最後の子になる。
+'
+'   本との違い・まだしないこと:
+'   - 本は決まったいくつかのタグだけを扱うが、ここではどのタグでも要素にする。
+'   - <br> <img> <meta> などの空要素と <x/> は、作るだけでスタックに積まない。
+'   - <p> を開いたまま <p> <div> <h1> <ul> などが来たら、その <p> を閉じる。
+'     <li> <dt> <dd> も、開いている同じものを閉じる。<option> <optgroup> は開いている <option> を閉じる。
+'   - 表（table）の特別な扱い、formatting 要素の作り直し（adoption agency）はしない。
+
+Const DOM_DOCUMENT = 1
+Const DOM_ELEMENT = 2
+Const DOM_TEXT = 3
+
+Const DOM_MAX_NODES = 20000
+Const DOM_MAX_ATTRS = 20000
+Const DOM_MAX_DEPTH = 512
+
+' 挿入モード
+Const DOM_M_INITIAL = 1
+Const DOM_M_BEFORE_HTML = 2
+Const DOM_M_BEFORE_HEAD = 3
+Const DOM_M_IN_HEAD = 4
+Const DOM_M_AFTER_HEAD = 5
+Const DOM_M_IN_BODY = 6
+Const DOM_M_AFTER_BODY = 7
+Const DOM_M_AFTER_AFTER_BODY = 8
+
+Dim DomCount As Long
+Dim DomKind[DOM_MAX_NODES] As Long
+Dim DomTag[DOM_MAX_NODES] As String
+Dim DomText[DOM_MAX_NODES] As String
+Dim DomParent[DOM_MAX_NODES] As Long
+Dim DomFirstChild[DOM_MAX_NODES] As Long
+Dim DomLastChild[DOM_MAX_NODES] As Long
+Dim DomPrev[DOM_MAX_NODES] As Long
+Dim DomNext[DOM_MAX_NODES] As Long
+Dim DomAttrFirst[DOM_MAX_NODES] As Long
+Dim DomAttrNum[DOM_MAX_NODES] As Long
+
+Dim DomAttrCount As Long
+Dim DomAttrNameAt[DOM_MAX_ATTRS] As String
+Dim DomAttrValueAt[DOM_MAX_ATTRS] As String
+
+Dim DomError As String     ' ノードが多すぎたときなど。なければ ""
+
+Dim g_domStack[DOM_MAX_DEPTH] As Long
+Dim g_domTop As Long       ' スタックに積んだ数（g_domStack[1] .. g_domStack[g_domTop]）
+Dim g_domMode As Long
+Dim g_domDoc As Long
+Dim g_domHtml As Long
+Dim g_domHead As Long
+Dim g_domBody As Long
+
+' ノードを作る（まだツリーにはつながない）
+Function DomNewNode(kind As Long) As Long
+    Dim n As Long
+    DomNewNode = 0
+    If DomCount >= DOM_MAX_NODES Then
+        DomError = "ノードが多すぎます（" + Str$(DOM_MAX_NODES) + " 個まで）"
+        Exit Function
+    End If
+    DomCount = DomCount + 1
+    n = DomCount
+    DomKind[n] = kind
+    DomTag[n] = ""
+    DomText[n] = ""
+    DomParent[n] = 0
+    DomFirstChild[n] = 0
+    DomLastChild[n] = 0
+    DomPrev[n] = 0
+    DomNext[n] = 0
+    DomAttrFirst[n] = 0
+    DomAttrNum[n] = 0
+    DomNewNode = n
+End Function
+
+' child を parent の最後の子にする
+Sub DomAppendChild(parent As Long, child As Long)
+    Dim last As Long
+    If parent = 0 Or child = 0 Then Exit Sub
+    last = DomLastChild[parent]
+    DomParent[child] = parent
+    DomPrev[child] = last
+    DomNext[child] = 0
+    If last = 0 Then
+        DomFirstChild[parent] = child
+    Else
+        DomNext[last] = child
+    End If
+    DomLastChild[parent] = child
+End Sub
+
+Function DomGetAttr(n As Long, name As String) As String
+    Dim i As Long, key As String
+    DomGetAttr = ""
+    If n = 0 Then Exit Function
+    key = Lower$(name)
+    For i = DomAttrFirst[n] To DomAttrFirst[n] + DomAttrNum[n] - 1
+        If DomAttrNameAt[i] = key Then
+            DomGetAttr = DomAttrValueAt[i]
+            Exit Function
+        End If
+    Next i
+End Function
+
+' スタックのいちばん上（今の要素）
+Function DomCurrent() As Long
+    If g_domTop = 0 Then
+        DomCurrent = g_domDoc
+    Else
+        DomCurrent = g_domStack[g_domTop]
+    End If
+End Function
+
+Sub DomPush(n As Long)
+    If n = 0 Then Exit Sub
+    If g_domTop >= DOM_MAX_DEPTH Then
+        DomError = "入れ子が深すぎます（" + Str$(DOM_MAX_DEPTH) + " 段まで）"
+        Exit Sub
+    End If
+    g_domTop = g_domTop + 1
+    g_domStack[g_domTop] = n
+End Sub
+
+Sub DomPop()
+    If g_domTop > 0 Then g_domTop = g_domTop - 1
+End Sub
+
+' 要素を作って今の要素の子にする。withAttrs が 1 なら今のトークン（開始タグ）の属性を写す。
+' 積むかどうかは呼ぶ側で決める
+Function DomInsertElement(tag As String, withAttrs As Long) As Long
+    Dim n As Long, i As Long
+    n = DomNewNode(DOM_ELEMENT)
+    DomInsertElement = n
+    If n = 0 Then Exit Function
+    DomTag[n] = tag
+    DomAttrFirst[n] = DomAttrCount + 1
+    If withAttrs = 0 Then
+        DomAppendChild(DomCurrent(), n)
+        Exit Function
+    End If
+    For i = 0 To HtmlAttrCount - 1
+        If DomAttrCount < DOM_MAX_ATTRS Then
+            DomAttrCount = DomAttrCount + 1
+            DomAttrNameAt[DomAttrCount] = HtmlAttrName[i]
+            DomAttrValueAt[DomAttrCount] = HtmlAttrValue[i]
+            DomAttrNum[n] = DomAttrNum[n] + 1
+        End If
+    Next i
+    DomAppendChild(DomCurrent(), n)
+End Function
+
+' 文字を今の要素に足す。最後の子がテキストならそこにつなげる
+Sub DomInsertText(s As String)
+    Dim cur As Long, last As Long, n As Long
+    cur = DomCurrent()
+    last = DomLastChild[cur]
+    If last <> 0 Then
+        If DomKind[last] = DOM_TEXT Then
+            DomText[last] = DomText[last] + s
+            Exit Sub
+        End If
+    End If
+    n = DomNewNode(DOM_TEXT)
+    If n = 0 Then Exit Sub
+    DomText[n] = s
+    DomAppendChild(cur, n)
+End Sub
+
+Function DomIsSpaces(s As String) As Long
+    Dim i As Long
+    DomIsSpaces = 0
+    For i = 1 To Len(s)
+        If HtmlIsSpace(Asc(Mid$(s, i, 1))) = 0 Then Exit Function
+    Next i
+    DomIsSpaces = 1
+End Function
+
+' 中身を持たない要素（空要素）か
+Function DomIsVoid(tag As String) As Long
+    DomIsVoid = 0
+    Select Case tag
+    Case "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"
+        DomIsVoid = 1
+    End Select
+End Function
+
+' 開いている <p> を閉じる開始タグか
+Function DomClosesP(tag As String) As Long
+    DomClosesP = 0
+    Select Case tag
+    Case "address", "article", "aside", "blockquote", "center", "details", "dialog", "dir", "div", "dl", "fieldset", "figcaption", "figure", "footer", "header", "hgroup", "main", "menu", "nav", "ol", "p", "section", "summary", "ul", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "listing", "form", "table", "hr", "li", "dd", "dt"
+        DomClosesP = 1
+    End Select
+End Function
+
+Function DomIsHeading(tag As String) As Long
+    DomIsHeading = 0
+    Select Case tag
+    Case "h1", "h2", "h3", "h4", "h5", "h6"
+        DomIsHeading = 1
+    End Select
+End Function
+
+' スタックの上から探して、stopTags（"|ul|ol|" の形）に当たる前に tag があれば、その位置を返す。なければ 0
+Function DomFindOpen(tag As String, stopTags As String) As Long
+    Dim i As Long, t As String
+    DomFindOpen = 0
+    For i = g_domTop To 1 Step -1
+        t = DomTag[g_domStack[i]]
+        If t = tag Then
+            DomFindOpen = i
+            Exit Function
+        End If
+        If InStr(1, stopTags, "|" + t + "|") > 0 Then Exit Function
+    Next i
+End Function
+
+' スタックの pos 段目までを下ろす（pos 段目の要素も下ろす）
+Sub DomPopTo(pos As Long)
+    If pos > 0 Then g_domTop = pos - 1
+End Sub
+
+' <p> がスコープの中に開いていれば閉じる
+Sub DomCloseP()
+    DomPopTo(DomFindOpen("p", "|html|body|table|td|th|caption|button|marquee|object|applet|"))
+End Sub
+
+' IN_BODY での開始タグ
+Sub DomBodyStartTag()
+    Dim tag As String, n As Long, pos As Long
+    tag = HtmlTokTag
+    Select Case tag
+    Case "html", "body", "head"
+        Exit Sub          ' 2 つ目の <html> <body> <head> は無視する
+    End Select
+
+    If DomClosesP(tag) Then DomCloseP()
+    If DomIsHeading(tag) Then
+        ' <h1> の中で <h2> が来たら、<h1> を閉じる
+        If DomIsHeading(DomTag[DomCurrent()]) Then DomPop()
+    End If
+    ' <option> と <optgroup> は、開いている <option>（と <optgroup>）を閉じる
+    If tag = "option" Or tag = "optgroup" Then
+        If DomTag[DomCurrent()] = "option" Then DomPop()
+        If tag = "optgroup" And DomTag[DomCurrent()] = "optgroup" Then DomPop()
+    End If
+    If tag = "li" Then
+        DomPopTo(DomFindOpen("li", "|ul|ol|html|body|table|"))
+    ElseIf tag = "dt" Or tag = "dd" Then
+        pos = DomFindOpen("dt", "|dl|html|body|table|")
+        If pos = 0 Then pos = DomFindOpen("dd", "|dl|html|body|table|")
+        DomPopTo(pos)
+    End If
+
+    n = DomInsertElement(tag, 1)
+    If DomIsVoid(tag) = 0 And HtmlTokSelfClosing = 0 Then DomPush(n)
+End Sub
+
+' IN_BODY での終了タグ
+Sub DomBodyEndTag()
+    Dim tag As String, pos As Long
+    tag = HtmlTokTag
+    If tag = "body" Then
+        g_domMode = DOM_M_AFTER_BODY
+        Exit Sub
+    End If
+    ' 同じ名前の開いている要素まで下ろす。なければ無視する
+    pos = DomFindOpen(tag, "|html|")
+    If pos > 0 Then DomPopTo(pos)
+End Sub
+
+' 今のトークンを今のモードで扱う。もう一度別のモードで扱うときは 1 を返す
+Function DomStep() As Long
+    Dim kind As Long, n As Long
+    DomStep = 0
+    kind = HtmlTokKind
+
+    Select Case g_domMode
+    Case DOM_M_INITIAL
+        If kind = HTML_TOK_TEXT Then
+            If DomIsSpaces(HtmlTokText) Then Exit Function
+        End If
+        g_domMode = DOM_M_BEFORE_HTML
+        DomStep = 1
+
+    Case DOM_M_BEFORE_HTML
+        If kind = HTML_TOK_TEXT Then
+            If DomIsSpaces(HtmlTokText) Then Exit Function
+        End If
+        If kind = HTML_TOK_START And HtmlTokTag = "html" Then
+            g_domHtml = DomInsertElement("html", 1)
+            DomPush(g_domHtml)
+            g_domMode = DOM_M_BEFORE_HEAD
+            Exit Function
+        End If
+        ' <html> がなければ作って、このトークンはもう一度
+        g_domHtml = DomInsertElement("html", 0)
+        DomPush(g_domHtml)
+        g_domMode = DOM_M_BEFORE_HEAD
+        DomStep = 1
+
+    Case DOM_M_BEFORE_HEAD
+        If kind = HTML_TOK_TEXT Then
+            If DomIsSpaces(HtmlTokText) Then Exit Function
+        End If
+        If kind = HTML_TOK_START And HtmlTokTag = "head" Then
+            g_domHead = DomInsertElement("head", 1)
+            DomPush(g_domHead)
+            g_domMode = DOM_M_IN_HEAD
+            Exit Function
+        End If
+        g_domHead = DomInsertElement("head", 0)
+        DomPush(g_domHead)
+        g_domMode = DOM_M_IN_HEAD
+        DomStep = 1
+
+    Case DOM_M_IN_HEAD
+        If kind = HTML_TOK_TEXT Then
+            If DomCurrent() <> g_domHead Then
+                DomInsertText(HtmlTokText)      ' <title> <style> <script> の中身
+                Exit Function
+            End If
+            If DomIsSpaces(HtmlTokText) Then Exit Function
+        ElseIf kind = HTML_TOK_START Then
+            Select Case HtmlTokTag
+            Case "title", "style", "script", "noscript"
+                n = DomInsertElement(HtmlTokTag, 1)
+                If HtmlTokSelfClosing = 0 Then DomPush(n)
+                Exit Function
+            Case "meta", "link", "base"
+                DomInsertElement(HtmlTokTag, 1)
+                Exit Function
+            End Select
+        ElseIf kind = HTML_TOK_END Then
+            If HtmlTokTag = "head" Then
+                DomPopTo(DomFindOpen("head", "|html|"))
+                g_domMode = DOM_M_AFTER_HEAD
+                Exit Function
+            End If
+            If DomCurrent() <> g_domHead Then
+                If DomTag[DomCurrent()] = HtmlTokTag Then DomPop()
+                Exit Function
+            End If
+            If HtmlTokTag <> "body" And HtmlTokTag <> "html" Then Exit Function
+        End If
+        ' head に入らないものが来た: </head> があったことにして、もう一度
+        DomPopTo(DomFindOpen("head", "|html|"))
+        g_domMode = DOM_M_AFTER_HEAD
+        DomStep = 1
+
+    Case DOM_M_AFTER_HEAD
+        If kind = HTML_TOK_TEXT Then
+            If DomIsSpaces(HtmlTokText) Then Exit Function
+        End If
+        If kind = HTML_TOK_START And HtmlTokTag = "body" Then
+            g_domBody = DomInsertElement("body", 1)
+            DomPush(g_domBody)
+            g_domMode = DOM_M_IN_BODY
+            Exit Function
+        End If
+        g_domBody = DomInsertElement("body", 0)
+        DomPush(g_domBody)
+        g_domMode = DOM_M_IN_BODY
+        DomStep = 1
+
+    Case DOM_M_IN_BODY
+        Select Case kind
+        Case HTML_TOK_TEXT
+            DomInsertText(HtmlTokText)
+        Case HTML_TOK_START
+            DomBodyStartTag()
+        Case HTML_TOK_END
+            If HtmlTokTag = "html" Then
+                g_domMode = DOM_M_AFTER_BODY
+                DomStep = 1
+            Else
+                DomBodyEndTag()
+            End If
+        End Select
+
+    Case DOM_M_AFTER_BODY
+        If kind = HTML_TOK_TEXT Then
+            If DomIsSpaces(HtmlTokText) Then Exit Function
+        End If
+        If kind = HTML_TOK_END And HtmlTokTag = "html" Then
+            g_domMode = DOM_M_AFTER_AFTER_BODY
+            Exit Function
+        End If
+        ' </body> のあとに中身が来た: body に戻ってもう一度
+        g_domMode = DOM_M_IN_BODY
+        DomStep = 1
+
+    Case DOM_M_AFTER_AFTER_BODY
+        If kind = HTML_TOK_TEXT Then
+            If DomIsSpaces(HtmlTokText) Then Exit Function
+        End If
+        g_domMode = DOM_M_IN_BODY
+        DomStep = 1
+    End Select
+End Function
+
+Function DomParse(html As String) As Long
+    Dim kind As Long, again As Long
+
+    DomCount = 0
+    DomAttrCount = 0
+    DomError = ""
+    g_domTop = 0
+    g_domHtml = 0
+    g_domHead = 0
+    g_domBody = 0
+    g_domDoc = DomNewNode(DOM_DOCUMENT)
+    g_domMode = DOM_M_INITIAL
+
+    HtmlTokInit(html)
+    While 1
+        kind = HtmlTokNext()
+        If kind = HTML_TOK_EOF Then Exit While
+        again = 1
+        While again
+            again = DomStep()
+        Wend
+        If Len(DomError) > 0 Then Exit While
+    Wend
+
+    ' 空の HTML や本文のない HTML でも html / head / body はそろえる
+    If g_domHtml = 0 Then
+        g_domTop = 0
+        g_domHtml = DomInsertElement("html", 0)
+        DomPush(g_domHtml)
+    End If
+    If g_domHead = 0 Then
+        g_domTop = 1
+        g_domHead = DomInsertElement("head", 0)
+    End If
+    If g_domBody = 0 Then
+        g_domTop = 1
+        g_domBody = DomInsertElement("body", 0)
+    End If
+
+    DomParse = g_domDoc
+End Function
+
+' 表示用: 文字の中の改行などを \n にする
+Function DomEscape(s As String) As String
+    Dim r As String, i As Long, c As String
+    r = ""
+    For i = 1 To Len(s)
+        c = Mid$(s, i, 1)
+        If c = Chr$(10) Then
+            r = r + "\n"
+        ElseIf c = Chr$(13) Then
+            r = r + "\r"
+        ElseIf c = Chr$(9) Then
+            r = r + "\t"
+        Else
+            r = r + c
+        End If
+    Next i
+    DomEscape = r
+End Function
+
+' n とその子孫を 1 行で書く（テスト用）
+'   要素は tag(子 子 ...)、属性があれば tag[a=x b=y](...)、テキストは "文字"
+'   例: html(head(title("T")) body(p[class=x]("hi")))
+Function DomToString(n As Long) As String
+    Dim s As String, c As Long, i As Long, first As Long
+    If n = 0 Then
+        DomToString = ""
+        Exit Function
+    End If
+    If DomKind[n] = DOM_TEXT Then
+        DomToString = Chr$(34) + DomEscape(DomText[n]) + Chr$(34)
+        Exit Function
+    End If
+    s = ""
+    If DomKind[n] = DOM_ELEMENT Then
+        s = DomTag[n]
+        If DomAttrNum[n] > 0 Then
+            s = s + "["
+            For i = DomAttrFirst[n] To DomAttrFirst[n] + DomAttrNum[n] - 1
+                If i > DomAttrFirst[n] Then s = s + " "
+                s = s + DomAttrNameAt[i] + "=" + DomAttrValueAt[i]
+            Next i
+            s = s + "]"
+        End If
+        s = s + "("
+    End If
+    c = DomFirstChild[n]
+    first = 1
+    While c <> 0
+        If first = 0 Then s = s + " "
+        s = s + DomToString(c)
+        first = 0
+        c = DomNext[c]
+    Wend
+    If DomKind[n] = DOM_ELEMENT Then s = s + ")"
+    DomToString = s
+End Function
+
+' n とその子孫を字下げしたツリーで表示する
+Sub DomPrintTree(n As Long, depth As Long)
+    Dim pad As String, c As Long, i As Long, s As String
+    pad = Space$(depth * 2)
+    Select Case DomKind[n]
+    Case DOM_DOCUMENT
+        Print pad + "#document"
+    Case DOM_ELEMENT
+        s = "<" + DomTag[n]
+        For i = DomAttrFirst[n] To DomAttrFirst[n] + DomAttrNum[n] - 1
+            s = s + " " + DomAttrNameAt[i] + "=" + Chr$(34) + DomAttrValueAt[i] + Chr$(34)
+        Next i
+        Print pad + s + ">"
+    Case DOM_TEXT
+        Print pad + Chr$(34) + DomEscape(DomText[n]) + Chr$(34)
+    End Select
+    c = DomFirstChild[n]
+    While c <> 0
+        DomPrintTree(c, depth + 1)
+        c = DomNext[c]
+    Wend
+End Sub
+
+' n か、その親・先祖で、タグが tag のいちばん近い要素。なければ 0
+Function DomClosest(n As Long, tag As String) As Long
+    Dim c As Long
+    DomClosest = 0
+    c = n
+    While c <> 0
+        If DomKind[c] = DOM_ELEMENT And DomTag[c] = tag Then
+            DomClosest = c
+            Exit Function
+        End If
+        c = DomParent[c]
+    Wend
+End Function
+
+' n が ancestor か、その子孫なら 1
+Function DomIsInside(n As Long, ancestor As Long) As Long
+    Dim c As Long
+    DomIsInside = 0
+    c = n
+    While c <> 0
+        If c = ancestor Then
+            DomIsInside = 1
+            Exit Function
+        End If
+        c = DomParent[c]
+    Wend
+End Function
+
+' id 属性が name の要素。なければ 0
+Function DomFindById(name As String) As Long
+    Dim n As Long
+    DomFindById = 0
+    If Len(name) = 0 Then Exit Function
+    For n = 1 To DomCount
+        If DomKind[n] = DOM_ELEMENT Then
+            If DomGetAttr(n, "id") = name Then
+                DomFindById = n
+                Exit Function
+            End If
+        End If
+    Next n
+End Function
+
+' 要素 n に属性 name があるか（値が空でも 1）
+Function DomHasAttr(n As Long, name As String) As Long
+    Dim i As Long, key As String
+    DomHasAttr = 0
+    If n = 0 Then Exit Function
+    key = Lower$(name)
+    For i = DomAttrFirst[n] To DomAttrFirst[n] + DomAttrNum[n] - 1
+        If DomAttrNameAt[i] = key Then
+            DomHasAttr = 1
+            Exit Function
+        End If
+    Next i
+End Function
+
+' n の子孫の文字を全部つなげ、続いた空白を 1 つにして前後の空白を取る
+Function DomTextContent(n As Long) As String
+    Dim raw As String, r As String, i As Long, c As String, sp As Long
+    raw = DomRawText(n)
+    r = ""
+    sp = 0
+    For i = 1 To Len(raw)
+        c = Mid$(raw, i, 1)
+        If HtmlIsSpace(Asc(c)) Then
+            sp = 1
+        Else
+            If sp And Len(r) > 0 Then r = r + " "
+            sp = 0
+            r = r + c
+        End If
+    Next i
+    DomTextContent = r
+End Function
+
+Function DomRawText(n As Long) As String
+    Dim s As String, c As Long
+    If DomKind[n] = DOM_TEXT Then
+        DomRawText = DomText[n]
+        Exit Function
+    End If
+    s = ""
+    c = DomFirstChild[n]
+    While c <> 0
+        s = s + DomRawText(c)
+        c = DomNext[c]
+    Wend
+    DomRawText = s
+End Function
+
+' --- DOM を書きかえる（JavaScript から使う） ---
+
+' 要素を作る（まだどこにもつながない）
+Function DomCreateElement(tag As String) As Long
+    Dim n As Long
+    n = DomNewNode(DOM_ELEMENT)
+    DomCreateElement = n
+    If n = 0 Then Exit Function
+    DomTag[n] = Lower$(tag)
+    DomAttrFirst[n] = DomAttrCount + 1
+    DomAttrNum[n] = 0
+End Function
+
+Function DomCreateText(s As String) As Long
+    Dim n As Long
+    n = DomNewNode(DOM_TEXT)
+    DomCreateText = n
+    If n = 0 Then Exit Function
+    DomText[n] = s
+End Function
+
+' c を親から外す
+Sub DomDetach(c As Long)
+    Dim p As Long
+    p = DomParent[c]
+    If p = 0 Then Exit Sub
+    If DomPrev[c] <> 0 Then
+        DomNext[DomPrev[c]] = DomNext[c]
+    Else
+        DomFirstChild[p] = DomNext[c]
+    End If
+    If DomNext[c] <> 0 Then
+        DomPrev[DomNext[c]] = DomPrev[c]
+    Else
+        DomLastChild[p] = DomPrev[c]
+    End If
+    DomParent[c] = 0
+    DomPrev[c] = 0
+    DomNext[c] = 0
+End Sub
+
+' c を parent の最後の子にする（ほかの親についていたら、そこから外す）
+Sub DomAppend(parent As Long, c As Long)
+    If parent = 0 Or c = 0 Then Exit Sub
+    If DomIsInside(parent, c) Then Exit Sub      ' 自分の子孫にはつけられない
+    DomDetach(c)
+    DomAppendChild(parent, c)
+End Sub
+
+Sub DomRemoveChildren(n As Long)
+    While DomFirstChild[n] <> 0
+        DomDetach(DomFirstChild[n])
+    Wend
+End Sub
+
+' 中身を文字だけにする（textContent = s）
+Sub DomSetTextContent(n As Long, s As String)
+    DomRemoveChildren(n)
+    If Len(s) > 0 Then DomAppendChild(n, DomCreateText(s))
+End Sub
+
+' 属性を入れる（あれば書きかえ、なければ足す）
+Sub DomSetAttr(n As Long, name As String, value As String)
+    Dim i As Long, key As String, first As Long, num As Long
+    key = Lower$(name)
+    For i = DomAttrFirst[n] To DomAttrFirst[n] + DomAttrNum[n] - 1
+        If DomAttrNameAt[i] = key Then
+            DomAttrValueAt[i] = value
+            Exit Sub
+        End If
+    Next i
+    ' 属性は表の中で続いていないといけないので、最後になければ表の終わりに写す
+    first = DomAttrFirst[n]
+    num = DomAttrNum[n]
+    If num > 0 And first + num - 1 <> DomAttrCount Then
+        If DomAttrCount + num + 1 > DOM_MAX_ATTRS Then Exit Sub
+        For i = 0 To num - 1
+            DomAttrNameAt[DomAttrCount + 1 + i] = DomAttrNameAt[first + i]
+            DomAttrValueAt[DomAttrCount + 1 + i] = DomAttrValueAt[first + i]
+        Next i
+        DomAttrFirst[n] = DomAttrCount + 1
+        DomAttrCount = DomAttrCount + num
+    ElseIf num = 0 Then
+        DomAttrFirst[n] = DomAttrCount + 1
+    End If
+    If DomAttrCount >= DOM_MAX_ATTRS Then Exit Sub
+    DomAttrCount = DomAttrCount + 1
+    DomAttrNameAt[DomAttrCount] = key
+    DomAttrValueAt[DomAttrCount] = value
+    DomAttrNum[n] = DomAttrNum[n] + 1
+End Sub
+
+' 中身を HTML で入れかえる（innerHTML = html）。開始タグ・終了タグ・文字を、そのまま木にする
+Sub DomSetInnerHtml(n As Long, html As String)
+    Dim stack[128] As Long, top As Long, k As Long, e As Long, i As Long, last As Long
+    DomRemoveChildren(n)
+    top = 1
+    stack[1] = n
+    HtmlTokInit(html)
+    k = HtmlTokNext()
+    While k <> HTML_TOK_EOF
+        Select Case k
+        Case HTML_TOK_START
+            e = DomCreateElement(HtmlTokTag)
+            If e = 0 Then Exit Sub
+            For i = 0 To HtmlAttrCount - 1
+                DomSetAttr(e, HtmlAttrName[i], HtmlAttrValue[i])
+            Next i
+            DomAppendChild(stack[top], e)
+            If DomIsVoid(HtmlTokTag) = 0 And HtmlTokSelfClosing = 0 And top < 128 Then
+                top = top + 1
+                stack[top] = e
+            End If
+        Case HTML_TOK_END
+            For i = top To 2 Step -1
+                If DomTag[stack[i]] = HtmlTokTag Then
+                    top = i - 1
+                    Exit For
+                End If
+            Next i
+        Case HTML_TOK_TEXT
+            last = DomLastChild[stack[top]]
+            If last <> 0 Then
+                If DomKind[last] = DOM_TEXT Then
+                    DomText[last] = DomText[last] + HtmlTokText
+                Else
+                    DomAppendChild(stack[top], DomCreateText(HtmlTokText))
+                End If
+            Else
+                DomAppendChild(stack[top], DomCreateText(HtmlTokText))
+            End If
+        End Select
+        k = HtmlTokNext()
+    Wend
+End Sub
+
+' 属性を消す
+Sub DomRemoveAttr(n As Long, name As String)
+    Dim i As Long, j As Long, key As String
+    key = Lower$(name)
+    For i = DomAttrFirst[n] To DomAttrFirst[n] + DomAttrNum[n] - 1
+        If DomAttrNameAt[i] = key Then
+            For j = i To DomAttrFirst[n] + DomAttrNum[n] - 2
+                DomAttrNameAt[j] = DomAttrNameAt[j + 1]
+                DomAttrValueAt[j] = DomAttrValueAt[j + 1]
+            Next j
+            DomAttrNum[n] = DomAttrNum[n] - 1
+            Exit Sub
+        End If
+    Next i
+End Sub
