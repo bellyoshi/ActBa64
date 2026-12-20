@@ -20,7 +20,12 @@
 ' クリックで addEventListener("click") と onclick を呼び、書きかわった DOM を並べ直して描く。
 ' console.log の最後の行と誤りは、下の帯に出す。alert はメッセージボックス。
 '
-' まだしないこと: https、CSS の background-image、<label> のクリック、ファイルの送信。
+' ダウンロード: <a download> の click()（Blob の URL か普通の URL）で、ダウンロードのフォルダー
+' （環境変数 ACTBA64_DOWNLOAD_DIR があればそこ）に保存する。.exe なら「実行しますか？」と聞き、
+' はいならコマンドプロンプトで実行する（終わっても窓が残るように cmd /k）。
+' <details> は閉じていて、<summary> を押すと開く。setTimeout はタイマーで呼ぶ。
+'
+' まだしないこと: CSS の background-image、<label> のクリック、ファイルの送信。
 
 #USEWINDOW=1
 
@@ -201,6 +206,7 @@ Sub NavigateEx(target As String, push As Long, method As String, body As String)
     ' 文字の欄などの画面の部品を作る
     FormCreateControls()
     ShowConsole()
+    ScheduleTimers()
     g_scrollY = 0
     DoLayout()
     If Len(frag) > 0 Then ScrollToId(frag)
@@ -308,6 +314,29 @@ Sub ShowConsole()
     SetWindowText(g_status, StrPtr("JS: " + s))
 End Sub
 
+' 画面の (mx, my) が <summary> の中なら、その <details> を開け閉めする
+Sub ToggleDetailsAt(mx As Long, my As Long)
+    Dim n As Long, f As Long, d As Long
+    f = LayHitFrag(mx - PAGE_PAD, my - PAGE_PAD + g_scrollY)
+    If f <> 0 Then
+        n = LayFragNode[f]
+    Else
+        n = LayHitBox(mx - PAGE_PAD, my - PAGE_PAD + g_scrollY)
+    End If
+    n = DomClosest(n, "summary")
+    If n = 0 Then Exit Sub
+    d = DomParent[n]
+    If DomTag[d] <> "details" Then Exit Sub
+    If DomHasAttr(d, "open") Then
+        DomRemoveAttr(d, "open")
+    Else
+        DomSetAttr(d, "open", "")
+    End If
+    StyCompute(g_doc)
+    DoLayout()
+    InvalidateRect(g_view, 0, 0)
+End Sub
+
 ' 要素 target のクリックを JavaScript に渡す。何か呼べば、ページを並べ直して描き直す
 Function RunClickHandlers(target As Long) As Long
     Dim i As Long, t As String
@@ -333,6 +362,9 @@ Function RunClickHandlers(target As Long) As Long
     If Len(t) > 0 Then SetWindowText(g_main, StrPtr(t + " - " + APP_TITLE))
     InvalidateRect(g_view, 0, 0)
     ShowConsole()
+    UpdateWindow(g_view)
+    DoPendingDownload()
+    ScheduleTimers()
 End Function
 
 ' --- 描く ---
@@ -388,6 +420,7 @@ Sub PaintPage(dc As HDC)
         If y < g_viewH And y + LayBoxH[b] > 0 Then
             PaintBorder(dc, b, LayBoxX[b] + PAGE_PAD, y)
             If DomTag[n] = "li" Then PaintListMarker(dc, b, oy)
+            If DomTag[n] = "summary" Then PaintSummaryMarker(dc, b, oy)
         End If
     Next b
 
@@ -405,7 +438,7 @@ Sub PaintPage(dc As HDC)
                 End If
                 Continue For
             End If
-            SelectObject(dc, FontGet(StyFontSize[t], StyBold[t], StyUnderline[t]))
+            SelectObject(dc, FontGet(StyFontSize[t], StyBold[t] + 2 * StyMono[t], StyUnderline[t]))
             SetTextColor(dc, ToColorRef(StyColor[t]))
             s = LayFragText(f)
             GetTextExtentPoint32(dc, StrPtr(s), Len(s), sz)
@@ -495,7 +528,7 @@ Sub FormCreateControls()
             h = CreateWindowExW(0, w, 0, style, 0, 0, 10, 10, g_view, 0, GetModuleHandleA(0), 0)
             free(w)
             FormCtlHwnd[i] = h
-            SendMessageA(h, WM_SETFONT, FontGet(StyFontSize[n], 0, 0), 1)
+            SendMessageA(h, WM_SETFONT, FontGet(StyFontSize[n], 2 * StyMono[n], 0), 1)
             If k = FORM_K_SELECT Then
                 j = 0
                 sel = 0
@@ -781,6 +814,179 @@ Sub PaintListMarker(dc As HDC, b As Long, oy As Long)
     TextOut(dc, x, y + oy + (h - sz.cy) \ 2, StrPtr(marker), Len(marker))
 End Sub
 
+' <summary> の左に ▶（閉じている）か ▼（開いている）を描く
+Sub PaintSummaryMarker(dc As HDC, b As Long, oy As Long)
+    Dim n As Long, marker As String, sz As SIZE, y As Long, h As Long, f As Long
+    n = LayBoxNode[b]
+    marker = "▶"
+    If DomHasAttr(DomParent[n], "open") Then marker = "▼"
+    y = LayBoxY[b] + StyBorderT(n) + StyPT[n]
+    h = (StyFontSize[n] * 5) \ 4
+    For f = 1 To LayFragCount
+        If DomIsInside(LayFragNode[f], n) Then
+            y = LayFragY[f]
+            h = LayFragH[f]
+            Exit For
+        End If
+    Next f
+    SelectObject(dc, FontGet((StyFontSize[n] * 3) \ 4, 0, 0))
+    SetTextColor(dc, ToColorRef(StyColor[n]))
+    GetTextExtentPoint32(dc, StrPtr(marker), Len(marker), sz)
+    TextOut(dc, LayBoxX[b] + StyBorderL(n) + PAGE_PAD + 2, y + oy + (h - sz.cy) \ 2, StrPtr(marker), Len(marker))
+End Sub
+
+' --- ダウンロード ---
+
+Declare Function ShellExecuteW Lib "shell32.dll" (hwnd As HWND, op As *Word, file As *Word, params As *Word, dir As *Word, show As Long) As VoidPtr
+Declare Function GetFileAttributesW Lib "kernel32.dll" (name As *Word) As DWord
+Declare Function CreateFileW Lib "kernel32.dll" (name As *Word, access As DWord, share As DWord, sa As VoidPtr, disp As DWord, flags As DWord, tmpl As VoidPtr) As VoidPtr
+Declare Function WriteFile Lib "kernel32.dll" (h As VoidPtr, buf As VoidPtr, n As DWord, ByRef written As DWord, ov As VoidPtr) As Long
+Declare Function CloseHandle Lib "kernel32.dll" (h As VoidPtr) As Long
+Declare Function GetEnvironmentVariableW Lib "kernel32.dll" (name As *Word, buf As *Word, size As DWord) As DWord
+Declare Function MessageBoxW Lib "user32.dll" (hwnd As HWND, text As *Word, caption As *Word, flags As DWord) As Long
+
+' 環境変数（なければ ""）
+Function EnvUtf8(name As String) As String
+    Dim w As *Word, buf As *Word, n As DWord
+    w = ToWide(name)
+    buf = malloc(2 * 1024)
+    n = GetEnvironmentVariableW(w, buf, 1024)
+    If n > 0 And n < 1024 Then
+        EnvUtf8 = FromWide(buf, n)
+    Else
+        EnvUtf8 = ""
+    End If
+    free(w)
+    free(buf)
+End Function
+
+Function FileExists(path As String) As Long
+    Dim w As *Word, invalid As DWord, attr As DWord
+    invalid = 0
+    invalid = invalid - 1                ' INVALID_FILE_ATTRIBUTES（&HFFFFFFFF）
+    w = ToWide(path)
+    attr = GetFileAttributesW(w)
+    FileExists = -(attr <> invalid)
+    free(w)
+End Function
+
+' ファイル名に使えない文字を _ にする
+Function SafeFileName(name As String) As String
+    Dim r As String, i As Long, c As String
+    r = ""
+    For i = 1 To Len(name)
+        c = Mid$(name, i, 1)
+        If InStr(1, "\/:*?" + Chr$(34) + "<>|", c) > 0 Or Asc(c) < 32 Then c = "_"
+        r = r + c
+    Next i
+    If Len(r) = 0 Then r = "download"
+    SafeFileName = r
+End Function
+
+Function DownloadDir() As String
+    DownloadDir = EnvUtf8("ACTBA64_DOWNLOAD_DIR")
+    If Len(DownloadDir) = 0 Then DownloadDir = EnvUtf8("USERPROFILE") + "\Downloads"
+End Function
+
+' 同じ名前があれば「名前 (1).exe」のようにする
+Function UniquePath(dir As String, name As String) As String
+    Dim dot As Long, base As String, ext As String, k As Long, p As String
+    p = dir + "\" + name
+    If FileExists(p) = 0 Then
+        UniquePath = p
+        Exit Function
+    End If
+    dot = 0
+    For k = Len(name) To 1 Step -1
+        If Mid$(name, k, 1) = "." Then
+            dot = k
+            Exit For
+        End If
+    Next k
+    If dot > 1 Then
+        base = Left$(name, dot - 1)
+        ext = Mid$(name, dot)
+    Else
+        base = name
+        ext = ""
+    End If
+    k = 1
+    Do
+        p = dir + "\" + base + " (" + Mid$(Str$(k), 1) + ")" + ext
+        If FileExists(p) = 0 Then Exit Do
+        k = k + 1
+    Loop
+    UniquePath = p
+End Function
+
+Function SaveBytes(path As String, data As VoidPtr, n As Long) As Long
+    Dim w As *Word, h As VoidPtr, written As DWord
+    SaveBytes = 0
+    w = ToWide(path)
+    h = CreateFileW(w, &H40000000, 0, 0, 2, &H80, 0)
+    free(w)
+    If h = 0 Or h = -1 Then Exit Function
+    If WriteFile(h, data, n, written, 0) <> 0 Then SaveBytes = 1
+    CloseHandle(h)
+End Function
+
+Function AskYesNo(text As String, caption As String) As Long
+    Dim wt As *Word, wc As *Word
+    wt = ToWide(text)
+    wc = ToWide(caption)
+    AskYesNo = -(MessageBoxW(g_main, wt, wc, &H24) = 6)      ' MB_YESNO | MB_ICONQUESTION、IDYES
+    free(wt)
+    free(wc)
+End Function
+
+' 保存した exe をコマンドプロンプトで実行する（終わっても窓が残るように cmd /k）
+Sub RunExe(path As String, dir As String)
+    Dim wOp As *Word, wFile As *Word, wParams As *Word, wDir As *Word
+    wOp = ToWide("open")
+    wFile = ToWide("cmd.exe")
+    wParams = ToWide("/k " + Chr$(34) + Chr$(34) + path + Chr$(34) + Chr$(34))
+    wDir = ToWide(dir)
+    ShellExecuteW(g_main, wOp, wFile, wParams, wDir, 1)
+    free(wOp)
+    free(wFile)
+    free(wParams)
+    free(wDir)
+End Sub
+
+' JavaScript が <a download> を click() していれば、保存する（.exe なら実行するか聞く）
+Sub DoPendingDownload()
+    Dim dir As String, name As String, path As String, url As String, ok As Long
+    If JsDownloadPending = 0 Then Exit Sub
+    JsDownloadPending = 0
+    name = SafeFileName(JsDownloadName)
+    dir = DownloadDir()
+    path = UniquePath(dir, name)
+    ok = 0
+    If JsDownloadPtr <> 0 Then
+        ok = SaveBytes(path, JsDownloadPtr, JsDownloadLen)
+    ElseIf Len(JsDownloadHref) > 0 Then
+        ' 普通の URL なら取ってきて保存する
+        url = UrlResolve(g_curUrl, JsDownloadHref)
+        If UrlParse(url) Then
+            If HttpGet(UrlHost, UrlPort, UrlPathAndSearch()) Then ok = SaveBytes(path, HttpBodyBytes(), HttpBodyLen())
+        End If
+    End If
+    If ok = 0 Then
+        SetWindowText(g_status, StrPtr("ダウンロードできませんでした: " + path))
+        Exit Sub
+    End If
+    SetWindowText(g_status, StrPtr("保存しました: " + path))
+    If Lower$(Right$(name, 4)) = ".exe" Then
+        If AskYesNo(path + Chr$(13) + Chr$(10) + "を保存しました。" + Chr$(13) + Chr$(10) + Chr$(13) + Chr$(10) + "実行しますか？", APP_TITLE) Then RunExe(path, dir)
+    End If
+End Sub
+
+' setTimeout で待っているものがあれば、少しあとで呼ぶ
+Const ID_JS_TIMER = 7
+Sub ScheduleTimers()
+    If JsTimersPending() Then SetTimer(g_main, ID_JS_TIMER, 30, 0)
+End Sub
+
 ' --- ウィンドウ ---
 
 Function ViewWndProc(hWnd As HWND, message As DWord, wParam As WPARAM, lParam As LPARAM) As LRESULT
@@ -864,6 +1070,8 @@ Function ViewWndProc(hWnd As HWND, message As DWord, wParam As WPARAM, lParam As
             Else
                 RunClickHandlers(LayHitBox(LOWORD(lParam) - PAGE_PAD, HIWORD(lParam) - PAGE_PAD + g_scrollY))
             End If
+            ' <summary> を押したら <details> を開け閉めする
+            ToggleDetailsAt(LOWORD(lParam), HIWORD(lParam))
             ' フォームのボタンなど（並べ直したかもしれないので、もう一度探す）
             d = LayHitFrag(LOWORD(lParam) - PAGE_PAD, HIWORD(lParam) - PAGE_PAD + g_scrollY)
             If d <> 0 Then
@@ -894,6 +1102,19 @@ Function MainWndProc(hWnd As HWND, message As DWord, wParam As WPARAM, lParam As
         MoveWindow(g_go, w - GO_W - 8, 5, GO_W, ADDR_H - 10, 1)
         MoveWindow(g_view, 0, ADDR_H, w, h - ADDR_H - STATUS_H, 1)
         MoveWindow(g_status, 4, h - STATUS_H + 3, w - 8, STATUS_H - 4, 1)
+    Case WM_TIMER
+        If wParam = ID_JS_TIMER Then
+            KillTimer(hWnd, ID_JS_TIMER)
+            FormReadControls()
+            JsRunTimers()
+            ClearNewNodes()
+            StyCompute(g_doc)
+            DoLayout()
+            InvalidateRect(g_view, 0, 0)
+            ShowConsole()
+            DoPendingDownload()
+            ScheduleTimers()
+        End If
     Case WM_COMMAND
         If LOWORD(wParam) = ID_GO Then Navigate(EditText(), 1)
         If LOWORD(wParam) = ID_BACK Then GoBack()

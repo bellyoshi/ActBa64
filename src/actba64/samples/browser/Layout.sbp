@@ -29,6 +29,8 @@
 '     続いた空白は 1 つにし、行の始めと終わりの空白は捨てる（white-space: normal）。
 '   - 1 行の高さは、その行でいちばん大きい文字の 1.25 倍。文字は行の下にそろえる。
 '   - <br> で行を変える。
+'   - white-space: pre / pre-wrap（<pre> など）は、空白をそのまま残し、改行のところで行を変え、
+'     折り返さない。nowrap は空白を 1 つにするが折り返さない。
 '   - <img> は、行の中に 1 つの大きな文字のように置く（下を文字の下にそろえる）。
 '     display: block ならブロックの箱になり、margin・border・padding も効く（中身は画像だけ）。大きさは CSS の width / height、なければ属性の
 '     width / height、なければ画像の大きさ（LayIntrinsicW / H。Image.sbp が入れる）。
@@ -69,6 +71,7 @@ Dim LayFragX[LAY_MAX_FRAGS] As Long
 Dim LayFragY[LAY_MAX_FRAGS] As Long
 Dim LayFragW[LAY_MAX_FRAGS] As Long
 Dim LayFragH[LAY_MAX_FRAGS] As Long
+Dim LayFragPre[LAY_MAX_FRAGS] As Long     ' white-space: pre の文字なら 1（空白を 1 つにしない）
 
 Dim LayPageHeight As Long
 Dim LayError As String
@@ -88,6 +91,8 @@ Dim g_layLineFirstFrag As Long ' 今の行の最初の文字のかたまり
 Dim g_layPendingSpace As Long  ' 次の語の前に空白を 1 つ入れるなら 1
 Dim g_layOpenFrag As Long      ' 続けて伸ばせる文字のかたまり（なければ 0）
 Dim g_layAlign As Long         ' 今のブロックの text-align
+Dim g_layNoWrap As Long        ' 1 なら折り返さない（white-space: pre / nowrap）
+Dim g_layPre As Long           ' 1 なら pre の文字を置いている
 Dim g_layMargin As Long        ' まだ足していない（相殺しているところの）上下の margin
 Dim g_layUnres[512] As Long    ' 上の端がまだ決まっていない箱（margin が相殺で通り抜けている）
 Dim g_layUnresCount As Long
@@ -107,7 +112,7 @@ Function LayCharBytes(c As Long) As Long
     End If
 End Function
 
-' p の a バイト目から b バイト目の手前までの幅（大きさ fontSize、太字 bold）
+' p の a バイト目から b バイト目の手前までの幅（大きさ fontSize、flags: 1=太字 2=等幅）
 Function LayMeasure(p As *Byte, a As Long, b As Long, fontSize As Long, bold As Long) As Long
     Dim i As Long, w As Long, half As Long, sz As SIZE
     If LayMeasureDC <> 0 Then
@@ -232,11 +237,11 @@ Sub LayPlaceWord(t As Long, p As *Byte, a As Long, b As Long)
     Dim fs As Long, w As Long, spaceW As Long, lh As Long, f As Long
     fs = StyFontSize[t]
     lh = (fs * 5) \ 4
-    w = LayMeasure(p, a, b, fs, StyBold[t])
+    w = LayMeasure(p, a, b, fs, StyBold[t] + 2 * StyMono[t])
     spaceW = 0
-    If g_layPendingSpace And g_layLineUsed Then spaceW = LaySpaceWidth(fs, StyBold[t])
-    ' 入らなければ折り返す（行の最初の語は、はみ出しても置く）
-    If g_layLineUsed And g_layPenX + spaceW + w > g_layRight Then
+    If g_layPendingSpace And g_layLineUsed Then spaceW = LaySpaceWidth(fs, StyBold[t] + 2 * StyMono[t])
+    ' 入らなければ折り返す（行の最初の語は、はみ出しても置く。pre / nowrap は折り返さない）
+    If g_layLineUsed And g_layPenX + spaceW + w > g_layRight And g_layNoWrap = 0 Then
         LayEndLine()
         spaceW = 0
     End If
@@ -263,15 +268,62 @@ Sub LayPlaceWord(t As Long, p As *Byte, a As Long, b As Long)
         LayFragY[f] = g_layLineTop
         LayFragW[f] = w
         LayFragH[f] = lh
+        LayFragPre[f] = g_layPre
         g_layOpenFrag = f
     End If
     g_layPenX = g_layPenX + w
     If lh > g_layLineH Then g_layLineH = lh
 End Sub
 
+' white-space: pre のテキスト: 改行で行を変え、1 行をそのまま 1 つのかたまりにする
+Sub LayTextPre(t As Long)
+    Dim s As String, p As *Byte, n As Long, i As Long, j As Long, e As Long
+    s = DomText[t]
+    p = StrPtr(s)
+    n = Len(s)
+    g_layOpenFrag = 0
+    g_layNoWrap = 1
+    g_layPre = 1
+    i = 0
+    While i < n
+        j = i
+        While j < n
+            If p[j] = 10 Then Exit While
+            j = j + 1
+        Wend
+        e = j
+        If e > i Then
+            If p[e - 1] = 13 Then e = e - 1
+        End If
+        If e > i Then
+            g_layPendingSpace = 0
+            LayPlaceWord(t, p, i, e)
+        End If
+        If j < n Then
+            ' 改行: 空の行なら 1 行ぶん下げる
+            If g_layLineUsed = 0 Then
+                LayResolveMargin()
+                g_layCurY = g_layCurY + (StyFontSize[t] * 5) \ 4
+            End If
+            LayEndLine()
+        End If
+        g_layOpenFrag = 0
+        i = j + 1
+        If Len(LayError) > 0 Then Exit While
+    Wend
+    g_layNoWrap = 0
+    g_layPre = 0
+End Sub
+
 ' テキストノード t を語に分けて置く
 Sub LayText(t As Long)
     Dim s As String, p As *Byte, n As Long, i As Long, j As Long, c As Long
+    If StyWhiteSpace[t] = STY_WS_PRE Or StyWhiteSpace[t] = STY_WS_PREWRAP Then
+        LayTextPre(t)
+        Exit Sub
+    End If
+    g_layNoWrap = 0
+    If StyWhiteSpace[t] = STY_WS_NOWRAP Then g_layNoWrap = 1
     s = DomText[t]
     p = StrPtr(s)
     n = Len(s)
@@ -315,6 +367,7 @@ Sub LayText(t As Long)
             i = j
         End If
     Wend
+    g_layNoWrap = 0
 End Sub
 
 ' --- 画像 ---
@@ -420,6 +473,8 @@ Sub LayReplacedSize(n As Long)
         h = 0
     End Select
     If StyWidth[n] <> STY_AUTO Then w = StyWidth[n]
+    If StyWidthPct[n] > 0 Then w = ((g_layRight - g_layLeft) * StyWidthPct[n]) \ 10000
+    If StyMaxWidth[n] <> STY_AUTO And w > StyMaxWidth[n] Then w = StyMaxWidth[n]
     If StyHeight[n] <> STY_AUTO Then h = StyHeight[n]
     g_layImgW = w
     g_layImgH = h
@@ -453,6 +508,7 @@ Sub LayPlaceAtom(n As Long, w As Long, h As Long)
     g_layOpenFrag = 0
     g_layPenX = g_layPenX + w
     If h > g_layLineH Then g_layLineH = h
+    LayFragPre[f] = 0
     ' インラインの画像の行は、小さい画像でも文字 1 行ぶんの高さはある（CSS の strut）
     If StyDisplay[n] <> STY_BLOCK Then
         If (StyFontSize[n] * 5) \ 4 > g_layLineH Then g_layLineH = (StyFontSize[n] * 5) \ 4
@@ -528,6 +584,18 @@ Sub LayBlock(n As Long)
 
     ' 横: 幅と左右の margin
     avail = g_layRight - g_layLeft
+    If isImg = 0 And StyWidthPct[n] > 0 Then wantW = (avail * StyWidthPct[n]) \ 10000
+    ' max-width: 広すぎれば max-width の幅にする（左右の margin: auto なら真ん中に）
+    If StyMaxWidth[n] <> STY_AUTO And isImg = 0 Then
+        If wantW = STY_AUTO Then
+            w = avail - bl - br - pl - pr
+            If ml <> STY_AUTO Then w = w - ml
+            If mr <> STY_AUTO Then w = w - mr
+            If w > StyMaxWidth[n] Then wantW = StyMaxWidth[n]
+        ElseIf wantW > StyMaxWidth[n] Then
+            wantW = StyMaxWidth[n]
+        End If
+    End If
     If wantW <> STY_AUTO Then
         w = wantW
         free = avail - w - bl - br - pl - pr
@@ -645,6 +713,10 @@ Function LayFragText(f As Long) As String
         Exit Function
     End If
     s = Mid$(DomText[LayFragNode[f]], LayFragStart[f] + 1, LayFragLen[f])
+    If LayFragPre[f] Then
+        LayFragText = s
+        Exit Function
+    End If
     r = ""
     sp = 0
     For i = 1 To Len(s)
