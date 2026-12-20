@@ -12,7 +12,11 @@
 '
 ' 画像（<img>）は PNG・JPEG・GIF・BMP を GDI+ で読んで描く。読めなければ alt の文字を枠の中に出す。
 '
-' まだしないこと: https、フォーム、CSS の background-image。
+' フォーム: 文字の欄（input / textarea）と select は本物の EDIT / COMBOBOX をページの上に置く
+' （日本語入力もできる）。ボタン・チェックボックス・ラジオボタンは自分で描く。
+' 送信ボタンか、文字の欄で Enter で、GET か POST で送る。Tab で次の欄へ（Shift+Tab で前へ）。
+'
+' まだしないこと: https、CSS の background-image、<label> のクリック、ファイルの送信。
 
 #USEWINDOW=1
 
@@ -24,6 +28,7 @@
 #include "CssParse.sbp"
 #include "Style.sbp"
 #include "Font.sbp"
+#include "Form.sbp"
 #include "Layout.sbp"
 #include "Image.sbp"
 
@@ -92,6 +97,7 @@ Sub DoLayout()
     LayMeasureDC = 0
     ReleaseDC(g_view, hdc)
     UpdateScroll()
+    FormPlaceControls()
 End Sub
 
 Sub UpdateScroll()
@@ -114,6 +120,7 @@ End Sub
 Sub ScrollTo(y As Long)
     g_scrollY = y
     UpdateScroll()
+    FormPlaceControls()
     InvalidateRect(g_view, 0, 0)
     ' ページが動いたので、カーソルの下のリンクは次にマウスが動いたときに調べ直す
     If g_hoverLink <> 0 Then
@@ -129,6 +136,11 @@ End Sub
 
 ' url のページを開く。push が 1 なら、今のページを「戻る」の履歴に積む
 Sub Navigate(target As String, push As Long)
+    NavigateEx(target, push, "GET", "")
+End Sub
+
+' method が "POST" なら body を送る（フォーム）
+Sub NavigateEx(target As String, push As Long, method As String, body As String)
     Dim t As String, frag As String, hash As Long, url As String
     SetCursor(LoadCursorA(0, MAKEINTRESOURCE(IDC_WAIT)))
     ' #id はページを読んだあとでそこへ動く
@@ -155,9 +167,16 @@ Sub Navigate(target As String, push As Long)
     EnableWindow(g_back, -(g_histCount > 0))
     g_hoverLink = 0
     SetWindowText(g_status, StrPtr(""))
+    FormDestroyControls()
 
     If UrlParse(url) = 0 Then
         ShowMessagePage("URL のエラー", UrlError + "（" + url + "）")
+    ElseIf method = "POST" Then
+        If HttpPost(UrlHost, UrlPort, UrlPathAndSearch(), body) = 0 Then
+            ShowMessagePage("ページを取れません", HttpError)
+        Else
+            g_doc = DomParse(HttpBody)
+        End If
     ElseIf HttpGet(UrlHost, UrlPort, UrlPathAndSearch()) = 0 Then
         ShowMessagePage("ページを取れません", HttpError)
     Else
@@ -166,6 +185,9 @@ Sub Navigate(target As String, push As Long)
     StyCompute(g_doc)
     ' 画像を読む（ページの URL から見た src）
     ImgLoadAll(g_doc, url)
+    ' フォームの部品を集めて、文字の欄などの画面の部品を作る
+    FormScan(g_doc)
+    FormCreateControls()
     g_scrollY = 0
     DoLayout()
     If Len(frag) > 0 Then ScrollToId(frag)
@@ -305,8 +327,11 @@ Sub PaintPage(dc As HDC)
         If y < g_viewH And y + LayFragH[f] > 0 Then
             t = LayFragNode[f]
             If DomKind[t] = DOM_ELEMENT Then
-                ' 画像
-                PaintImage(dc, f, LayFragX[f] + PAGE_PAD, y)
+                If DomTag[t] = "img" Then
+                    PaintImage(dc, f, LayFragX[f] + PAGE_PAD, y)
+                Else
+                    PaintControl(dc, f, LayFragX[f] + PAGE_PAD, y)
+                End If
                 Continue For
             End If
             SelectObject(dc, FontGet(StyFontSize[t], StyBold[t], StyUnderline[t]))
@@ -317,6 +342,295 @@ Sub PaintPage(dc As HDC)
             TextOut(dc, LayFragX[f] + PAGE_PAD, y + (LayFragH[f] - sz.cy) \ 2, StrPtr(s), Len(s))
         End If
     Next f
+End Sub
+
+' --- フォームの部品 ---
+
+Const CP_UTF8_CODE = 65001
+
+' UTF-8 の s を、ワイド文字（UTF-16、最後に 0）の malloc したメモリーにする。free は呼ぶ側
+Function ToWide(s As String) As *Word
+    Dim n As Long, w As *Word
+    n = MultiByteToWideChar(CP_UTF8_CODE, 0, StrPtr(s), Len(s), 0, 0)
+    w = malloc((n + 1) * 2)
+    If n > 0 Then MultiByteToWideChar(CP_UTF8_CODE, 0, StrPtr(s), Len(s), w, n)
+    w[n] = 0
+    ToWide = w
+End Function
+
+' ワイド文字の n 文字を UTF-8 の文字列にする
+Function FromWide(w As *Word, n As Long) As String
+    Dim m As Long, b As *Byte
+    m = WideCharToMultiByte(CP_UTF8_CODE, 0, w, n, 0, 0, 0, 0)
+    b = malloc(m + 1)
+    If m > 0 Then WideCharToMultiByte(CP_UTF8_CODE, 0, w, n, b, m, 0, 0)
+    b[m] = 0
+    FromWide = MakeStr(b)
+    free(b)
+End Function
+
+Function WindowTextUtf8(h As HWND) As String
+    Dim n As Long, w As *Word
+    n = GetWindowTextLengthW(h)
+    w = malloc((n + 1) * 2)
+    GetWindowTextW(h, w, n + 1)
+    WindowTextUtf8 = FromWide(w, n)
+    free(w)
+End Function
+
+Sub SetWindowTextUtf8(h As HWND, s As String)
+    Dim w As *Word
+    w = ToWide(s)
+    SetWindowTextW(h, w)
+    free(w)
+End Sub
+
+' 改行を CRLF にそろえる（EDIT は CRLF で行を変える）
+Function ToCrLf(s As String) As String
+    Dim r As String, i As Long, c As String
+    r = ""
+    For i = 1 To Len(s)
+        c = Mid$(s, i, 1)
+        If c = Chr$(10) Then
+            If Right$(r, 1) <> Chr$(13) Then r = r + Chr$(13)
+        End If
+        r = r + c
+    Next i
+    ToCrLf = r
+End Function
+
+' 文字の欄と select の画面の部品を作る（まだ見せない。FormPlaceControls で置く）
+Sub FormCreateControls()
+    Dim i As Long, k As Long, n As Long, style As DWord, ctlClass As String, h As HWND, w As *Word
+    Dim opt As Long, j As Long, sel As Long
+    For i = 1 To FormCtlCount
+        k = FormCtlKind[i]
+        n = FormCtlNode[i]
+        If FormIsTextKind(k) Or k = FORM_K_SELECT Then
+            style = WS_CHILD Or WS_BORDER Or WS_TABSTOP
+            If DomHasAttr(n, "disabled") Then style = style Or WS_DISABLED
+            If k = FORM_K_SELECT Then
+                ctlClass = "COMBOBOX"
+                style = style Or CBS_DROPDOWNLIST Or WS_VSCROLL
+            ElseIf k = FORM_K_TEXTAREA Then
+                ctlClass = "EDIT"
+                style = style Or ES_MULTILINE Or ES_AUTOVSCROLL Or ES_WANTRETURN Or WS_VSCROLL
+            Else
+                ctlClass = "EDIT"
+                style = style Or ES_AUTOHSCROLL
+                If k = FORM_K_PASSWORD Then style = style Or ES_PASSWORD
+            End If
+            w = ToWide(ctlClass)
+            h = CreateWindowExW(0, w, 0, style, 0, 0, 10, 10, g_view, 0, GetModuleHandleA(0), 0)
+            free(w)
+            FormCtlHwnd[i] = h
+            SendMessageA(h, WM_SETFONT, FontGet(StyFontSize[n], 0, 0), 1)
+            If k = FORM_K_SELECT Then
+                j = 0
+                sel = 0
+                opt = FormOptionAt(n, 0)
+                While opt <> 0
+                    w = ToWide(DomTextContent(opt))
+                    SendMessageW(h, CB_ADDSTRING, 0, w)
+                    free(w)
+                    If opt = FormCtlSelected[i] Then sel = j
+                    j = j + 1
+                    opt = FormOptionAt(n, j)
+                Wend
+                SendMessageW(h, CB_SETCURSEL, sel, 0)
+            Else
+                SetWindowTextUtf8(h, ToCrLf(FormCtlText[i]))
+            End If
+        End If
+    Next i
+End Sub
+
+Sub FormDestroyControls()
+    Dim i As Long
+    For i = 1 To FormCtlCount
+        If FormCtlHwnd[i] <> 0 Then DestroyWindow(FormCtlHwnd[i])
+        FormCtlHwnd[i] = 0
+    Next i
+    FormCtlCount = 0
+End Sub
+
+' 画面の部品を、レイアウトで決まった場所に動かす（スクロールしたときも）
+Dim g_formFrag[FORM_MAX] As Long
+Sub FormPlaceControls()
+    Dim i As Long, f As Long, n As Long, h As HWND, extra As Long
+    For i = 1 To FormCtlCount
+        g_formFrag[i] = 0
+    Next i
+    For f = 1 To LayFragCount
+        n = LayFragNode[f]
+        If DomKind[n] = DOM_ELEMENT Then
+            If FormCtlOfNode[n] <> 0 Then g_formFrag[FormCtlOfNode[n]] = f
+        End If
+    Next f
+    For i = 1 To FormCtlCount
+        h = FormCtlHwnd[i]
+        If h <> 0 Then
+            f = g_formFrag[i]
+            If f = 0 Then
+                ShowWindow(h, SW_HIDE)
+            Else
+                extra = 0
+                If FormCtlKind[i] = FORM_K_SELECT Then extra = 200     ' 開いたときの一覧の高さ
+                MoveWindow(h, LayFragX[f] + PAGE_PAD, LayFragY[f] + PAGE_PAD - g_scrollY, LayFragW[f], LayFragH[f] + extra, 1)
+                ShowWindow(h, SW_SHOWNA)
+            End If
+        End If
+    Next i
+End Sub
+
+' 画面の部品から値を読む（送る前に）
+Sub FormReadControls()
+    Dim i As Long, h As HWND
+    For i = 1 To FormCtlCount
+        h = FormCtlHwnd[i]
+        If h <> 0 Then
+            If FormCtlKind[i] = FORM_K_SELECT Then
+                FormCtlSelected[i] = FormOptionAt(FormCtlNode[i], SendMessageW(h, CB_GETCURSEL, 0, 0))
+            Else
+                FormCtlText[i] = WindowTextUtf8(h)
+            End If
+        End If
+    Next i
+End Sub
+
+' 値を画面の部品に書く（リセットのあと）
+Sub FormWriteControls(form As Long)
+    Dim i As Long, h As HWND, j As Long, opt As Long
+    For i = 1 To FormCtlCount
+        h = FormCtlHwnd[i]
+        If h <> 0 And FormCtlForm[i] = form Then
+            If FormCtlKind[i] = FORM_K_SELECT Then
+                j = 0
+                opt = FormOptionAt(FormCtlNode[i], 0)
+                While opt <> 0
+                    If opt = FormCtlSelected[i] Then SendMessageW(h, CB_SETCURSEL, j, 0)
+                    j = j + 1
+                    opt = FormOptionAt(FormCtlNode[i], j)
+                Wend
+            Else
+                SetWindowTextUtf8(h, ToCrLf(FormCtlText[i]))
+            End If
+        End If
+    Next i
+End Sub
+
+' 部品の画面の部品から番号を探す。なければ 0
+Function FormCtlByHwnd(h As HWND) As Long
+    Dim i As Long
+    FormCtlByHwnd = 0
+    If h = 0 Then Exit Function
+    For i = 1 To FormCtlCount
+        If FormCtlHwnd[i] = h Then
+            FormCtlByHwnd = i
+            Exit Function
+        End If
+    Next i
+End Function
+
+' フォームを送る（submitter は押したボタンの要素。Enter なら既定のボタン）
+Sub FormSubmit(form As Long, submitter As Long)
+    If form = 0 Then Exit Sub
+    FormReadControls()
+    FormPrepare(form, submitter, g_curUrl)
+    NavigateEx(FormUrl, 1, FormMethod, FormBody)
+End Sub
+
+' Tab: 次（back が 1 なら前）の文字の欄・select にフォーカスを移す
+Sub FormFocusNext(cur As Long, back As Long)
+    Dim i As Long, k As Long
+    For k = 1 To FormCtlCount
+        If back Then
+            i = ((cur - 1 - k) Mod FormCtlCount + FormCtlCount) Mod FormCtlCount + 1
+        Else
+            i = (cur - 1 + k) Mod FormCtlCount + 1
+        End If
+        If FormCtlHwnd[i] <> 0 And IsWindowVisible(FormCtlHwnd[i]) And IsWindowEnabled(FormCtlHwnd[i]) Then
+            SetFocus(FormCtlHwnd[i])
+            Exit Sub
+        End If
+    Next k
+End Sub
+
+' 部品のかたまり f のクリック
+Sub FormClick(f As Long)
+    Dim n As Long, i As Long
+    n = LayFragNode[f]
+    i = FormCtlOfNode[n]
+    If i = 0 Then Exit Sub
+    If DomHasAttr(n, "disabled") Then Exit Sub
+    Select Case FormCtlKind[i]
+    Case FORM_K_CHECKBOX
+        FormCtlChecked[i] = 1 - FormCtlChecked[i]
+    Case FORM_K_RADIO
+        FormSetRadio(i)
+    Case FORM_K_SUBMIT
+        FormSubmit(FormCtlForm[i], n)
+        Exit Sub
+    Case FORM_K_RESET
+        FormReset(FormCtlForm[i])
+        FormWriteControls(FormCtlForm[i])
+    End Select
+    InvalidateRect(g_view, 0, 0)
+End Sub
+
+' ボタン・チェックボックス・ラジオボタンを描く（文字の欄と select は本物の画面の部品）
+Sub PaintControl(dc As HDC, f As Long, x As Long, y As Long)
+    Dim n As Long, i As Long, k As Long, w As Long, h As Long, fs As Long, s As Long, label As String, sz As SIZE
+    Dim br As HBRUSH, pen As HPEN, oldBr As Long, oldPen As Long, bx As Long, by As Long, textColor As Long
+    n = LayFragNode[f]
+    i = FormCtlOfNode[n]
+    If i = 0 Then Exit Sub
+    k = FormCtlKind[i]
+    w = LayFragW[f]
+    h = LayFragH[f]
+    fs = StyFontSize[n]
+    textColor = &H000000
+    If DomHasAttr(n, "disabled") Then textColor = &H909090
+    Select Case k
+    Case FORM_K_SUBMIT, FORM_K_RESET, FORM_K_BUTTON
+        FillBox(dc, x, y, w, h, &HE8E8E8)
+        FillBox(dc, x, y, w, 1, &H8A8A8A)
+        FillBox(dc, x, y + h - 1, w, 1, &H8A8A8A)
+        FillBox(dc, x, y, 1, h, &H8A8A8A)
+        FillBox(dc, x + w - 1, y, 1, h, &H8A8A8A)
+        label = FormLabel(i)
+        SelectObject(dc, FontGet(fs, 0, 0))
+        SetTextColor(dc, ToColorRef(textColor))
+        GetTextExtentPoint32(dc, StrPtr(label), Len(label), sz)
+        TextOut(dc, x + (w - sz.cx) \ 2, y + (h - sz.cy) \ 2, StrPtr(label), Len(label))
+    Case FORM_K_CHECKBOX
+        s = fs - 3
+        bx = x + 2
+        by = y + (h - s) \ 2
+        FillBox(dc, bx, by, s, s, &H555555)
+        FillBox(dc, bx + 1, by + 1, s - 2, s - 2, &HFFFFFF)
+        If FormCtlChecked[i] Then FillBox(dc, bx + 3, by + 3, s - 6, s - 6, &H2060C0)
+    Case FORM_K_RADIO
+        s = fs - 3
+        bx = x + 2
+        by = y + (h - s) \ 2
+        pen = CreatePen(0, 1, ToColorRef(&H555555))
+        br = CreateSolidBrush(ToColorRef(&HFFFFFF))
+        oldPen = SelectObject(dc, pen)
+        oldBr = SelectObject(dc, br)
+        Ellipse(dc, bx, by, bx + s, by + s)
+        SelectObject(dc, oldBr)
+        DeleteObject(br)
+        If FormCtlChecked[i] Then
+            br = CreateSolidBrush(ToColorRef(&H2060C0))
+            SelectObject(dc, br)
+            Ellipse(dc, bx + 3, by + 3, bx + s - 3, by + s - 3)
+            SelectObject(dc, oldBr)
+            DeleteObject(br)
+        End If
+        SelectObject(dc, oldPen)
+        DeleteObject(pen)
+    End Select
 End Sub
 
 ' 画像のかたまり f を (x, y) に描く。読めなかった画像は、灰色の枠と alt の文字
@@ -467,6 +781,18 @@ Function ViewWndProc(hWnd As HWND, message As DWord, wParam As WPARAM, lParam As
         End If
     Case WM_LBUTTONDOWN
         SetFocus(hWnd)
+        ' フォームのボタンなど
+        If g_doc <> 0 Then
+            d = LayHitFrag(LOWORD(lParam) - PAGE_PAD, HIWORD(lParam) - PAGE_PAD + g_scrollY)
+            If d <> 0 Then
+                If DomKind[LayFragNode[d]] = DOM_ELEMENT Then
+                    If FormCtlOfNode[LayFragNode[d]] <> 0 Then
+                        FormClick(d)
+                        Exit Function
+                    End If
+                End If
+            End If
+        End If
         d = LinkAt(LOWORD(lParam), HIWORD(lParam))
         If d <> 0 Then FollowLink(d)
     Case Else
@@ -519,7 +845,7 @@ End Sub
 ' メッセージの輪はこの Sub の中で回す（MAIN で回すと、大きなグローバルの
 ' String 配列で GC が止まる actba64 の不具合に当たるため。直ったら MAIN でもよい）
 Sub BrowserMain()
-    Dim hInst As HINSTANCE, msg As MSG, r As Long
+    Dim hInst As HINSTANCE, msg As MSG, r As Long, fi As Long
     Dim mainCls As String, title As String, editCls As String, btnCls As String, goText As String
     Dim viewCls As String, startUrl As String, staticCls As String, backText As String
 
@@ -545,7 +871,7 @@ Sub BrowserMain()
     g_back = CreateWindowExA(0, StrPtr(btnCls), StrPtr(btnCls), WS_CHILD Or WS_VISIBLE Or BS_PUSHBUTTON Or WS_DISABLED, 0, 0, 10, 10, g_main, ID_BACK, hInst, 0)
     SetWindowText(g_back, StrPtr(backText))
     g_status = CreateWindowExA(0, StrPtr(staticCls), 0, WS_CHILD Or WS_VISIBLE Or SS_NOPREFIX, 0, 0, 10, 10, g_main, 0, hInst, 0)
-    g_view = CreateWindowExA(0, StrPtr(viewCls), 0, WS_CHILD Or WS_VISIBLE Or WS_VSCROLL, 0, 0, 10, 10, g_main, 0, hInst, 0)
+    g_view = CreateWindowExA(0, StrPtr(viewCls), 0, WS_CHILD Or WS_VISIBLE Or WS_VSCROLL Or WS_CLIPCHILDREN, 0, 0, 10, 10, g_main, 0, hInst, 0)
 
     g_uiFont = GetStockObject(DEFAULT_GUI_FONT)
     SendMessageA(g_edit, WM_SETFONT, g_uiFont, 1)
@@ -564,7 +890,15 @@ Sub BrowserMain()
     Do
         r = GetMessageA(VarPtr(msg), 0, 0, 0)
         If r = 0 Or r = -1 Then Exit Do
-        If msg.message = WM_KEYDOWN And msg.hwnd = g_edit And msg.wParam = VK_RETURN Then
+        fi = 0
+        If msg.message = WM_KEYDOWN Then fi = FormCtlByHwnd(msg.hwnd)
+        If fi <> 0 And msg.wParam = VK_RETURN And (FormCtlKind[fi] = FORM_K_TEXT Or FormCtlKind[fi] = FORM_K_PASSWORD) Then
+            ' 文字の欄で Enter: そのフォームを既定のボタンで送る
+            FormSubmit(FormCtlForm[fi], FormDefaultButton(FormCtlForm[fi]))
+        ElseIf fi <> 0 And msg.wParam = VK_TAB Then
+            ' Tab で次の欄へ（Shift+Tab で前へ）
+            FormFocusNext(fi, -(GetKeyState(VK_SHIFT) < 0))
+        ElseIf msg.message = WM_KEYDOWN And msg.hwnd = g_edit And msg.wParam = VK_RETURN Then
             ' アドレス欄で Enter
             Navigate(EditText(), 1)
         ElseIf msg.message = WM_SYSKEYDOWN And msg.wParam = VK_LEFT Then
