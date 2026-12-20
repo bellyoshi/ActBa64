@@ -17,8 +17,10 @@
 '
 '   本文に NUL（0 のバイト）があると、HttpBody はそこで切れる。画像のようなバイナリは
 '   HttpBodyBytes() と HttpBodyLen() で、受け取ったバイト列のまま読む（次の HttpGet まで使える）。
-'   chunked や gzip には対応していない。リクエストで Connection: close を送り、
-'   サーバーが閉じるまで全部読む。
+'   http は自分でソケットを使う: chunked や gzip には対応していない。リクエストで
+'   Connection: close を送り、サーバーが閉じるまで全部読む。
+'   https は Windows の WinHTTP に任せる（TLS・chunked・リダイレクトは WinHTTP がする）。
+'   どちらを使うかは、直前に UrlParse した URL の UrlScheme で決める（Url.sbp を先に #include）。
 
 Const HTTP_MAX_HEADERS = 64
 Const HTTP_RECV_SIZE = 4096
@@ -241,6 +243,10 @@ Function HttpSend(method As String, host As String, port As String, path As Stri
     If g_httpBytes <> 0 Then free(g_httpBytes)
     g_httpBytes = 0
     g_httpBytesLen = 0
+    If UrlScheme = "https" Then
+        HttpSend = HttpSendTls(method, host, port, path, body)
+        Exit Function
+    End If
 
     If WSAStartup(&H0202, wsa) <> 0 Then
         HttpError = "WSAStartup に失敗しました"
@@ -324,4 +330,125 @@ End Function
 Function HttpBodyLen() As Long
     HttpBodyLen = g_httpBytesLen - HttpBodyStart
     If HttpBodyLen < 0 Then HttpBodyLen = 0
+End Function
+
+' --- https（WinHTTP） ---
+
+Declare Function WinHttpOpen Lib "winhttp.dll" (agent As *Word, accessType As DWord, proxy As *Word, bypass As *Word, flags As DWord) As VoidPtr
+Declare Function WinHttpConnect Lib "winhttp.dll" (session As VoidPtr, server As *Word, port As DWord, reserved As DWord) As VoidPtr
+Declare Function WinHttpOpenRequest Lib "winhttp.dll" (connect As VoidPtr, verb As *Word, objectName As *Word, version As *Word, referrer As *Word, acceptTypes As VoidPtr, flags As DWord) As VoidPtr
+Declare Function WinHttpSendRequest Lib "winhttp.dll" (request As VoidPtr, headers As *Word, headersLen As DWord, optional As VoidPtr, optionalLen As DWord, totalLen As DWord, context As VoidPtr) As Long
+Declare Function WinHttpReceiveResponse Lib "winhttp.dll" (request As VoidPtr, reserved As VoidPtr) As Long
+Declare Function WinHttpQueryHeaders Lib "winhttp.dll" (request As VoidPtr, infoLevel As DWord, name As *Word, buffer As VoidPtr, ByRef bufferLen As DWord, index As VoidPtr) As Long
+Declare Function WinHttpReadData Lib "winhttp.dll" (request As VoidPtr, buffer As VoidPtr, toRead As DWord, ByRef bytesRead As DWord) As Long
+Declare Function WinHttpCloseHandle Lib "winhttp.dll" (h As VoidPtr) As Long
+
+Const HTTP_WINHTTP_AUTOMATIC_PROXY = 4
+Const HTTP_WINHTTP_DEFAULT_PROXY = 0
+Const HTTP_WINHTTP_FLAG_SECURE = &H00800000
+Const HTTP_WINHTTP_QUERY_RAW_HEADERS_CRLF = 22
+
+' UTF-8 → UTF-16（最後に 0）。free は呼ぶ側
+Function HttpWide(s As String) As *Word
+    Dim n As Long, w As *Word
+    n = MultiByteToWideChar(65001, 0, StrPtr(s), Len(s), 0, 0)
+    w = malloc((n + 1) * 2)
+    If n > 0 Then MultiByteToWideChar(65001, 0, StrPtr(s), Len(s), w, n)
+    w[n] = 0
+    HttpWide = w
+End Function
+
+' https で送って受け取る。受け取ったものは g_httpBytes に、ソケットのときと同じ形（ヘッダー + 本文）で入れる
+Function HttpSendTls(method As String, host As String, port As String, path As String, body As String) As Long
+    Dim session As VoidPtr, conn As VoidPtr, req As VoidPtr, ok As Long
+    Dim wAgent As *Word, wHost As *Word, wVerb As *Word, wPath As *Word, wHeaders As *Word
+    Dim hlen As DWord, hbuf As *Word, m As Long, total As Long, cap As Long, got As DWord, grown As *Byte
+    Dim extra As String
+
+    HttpSendTls = 0
+    wAgent = HttpWide("ActBa64-Browser/0.1")
+    session = WinHttpOpen(wAgent, HTTP_WINHTTP_AUTOMATIC_PROXY, 0, 0, 0)
+    If session = 0 Then session = WinHttpOpen(wAgent, HTTP_WINHTTP_DEFAULT_PROXY, 0, 0, 0)
+    free(wAgent)
+    If session = 0 Then
+        HttpError = "WinHTTP を使えません"
+        Exit Function
+    End If
+    wHost = HttpWide(host)
+    conn = WinHttpConnect(session, wHost, Val(port), 0)
+    free(wHost)
+    If conn = 0 Then
+        HttpError = "つながりません: " + host + ":" + port
+        WinHttpCloseHandle(session)
+        Exit Function
+    End If
+    wVerb = HttpWide(method)
+    wPath = HttpWide("/" + path)
+    req = WinHttpOpenRequest(conn, wVerb, wPath, 0, 0, 0, HTTP_WINHTTP_FLAG_SECURE)
+    free(wVerb)
+    free(wPath)
+    If req = 0 Then
+        HttpError = "リクエストを作れません"
+        WinHttpCloseHandle(conn)
+        WinHttpCloseHandle(session)
+        Exit Function
+    End If
+
+    If method = "POST" Then
+        extra = "Content-Type: application/x-www-form-urlencoded" + HttpCrLf()
+        wHeaders = HttpWide(extra)
+        ok = WinHttpSendRequest(req, wHeaders, -1, StrPtr(body), Len(body), Len(body), 0)
+        free(wHeaders)
+    Else
+        ok = WinHttpSendRequest(req, 0, 0, 0, 0, 0, 0)
+    End If
+    If ok <> 0 Then ok = WinHttpReceiveResponse(req, 0)
+    If ok = 0 Then
+        HttpError = "https で送れませんでした（" + host + "）"
+        WinHttpCloseHandle(req)
+        WinHttpCloseHandle(conn)
+        WinHttpCloseHandle(session)
+        Exit Function
+    End If
+
+    ' ヘッダー（ステータス行から空行まで。UTF-16 で返る）
+    hlen = 0
+    WinHttpQueryHeaders(req, HTTP_WINHTTP_QUERY_RAW_HEADERS_CRLF, 0, 0, hlen, 0)
+    hbuf = malloc(hlen + 2)
+    If WinHttpQueryHeaders(req, HTTP_WINHTTP_QUERY_RAW_HEADERS_CRLF, 0, hbuf, hlen, 0) = 0 Then hlen = 0
+    m = WideCharToMultiByte(65001, 0, hbuf, hlen \ 2, 0, 0, 0, 0)
+    cap = m + 65536
+    g_httpBytes = malloc(cap + 1)
+    WideCharToMultiByte(65001, 0, hbuf, hlen \ 2, g_httpBytes, m, 0, 0)
+    free(hbuf)
+    total = m
+    ' WinHTTP のヘッダーは空行（CRLF CRLF）で終わる。なければ足す
+    If total < 4 Or g_httpBytes[total - 1] <> 10 Or g_httpBytes[total - 3] <> 10 Then
+        g_httpBytes[total] = 13
+        g_httpBytes[total + 1] = 10
+        total = total + 2
+    End If
+
+    ' 本文
+    While 1
+        If total + 65536 > cap Then
+            cap = cap * 2
+            grown = malloc(cap + 1)
+            memcpy(grown, g_httpBytes, total)
+            free(g_httpBytes)
+            g_httpBytes = grown
+        End If
+        got = 0
+        If WinHttpReadData(req, g_httpBytes + total, 65536, got) = 0 Then Exit While
+        If got = 0 Then Exit While
+        total = total + got
+    Wend
+    WinHttpCloseHandle(req)
+    WinHttpCloseHandle(conn)
+    WinHttpCloseHandle(session)
+
+    g_httpBytes[total] = 0
+    g_httpBytesLen = total
+    HttpRaw = MakeStr(g_httpBytes)
+    HttpSendTls = HttpParseResponse(HttpRaw)
 End Function
