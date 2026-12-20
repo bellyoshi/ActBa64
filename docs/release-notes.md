@@ -12,6 +12,11 @@
 
 - 組込みの `TRUE` / `FALSE` を、大文字小文字の違う綴り（`True`、`true` など）では読まないようにしました。AB4.24 と同じく `"True" 無効な識別子です` のエラーになります。v0.3.2 では `Print True` も `Print true` も 1 を書いていました。ソースで `Const true = -1` などと定義した名前は、今までどおり使えます。
 - Include の `Forms`（`CheckBox` / `RadioButton` / `Control` / `OpenFileDialog` など）とサンプルの viewer で書いていた `True` / `False` を `TRUE` / `FALSE` にしました（値は同じ 1 / 0）。
+=======
+### ランタイム（String）
+
+- 大きな大域の `String` 配列（`Dim a[480] As String` 以上）を MAIN のループで埋めると、終わらなくなっていたのを直しました。ループの先頭で毎回 String の回収をしていて、1 回の回収が 生きている String の数 × 調べる語の数 の手間だったためです。いまは String が前回残った数の 2 倍に増えるまで回収せず、どの String かは並べた表を二分探索して調べます。
+
 
 ## v0.3.2（v0.3.1 からの変更点）
 
