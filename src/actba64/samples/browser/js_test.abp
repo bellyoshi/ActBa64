@@ -1,0 +1,228 @@
+' js_test.abp - JsParse.sbp と JsRun.sbp（JavaScript）を確かめる
+'   構文木の形・console.log の出力・DOM の書きかえ・クリックのイベントを期待と比べる
+' Build:
+'   actba64.exe samples\browser\js_test.abp -o samples\browser\js_test.exe
+
+#include "Url.sbp"
+#include "Http.sbp"
+#include "HtmlToken.sbp"
+#include "Dom.sbp"
+#include "Form.sbp"
+#include "JsParse.sbp"
+#include "JsRegex.sbp"
+#include "JsRun.sbp"
+
+Dim g_fails As Long
+
+Function Q(s As String) As String
+    Q = Chr$(34) + s + Chr$(34)
+End Function
+
+Function NL() As String
+    NL = Chr$(10)
+End Function
+
+Sub CheckStr(name As String, expected As String, actual As String)
+    If expected <> actual Then
+        Print "  NG " + name
+        Print "    期待: " + expected
+        Print "    実際: " + actual
+        g_fails = g_fails + 1
+    End If
+End Sub
+
+Sub CheckTree(title As String, code As String, expected As String)
+    Dim r As Long, actual As String
+    Print "test 構文 " + title
+    r = JsParse(code)
+    If r = 0 Then
+        actual = "ERR " + JsError
+    Else
+        actual = JsTreeText(r)
+    End If
+    CheckStr("tree", expected, actual)
+End Sub
+
+' code を実行して、console の出力（行は | でつなぐ）を比べる
+Sub CheckOut(title As String, code As String, expected As String)
+    Dim actual As String, i As Long, c As String
+    Print "test 実行 " + title
+    DomParse("")
+    FormScan(1)
+    JsReset()
+    JsRunScript(code)
+    actual = ""
+    For i = 1 To Len(JsConsole)
+        c = Mid$(JsConsole, i, 1)
+        If c = Chr$(10) Then
+            If i < Len(JsConsole) Then actual = actual + "|"
+        Else
+            actual = actual + c
+        End If
+    Next i
+    CheckStr("console", expected, actual)
+End Sub
+
+' html を読み、ページの <script> を実行したあとの body の中身（DomToString）を比べる
+Function RunPage(html As String) As Long
+    DomParse(html)
+    FormScan(1)
+    JsRunPage(1, "http://localhost/")
+    ' 比べやすいように <script> を外しておく
+    Dim n As Long
+    For n = 1 To DomCount
+        If DomKind[n] = DOM_ELEMENT And DomTag[n] = "script" Then DomDetach(n)
+    Next n
+    RunPage = 1
+End Function
+
+Function BodyText() As String
+    Dim s As String
+    s = DomToString(JsFindTag("body"))
+    BodyText = s
+End Function
+
+Sub CheckPage(title As String, html As String, expectedBody As String)
+    Print "test ページ " + title
+    RunPage(html)
+    CheckStr("body", expectedBody, BodyText())
+    If Len(JsConsole) > 0 Then
+        Print "  console: " + JsConsole
+    End If
+End Sub
+
+' 構文
+CheckTree("優先順位", "a = 1 + 2 * 3 - 4 / 2", "{ (= a (- (+ 1 (* 2 3)) (/ 4 2))) }")
+CheckTree("比べると論理", "x < 1 || y >= 2 && !z", "{ (|| (< x 1) (&& (>= y 2) (! z))) }")
+CheckTree("代入は右から", "a = b = 3", "{ (= a (= b 3)) }")
+CheckTree("呼び出しとメンバー", "document.getElementById('a').style.color = 'red'", "{ (= (. (. (call (. document getElementById) " + Q("a") + ") style) color) " + Q("red") + ") }")
+CheckTree("関数と return", "function f(a, b) { return a + b }", "{ (function f (a b) { (return (+ a b)) }) }")
+CheckTree("if / else", "if (a) b(); else { c() }", "{ (if a (call b) { (call c) }) }")
+CheckTree("for", "for (var i = 0; i < 3; i++) s += i", "{ (for (var i 0) (< i 3) (post++ i) (+= s i)) }")
+CheckTree("; を省く（改行）", "a = 1" + NL() + "b = 2", "{ (= a 1) (= b 2) }")
+CheckTree("? :", "x = a ? 1 : 2", "{ (= x (? a 1 2)) }")
+CheckTree("関数の式", "f(function (e) { n++ })", "{ (call f (function  (e) { (post++ n) })) }")
+CheckTree("配列", "x = [0x10, 1.5, .5, 2e3]", "{ (= x [16 1.5 0.5 2000]) }")
+CheckTree("数の書き方 2", "x = 0x10 + 1.5 + .5 + 2e3", "{ (= x (+ (+ (+ 16 1.5) 0.5) 2000)) }")
+CheckTree("エスケープ", "s = 'a\'b\u3042'", "{ (= s " + Q("a'bあ") + ") }")
+CheckTree("コメント", "a = 1 // x" + NL() + "/* y */ b = 2", "{ (= a 1) (= b 2) }")
+CheckTree("誤り: ; がない", "a = 1 b = 2", "ERR 1 行: ; がありません（b の前）")
+CheckTree("誤り: ) がない", "if (a { }", "ERR 1 行: ) がありません（{ の前）")
+CheckTree("誤り: 閉じない文字列", "s = 'abc", "ERR 1 行: 文字列が閉じていません")
+CheckTree("誤り: 行の番号", "a = 1" + NL() + "b = (" + NL() + ";", "ERR 3 行: ; はここには書けません")
+
+' 実行
+CheckOut("四則と文字列", "console.log(1 + 2 * 3, 7 / 2, 7 % 3, 'a' + 1 + 2, 1 + 2 + 'a', -'3')", "7 3.5 1 a12 3a -3")
+CheckOut("変数と代入", "var a = 1; let b = a + 1; a += 10; b *= 3; console.log(a, b)", "11 6")
+CheckOut("++ と --", "var i = 5; var a = i++; var b = ++i; i--; console.log(a, b, i)", "5 7 6")
+CheckOut("比べる", "console.log(1 < 2, 'a' < 'b', '10' < '9', 10 < 9, 2 >= 2)", "true true true false true")
+CheckOut("== と ===", "console.log('5' == 5, '5' === 5, null == undefined, null === undefined, 0 == false, '' == 0)", "true false true false true true")
+CheckOut("NaN と Infinity", "var n = 0 / 0; console.log(n, n == n, isNaN(n), 1 / 0, -1 / 0, isNaN('x'))", "NaN false true Infinity -Infinity true")
+CheckOut("&& と || は値を返す", "console.log(0 || 'x', 'a' && 'b', null || 0, 1 && 0)", "x b 0 0")
+CheckOut("typeof", "var f = function () {}; console.log(typeof 1, typeof 's', typeof true, typeof f, typeof null, typeof nothing, typeof document)", "number string boolean function object undefined object")
+CheckOut("if / else", "var x = 5; if (x > 3) console.log('big'); else console.log('small')", "big")
+CheckOut("while と break", "var i = 0; while (true) { i++; if (i == 4) break } console.log(i)", "4")
+CheckOut("for と continue", "var s = 0; for (var i = 1; i <= 10; i++) { if (i % 2) continue; s += i } console.log(s)", "30")
+CheckOut("関数と再帰", "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2) } console.log(fib(15))", "610")
+CheckOut("関数は先に使える（巻き上げ）", "console.log(twice(4)); function twice(x) { return x * 2 }", "8")
+CheckOut("引数が足りないと undefined", "function f(a, b) { return b } console.log(f(1))", "undefined")
+CheckOut("関数の中の変数は外に出ない", "var x = 1; function f() { var x = 2; return x } console.log(f(), x)", "2 1")
+CheckOut("宣言のない代入はグローバル", "function g() { made = 42 } g(); console.log(made)", "42")
+CheckOut("関数を値として渡す", "function apply(f, v) { return f(v) } console.log(apply(function (x) { return x + 1 }, 9))", "10")
+CheckOut("? :", "var a = 3; console.log(a > 2 ? 'yes' : 'no')", "yes")
+CheckOut("組み込み", "console.log(parseInt('42px'), parseFloat('3.5kg'), Number('12'), String(5) + 1, Math.max(3, 9, 2), Math.min(4, 1), Math.floor(-2.5), Math.round(2.5), Math.abs(-3), Math.sqrt(16))", "42 3.5 12 51 9 1 -3 3 3 4")
+CheckOut("文字列", "var s = 'あいう'; console.log(s.length, 'abc'.length, 'Hi'.toUpperCase(), 'Hi'.toLowerCase())", "3 3 HI hi")
+CheckOut("Math.random は 0 以上 1 未満", "var ok = true; for (var i = 0; i < 100; i++) { var r = Math.random(); if (r < 0 || r >= 1) ok = false } console.log(ok)", "true")
+CheckOut("alert は console にも書く", "alert('こんにちは')", "alert: こんにちは")
+CheckOut("誤り: ない名前", "console.log(1); y.z = 1; console.log(2)", "1|エラー: y は定義されていません")
+CheckOut("誤り: 関数でない", "var a = 1; a()", "エラー: a は関数ではありません")
+CheckOut("誤り: null のメンバー", "document.getElementById('none').textContent = 'x'", "エラー: null の textContent には入れられません")
+CheckOut("誤り: 終わらないループ", "while (true) {}", "エラー: スクリプトが長く動きすぎたので止めました（終わらないループ？）")
+CheckOut("誤り: 終わらない再帰", "function f() { f() } f()", "エラー: 呼び出しが深すぎます（再帰が止まらない？）")
+
+' 新しい書き方（配列・オブジェクト・クロージャー・クラス・例外など）
+CheckOut("配列", "const a = [1, 2, 3]; a.push(4, 5); console.log(a.length, a[0], a[4], a.indexOf(3), a.includes(9), a.join('-'), a.slice(1, 3))", "5 1 5 2 false 1-2-3-4-5 [2, 3]")
+CheckOut("配列の関数", "const a = [3, 1, 2]; console.log(a.map(x => x * 2), a.filter(x => x > 1), a.reduce((s, x) => s + x, 0), a.find(x => x < 3), a.some(x => x > 2), a.every(x => x > 0))", "[6, 2, 4] [3, 2] 6 1 true true")
+CheckOut("sort と reverse と splice", "const a = [3, 1, 2]; a.sort((x, y) => x - y); console.log(a); a.reverse(); console.log(a); a.splice(1, 1, 'x', 'y'); console.log(a)", "[1, 2, 3]|[3, 2, 1]|[3, " + Q("x") + ", " + Q("y") + ", 1]")
+CheckOut("オブジェクト", "const k = 'v'; const o = { a: 1, 'b c': 2, k, f(x) { return x + this.a } }; o.d = 4; console.log(o.a, o['b c'], o.k, o.d, o.f(10), Object.keys(o).join(','), 'a' in o)", "1 2 v 4 11 a,b c,k,f,d true")
+CheckOut("クロージャー", "function counter() { let n = 0; return () => ++n } const c = counter(); c(); c(); console.log(c(), counter()())", "3 1")
+CheckOut("アロー関数と残りの引数", "const f = (...xs) => xs.length; const g = (a, b = 10) => a + b; console.log(f(), f(1, 2, 3), g(1), g(1, 2), Math.max(...[4, 9, 2]))", "0 3 11 3 9")
+CheckOut("テンプレート文字列", "const n = 3; console.log(`n=${n}, 2n=${n * 2}, ${`入れ子 ${n}`}`)", "n=3, 2n=6, 入れ子 3")
+CheckOut("クラスと継承", "class A { constructor(x) { this.x = x } get2() { return this.x * 2 } } class B extends A { get3() { return this.x * 3 } } const b = new B(5); console.log(b.get2(), b.get3(), b instanceof A, b instanceof B, new A(1) instanceof B)", "10 15 true true false")
+CheckOut("例外", "class MyErr extends Error {} function f() { throw new MyErr('だめ') } try { f() } catch (e) { console.log(e.message, e instanceof MyErr, e instanceof Error) } finally { console.log('finally') }", "だめ true true|finally")
+CheckOut("中の誤りも catch できる", "try { null.x } catch (e) { console.log('caught', e instanceof Error) }", "caught true")
+CheckOut("switch", "function f(x) { switch (x) { case 1: return 'one'; case 2: case 3: return 'two-three'; default: return 'other' } } console.log(f(1), f(3), f(9))", "one two-three other")
+CheckOut("for-of と文字列", "let s = ''; for (const c of 'あいう') s = c + s; let t = 0; for (const x of [1, 2, 3]) t += x; console.log(s, t)", "ういあ 6")
+CheckOut("do-while とカンマ", "let i = 0, j = 10; do { i++; j-- } while (i < 3); console.log(i, j)", "3 7")
+CheckOut("ビットの演算", "console.log(0xE0000060 >>> 0, 0xE0000060 | 0, -11 >> 8, -11 & 0xFF, 1 << 31, 5 ^ 3, ~5)", "3758096480 -536870816 -1 245 -2147483648 6 -6")
+CheckOut("BigInt", "const v = BigInt.asUintN(64, BigInt(-11)); let s = []; for (let k = 0n; k < 8n; k++) s.push(Number((v >> (k * 8n)) & 0xFFn)); console.log(s.join(','), 10n * 3n, typeof 1n, BigInt('123') + 1n)", "245,255,255,255,255,255,255,255 30n bigint 124n")
+CheckOut("Uint8Array と DataView", "const a = new Uint8Array(8); const dv = new DataView(a.buffer); dv.setUint16(0, 0x1234, true); dv.setUint32(4, 0xE0000060, true); a[2] = 300; a.set([7, 8], 2); console.log(Array.from(a).join(','), a.length, a.subarray(4, 6).length)", "52,18,7,8,96,0,0,224 8 2")
+CheckOut("Array.from と padStart と toString(16)", "console.log(Array.from(new Uint8Array([1, 171]), b => b.toString(16).padStart(2, '0')).join(' '), (255).toString(2))", "01 ab 11111111")
+CheckOut("正規表現", "console.log(/\.exe$/i.test('A.EXE'), /\.exe$/i.test('a.exe.txt'), 'a\r\nb\rc'.replace(/\r\n?/g, '|'), 'x1y22z'.replace(/\d+/g, n => '<' + n + '>'), 'a, b,c'.split(/,\s*/).length)", "true false a|b|c x<1>y<22>z 3")
+CheckOut("正規表現のいろいろ", "console.log(/^[a-c]+$/.test('abcab'), /colou?r/.test('color'), /(ab|cd){2}/.test('xabcdx'), /\bword\b/.test('a word.'), /^\s*$/.test('  '))", "true true true true true")
+CheckOut("文字列の関数", "const s = '  Hello, ActBa64  '; console.log(s.trim(), s.trim().toLowerCase(), 'abc'.substr(1, 1), 'abcdef'.substring(4, 1), 'abc'.charCodeAt(1), 'あいう'.indexOf('う'), 'a-b-c'.split('-').length, 'ab'.repeat(3), 'x'.padEnd(3, '.'))", "Hello, ActBa64 hello, actba64 b bcd 98 2 3 ababab x..")
+CheckOut("|| と ??", "const x = null; console.log(x ?? 'd', 0 ?? 'd', 0 || 'd', undefined ?? null)", "d 0 d null")
+CheckOut("console.log の配列とオブジェクト", "console.log([1, 'a', [2]], { a: 1, b: 'x' })", "[1, " + Q("a") + ", [2]] { a: 1, b: " + Q("x") + " }")
+CheckOut("setTimeout はあとで", "setTimeout(() => console.log('later'), 10); console.log('now')", "now")
+
+' DOM
+CheckPage("textContent", "<p id=a>old</p><script>document.getElementById('a').textContent = 'new'</script>", "body(p[id=a](" + Q("new") + "))")
+CheckPage("script は全部読んでから（下の要素も見える）", "<script>document.getElementById('b').textContent = 'set'</script><p id=b>x</p>", "body(p[id=b](" + Q("set") + "))")
+CheckPage("innerHTML", "<div id=d></div><script>document.getElementById('d').innerHTML = 'a <b>bold</b><br>c'</script>", "body(div[id=d](" + Q("a ") + " b(" + Q("bold") + ") br() " + Q("c") + "))")
+CheckPage("createElement と appendChild", "<ul id=u></ul><script>var u = document.getElementById('u'); for (var i = 1; i <= 2; i++) { var li = document.createElement('li'); li.textContent = 'item ' + i; u.appendChild(li) }</script>", "body(ul[id=u](li(" + Q("item 1") + ") li(" + Q("item 2") + ")))")
+CheckPage("setAttribute と className", "<p id=p>x</p><script>var p = document.getElementById('p'); p.setAttribute('title', 't'); p.className = 'big'</script>", "body(p[id=p title=t class=big](" + Q("x") + "))")
+CheckPage("style は style 属性になる", "<p id=p>x</p><script>var s = document.getElementById('p').style; s.color = 'red'; s.backgroundColor = '#eee'</script>", "body(p[id=p style=; color: red; background-color: #eee](" + Q("x") + "))")
+CheckPage("textContent を読む", "<p id=p>a<b>b</b>c</p><script>document.getElementById('p').textContent = document.getElementById('p').textContent + '!'</script>", "body(p[id=p](" + Q("abc!") + "))")
+CheckPage("tagName と parentNode", "<div id=d><span id=s>x</span></div><script>var s = document.getElementById('s'); s.textContent = s.tagName + ' in ' + s.parentNode.id</script>", "body(div[id=d](span[id=s](" + Q("SPAN in d") + ")))")
+CheckPage("document.title", "<title>old</title><p id=p></p><script>document.title = 'new title'; document.getElementById('p').textContent = document.title</script>", "body(p[id=p](" + Q("new title") + "))")
+CheckPage("document.body", "<p>a</p><script>var p = document.createElement('p'); p.textContent = 'added'; document.body.appendChild(p)</script>", "body(p(" + Q("a") + ") p(" + Q("added") + "))")
+
+' フォームの値
+Print "test input の value"
+RunPage("<input id=i value=abc><script>var i = document.getElementById('i'); console.log(i.value); i.value = 'xyz'</script>")
+CheckStr("console", "abc" + NL(), JsConsole)
+CheckStr("value", "xyz", FormCtlText[FormCtlOfNode[DomFindById("i")]])
+
+' イベント
+Print "test onclick"
+RunPage("<p id=c>0</p><button id=b onclick=" + Q("count++; document.getElementById('c').textContent = count") + ">+1</button><script>var count = 0</script>")
+JsDispatchClick(DomFindById("b"))
+JsDispatchClick(DomFindById("b"))
+CheckStr("2 回押した", "p[id=c](" + Q("2") + ")", DomToString(DomFindById("c")))
+
+Print "test addEventListener と this"
+RunPage("<p id=p>text <b id=inner>bold</b></p><script>document.getElementById('p').addEventListener('click', function () { this.textContent = 'clicked ' + this.id })</script>")
+JsDispatchClick(DomFindById("inner"))
+CheckStr("子を押しても親の関数が呼ばれる", "p[id=p](" + Q("clicked p") + ")", DomToString(DomFindById("p")))
+
+Print "test イベントの関数の中の誤り"
+RunPage("<button id=b onclick=" + Q("nothing()") + ">x</button>")
+JsDispatchClick(DomFindById("b"))
+CheckStr("console", "エラー: nothing は定義されていません" + NL(), JsConsole)
+
+Print "test setTimeout と querySelectorAll と dataset"
+RunPage("<p id=out></p><button data-k=a>A</button><button data-k=b>B</button><script>document.querySelectorAll('[data-k]').forEach(b => b.addEventListener('click', () => { document.getElementById('out').textContent = b.dataset.k })); setTimeout(() => { document.getElementById('out').textContent += '!' }, 5)</script>")
+JsRunTimers()
+CheckStr("タイマーのあと", "p[id=out](" + Q("!") + ")", DomToString(DomFindById("out")))
+Dim qb As Long, qn As Long
+For qn = 1 To DomCount
+    If DomGetAttr(qn, "data-k") = "b" Then qb = qn
+Next qn
+JsDispatchClick(qb)
+CheckStr("B を押した", "p[id=out](" + Q("b") + ")", DomToString(DomFindById("out")))
+
+Print "test Blob と a download の click"
+RunPage("<script>const blob = new Blob([new Uint8Array([77, 90]), 'xy']); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'test.bin'; document.body.appendChild(a); a.click(); a.remove()</script>")
+CheckStr("名前", "test.bin", JsDownloadName)
+CheckStr("中身の大きさ", "4", Str$(JsDownloadLen))
+
+Print "test 関数を持つスクリプトのあとのスクリプト"
+RunPage("<script>function hello(n) { return 'hello ' + n }</script><p id=p></p><script>document.getElementById('p').textContent = hello('world')</script>")
+CheckStr("2 つ目のスクリプトから 1 つ目の関数を呼べる", "p[id=p](" + Q("hello world") + ")", DomToString(DomFindById("p")))
+
+Print
+If g_fails = 0 Then
+    Print "OK: すべて通りました"
+Else
+    Print "NG: " + Str$(g_fails) + " 件"
+End If
