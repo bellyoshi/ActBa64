@@ -5,7 +5,10 @@
 '   ・値は今までどおり VM のレジスターの表（g_vmT / g_vmN）と、大域変数のスロット（JsSK / JsSN）に置く。
 '     機械語は命令ごとに表から読んで表に書くので、どの命令の頭からでも入れ、どこででも VM に戻れる。
 '   ・数どうしの計算、比べて飛ぶ、Int32Array / Uint8Array / Float64Array の読み書き、switch を機械語にする。
-'     値が数でないとき・配列の外・呼び出し・戻る・オブジェクトや文字列は、その命令で VM に戻る（「降りる」）。
+'   ・速い関数どうしの呼び出しと戻りも機械語にする（x64 の call / ret。VM の呼び出しの表も同じように積む）。
+'     ふつうの場合は機械語だけで、引数が箱などのときは BASIC の手伝い（VmJitCall / VmJitRet）を呼ぶ。
+'   ・値が数でないとき・配列の外・メソッドの呼び出し・オブジェクトや文字列は、その命令で VM に戻る（「降りる」）。
+'     降りるときは、機械語の中で call した分をまとめて捨てる（VM の表は積んであるので、VM がそこから続ける）。
 '   ・VM は降りてきた命令を 1 つ実行し、次の命令の機械語にまた入る。
 '
 '   レジスター: rbx = &g_vmT[base]、rsi = &g_vmN[base]、r12 = ftop（g_jsTop を戻す値）
@@ -28,9 +31,25 @@ Dim g_jitExit As Long          ' 降りる共通の出口の位置
 Dim g_jfPos As *Long           ' 直す場所（rel32）
 Dim g_jfKind As *Long          ' 0 = pc の機械語へ、1 = pc で降りる
 Dim g_jfPc As *Long
+Dim g_jswDense As Long
+Dim g_jswSparse As Long
+Dim g_jslPos[64] As Long        ' 呼び出し・戻りの速い道から遅い道へ飛ぶ場所
+Dim g_jslN As Long
+Dim g_jswTab As *Long
+Dim g_jswVal As *Long
+Dim g_jswTg As *Long
+Dim g_jswOut As *Long          ' switch の表を作る間だけ
+Dim g_jfBase As *Long          ' 飛び先の数えはじめ（ふつうは直す場所の次。switch の表なら表の頭）
 Dim g_jfN As Long
 Dim g_jitFns As Long           ' 機械語にした関数の数（確かめる用）
 Dim g_jitI64Min As Int64
+Dim g_jitRsp As Int64          ' 入り口で覚えた rsp（降りるとき、機械語の中の呼び出しをまとめて捨てる）
+Dim g_jitDepth As Long         ' 機械語の中で call した深さ（0 なら RET は VM に任せる）
+Dim g_jitNewT As Int64         ' VmJitCall が決めた、呼ばれる関数の rbx / rsi
+Dim g_jitNewN As Int64
+Dim g_jitNextPc As Long        ' VmJitCall が積んだが機械語がないとき、降りる pc
+Dim g_vmFtop As Long           ' いまの関数の ftop（機械語の呼び出しで変わる。VmRun が読み直す）
+Const JIT_MAXDEPTH = 2000      ' 機械語の中の call の深さの上限（越えたら VM で呼ぶ）
 
 ' --- 書く ---
 
@@ -86,6 +105,7 @@ Sub JRel(kind As Long, pc As Long)
         g_jfPos[g_jfN] = g_jitN
         g_jfKind[g_jfN] = kind
         g_jfPc[g_jfN] = pc
+        g_jfBase[g_jfN] = g_jitN + 4
         g_jfN = g_jfN + 1
     Else
         g_jitFull = 1
@@ -435,7 +455,9 @@ Sub JMov(pc As Long)
         JB2(&H8B, &H83)
         JD(b * 4)                           ' mov eax, [rbx+b*4]
         JB3(&H83, &HF8, VT_BOX)
-        JBailIf(CC_E, pc)
+        JB2(&H0F, &H84)
+        s = g_jitN
+        JD(0)                               ' je 箱は VmJitMov へ
         JB3(&HF2, &H0F, &H10)
         JB(&H86)
         JD(b * 8)                           ' movsd xmm0, [rsi+b*8]
@@ -443,11 +465,106 @@ Sub JMov(pc As Long)
         JD(a * 4)                           ' mov [rbx+a*4], eax
         JB4(&HF2, &H0F, &H11, &H86)
         JD(a * 8)
-    Else
+        JJmp(0, pc + 1)
+        JPatchHere(s)
+        JCallHelper(AddressOf(VmJitMov), pc)
+    ElseIf b < 0 And (a < VM_GB Or JSlot(a) <> 0) Then
         JLoad(b, 0, pc)
         JStore(a, VT_NUM, pc)
+    ElseIf b >= VM_GB And JSlot(b) <> 0 And (a < VM_GB Or JSlot(a) <> 0) Then
+        ' 大域の数 → レジスターか大域。数でなければ VmJitMov
+        JMovRax(JAddrSK(JSlot(b)))
+        JB3(&H83, &H38, JV_NUM)                 ' cmp dword [rax], JV_NUM
+        JB2(&H0F, &H85)
+        s = g_jitN
+        JD(0)
+        JMovRax(JAddrSN(JSlot(b)))
+        JB4(&HF2, &H0F, &H10, &H00)             ' movsd xmm0, [rax]
+        JStore(a, VT_NUM, pc)
+        JJmp(0, pc + 1)
+        JPatchHere(s)
+        JCallHelper(AddressOf(VmJitMov), pc)
+    ElseIf b >= 0 And b < VM_GB And a >= VM_GB And JSlot(a) <> 0 Then
+        ' レジスターの数・真偽 → 大域。箱・undefined なら VmJitMov
+        JB2(&H8B, &H83)
+        JD(b * 4)                               ' mov eax, [rbx+b*4]
+        JB3(&H83, &HF8, VT_BOOL)
+        JB2(&H0F, &H87)
+        s = g_jitN
+        JD(0)                                   ' ja VmJitMov
+        JB(&HB9)
+        JD(JV_NUM)                              ' mov ecx, JV_NUM
+        JB(&HBA)
+        JD(JV_BOOL)                             ' mov edx, JV_BOOL
+        JB3(&H83, &HF8, VT_NUM)                 ' cmp eax, VT_NUM
+        JB3(&H0F, &H45, &HCA)                   ' cmovne ecx, edx
+        JMovRax(JAddrSK(JSlot(a)))
+        JB2(&H89, &H08)                         ' mov [rax], ecx
+        JB3(&HF2, &H0F, &H10)
+        JB(&H86)
+        JD(b * 8)                               ' movsd xmm0, [rsi+b*8]
+        JMovRax(JAddrSN(JSlot(a)))
+        JB4(&HF2, &H0F, &H11, &H00)             ' movsd [rax], xmm0
+        JJmp(0, pc + 1)
+        JPatchHere(s)
+        JCallHelper(AddressOf(VmJitMov), pc)
+    Else
+        JCallHelper(AddressOf(VmJitMov), pc)
     End If
 End Sub
+
+' BASIC の関数 addr を、ecx = v で呼ぶ（戻り値は rax）
+Sub JCallHelper(addr As Int64, v As Long)
+    JB(&HB9)
+    JD(v)                                       ' mov ecx, v
+    JMovRax(addr)
+    JB2(&HFF, &HD0)                             ' call rax
+End Sub
+
+' JF / JT の、数でも真偽でもない値: VmTruthy で調べて飛ぶ
+Sub JTruthyCall(op As Long, a As Long, b As Long, pc As Long)
+    JCallHelper(AddressOf(VmTruthy), b)
+    JB2(&H85, &HC0)                             ' test eax, eax
+    If op = VO_JT Then
+        JBranch(CC_NE, a, pc)
+    Else
+        JBranch(CC_E, a, pc)
+    End If
+End Sub
+
+' MOV のうち、箱の値・大域どうしなど: VmJitMov に任せる
+Function VmJitMov(pc As Long) As Long
+    Dim a As Long, b As Long, s As Long, tb As Long, sb As Long, xb As Double, base As Long
+    a = g_vmA[pc]
+    b = g_vmB[pc]
+    base = g_vmBase
+    If b < 0 Then
+        tb = VT_NUM
+        xb = g_vmK[-b]
+    ElseIf b < VM_GB Then
+        tb = g_vmT[base + b]
+        xb = g_vmN[base + b]
+        sb = g_vmS[base + b]
+    Else
+        s = g_vmCellSlot[b - VM_GB]
+        If JsSK[s] = JV_NUM Then
+            tb = VT_NUM
+            xb = JsSN[s]
+        Else
+            tb = VT_BOX
+            sb = s
+        End If
+    End If
+    If tb = VT_BOX Then
+        VmPut(a, sb)
+    ElseIf a < VM_GB Then
+        g_vmT[base + a] = tb
+        g_vmN[base + a] = xb
+    Else
+        VmSetTN(a, tb, xb)
+    End If
+    VmJitMov = 1
+End Function
 
 ' 1 つの命令を機械語にする
 Sub JOne(pc As Long)
@@ -530,7 +647,9 @@ Sub JOne(pc As Long)
             JB2(&H8B, &H83)
             JD(b * 4)
             JB3(&H83, &HF8, VT_BOOL)
-            JBailIf(CC_A, pc)                   ' 数か真偽だけ
+            JB2(&H0F, &H87)
+            kind = g_jitN
+            JD(0)                               ' ja 箱・undefined は VmTruthy へ
             JB3(&HF2, &H0F, &H10)
             JB(&H86)
             JD(b * 8)
@@ -541,8 +660,36 @@ Sub JOne(pc As Long)
             Else
                 JBranch(CC_E, a, pc)
             End If
+            JJmp(0, pc + 1)
+            JPatchHere(kind)
+            JTruthyCall(op, a, b, pc)
+        ElseIf JSlot(b) <> 0 Then
+            ' 大域の数・真偽はここで。ほかは VmTruthy
+            JMovRax(JAddrSK(JSlot(b)))
+            JB2(&H8B, &H00)                     ' mov eax, [rax]
+            JB3(&H83, &HF8, JV_BOOL)
+            JB2(&H0F, &H84)
+            kind = g_jitN
+            JD(0)                               ' je 数として
+            JB3(&H83, &HF8, JV_NUM)
+            JB2(&H0F, &H85)
+            c = g_jitN
+            JD(0)                               ' jne VmTruthy
+            JPatchHere(kind)
+            JMovRax(JAddrSN(JSlot(b)))
+            JB4(&HF2, &H0F, &H10, &H00)         ' movsd xmm0, [rax]
+            JB4(&H66, &H0F, &H57, &HC9)         ' xorpd xmm1, xmm1
+            JB4(&H66, &H0F, &H2E, &HC1)         ' ucomisd xmm0, xmm1
+            If op = VO_JT Then
+                JBranch(CC_NE, a, pc)
+            Else
+                JBranch(CC_E, a, pc)
+            End If
+            JJmp(0, pc + 1)
+            JPatchHere(c)
+            JTruthyCall(op, a, b, pc)
         Else
-            JBail(pc)
+            JTruthyCall(op, a, b, pc)
         End If
     Case VO_JMP
         JGoto(a, pc)
@@ -586,13 +733,152 @@ Sub JOne(pc As Long)
         JStore(a, VT_BOOL, pc)
     Case VO_SWITCH
         JSwitch(pc)
+    Case VO_CALLG
+        JCallFast(pc)
+        JCall(pc)
+    Case VO_CALL
+        JCall(pc)
+    Case VO_RET
+        JRetFast(pc)
+        JRet(pc)
     Case Else
         JBail(pc)
     End Select
 End Sub
 
-' switch: 数（整数）なら VmJitSwitch で case の機械語を探して飛ぶ。当たらなければ D の pc へ
+' switch: 数（整数）なら case の機械語へ飛ぶ。当たらなければ D の pc へ
+'   case の値が固まっているところは、飛び先の表を機械語の中に置く。
+'   離れた値（actba64 の -js の「case -1」など）は、表の前で 1 つずつ比べる。
+'   それでもすき間が多すぎれば、VmJitSwitch で探す
 Sub JSwitch(pc As Long)
+    Dim q As Int64, n As Long, cs As Long, x As Long, lo As Long, hi As Long, cnt As Long, ok As Long
+    Dim i As Long, j As Long, t As Long, tab As Long, live As Long, drop As Long, sum As Double, mean As Double
+    n = g_vmC[pc]
+    ok = 1
+    cnt = 0
+    cs = JsNB[n]
+    While cs <> 0
+        If JsNNum[cs] = 0 Then
+            If JsCaseConst(JsNA[cs], x) = 0 Then ok = 0
+            cnt = cnt + 1
+        End If
+        cs = JsNNext[cs]
+    Wend
+    If ok = 0 Or cnt = 0 Then
+        JSwitchHelper(pc)
+        Exit Sub
+    End If
+    ' 値と飛び先を case の順に並べる（g_jswTg = 0 なら表の外に出した値）
+    g_jswVal = malloc(cnt * 4)
+    g_jswTg = malloc(cnt * 4)
+    g_jswOut = calloc(cnt * 4)
+    i = 0
+    cs = JsNB[n]
+    While cs <> 0
+        If JsNNum[cs] = 0 Then
+            x = 0
+            JsCaseConst(JsNA[cs], x)
+            g_jswVal[i] = x
+            g_jswTg[i] = JsNC[cs]
+            i = i + 1
+        End If
+        cs = JsNNext[cs]
+    Wend
+    ' すき間が多ければ、平均からいちばん遠い端の値を外へ出す（8 回まで）
+    drop = 0
+    Do
+        live = 0
+        sum = 0
+        For i = 0 To cnt - 1
+            If g_jswOut[i] = 0 Then
+                If live = 0 Then
+                    lo = g_jswVal[i]
+                    hi = g_jswVal[i]
+                End If
+                If g_jswVal[i] < lo Then lo = g_jswVal[i]
+                If g_jswVal[i] > hi Then hi = g_jswVal[i]
+                sum = sum + g_jswVal[i]
+                live = live + 1
+            End If
+        Next i
+        If live = 0 Then Exit Do
+        If hi - lo <= 65536 And hi - lo <= live * 4 + 64 Then Exit Do
+        If drop >= 8 Then Exit Do
+        mean = sum / live
+        If mean - lo > hi - mean Then
+            x = lo
+        Else
+            x = hi
+        End If
+        For i = 0 To cnt - 1
+            If g_jswVal[i] = x Then g_jswOut[i] = 1
+        Next i
+        drop = drop + 1
+    Loop
+    If live > 0 And (hi - lo > 65536 Or hi - lo > live * 4 + 64) Then
+        free(g_jswVal)
+        free(g_jswTg)
+        free(g_jswOut)
+        g_jswSparse = g_jswSparse + 1
+        JSwitchHelper(pc)
+        Exit Sub
+    End If
+    g_jswDense = g_jswDense + 1
+    JLoad(g_vmB[pc], 0, pc)
+    JB4(&HF2, &H48, &H0F, &H2C)
+    JB(&HC0)                                    ' cvttsd2si rax, xmm0
+    JB4(&HF2, &H48, &H0F, &H2A)
+    JB(&HC8)                                    ' cvtsi2sd xmm1, rax
+    JB4(&H66, &H0F, &H2E, &HC1)                 ' ucomisd xmm0, xmm1
+    JJcc(CC_NE, 0, g_vmD[pc])
+    JJcc(CC_P, 0, g_vmD[pc])
+    JB3(&H4C, &H63, &HD8)                       ' movsxd r11, eax
+    JB3(&H4C, &H39, &HD8)                       ' cmp rax, r11
+    JJcc(CC_NE, 0, g_vmD[pc])
+    ' 外へ出した値を 1 つずつ（case の順。同じ値なら前の case が勝つ）
+    For i = 0 To cnt - 1
+        If g_jswOut[i] Then
+            JB2(&H48, &H3D)
+            JD(g_jswVal[i])                     ' cmp rax, 値
+            JJcc(CC_E, 0, g_jswTg[i])
+        End If
+    Next i
+    If live = 0 Then
+        JJmp(0, g_vmD[pc])
+    Else
+        JB2(&H48, &H2D)
+        JD(lo)                                  ' sub rax, lo
+        JB2(&H48, &H3D)
+        JD(hi - lo)                             ' cmp rax, hi - lo
+        JJcc(CC_A, 0, g_vmD[pc])
+        JB3(&H48, &H8D, &H0D)
+        JD(9)                                   ' lea rcx, [rip + 9]（表の頭）
+        JB4(&H48, &H63, &H04, &H81)             ' movsxd rax, [rcx+rax*4]
+        JB3(&H48, &H01, &HC8)                   ' add rax, rcx
+        JB2(&HFF, &HE0)                         ' jmp rax
+        tab = g_jitN
+        g_jswTab = calloc((hi - lo + 1) * 4)
+        For i = 0 To cnt - 1
+            If g_jswOut[i] = 0 Then
+                j = g_jswVal[i] - lo
+                If g_jswTab[j] = 0 Then g_jswTab[j] = g_jswTg[i]
+            End If
+        Next i
+        For i = 0 To hi - lo
+            t = g_jswTab[i]
+            If t = 0 Then t = g_vmD[pc]
+            JRel(2, t)
+            g_jfBase[g_jfN - 1] = tab
+        Next i
+        free(g_jswTab)
+    End If
+    free(g_jswVal)
+    free(g_jswTg)
+    free(g_jswOut)
+End Sub
+
+' switch を VmJitSwitch（ハッシュの表）で探す
+Sub JSwitchHelper(pc As Long)
     Dim q As Int64
     JLoad(g_vmB[pc], 0, pc)
     JB4(&HF2, &H48, &H0F, &H2C)
@@ -617,6 +903,506 @@ Sub JSwitch(pc As Long)
     JBailIf(CC_E, pc)
     JB2(&HFF, &HE0)                             ' jmp rax
 End Sub
+
+' --- 呼び出しと戻りの速い道（ふつうの場合を機械語だけで。だめなら遅い道 JCall / JRet へ）---
+
+' mov rax, [変数のアドレス]（ポインターの変数を読む）
+Sub JPtrRax(addr As Int64)
+    JMovRax(addr)
+    JB3(&H48, &H8B, &H00)                       ' mov rax, [rax]
+End Sub
+
+' jcc で遅い道へ（場所はあとで JSlowHere が直す）
+Sub JSlowIf(cc As Long)
+    JB2(&H0F, &H80 Or cc)
+    If g_jslN < 64 Then
+        g_jslPos[g_jslN] = g_jitN
+        g_jslN = g_jslN + 1
+    Else
+        g_jitFull = 1
+    End If
+    JD(0)
+End Sub
+
+Sub JSlowHere()
+    Dim i As Long
+    For i = 0 To g_jslN - 1
+        JPatchHere(g_jslPos[i])
+    Next i
+    g_jslN = 0
+End Sub
+
+' VO_CALLG: 大域の関数が速い関数で機械語があり、引数がみな数（か定数）なら、ここで表を積んで call する
+'   ここで済めば pc + 1 へ飛ぶ。済まなければ、このあとに続く JCall（遅い道）へ落ちる
+Sub JCallFast(pc As Long)
+    Dim a As Long, b As Long, c As Long, d As Long, f As Long, i As Long, k As Long, s As Long
+    a = g_vmA[pc]
+    b = g_vmB[pc]
+    c = g_vmC[pc]
+    d = g_vmD[pc]
+    f = g_vmCellSlot[b]
+    If f = 0 Or d > 40 Then Exit Sub
+    For i = 0 To d - 1
+        k = g_vmArg[c + i]
+        If k = VM_NOREG Then Exit Sub
+        If k >= VM_GB Then
+            If JSlot(k) = 0 Then Exit Sub
+        End If
+    Next i
+    g_jslN = 0
+    ' 関数のオブジェクトを調べる
+    JMovRax(JAddrSK(f))
+    JB3(&H83, &H38, JV_OBJ)                     ' cmp dword [rax], JV_OBJ
+    JSlowIf(CC_NE)
+    JMovRax(VarPtr(JsSR[f]))
+    JB2(&H8B, &H00)                             ' mov eax, [rax]（o）
+    JMovRcx(VarPtr(JsOKind[0]))
+    JB4(&H83, &H3C, &H81, JO_FUNC)              ' cmp dword [rcx+rax*4], JO_FUNC
+    JSlowIf(CC_NE)
+    JMovRcx(VarPtr(JsOFlags[0]))
+    JB4(&HF6, &H04, &H81, &H01)                 ' test byte [rcx+rax*4], 1
+    JSlowIf(CC_NE)
+    JMovRcx(VarPtr(JsOScope[0]))
+    JB4(&H83, &H3C, &H81, &H01)                 ' cmp dword [rcx+rax*4], 1
+    JSlowIf(CC_NE)
+    JMovRcx(VarPtr(JsOFn[0]))
+    JB3(&H8B, &H04, &H81)                       ' mov eax, [rcx+rax*4]（関数のノード）
+    JMovRcx(VarPtr(JsNC))
+    JB3(&H48, &H8B, &H09)                       ' mov rcx, [rcx]
+    JB4(&H44, &H8B, &H1C, &H81)                 ' mov r11d, [rcx+rax*4]（覚え書きの番号）
+    JMovRcx(VarPtr(g_vmFnState))
+    JB3(&H48, &H8B, &H09)
+    JB4(&H42, &H83, &H3C, &H99)
+    JB(VF_OK)                                   ' cmp dword [rcx+r11*4], VF_OK
+    JSlowIf(CC_NE)
+    JMovRcx(VarPtr(g_vmFnPc))
+    JB3(&H48, &H8B, &H09)
+    JB4(&H4A, &H63, &H04, &H99)                 ' movsxd rax, [rcx+r11*4]（入り口の pc）
+    JMovRcx(VarPtr(g_jitPcOff))
+    JB3(&H48, &H8B, &H09)
+    JB4(&H4C, &H63, &H14, &H81)                 ' movsxd r10, [rcx+rax*4]（その機械語）
+    JB3(&H4D, &H85, &HD2)                       ' test r10, r10
+    JSlowIf(CC_E)
+    ' 深さ・表の大きさ
+    JMovRax(VarPtr(g_jitDepth))
+    JB2(&H81, &H38)
+    JD(JIT_MAXDEPTH)
+    JSlowIf(&HD)                                ' jge
+    JMovRax(VarPtr(g_vmCsN))
+    JB2(&H81, &H38)
+    JD(VM_CALLS - 2)
+    JSlowIf(CC_G)
+    JMovRax(VarPtr(g_vmRegTop))
+    JB2(&H8B, &H10)                             ' mov edx, [rax]（b2）
+    JMovRcx(VarPtr(g_vmFnFrame))
+    JB3(&H48, &H8B, &H09)
+    JB4(&H46, &H8B, &H0C, &H99)                 ' mov r9d, [rcx+r11*4]（frame2）
+    JB2(&H89, &HD0)                             ' mov eax, edx
+    JB3(&H44, &H01, &HC8)                       ' add eax, r9d
+    JB(&H05)
+    JD(d)                                       ' add eax, d
+    JB(&H3D)
+    JD(VM_REGS)                                 ' cmp eax, VM_REGS
+    JSlowIf(&HD)
+    JMovRcx(VarPtr(g_vmFnNLoc))
+    JB3(&H48, &H8B, &H09)
+    JB4(&H46, &H8B, &H04, &H99)                 ' mov r8d, [rcx+r11*4]（nl2）
+    JMovRax(VarPtr(g_vmSlotTop))
+    JB2(&H8B, &H00)
+    JB3(&H44, &H29, &HC0)                       ' sub eax, r8d
+    JB(&H3D)
+    JD(JS_SLOTS - VM_SLOTS)
+    JSlowIf(&HE)                                ' jle
+    ' r13 = &g_vmT[b2]、rcx = &g_vmN[b2]
+    JMovRax(VarPtr(g_vmT))
+    JB3(&H4C, &H8B, &H28)                       ' mov r13, [rax]
+    JB4(&H4D, &H8D, &H6C, &H95)
+    JB(&H00)                                    ' lea r13, [r13+rdx*4]
+    JMovRax(VarPtr(g_vmN))
+    JB3(&H48, &H8B, &H08)                       ' mov rcx, [rax]
+    JB4(&H48, &H8D, &H0C, &HD1)                 ' lea rcx, [rcx+rdx*8]
+    ' 引数を写す（箱・数でない大域なら遅い道。写した分は使っていない場所なので、そのままでよい）
+    For i = 0 To d - 1
+        k = g_vmArg[c + i]
+        If k >= VM_GB Then
+            s = JSlot(k)
+            JMovRax(JAddrSK(s))
+            JB3(&H83, &H38, JV_NUM)
+            JSlowIf(CC_NE)
+            JB3(&H41, &HC7, &H85)
+            JD(i * 4)
+            JD(VT_NUM)                          ' mov dword [r13+i*4], VT_NUM
+            JMovRax(JAddrSN(s))
+            JB3(&H48, &H8B, &H00)               ' mov rax, [rax]
+            JB3(&H48, &H89, &H81)
+            JD(i * 8)                           ' mov [rcx+i*8], rax
+        ElseIf k >= 0 Then
+            JB2(&H8B, &H83)
+            JD(k * 4)                           ' mov eax, [rbx+k*4]
+            JB3(&H83, &HF8, VT_BOX)
+            JSlowIf(CC_E)
+            JB3(&H41, &H89, &H85)
+            JD(i * 4)                           ' mov [r13+i*4], eax
+            JB4(&HF2, &H0F, &H10, &H86)
+            JD(k * 8)                           ' movsd xmm0, [rsi+k*8]
+            JB4(&HF2, &H0F, &H11, &H81)
+            JD(i * 8)                           ' movsd [rcx+i*8], xmm0
+        Else
+            JB3(&H41, &HC7, &H85)
+            JD(i * 4)
+            JD(VT_NUM)
+            JMovRax(0)
+            g_jitN = g_jitN - 8
+            JQD(g_vmK[-k])
+            JB3(&H48, &H89, &H81)
+            JD(i * 8)                           ' mov [rcx+i*8], rax
+        End If
+    Next i
+    ' 仮引数より後ろの変数を undefined に（np2 = min(仮引数の数, d) .. nl2-1）
+    JMovRax(VarPtr(g_vmFnNPar))
+    JB3(&H48, &H8B, &H00)
+    JB4(&H46, &H8B, &H1C, &H98)                 ' mov r11d, [rax+r11*4]
+    JB3(&H41, &H81, &HFB)
+    JD(d)                                       ' cmp r11d, d
+    JB2(&H7E, 6)                                ' jle +6
+    JB2(&H41, &HBB)
+    JD(d)                                       ' mov r11d, d
+    JB3(&H45, &H39, &HC3)                       ' cmp r11d, r8d
+    JB2(&H7D, 14)                               ' jge +14
+    JB4(&H43, &HC7, &H44, &H9D)
+    JB(&H00)
+    JD(VT_UNDEF)                                ' mov dword [r13+r11*4], VT_UNDEF
+    JB3(&H41, &HFF, &HC3)                       ' inc r11d
+    JB2(&HEB, &HED)                             ' jmp -19
+    ' ここからはもう戻らない: 呼ぶ側のレジスターを積む
+    JB(&H53)                                    ' push rbx
+    JB(&H56)                                    ' push rsi
+    JB2(&H41, &H54)                             ' push r12
+    JB2(&H41, &H55)                             ' push r13
+    JB3(&H4C, &H89, &HEB)                       ' mov rbx, r13
+    JB3(&H48, &H89, &HCE)                       ' mov rsi, rcx
+    ' 呼び出しの表（g_vmCsN を 1 つ増やし、r11 = その番号）
+    JMovRax(VarPtr(g_vmCsN))
+    JB3(&H44, &H8B, &H18)                       ' mov r11d, [rax]
+    JB3(&H41, &HFF, &HC3)                       ' inc r11d
+    JB3(&H44, &H89, &H18)                       ' mov [rax], r11d
+    JPtrRax(VarPtr(g_vcsPc))
+    JB4(&H42, &HC7, &H04, &H98)
+    JD(pc + 1)                                  ' g_vcsPc[n] = pc + 1
+    JPtrRax(VarPtr(g_vcsDst))
+    JB4(&H42, &HC7, &H04, &H98)
+    JD(a)                                       ' g_vcsDst[n] = a
+    JGlobalToVcs(VarPtr(g_vmBase), VarPtr(g_vcsBase))
+    JGlobalToVcs(VarPtr(g_vmNLoc), VarPtr(g_vcsNLoc))
+    JGlobalToVcs(VarPtr(g_vmLsl), VarPtr(g_vcsLsl))
+    JGlobalToVcs(VarPtr(g_vmFtop), VarPtr(g_vcsTop))
+    JMovRax(VarPtr(g_vmRegTop))
+    JB2(&H8B, &H08)                             ' mov ecx, [rax]
+    JMovRax(VarPtr(g_vmBase))
+    JB2(&H2B, &H08)                             ' sub ecx, [rax]
+    JPtrRax(VarPtr(g_vcsFrame))
+    JB4(&H42, &H89, &H0C, &H98)                 ' g_vcsFrame[n] = RegTop - Base
+    ' いまの関数を、呼ばれる関数にする
+    JMovRax(VarPtr(g_jsTop))
+    JB3(&H44, &H8B, &H20)                       ' mov r12d, [rax]（新しい ftop）
+    JMovRax(VarPtr(g_vmFtop))
+    JB3(&H44, &H89, &H20)                       ' mov [rax], r12d
+    JMovRax(VarPtr(g_vmSlotTop))
+    JB2(&H8B, &H08)
+    JB3(&H44, &H29, &HC1)                       ' sub ecx, r8d（l2）
+    JB2(&H89, &H08)                             ' g_vmSlotTop = l2
+    JMovRax(VarPtr(g_vmLsl))
+    JB2(&H89, &H08)                             ' g_vmLsl = l2
+    JMovRax(VarPtr(g_vmBase))
+    JB2(&H89, &H10)                             ' g_vmBase = b2
+    JMovRax(VarPtr(g_vmNLoc))
+    JB3(&H44, &H89, &H00)                       ' g_vmNLoc = nl2
+    JB3(&H44, &H01, &HCA)                       ' add edx, r9d
+    JMovRax(VarPtr(g_vmRegTop))
+    JB2(&H89, &H10)                             ' g_vmRegTop = b2 + frame2
+    JMovRax(VarPtr(g_jsSteps))
+    JB3(&H83, &H00, &H01)
+    JMovRax(VarPtr(g_jitDepth))
+    JB3(&H83, &H00, &H01)
+    JPtrRax(VarPtr(g_jitMem))
+    JB4(&H4E, &H8D, &H54, &H10)
+    JB(&HFC)                                    ' lea r10, [rax+r10-4]（call で入る口）
+    JB3(&H41, &HFF, &HD2)                       ' call r10
+    JB2(&H41, &H5D)                             ' pop r13
+    JB2(&H41, &H5C)                             ' pop r12
+    JB(&H5E)                                    ' pop rsi
+    JB(&H5B)                                    ' pop rbx
+    JJmp(0, pc + 1)
+    JSlowHere()
+End Sub
+
+' 呼び出しの表に、大域の変数の値を書く（r11 = 表の番号）
+Sub JGlobalToVcs(g As Int64, arr As Int64)
+    JMovRax(g)
+    JB2(&H8B, &H08)                             ' mov ecx, [rax]
+    JPtrRax(arr)
+    JB4(&H42, &H89, &H0C, &H98)                 ' mov [rax+r11*4], ecx
+End Sub
+
+' VO_RET: 機械語から call されていて、返す値が箱でなく、戻り先がレジスターなら、ここで表をおろして ret
+Sub JRetFast(pc As Long)
+    Dim b As Long
+    b = g_vmB[pc]
+    If b >= VM_GB And b <> VM_NOREG Then Exit Sub
+    g_jslN = 0
+    JMovRax(VarPtr(g_jitDepth))
+    JB3(&H83, &H38, &H00)                       ' cmp dword [rax], 0
+    JBailIf(CC_E, pc)
+    ' 返す値: r8d = 種類、xmm0 = 数
+    If b = VM_NOREG Then
+        JB2(&H41, &HB8)
+        JD(VT_UNDEF)                            ' mov r8d, VT_UNDEF
+    ElseIf b < 0 Then
+        JB2(&H41, &HB8)
+        JD(VT_NUM)
+        JMovRax(0)
+        g_jitN = g_jitN - 8
+        JQD(g_vmK[-b])
+        JB4(&H66, &H48, &H0F, &H6E)
+        JB(&HC0)                                ' movq xmm0, rax
+    Else
+        JB3(&H44, &H8B, &H83)
+        JD(b * 4)                               ' mov r8d, [rbx+b*4]
+        JB4(&H41, &H83, &HF8, VT_BOX)           ' cmp r8d, VT_BOX
+        JSlowIf(CC_E)
+        JB4(&HF2, &H0F, &H10, &H86)
+        JD(b * 8)                               ' movsd xmm0, [rsi+b*8]
+    End If
+    ' r11 = 表の番号、ecx = 戻り先のレジスター（大域なら遅い道）
+    JMovRax(VarPtr(g_vmCsN))
+    JB3(&H4C, &H63, &H18)                       ' movsxd r11, [rax]
+    JPtrRax(VarPtr(g_vcsDst))
+    JB4(&H42, &H8B, &H0C, &H98)                 ' mov ecx, [rax+r11*4]
+    JB2(&H81, &HF9)
+    JD(VM_GB)                                   ' cmp ecx, VM_GB
+    JSlowIf(&HD)                                ' jge
+    ' ここからはもう戻らない
+    JMovRax(VarPtr(g_vmLsl))
+    JB2(&H8B, &H10)                             ' mov edx, [rax]
+    JMovRax(VarPtr(g_vmNLoc))
+    JB2(&H03, &H10)                             ' add edx, [rax]
+    JMovRax(VarPtr(g_vmSlotTop))
+    JB2(&H89, &H10)                             ' g_vmSlotTop = Lsl + NLoc
+    JPtrRax(VarPtr(g_vcsBase))
+    JB4(&H42, &H8B, &H14, &H98)                 ' mov edx, [rax+r11*4]（呼んだ側の base）
+    JMovRax(VarPtr(g_vmBase))
+    JB2(&H89, &H10)
+    JPtrRax(VarPtr(g_vcsFrame))
+    JB4(&H46, &H8B, &H0C, &H98)                 ' mov r9d, [rax+r11*4]
+    JB3(&H41, &H01, &HD1)                       ' add r9d, edx
+    JMovRax(VarPtr(g_vmRegTop))
+    JB3(&H44, &H89, &H08)
+    JVcsToGlobal(VarPtr(g_vcsNLoc), VarPtr(g_vmNLoc))
+    JVcsToGlobal(VarPtr(g_vcsLsl), VarPtr(g_vmLsl))
+    JVcsToGlobal(VarPtr(g_vcsTop), VarPtr(g_vmFtop))
+    JMovRax(VarPtr(g_vmCsN))
+    JB3(&H83, &H28, &H01)                       ' g_vmCsN = g_vmCsN - 1
+    JB2(&H01, &HCA)                             ' add edx, ecx
+    JB3(&H48, &H63, &HD2)                       ' movsxd rdx, edx
+    JPtrRax(VarPtr(g_vmT))
+    JB4(&H44, &H89, &H04, &H90)                 ' mov [rax+rdx*4], r8d
+    JPtrRax(VarPtr(g_vmN))
+    JB4(&HF2, &H0F, &H11, &H04)
+    JB(&HD0)                                    ' movsd [rax+rdx*8], xmm0
+    JMovRax(VarPtr(g_jitDepth))
+    JB3(&H83, &H28, &H01)                       ' sub dword [rax], 1
+    JB4(&H48, &H83, &HC4, 40)                   ' add rsp, 40
+    JB(&HC3)                                    ' ret
+    JSlowHere()
+End Sub
+
+' 大域の変数に、呼び出しの表の値を書く（r11 = 表の番号）
+Sub JVcsToGlobal(arr As Int64, g As Int64)
+    JPtrRax(arr)
+    JB4(&H46, &H8B, &H0C, &H98)                 ' mov r9d, [rax+r11*4]
+    JMovRax(g)
+    JB3(&H44, &H89, &H08)                       ' mov [rax], r9d
+End Sub
+
+' 呼び出し: VmJitCall が速い関数の表を積んだら、その機械語を call する（戻ると次の命令へ）
+'   0 なら何も変えずにこの pc で降りる。1 なら積んだが機械語がないので g_jitNextPc で降りる
+Sub JCall(pc As Long)
+    Dim at As Long
+    JB(&HB9)
+    JD(pc)                                      ' mov ecx, pc
+    JMovRax(AddressOf(VmJitCall))
+    JB2(&HFF, &HD0)                             ' call rax
+    JB3(&H48, &H85, &HC0)                       ' test rax, rax
+    JBailIf(CC_E, pc)
+    JB4(&H48, &H83, &HF8, &H01)                 ' cmp rax, 1
+    JB2(&H0F, &H85)
+    at = g_jitN
+    JD(0)                                       ' jne 機械語へ
+    JMovRax(VarPtr(g_jitNextPc))
+    JB2(&H8B, &H00)                             ' mov eax, [rax]
+    JB(&HE9)
+    JD(g_jitExit - (g_jitN + 4))                ' jmp 出口
+    JPatchHere(at)
+    JB(&H53)                                    ' push rbx
+    JB(&H56)                                    ' push rsi
+    JB2(&H41, &H54)                             ' push r12
+    JB2(&H41, &H55)                             ' push r13
+    JB3(&H48, &H89, &HC1)                       ' mov rcx, rax
+    JMovRax(VarPtr(g_jitNewT))
+    JB3(&H48, &H8B, &H18)                       ' mov rbx, [rax]
+    JMovRax(VarPtr(g_jitNewN))
+    JB3(&H48, &H8B, &H30)                       ' mov rsi, [rax]
+    JMovRax(VarPtr(g_jsTop))
+    JB3(&H44, &H8B, &H20)                       ' mov r12d, [rax]
+    JMovRax(VarPtr(g_jitDepth))
+    JB3(&H83, &H00, &H01)                       ' add dword [rax], 1
+    JB2(&HFF, &HD1)                             ' call rcx
+    JB2(&H41, &H5D)                             ' pop r13
+    JB2(&H41, &H5C)                             ' pop r12
+    JB(&H5E)                                    ' pop rsi
+    JB(&H5B)                                    ' pop rbx
+End Sub
+
+' 戻る: 機械語から call されていれば、VmJitRet で表をおろして ret。そうでなければ降りる
+Sub JRet(pc As Long)
+    JMovRax(VarPtr(g_jitDepth))
+    JB3(&H83, &H38, &H00)                       ' cmp dword [rax], 0
+    JBailIf(CC_E, pc)
+    JB(&HB9)
+    JD(pc)                                      ' mov ecx, pc
+    JMovRax(AddressOf(VmJitRet))
+    JB2(&HFF, &HD0)                             ' call rax
+    JMovRax(VarPtr(g_jitDepth))
+    JB3(&H83, &H28, &H01)                       ' sub dword [rax], 1
+    JB4(&H48, &H83, &HC4, 40)                   ' add rsp, 40
+    JB(&HC3)                                    ' ret
+End Sub
+
+' 機械語からの呼び出し（VmRun の VO_CALLG / VO_CALL の速い関数の道と同じことをする）
+'   戻り値: 0 = 何もしていない（VM で呼ぶ）、1 = 積んだが機械語がない、ほか = 呼ぶ機械語の場所
+Function VmJitCall(pc As Long) As Int64
+    Dim op As Long, a As Long, b As Long, c As Long, d As Long, base As Long
+    Dim f As Long, o As Long, f2 As Long, nl2 As Long, b2 As Long, l2 As Long, np2 As Long
+    Dim i As Long, k As Long, sb As Long, tb As Long, fpc As Long, off As Long
+    VmJitCall = 0
+    If g_jitDepth >= JIT_MAXDEPTH Then Exit Function
+    op = g_vmOp[pc]
+    a = g_vmA[pc]
+    b = g_vmB[pc]
+    c = g_vmC[pc]
+    d = g_vmD[pc]
+    base = g_vmBase
+    If op = VO_CALLG Then
+        f = g_vmCellSlot[b]
+        If f = 0 Then Exit Function
+    Else
+        If b < 0 Or b >= VM_GB Then Exit Function
+        If g_vmT[base + b] <> VT_BOX Then Exit Function
+        f = g_vmS[base + b]
+    End If
+    If JsSK[f] <> JV_OBJ Then Exit Function
+    o = JsSR[f]
+    If JsOKind[o] <> JO_FUNC Then Exit Function
+    If (JsOFlags[o] And 1) <> 0 Or JsOScope[o] <> 1 Then Exit Function
+    f2 = JsOFn[o]
+    If g_vmFnState[JsNC[f2]] <> VF_OK Then
+        If VmReady(f2) = 0 Then Exit Function
+    End If
+    nl2 = g_vmFnNLoc[JsNC[f2]]
+    b2 = g_vmRegTop
+    l2 = g_vmSlotTop - nl2
+    If b2 + g_vmFnFrame[JsNC[f2]] >= VM_REGS Or l2 <= JS_SLOTS - VM_SLOTS Or g_vmCsN >= VM_CALLS - 1 Then Exit Function
+    np2 = g_vmFnNPar[JsNC[f2]]
+    If np2 > d Then np2 = d
+    For i = 0 To np2 - 1
+        k = g_vmArg[c + i]
+        If k >= VM_GB Then
+            sb = g_vmCellSlot[k - VM_GB]
+            If JsSK[sb] = JV_NUM Then
+                g_vmT[b2 + i] = VT_NUM
+                g_vmN[b2 + i] = JsSN[sb]
+            Else
+                g_vmN[b2 + i] = VmFetch(k)
+                g_vmT[b2 + i] = g_vmFT
+                If g_vmFT = VT_BOX Then
+                    JsCopy(l2 + i, sb)
+                    g_vmS[b2 + i] = l2 + i
+                End If
+            End If
+        ElseIf k >= 0 Then
+            tb = g_vmT[base + k]
+            g_vmT[b2 + i] = tb
+            g_vmN[b2 + i] = g_vmN[base + k]
+            If tb = VT_BOX Then
+                JsCopy(l2 + i, g_vmS[base + k])
+                g_vmS[b2 + i] = l2 + i
+            End If
+        Else
+            g_vmT[b2 + i] = VT_NUM
+            g_vmN[b2 + i] = g_vmK[-k]
+        End If
+    Next i
+    For i = np2 To nl2 - 1
+        g_vmT[b2 + i] = VT_UNDEF
+    Next i
+    g_vmCsN = g_vmCsN + 1
+    g_vcsPc[g_vmCsN] = pc + 1
+    g_vcsBase[g_vmCsN] = base
+    g_vcsFrame[g_vmCsN] = g_vmRegTop - base
+    g_vcsNLoc[g_vmCsN] = g_vmNLoc
+    g_vcsLsl[g_vmCsN] = g_vmLsl
+    g_vcsTop[g_vmCsN] = g_vmFtop
+    g_vcsDst[g_vmCsN] = a
+    g_vmFtop = g_jsTop
+    g_vmSlotTop = l2
+    g_vmBase = b2
+    g_vmNLoc = nl2
+    g_vmLsl = l2
+    g_vmRegTop = b2 + g_vmFnFrame[JsNC[f2]]
+    g_jsSteps = g_jsSteps + 1
+    fpc = g_vmFnPc[JsNC[f2]]
+    off = g_jitPcOff[fpc]
+    If off = 0 Then
+        g_jitNextPc = fpc
+        VmJitCall = 1
+        Exit Function
+    End If
+    g_jitNewT = VarPtr(g_vmT[b2])
+    g_jitNewN = VarPtr(g_vmN[b2])
+    VmJitCall = VarPtr(g_jitMem[off]) - 4
+End Function
+
+' 機械語からの戻り（VmRun の VO_RET の、呼んだ関数へ戻る道と同じことをする）
+Function VmJitRet(pc As Long) As Long
+    Dim xb As Double, tb As Long, sb As Long, v As Long, a As Long, base As Long, n As Long
+    xb = VmFetch(g_vmB[pc])
+    tb = g_vmFT
+    sb = g_vmFS
+    If tb = VT_BOX And sb > JS_SLOTS - VM_SLOTS Then
+        v = JsNewVal()
+        JsCopy(v, sb)
+        sb = v
+    End If
+    g_vmSlotTop = g_vmLsl + g_vmNLoc
+    n = g_vmCsN
+    base = g_vcsBase[n]
+    g_vmFtop = g_vcsTop[n]
+    a = g_vcsDst[n]
+    g_vmCsN = n - 1
+    g_vmBase = base
+    g_vmNLoc = g_vcsNLoc[n]
+    g_vmLsl = g_vcsLsl[n]
+    g_vmRegTop = base + g_vcsFrame[n]
+    If tb = VT_BOX Then
+        VmPut(a, sb)
+    ElseIf a < VM_GB Then
+        g_vmT[base + a] = tb
+        g_vmN[base + a] = xb
+    Else
+        VmSetTN(a, tb, xb)
+    End If
+    VmJitRet = 1
+End Function
 
 ' switch の case の機械語の場所（0 = 当たらない、-1 = 機械語がないので降りる）
 Function VmJitSwitch(n As Long, x As Long) As Int64
@@ -644,6 +1430,7 @@ Sub JitInit()
     g_jfPos = calloc(JIT_FIX * 4)
     g_jfKind = calloc(JIT_FIX * 4)
     g_jfPc = calloc(JIT_FIX * 4)
+    g_jfBase = calloc(JIT_FIX * 4)
     q = 1
     g_jitI64Min = q << 63
     ' 入り口: push rbx / rsi / r12 / r13 ; sub rsp, 40 ; rbx = rcx ; rsi = rdx ; r12 = r9 ; jmp r8
@@ -653,12 +1440,19 @@ Sub JitInit()
     JB2(&H41, &H54)
     JB2(&H41, &H55)
     JB4(&H48, &H83, &HEC, 40)
+    JMovRax(VarPtr(g_jitRsp))
+    JB3(&H48, &H89, &H20)                   ' mov [rax], rsp
+    JMovRax(VarPtr(g_jitDepth))
+    JB2(&HC7, &H00)
+    JD(0)                                   ' mov dword [rax], 0
     JB3(&H48, &H89, &HCB)
     JB3(&H48, &H89, &HD6)
     JB3(&H4D, &H89, &HCC)
     JB3(&H41, &HFF, &HE0)
     ' 出口（eax に降りた pc）
     g_jitExit = g_jitN
+    JMovRcx(VarPtr(g_jitRsp))
+    JB3(&H48, &H8B, &H21)                   ' mov rsp, [rcx]（機械語の中の call を捨てる）
     JB4(&H48, &H83, &HC4, 40)
     JB2(&H41, &H5D)
     JB2(&H41, &H5C)
@@ -674,7 +1468,7 @@ End Sub
 Sub JitReset()
     If g_jitOn = 0 Then Exit Sub
     RtlFillMemory(g_jitPcOff, (VM_CODE + 2) * 4, 0)
-    g_jitN = (g_jitExit + 32) And (Not 15)
+    g_jitN = (g_jitExit + 64) And (Not 15)
     g_jitFull = 0
 End Sub
 
@@ -688,6 +1482,8 @@ Sub JitCompile(p0 As Long, p1 As Long)
     End If
     start = g_jitN
     g_jfN = 0
+    ' 機械語から call で入る口: sub rsp, 40（そのあと最初の命令へ落ちる）
+    JB4(&H48, &H83, &HEC, 40)
     For pc = p0 To p1
         g_jitPcOff[pc] = g_jitN
         JOne(pc)
@@ -723,7 +1519,7 @@ Sub JitCompile(p0 As Long, p1 As Long)
             JB(&HE9)
             JD(g_jitExit - (g_jitN + 4))
         End If
-        rel = t - (g_jfPos[i] + 4)
+        rel = t - g_jfBase[i]
         g_jitMem[g_jfPos[i]] = rel And &HFF
         g_jitMem[g_jfPos[i] + 1] = (rel >> 8) And &HFF
         g_jitMem[g_jfPos[i] + 2] = (rel >> 16) And &HFF
