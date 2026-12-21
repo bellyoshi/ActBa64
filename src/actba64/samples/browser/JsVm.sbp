@@ -36,8 +36,8 @@ Const VF_NO = 2
 
 ' 命令。A B C D E は g_vmA..g_vmE。レジスターは関数の中の番号、負なら定数 g_vmK[-r]
 Const VO_MOV = 1       ' A ← B
-Const VO_LDG = 2       ' A ← 大域（セル B）
-Const VO_STG = 3       ' 大域（セル A） ← B
+Const VO_MOV2 = 2      ' MOV を 2 つ（pc と pc+1）。箱の値なら元の 2 命令に戻す
+Const VO_LD2 = 3       ' LDXG を 2 つ（同じ Int32Array の続いた 2 つ）。速くできなければ元に戻す
 Const VO_JMP = 4       ' pc ← A
 Const VO_JF = 5        ' B が偽なら pc ← A
 Const VO_JT = 6        ' B が真なら pc ← A
@@ -52,6 +52,11 @@ Const VO_STX = 14      ' A[B] ← C
 Const VO_CALL = 15     ' A ← B(C から D 個)。this は E（VM_NOREG なら undefined）
 Const VO_CALLM = 16    ' A ← B.名前(C から D 個)。名前は E のノード
 Const VO_JCMP = 17     ' B 比べる(D) C が E（1 = 真・0 = 偽）なら pc ← A
+Const VO_ST2 = 18      ' STXG を 2 つ（同じ Int32Array の続いた 2 つ）。速くできなければ元に戻す
+Const VO_LDG = 57      ' A ← 大域（セル B）。変数でない組み込みの名前（Math など）
+Const VO_STG = 58      ' 大域（セル A） ← B
+'   2 つをまとめた命令（VO_MOV2 / VO_LD2 / VO_ST2）は、関数を作り終えたあと VmFuse が置きかえる。
+'   2 つめの命令はそのまま残すので、元に戻すときは 1 つめの命令の番号だけを書きもどせばよい
 '   呼び出しの引数は g_vmArg[C..C+D-1] に、レジスター・定数・大域の番号で並べる
 Const VO_ADD = 20      ' 20..38: A ← B 演算 C
 Const VO_SUB = 21
@@ -106,6 +111,7 @@ Dim g_vmE As *Long
 Dim g_vmCodeN As Long
 Dim g_vmArg As *Long            ' 呼び出しの引数の番号の並び
 Dim g_vmArgN As Long
+Dim g_vmIsTgt As *Byte          ' 飛び先になる pc なら 1（まとめた命令の 2 つめに飛んでこないように）
 Dim g_vmK As *Double
 Dim g_vmKN As Long
 Dim g_vmKSmall As *Long         ' -1024..65535 の整数の定数の番号（同じ数を何度も足さない）
@@ -180,6 +186,7 @@ Sub VmInit()
     g_vmD = calloc((VM_CODE + 1) * 4)
     g_vmE = calloc((VM_CODE + 1) * 4)
     g_vmArg = calloc((VM_CODE + 1) * 4)
+    g_vmIsTgt = calloc(VM_CODE + 2)
     g_vmK = calloc((VM_KMAX + 1) * 8)
     g_vmKSmall = calloc(70000 * 4)
     g_vmCellNode = calloc((VM_CELLS + 1) * 4)
@@ -594,105 +601,167 @@ Sub VmRun(fn0 As Long, args As Long, result As Long)
             g_vmProf[op] = g_vmProf[op] + 1
             If g_vmProfPc <> 0 Then g_vmProfPc[pc] = g_vmProfPc[pc] + 1
         End If
-        If op <= VO_JCMP Then
-            ' ---- よく使う命令 ----
+        If op <= VO_ST2 Then
+            ' ---- よく使う命令（よく使う順に並べる。Select Case は上から順に比べるので）----
             Select Case op
-            Case VO_MOV
-                a = g_vmA[pc]
-                b = g_vmB[pc]
-                If b < 0 Then
-                    tb = VT_NUM
-                    xb = g_vmK[-b]
-                ElseIf b < VM_GB Then
-                    tb = g_vmT[base + b]
-                    xb = g_vmN[base + b]
-                    sb = g_vmS[base + b]
-                Else
-                    s = g_vmCellSlot[b - VM_GB]
-                    If JsSK[s] = JV_NUM Then
-                        tb = VT_NUM
-                        xb = JsSN[s]
-                    Else
-                        tb = VT_BOX
-                        sb = s
-                    End If
-                End If
-                If tb = VT_BOX Then
-                    VmPut(a, sb)
-                ElseIf a < VM_GB Then
-                    g_vmT[base + a] = tb
-                    g_vmN[base + a] = xb
-                Else
-                    VmSetTN(a, tb, xb)
-                End If
-                pc = pc + 1
-            Case VO_LDG
-                ' 変数でない大域の名前（Math など組み込み）。なければ投げる
-                a = g_vmA[pc]
+            Case VO_LD2
+                ' 同じ Int32Array の [i] と [i+1] を読む（添字の式は 1 回だけ計算する）
+                k = 0
                 s = g_vmCellSlot[g_vmB[pc]]
-                If s = 0 Then s = VmCellResolve(g_vmB[pc], 0)
-                If s = 0 Then
-                    s = JsGetName(JsStrTab[JsNText[g_vmCellNode[g_vmB[pc]]]])
-                    If JsStop() Then
-                        stopped = 1
-                        Exit Do
-                    End If
-                End If
-                VmPut(a, s)
-                pc = pc + 1
-            Case VO_STG
-                s = g_vmCellSlot[g_vmA[pc]]
-                If s = 0 Then s = VmCellResolve(g_vmA[pc], 1)
-                xb = VmFetch(g_vmB[pc])
-                If g_vmFT = VT_NUM Then
-                    JsSK[s] = JV_NUM
-                    JsSN[s] = xb
-                ElseIf g_vmFT = VT_BOOL Then
-                    JsSK[s] = JV_BOOL
-                    JsSN[s] = xb
-                ElseIf g_vmFT = VT_UNDEF Then
-                    JsSK[s] = JV_UNDEF
-                ElseIf g_vmFS <> s Then
-                    JsCopy(s, g_vmFS)
-                End If
-                pc = pc + 1
-            Case VO_JMP
-                a = g_vmA[pc]
-                If a <= pc Then
-                    g_jsTop = ftop
-                    g_jsSteps = g_jsSteps + 1
-                    If g_jsSteps > lim Then
-                        JsAbortRun("スクリプトが長く動きすぎたので止めました（終わらないループ？）")
-                        stopped = 1
-                        Exit Do
-                    End If
-                End If
-                pc = a
-            Case VO_JF, VO_JT
-                b = g_vmB[pc]
-                ir = 0
-                If b < 0 Then
-                    If g_vmK[-b] <> 0 Then ir = 1
-                ElseIf b < VM_GB Then
-                    tb = g_vmT[base + b]
-                    If tb <= VT_BOOL Then
-                        If g_vmN[base + b] <> 0 Then ir = 1
-                    ElseIf tb = VT_BOX Then
-                        ir = JsTruthy(g_vmS[base + b])
-                    End If
+                c = g_vmC[pc]
+                If c >= VM_GB Then
+                    xc = VmFetch(c)
+                    tc = g_vmFT
+                ElseIf c >= 0 Then
+                    xc = g_vmN[base + c]
+                    tc = g_vmT[base + c]
                 Else
-                    ir = JsTruthy(g_vmCellSlot[b - VM_GB])
+                    xc = g_vmK[-c]
+                    tc = VT_NUM
                 End If
-                If op = VO_JF Then ir = 1 - ir
-                If ir Then
+                If s <> 0 And tc = VT_NUM Then
+                    If JsSK[s] = JV_OBJ Then
+                        o = JsSR[s]
+                        If JsOKind[o] = JO_I32 Then
+                            xc = xc + g_vmE[pc]
+                            If xc >= -2147483648.0 Then
+                                If 2147483647.0 >= xc Then
+                                    ib = xc
+                                Else
+                                    ib = VmI32Hi(xc)
+                                End If
+                                ir = ib >> ((g_vmD[pc] And 63) - 1)
+                                If ir >= 0 And ir + 1 < JsOLen[o] Then
+                                    pb = JsOPtr[JsOAux[o]] + JsOOff[o]
+                                    pl = pb
+                                    xr = pl[ir]
+                                    xb = pl[ir + 1]
+                                    k = 1
+                                End If
+                            End If
+                        End If
+                    End If
+                End If
+                If k Then
                     a = g_vmA[pc]
-                    If a <= pc Then
-                        g_jsTop = ftop
-                        g_jsSteps = g_jsSteps + 1
+                    If a < VM_GB Then
+                        g_vmT[base + a] = VT_NUM
+                        g_vmN[base + a] = xr
+                    Else
+                        VmSetTN(a, VT_NUM, xr)
                     End If
-                    pc = a
+                    a = g_vmA[pc + 1]
+                    If a < VM_GB Then
+                        g_vmT[base + a] = VT_NUM
+                        g_vmN[base + a] = xb
+                    Else
+                        VmSetTN(a, VT_NUM, xb)
+                    End If
+                    pc = pc + 2
                 Else
-                    pc = pc + 1
+                    g_vmOp[pc] = VO_LDXG
+                End If
+            Case VO_ST2
+                ' 同じ Int32Array の [i] と [i+1] に書く
+                k = 0
+                s = g_vmCellSlot[g_vmA[pc]]
+                b = g_vmB[pc]
+                If b >= VM_GB Then
+                    xb = VmFetch(b)
+                    tb = g_vmFT
+                ElseIf b >= 0 Then
+                    xb = g_vmN[base + b]
+                    tb = g_vmT[base + b]
+                Else
+                    xb = g_vmK[-b]
+                    tb = VT_NUM
+                End If
+                c = g_vmC[pc]
+                If c >= VM_GB Then
+                    xc = VmFetch(c)
+                    tc = g_vmFT
+                ElseIf c >= 0 Then
+                    xc = g_vmN[base + c]
+                    tc = g_vmT[base + c]
+                Else
+                    xc = g_vmK[-c]
+                    tc = VT_NUM
+                End If
+                d = g_vmC[pc + 1]
+                If d >= VM_GB Then
+                    xr = VmFetch(d)
+                    tr = g_vmFT
+                ElseIf d >= 0 Then
+                    xr = g_vmN[base + d]
+                    tr = g_vmT[base + d]
+                Else
+                    xr = g_vmK[-d]
+                    tr = VT_NUM
+                End If
+                If s <> 0 And tb = VT_NUM And tc = VT_NUM And tr = VT_NUM Then
+                    If JsSK[s] = JV_OBJ Then
+                        o = JsSR[s]
+                        If JsOKind[o] = JO_I32 Then
+                            xb = xb + g_vmE[pc]
+                            If xb >= -2147483648.0 Then
+                                If 2147483647.0 >= xb Then
+                                    ib = xb
+                                Else
+                                    ib = VmI32Hi(xb)
+                                End If
+                                ir = ib >> ((g_vmD[pc] And 63) - 1)
+                                If ir >= 0 And ir + 1 < JsOLen[o] Then
+                                    pb = JsOPtr[JsOAux[o]] + JsOOff[o]
+                                    pl = pb
+                                    pl[ir] = VmI32(xc)
+                                    pl[ir + 1] = VmI32(xr)
+                                    k = 1
+                                End If
+                            End If
+                        End If
+                    End If
+                End If
+                If k Then
+                    pc = pc + 2
+                Else
+                    g_vmOp[pc] = VO_STXG
+                End If
+            Case VO_MOV2
+                ' 箱でない値の MOV を 2 つ続けて（1 つめを書いてから 2 つめを読む）
+                k = 1
+                For i = 0 To 1
+                    a = g_vmA[pc + i]
+                    b = g_vmB[pc + i]
+                    If b < 0 Then
+                        tb = VT_NUM
+                        xb = g_vmK[-b]
+                    ElseIf b < VM_GB Then
+                        tb = g_vmT[base + b]
+                        xb = g_vmN[base + b]
+                    Else
+                        s = g_vmCellSlot[b - VM_GB]
+                        tb = VT_BOX
+                        If JsSK[s] = JV_NUM Then
+                            tb = VT_NUM
+                            xb = JsSN[s]
+                        End If
+                    End If
+                    If tb = VT_BOX Then
+                        k = 0
+                        Exit For
+                    End If
+                    If a < VM_GB Then
+                        g_vmT[base + a] = tb
+                        g_vmN[base + a] = xb
+                    Else
+                        VmSetTN(a, tb, xb)
+                    End If
+                Next i
+                If k Then
+                    pc = pc + 2
+                Else
+                    ' 1 つめをもう書いていても、MOV はもう 1 度しても同じ
+                    g_vmOp[pc] = VO_MOV
                 End If
             Case VO_LDXG, VO_LDX
                 a = g_vmA[pc]
@@ -958,6 +1027,214 @@ Sub VmRun(fn0 As Long, args As Long, result As Long)
                     End If
                 End If
                 pc = pc + 1
+            Case VO_MOV
+                a = g_vmA[pc]
+                b = g_vmB[pc]
+                If b < 0 Then
+                    tb = VT_NUM
+                    xb = g_vmK[-b]
+                ElseIf b < VM_GB Then
+                    tb = g_vmT[base + b]
+                    xb = g_vmN[base + b]
+                    sb = g_vmS[base + b]
+                Else
+                    s = g_vmCellSlot[b - VM_GB]
+                    If JsSK[s] = JV_NUM Then
+                        tb = VT_NUM
+                        xb = JsSN[s]
+                    Else
+                        tb = VT_BOX
+                        sb = s
+                    End If
+                End If
+                If tb = VT_BOX Then
+                    VmPut(a, sb)
+                ElseIf a < VM_GB Then
+                    g_vmT[base + a] = tb
+                    g_vmN[base + a] = xb
+                Else
+                    VmSetTN(a, tb, xb)
+                End If
+                pc = pc + 1
+            Case VO_JMP
+                a = g_vmA[pc]
+                If a <= pc Then
+                    g_jsTop = ftop
+                    g_jsSteps = g_jsSteps + 1
+                    If g_jsSteps > lim Then
+                        JsAbortRun("スクリプトが長く動きすぎたので止めました（終わらないループ？）")
+                        stopped = 1
+                        Exit Do
+                    End If
+                End If
+                pc = a
+            Case VO_SWITCH
+                xb = VmFetch(g_vmB[pc])
+                v = 0
+                If g_vmFT = VT_NUM Then
+                    If xb >= -2147483648.0 Then
+                        If 2147483647.0 >= xb Then
+                            ir = xb
+                            If ir = xb Then v = VmSwitchFind(g_vmC[pc], ir)
+                        End If
+                    End If
+                End If
+                If v <> 0 Then
+                    pc = JsNC[v]
+                Else
+                    pc = g_vmD[pc]
+                End If
+            Case VO_JCMP
+                b = g_vmB[pc]
+                c = g_vmC[pc]
+                If b >= VM_GB Then
+                    s = g_vmCellSlot[b - VM_GB]
+                    If JsSK[s] = JV_NUM Then
+                        tb = VT_NUM
+                        xb = JsSN[s]
+                    Else
+                        xb = VmFetch(b)
+                        tb = g_vmFT
+                    End If
+                ElseIf b >= 0 Then
+                    tb = g_vmT[base + b]
+                    xb = g_vmN[base + b]
+                Else
+                    tb = VT_NUM
+                    xb = g_vmK[-b]
+                End If
+                If c >= VM_GB Then
+                    s = g_vmCellSlot[c - VM_GB]
+                    If JsSK[s] = JV_NUM Then
+                        tc = VT_NUM
+                        xc = JsSN[s]
+                    Else
+                        xc = VmFetch(c)
+                        tc = g_vmFT
+                    End If
+                ElseIf c >= 0 Then
+                    tc = g_vmT[base + c]
+                    xc = g_vmN[base + c]
+                Else
+                    tc = VT_NUM
+                    xc = g_vmK[-c]
+                End If
+                d = g_vmD[pc]
+                ir = 0
+                If (tb Or tc) = 0 Then
+                    Select Case d
+                    Case VO_SEQ, VO_EQ, VO_SNE, VO_NE
+                        If xb >= xc Then
+                            If xc >= xb Then ir = 1
+                        End If
+                        If d = VO_SNE Or d = VO_NE Then ir = 1 - ir
+                    Case VO_LT
+                        If xc > xb Then ir = 1
+                    Case VO_GT
+                        If xb > xc Then ir = 1
+                    Case VO_LE
+                        If xc >= xb Then ir = 1
+                    Case Else
+                        If xb >= xc Then ir = 1
+                    End Select
+                ElseIf tb <> VT_BOX And tc <> VT_BOX And (d = VO_SEQ Or d = VO_SNE) Then
+                    If tb = tc Then
+                        If tb = VT_UNDEF Then
+                            ir = 1
+                        ElseIf xb >= xc Then
+                            If xc >= xb Then ir = 1
+                        End If
+                    End If
+                    If d = VO_SNE Then ir = 1 - ir
+                Else
+                    v = JsBinary(VmOpText(d), VmBox(b), VmBox(c))
+                    If JsStop() Then
+                        stopped = 1
+                        Exit Do
+                    End If
+                    ir = JsTruthy(v)
+                End If
+                If ir = g_vmE[pc] Then
+                    a = g_vmA[pc]
+                    If a <= pc Then
+                        g_jsTop = ftop
+                        g_jsSteps = g_jsSteps + 1
+                    End If
+                    pc = a
+                Else
+                    pc = pc + 1
+                End If
+            Case VO_JF, VO_JT
+                b = g_vmB[pc]
+                ir = 0
+                If b < 0 Then
+                    If g_vmK[-b] <> 0 Then ir = 1
+                ElseIf b < VM_GB Then
+                    tb = g_vmT[base + b]
+                    If tb <= VT_BOOL Then
+                        If g_vmN[base + b] <> 0 Then ir = 1
+                    ElseIf tb = VT_BOX Then
+                        ir = JsTruthy(g_vmS[base + b])
+                    End If
+                Else
+                    ir = JsTruthy(g_vmCellSlot[b - VM_GB])
+                End If
+                If op = VO_JF Then ir = 1 - ir
+                If ir Then
+                    a = g_vmA[pc]
+                    If a <= pc Then
+                        g_jsTop = ftop
+                        g_jsSteps = g_jsSteps + 1
+                    End If
+                    pc = a
+                Else
+                    pc = pc + 1
+                End If
+            Case VO_RET
+                xb = VmFetch(g_vmB[pc])
+                tb = g_vmFT
+                sb = g_vmFS
+                ' 自分の変数の箱は返すと消えるので、プールに写す
+                If tb = VT_BOX And sb > JS_SLOTS - VM_SLOTS Then
+                    v = JsNewVal()
+                    JsCopy(v, sb)
+                    sb = v
+                End If
+                g_vmSlotTop = lsl + nloc
+                If g_vmCsN = csEntry Then
+                    If tb = VT_NUM Then
+                        JsSK[result] = JV_NUM
+                        JsSN[result] = xb
+                    ElseIf tb = VT_BOOL Then
+                        JsSK[result] = JV_BOOL
+                        JsSN[result] = xb
+                    ElseIf tb = VT_UNDEF Then
+                        JsSK[result] = JV_UNDEF
+                    Else
+                        JsCopy(result, sb)
+                    End If
+                    Exit Do
+                End If
+                pc = g_vcsPc[g_vmCsN]
+                base = g_vcsBase[g_vmCsN]
+                frame = g_vcsFrame[g_vmCsN]
+                nloc = g_vcsNLoc[g_vmCsN]
+                lsl = g_vcsLsl[g_vmCsN]
+                ftop = g_vcsTop[g_vmCsN]
+                a = g_vcsDst[g_vmCsN]
+                g_vmCsN = g_vmCsN - 1
+                g_vmBase = base
+                g_vmNLoc = nloc
+                g_vmLsl = lsl
+                g_vmRegTop = base + frame
+                If tb = VT_BOX Then
+                    VmPut(a, sb)
+                ElseIf a < VM_GB Then
+                    g_vmT[base + a] = tb
+                    g_vmN[base + a] = xb
+                Else
+                    VmSetTN(a, tb, xb)
+                End If
             Case VO_CALLG, VO_CALL, VO_CALLM
                 a = g_vmA[pc]
                 b = g_vmB[pc]
@@ -1079,152 +1356,11 @@ Sub VmRun(fn0 As Long, args As Long, result As Long)
                     VmPut(a, v)
                     pc = pc + 1
                 End If
-            Case VO_RET
-                xb = VmFetch(g_vmB[pc])
-                tb = g_vmFT
-                sb = g_vmFS
-                ' 自分の変数の箱は返すと消えるので、プールに写す
-                If tb = VT_BOX And sb > JS_SLOTS - VM_SLOTS Then
-                    v = JsNewVal()
-                    JsCopy(v, sb)
-                    sb = v
-                End If
-                g_vmSlotTop = lsl + nloc
-                If g_vmCsN = csEntry Then
-                    If tb = VT_NUM Then
-                        JsSK[result] = JV_NUM
-                        JsSN[result] = xb
-                    ElseIf tb = VT_BOOL Then
-                        JsSK[result] = JV_BOOL
-                        JsSN[result] = xb
-                    ElseIf tb = VT_UNDEF Then
-                        JsSK[result] = JV_UNDEF
-                    Else
-                        JsCopy(result, sb)
-                    End If
-                    Exit Do
-                End If
-                pc = g_vcsPc[g_vmCsN]
-                base = g_vcsBase[g_vmCsN]
-                frame = g_vcsFrame[g_vmCsN]
-                nloc = g_vcsNLoc[g_vmCsN]
-                lsl = g_vcsLsl[g_vmCsN]
-                ftop = g_vcsTop[g_vmCsN]
-                a = g_vcsDst[g_vmCsN]
-                g_vmCsN = g_vmCsN - 1
-                g_vmBase = base
-                g_vmNLoc = nloc
-                g_vmLsl = lsl
-                g_vmRegTop = base + frame
-                If tb = VT_BOX Then
-                    VmPut(a, sb)
-                ElseIf a < VM_GB Then
-                    g_vmT[base + a] = tb
-                    g_vmN[base + a] = xb
-                Else
-                    VmSetTN(a, tb, xb)
-                End If
             Case VO_INC
                 xb = VmFetch(g_vmB[pc])
                 If g_vmFT <> VT_NUM Then xb = JsToNumber(VmBox(g_vmB[pc]))
                 VmSetTN(g_vmA[pc], VT_NUM, xb + g_vmD[pc])
                 pc = pc + 1
-            Case VO_JCMP
-                b = g_vmB[pc]
-                c = g_vmC[pc]
-                If b >= VM_GB Then
-                    s = g_vmCellSlot[b - VM_GB]
-                    If JsSK[s] = JV_NUM Then
-                        tb = VT_NUM
-                        xb = JsSN[s]
-                    Else
-                        xb = VmFetch(b)
-                        tb = g_vmFT
-                    End If
-                ElseIf b >= 0 Then
-                    tb = g_vmT[base + b]
-                    xb = g_vmN[base + b]
-                Else
-                    tb = VT_NUM
-                    xb = g_vmK[-b]
-                End If
-                If c >= VM_GB Then
-                    s = g_vmCellSlot[c - VM_GB]
-                    If JsSK[s] = JV_NUM Then
-                        tc = VT_NUM
-                        xc = JsSN[s]
-                    Else
-                        xc = VmFetch(c)
-                        tc = g_vmFT
-                    End If
-                ElseIf c >= 0 Then
-                    tc = g_vmT[base + c]
-                    xc = g_vmN[base + c]
-                Else
-                    tc = VT_NUM
-                    xc = g_vmK[-c]
-                End If
-                d = g_vmD[pc]
-                ir = 0
-                If (tb Or tc) = 0 Then
-                    Select Case d
-                    Case VO_SEQ, VO_EQ, VO_SNE, VO_NE
-                        If xb >= xc Then
-                            If xc >= xb Then ir = 1
-                        End If
-                        If d = VO_SNE Or d = VO_NE Then ir = 1 - ir
-                    Case VO_LT
-                        If xc > xb Then ir = 1
-                    Case VO_GT
-                        If xb > xc Then ir = 1
-                    Case VO_LE
-                        If xc >= xb Then ir = 1
-                    Case Else
-                        If xb >= xc Then ir = 1
-                    End Select
-                ElseIf tb <> VT_BOX And tc <> VT_BOX And (d = VO_SEQ Or d = VO_SNE) Then
-                    If tb = tc Then
-                        If tb = VT_UNDEF Then
-                            ir = 1
-                        ElseIf xb >= xc Then
-                            If xc >= xb Then ir = 1
-                        End If
-                    End If
-                    If d = VO_SNE Then ir = 1 - ir
-                Else
-                    v = JsBinary(VmOpText(d), VmBox(b), VmBox(c))
-                    If JsStop() Then
-                        stopped = 1
-                        Exit Do
-                    End If
-                    ir = JsTruthy(v)
-                End If
-                If ir = g_vmE[pc] Then
-                    a = g_vmA[pc]
-                    If a <= pc Then
-                        g_jsTop = ftop
-                        g_jsSteps = g_jsSteps + 1
-                    End If
-                    pc = a
-                Else
-                    pc = pc + 1
-                End If
-            Case VO_SWITCH
-                xb = VmFetch(g_vmB[pc])
-                v = 0
-                If g_vmFT = VT_NUM Then
-                    If xb >= -2147483648.0 Then
-                        If 2147483647.0 >= xb Then
-                            ir = xb
-                            If ir = xb Then v = VmSwitchFind(g_vmC[pc], ir)
-                        End If
-                    End If
-                End If
-                If v <> 0 Then
-                    pc = JsNC[v]
-                Else
-                    pc = g_vmD[pc]
-                End If
             Case Else
                 JsAbortRun("速い小道: 知らない命令です")
                 stopped = 1
@@ -1405,6 +1541,34 @@ Sub VmRun(fn0 As Long, args As Long, result As Long)
             a = g_vmA[pc]
             b = g_vmB[pc]
             Select Case op
+            Case VO_LDG
+                ' 変数でない大域の名前（Math など組み込み）。なければ投げる
+                a = g_vmA[pc]
+                s = g_vmCellSlot[g_vmB[pc]]
+                If s = 0 Then s = VmCellResolve(g_vmB[pc], 0)
+                If s = 0 Then
+                    s = JsGetName(JsStrTab[JsNText[g_vmCellNode[g_vmB[pc]]]])
+                    If JsStop() Then
+                        stopped = 1
+                        Exit Do
+                    End If
+                End If
+                VmPut(a, s)
+            Case VO_STG
+                s = g_vmCellSlot[g_vmA[pc]]
+                If s = 0 Then s = VmCellResolve(g_vmA[pc], 1)
+                xb = VmFetch(g_vmB[pc])
+                If g_vmFT = VT_NUM Then
+                    JsSK[s] = JV_NUM
+                    JsSN[s] = xb
+                ElseIf g_vmFT = VT_BOOL Then
+                    JsSK[s] = JV_BOOL
+                    JsSN[s] = xb
+                ElseIf g_vmFT = VT_UNDEF Then
+                    JsSK[s] = JV_UNDEF
+                ElseIf g_vmFS <> s Then
+                    JsCopy(s, g_vmFS)
+                End If
             Case VO_NEG, VO_TONUM, VO_BNOT
                 xb = VmFetch(b)
                 tr = VT_NUM
@@ -1575,6 +1739,7 @@ Function VmEmit(op As Long, a As Long, b As Long, c As Long, d As Long) As Long
     g_vmC[g_vmCodeN] = c
     g_vmD[g_vmCodeN] = d
     g_vmE[g_vmCodeN] = 0
+    g_vmIsTgt[g_vmCodeN] = 0
     VmEmit = g_vmCodeN
 End Function
 
@@ -2556,6 +2721,7 @@ Sub VmSwitch(n As Long)
         here = VmHere()
         If isTable Then
             JsNC[cs] = here
+            g_vmIsTgt[here] = 1
         ElseIf JsNNum[cs] = 0 Then
             g_vmA[JsNC[cs]] = here
         End If
@@ -2735,6 +2901,43 @@ Sub VmScanList(first As Long)
     Wend
 End Sub
 
+' 作り終えた関数の命令 p0..p1 で、続いた 2 つの命令をまとめる（2 つめが飛び先でないときだけ）
+'   LDXG・LDXG（同じ配列で添字が 1 ちがい）→ VO_LD2、STXG・STXG → VO_ST2、MOV・MOV → VO_MOV2
+Sub VmFuse(p0 As Long, p1 As Long)
+    Dim pc As Long, op As Long, op2 As Long, stp As Long
+    For pc = p0 To p1
+        op = g_vmOp[pc]
+        If op = VO_JMP Or op = VO_JF Or op = VO_JT Or op = VO_JCMP Or op = VO_JNN Then g_vmIsTgt[g_vmA[pc]] = 1
+        If op = VO_SWITCH Then g_vmIsTgt[g_vmD[pc]] = 1
+    Next pc
+    pc = p0
+    While pc < p1
+        op = g_vmOp[pc]
+        op2 = g_vmOp[pc + 1]
+        If g_vmIsTgt[pc + 1] = 0 And op = op2 Then
+            If op = VO_LDXG Or op = VO_STXG Then
+                stp = 0
+                If g_vmD[pc] <> 0 And g_vmD[pc] = g_vmD[pc + 1] And (g_vmD[pc] And 64) = 0 Then stp = 1 << ((g_vmD[pc] And 63) - 1)
+                If op = VO_LDXG And stp <> 0 Then
+                    If g_vmB[pc] = g_vmB[pc + 1] And g_vmC[pc] = g_vmC[pc + 1] And g_vmE[pc + 1] = g_vmE[pc] + stp And g_vmA[pc] <> g_vmC[pc] Then
+                        g_vmOp[pc] = VO_LD2
+                        pc = pc + 1
+                    End If
+                ElseIf op = VO_STXG And stp <> 0 Then
+                    If g_vmA[pc] = g_vmA[pc + 1] And g_vmB[pc] = g_vmB[pc + 1] And g_vmE[pc + 1] = g_vmE[pc] + stp Then
+                        g_vmOp[pc] = VO_ST2
+                        pc = pc + 1
+                    End If
+                End If
+            ElseIf op = VO_MOV Then
+                g_vmOp[pc] = VO_MOV2
+                pc = pc + 1
+            End If
+        End If
+        pc = pc + 1
+    Wend
+End Sub
+
 ' 関数のノード fn をバイトコードにする。できたら 1
 Function VmCompileFn(fn As Long) As Long
     Dim p As Long, body As Long, startPc As Long, npar As Long
@@ -2772,6 +2975,7 @@ Function VmCompileFn(fn As Long) As Long
         g_vmCodeN = startPc - 1
         Exit Function
     End If
+    VmFuse(startPc, g_vmCodeN)
     g_vmFnPc[JsNC[fn]] = startPc
     g_vmFnNLoc[JsNC[fn]] = g_vcLocMax
     g_vmFnNPar[JsNC[fn]] = npar
