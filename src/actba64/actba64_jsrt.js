@@ -170,6 +170,7 @@ function callp(addr) {
 }
 
 // ---- API の引数と戻り値 ----
+// 0〜3 番の引数は rcx・rdx・r8・r9 そのもの（API の代わりの関数は、関数を呼ばずに cx などを直に読む）
 function argL(i) {
   if (i === 0) return cx; if (i === 1) return dx; if (i === 2) return r8; if (i === 3) return r9;
   return ld32(sp + 8 * i);
@@ -341,31 +342,31 @@ W.GetCommandLineA = function () {
   ret32(cmdLinePtr);
 };
 W.GetModuleFileNameA = function () {
-  var buf = argL(1), n = argL(2);
+  var buf = dx, n = r8;
   var s = strToLatin1(exeName());
   if (s.length + 1 > n) s = s.substring(0, n - 1);
   putBytesZ(buf, s);
   ret32(s.length);
 };
-W.GetStdHandle = function () { var k = argL(0); ret32(k === -10 ? 0x10 : k === -11 ? 0x11 : 0x12); };
-W.ExitProcess = function () { HOST.exit(argL(0)); throw EXIT; };
+W.GetStdHandle = function () { var k = cx; ret32(k === -10 ? 0x10 : k === -11 ? 0x11 : 0x12); };
+W.ExitProcess = function () { HOST.exit(cx); throw EXIT; };
 W.GetLastError = function () { ret32(lastError); };
-W.SetLastError = function () { lastError = argL(0); };
+W.SetLastError = function () { lastError = cx; };
 W.GetProcessHeap = function () { ret32(0x1000); };
-W.HeapAlloc = function () { ret32(halloc(argL(2), (argL(1) & 8) !== 0)); };
-W.HeapFree = function () { hfree(argL(2)); ret32(1); };
-W.HeapReAlloc = function () { var p = argL(2); ret32(p === 0 ? 0 : hrealloc(p, argL(3), (argL(1) & 8) !== 0)); };
-W.HeapSize = function () { ret32(hsize(argL(2))); };
-W.lstrlenA = function () { ret32(cstrlen(argL(0))); };
-W.lstrcpyA = function () { var d = argL(0), s = argL(1), n = cstrlen(s); U8.copyWithin(d, s, s + n + 1); ret32(d); };
-W.lstrcatA = function () { var d = argL(0), s = argL(1), n = cstrlen(s), e = d + cstrlen(d); U8.copyWithin(e, s, s + n + 1); ret32(d); };
-W.lstrcmpA = function () { var a = cstr(argL(0)), b = cstr(argL(1)); ret32(a < b ? -1 : a > b ? 1 : 0); };
-W.lstrcmpiA = function () { var a = cstr(argL(0)).toLowerCase(), b = cstr(argL(1)).toLowerCase(); ret32(a < b ? -1 : a > b ? 1 : 0); };
-W.RtlMoveMemory = function () { var d = argL(0), s = argL(1), n = argL(2); U8.copyWithin(d, s, s + n); };
-W.RtlZeroMemory = function () { var d = argL(0); U8.fill(0, d, d + argL(1)); };
-W.RtlFillMemory = function () { var d = argL(0); U8.fill(argL(2) & 255, d, d + argL(1)); };
+W.HeapAlloc = function () { ret32(halloc(r8, (dx & 8) !== 0)); };
+W.HeapFree = function () { hfree(r8); ret32(1); };
+W.HeapReAlloc = function () { var p = r8; ret32(p === 0 ? 0 : hrealloc(p, r9, (dx & 8) !== 0)); };
+W.HeapSize = function () { ret32(hsize(r8)); };
+W.lstrlenA = function () { ret32(cstrlen(cx)); };
+W.lstrcpyA = function () { var d = cx, s = dx, n = cstrlen(s); U8.copyWithin(d, s, s + n + 1); ret32(d); };
+W.lstrcatA = function () { var d = cx, s = dx, n = cstrlen(s), e = d + cstrlen(d); U8.copyWithin(e, s, s + n + 1); ret32(d); };
+W.lstrcmpA = function () { var a = cstr(cx), b = cstr(dx); ret32(a < b ? -1 : a > b ? 1 : 0); };
+W.lstrcmpiA = function () { var a = cstr(cx).toLowerCase(), b = cstr(dx).toLowerCase(); ret32(a < b ? -1 : a > b ? 1 : 0); };
+W.RtlMoveMemory = function () { var d = cx, s = dx, n = r8; U8.copyWithin(d, s, s + n); };
+W.RtlZeroMemory = function () { var d = cx; U8.fill(0, d, d + dx); };
+W.RtlFillMemory = function () { var d = cx; U8.fill(r8 & 255, d, d + dx); };
 W.RtlCompareMemory = function () {
-  var a = argL(0), b = argL(1), n = argL(2), i = 0;
+  var a = cx, b = dx, n = r8, i = 0;
   while (i < n && U8[a + i] === U8[b + i]) i++;
   ret32(i);
 };
@@ -376,7 +377,7 @@ W.GetConsoleCP = function () { ret32(65001); };
 W.SetConsoleCP = function () { ret32(1); };
 W.GetACP = function () { ret32(65001); };
 W.CreateFileA = function () {
-  var name = latin1ToStr(cstr(argL(0))), access = argL(1) >>> 0, disp = argL(4);
+  var name = latin1ToStr(cstr(cx)), access = dx >>> 0, disp = argL(4);
   var write = (access & 0x40000000) !== 0;
   var fd = HOST.open(name, write);
   if (fd < 0) { lastError = 2; ax = -1; ah = -1; return; }
@@ -385,18 +386,18 @@ W.CreateFileA = function () {
   ret32(h);
 };
 W.CloseHandle = function () {
-  var f = files[argL(0)];
-  if (f) { HOST.close(f.fd); files[argL(0)] = null; }
+  var f = files[cx];
+  if (f) { HOST.close(f.fd); files[cx] = null; }
   ret32(1);
 };
 W.GetFileSize = function () {
-  var f = files[argL(0)], hiP = argL(1);
+  var f = files[cx], hiP = dx;
   if (!f) { ret32(-1); return; }
   if (hiP) st32(hiP, 0);
   ret32(HOST.size(f.fd));
 };
 W.ReadFile = function () {
-  var h = argL(0), buf = argL(1), n = argL(2), outP = argL(3);
+  var h = cx, buf = dx, n = r8, outP = r9;
   var f = files[h];
   var got = 0;
   if (h === 0x10) f = { fd: 0 };
@@ -405,7 +406,7 @@ W.ReadFile = function () {
   ret32(f ? 1 : 0);
 };
 W.WriteFile = function () {
-  var h = argL(0), buf = argL(1), n = argL(2), outP = argL(3);
+  var h = cx, buf = dx, n = r8, outP = r9;
   var bytes = U8.slice(buf, buf + n);
   if (h === 0x11) HOST.write(1, bytes);
   else if (h === 0x12) HOST.write(2, bytes);
@@ -413,15 +414,15 @@ W.WriteFile = function () {
   if (outP) st32(outP, n);
   ret32(1);
 };
-W.GetFileAttributesA = function () { ret32(HOST.attr(latin1ToStr(cstr(argL(0))))); };
-W.DeleteFileA = function () { ret32(HOST.remove(latin1ToStr(cstr(argL(0)))) ? 1 : 0); };
+W.GetFileAttributesA = function () { ret32(HOST.attr(latin1ToStr(cstr(cx)))); };
+W.DeleteFileA = function () { ret32(HOST.remove(latin1ToStr(cstr(cx))) ? 1 : 0); };
 W.GetCurrentDirectoryA = function () {
-  var n = argL(0), buf = argL(1), s = strToLatin1(HOST.cwd());
+  var n = cx, buf = dx, s = strToLatin1(HOST.cwd());
   if (s.length + 1 > n) { ret32(s.length + 1); return; }
   putBytesZ(buf, s); ret32(s.length);
 };
 
-W.GetFileType = function () { var h = argL(0); ret32(h >= 0x10 && h <= 0x12 ? 2 : files[h] ? 1 : 0); };
+W.GetFileType = function () { var h = cx; ret32(h >= 0x10 && h <= 0x12 ? 2 : files[h] ? 1 : 0); };
 W.GetConsoleMode = function () { ret32(0); };
 
 // UTF-16 の文字列
@@ -446,12 +447,12 @@ W.GetCommandLineW = function () {
   ret32(cmdLineWPtr);
 };
 W.GetModuleFileNameW = function () {
-  var buf = argL(1), n = argL(2), s = exeName();
+  var buf = dx, n = r8, s = exeName();
   if (s.length + 1 > n) s = s.substring(0, n - 1);
   putWZ(buf, s); ret32(s.length);
 };
 function openFile(name) {
-  var access = argL(1) >>> 0;
+  var access = dx >>> 0;
   var write = (access & 0x40000000) !== 0;
   var fd = HOST.open(name, write);
   if (fd < 0) { lastError = 2; ax = -1; ah = -1; return; }
@@ -459,18 +460,18 @@ function openFile(name) {
   files[h] = { fd: fd };
   ret32(h);
 }
-W.CreateFileA = function () { openFile(latin1ToStr(cstr(argL(0)))); };
-W.CreateFileW = function () { openFile(wstr(argL(0))); };
-W.GetFileAttributesW = function () { ret32(HOST.attr(wstr(argL(0)))); };
-W.DeleteFileW = function () { ret32(HOST.remove(wstr(argL(0))) ? 1 : 0); };
+W.CreateFileA = function () { openFile(latin1ToStr(cstr(cx))); };
+W.CreateFileW = function () { openFile(wstr(cx)); };
+W.GetFileAttributesW = function () { ret32(HOST.attr(wstr(cx))); };
+W.DeleteFileW = function () { ret32(HOST.remove(wstr(cx)) ? 1 : 0); };
 W.GetCurrentDirectoryW = function () {
-  var n = argL(0), buf = argL(1), s = HOST.cwd();
+  var n = cx, buf = dx, s = HOST.cwd();
   if (s.length + 1 > n) { ret32(s.length + 1); return; }
   putWZ(buf, s); ret32(s.length);
 };
-W.lstrlenW = function () { ret32(wstrlen(argL(0))); };
-W.lstrcpyW = function () { var d = argL(0), s = argL(1), n = wstrlen(s); U8.copyWithin(d, s, s + 2 * n + 2); ret32(d); };
-W.lstrcatW = function () { var d = argL(0), s = argL(1), n = wstrlen(s), e = d + 2 * wstrlen(d); U8.copyWithin(e, s, s + 2 * n + 2); ret32(d); };
+W.lstrlenW = function () { ret32(wstrlen(cx)); };
+W.lstrcpyW = function () { var d = cx, s = dx, n = wstrlen(s); U8.copyWithin(d, s, s + 2 * n + 2); ret32(d); };
+W.lstrcatW = function () { var d = cx, s = dx, n = wstrlen(s), e = d + 2 * wstrlen(d); U8.copyWithin(e, s, s + 2 * n + 2); ret32(d); };
 // cp: 65001 (UTF-8) か 0 / 932 など。JS では UTF-8 と Latin-1 だけを区別する
 var HAS_SJIS = typeof TextDecoder !== 'undefined';
 function mbDecode(cp, bytes) {
@@ -510,7 +511,7 @@ function sjisEncode(s) {
   return out;
 }
 W.MultiByteToWideChar = function () {
-  var cp = argL(0), src = argL(2), n = argL(3), dst = argL(4), cap = argL(5);
+  var cp = cx, src = r8, n = r9, dst = argL(4), cap = argL(5);
   var len = n === -1 ? cstrlen(src) + 1 : n;
   var s = mbDecode(cp, U8.slice(src, src + len));
   if (cap === 0) { ret32(s.length); return; }
@@ -519,7 +520,7 @@ W.MultiByteToWideChar = function () {
   ret32(m);
 };
 W.WideCharToMultiByte = function () {
-  var cp = argL(0), src = argL(2), n = argL(3), dst = argL(4), cap = argL(5);
+  var cp = cx, src = r8, n = r9, dst = argL(4), cap = argL(5);
   var len = n === -1 ? wstrlen(src) + 1 : n;
   var s = '';
   for (var i = 0; i < len; i++) s += String.fromCharCode(U8[src + 2 * i] | (U8[src + 2 * i + 1] << 8));
