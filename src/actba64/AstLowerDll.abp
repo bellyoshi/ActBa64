@@ -94,9 +94,42 @@ Function LowEmitEntry(list As *IrList, labMain As Long) As boolean
     LowEmitEntry = true
 End Function
 
-Sub LowEmitFrame(ctx As *LowerCtx, lab As Long, frame As Long)
+' rbp からの位置を arg1 に持つ命令か
+Function LowIsLocalOp(opv As Long) As Long
+    LowIsLocalOp = 0
+    If opv = OP_LOAD_LOCAL Or opv = OP_STORE_LOCAL Or opv = OP_LEA_LOCAL Then LowIsLocalOp = 1
+    If opv = OP_INC_LOCAL Or opv = OP_LOAD_DBL Or opv = OP_STORE_DBL Then LowIsLocalOp = 1
+    If opv = OP_STORE_LOCAL_ECX Or opv = OP_STORE_LOCAL_EDX Then LowIsLocalOp = 1
+    If opv = OP_STORE_LOCAL_R8 Or opv = OP_STORE_LOCAL_R9 Then LowIsLocalOp = 1
+End Function
+
+' 今の手続きが使う rbp の下のバイト数（ローカル変数と、その下の New / Delete の一時領域）
+Function LowFrameDepth(ctx As *LowerCtx, ops As *IrOp, last As Long) As Long
+    Dim i As Long, d As Long, deep As Long
+    deep = ctx->frameUsed
+    For i = g_lowEnterOp + 1 To last
+        If LowIsLocalOp(ops[i].op) <> 0 Then
+            d = ops[i].arg1
+            If 0 - d > deep Then deep = 0 - d
+        End If
+    Next
+    LowFrameDepth = deep
+End Function
+
+' 手続きを下ろし終えてから、OP_ENTER にフレームの大きさを書く（New の一時領域の深さは本体を下ろすまで分からない）
+Sub LowFixFrame(ctx As *LowerCtx)
+    Dim list As *IrList
+    Dim ops As *IrOp
+    If g_lowEnterOp < 0 Then Exit Sub
+    list = ctx->list
+    ops = list->ops
+    ops[g_lowEnterOp].arg1 = LowAlign16(LowFrameDepth(ctx, ops, list->count - 1) + &H28)
+    g_lowEnterOp = -1
+End Sub
+
+Sub LowEmitFrame(ctx As *LowerCtx, lab As Long)
     IrEmit(ctx->list, OP_LABEL, lab, 0)
-    IrEmit(ctx->list, OP_ENTER, frame, 0)
+    g_lowEnterOp = IrEmit(ctx->list, OP_ENTER, 0, 0)
     LowEmitGcPreciseRootsInit(ctx)
 End Sub
 
@@ -105,8 +138,7 @@ Sub LowEmitMainOpen(ctx As *LowerCtx, lab As Long)
     ArrUdtDropLocals()
     ctx->frameUsed = 0
     LowResetFnPreciseRoots()
-    ' New/Delete のスクラッチ（rbp 負オフセット）をモジュール本体でも使う
-    LowEmitFrame(ctx, lab, LowAlign16(&H800))
+    LowEmitFrame(ctx, lab)
     DbgFuncBegin(ctx->list, "(module)", lab)
 End Sub
 
@@ -115,6 +147,7 @@ Sub LowEmitMainClose(ctx As *LowerCtx)
     LowEmitStrCollectSafepoint(ctx)
     LowEmitExitImm(ctx, 0)
     IrEmit(ctx->list, OP_LEAVE, 0, 0)
+    LowFixFrame(ctx)
     DbgFuncEnd(ctx)
 End Sub
 
@@ -122,6 +155,7 @@ Sub LowEmitStartupClose(ctx As *LowerCtx)
     LowEmitGlobalClassDtors(ctx)
     LowEmitStrCollectSafepoint(ctx)
     LowEmitLeave(ctx->list, 0)
+    LowFixFrame(ctx)
     DbgFuncEnd(ctx)
 End Sub
 
