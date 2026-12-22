@@ -1,0 +1,183 @@
+' WIC（Windows Imaging Component）で画像を読む
+'
+' WebP・PNG・JPEG・BMP・GIF などを、Windows に入っているデコーダーで読み、
+' 32 ビット BGRA（アルファは乗算していない・上の行から）にそろえる。
+' WebP は Windows 10 1809 以降の「WebP 画像拡張機能」（Windows 11 は最初から入っている）で読む。
+'
+' COM のインターフェースは、本体の無い Virtual を vtable の順に並べたクラスで書く。
+' 使わないメソッドも、順番を合わせるために並べておく。
+
+Class IWICImagingFactory
+Public
+    Virtual Function QueryInterface(riid As VoidPtr, ppv As VoidPtr) As DWord
+    Virtual Function AddRef() As DWord
+    Virtual Function Release() As DWord
+    Virtual Function CreateDecoderFromFilename(wzFilename As VoidPtr, pguidVendor As VoidPtr, dwDesiredAccess As DWord, metadataOptions As DWord, ppIDecoder As VoidPtr) As DWord
+    Virtual Function CreateDecoderFromStream(pIStream As VoidPtr, pguidVendor As VoidPtr, metadataOptions As DWord, ppIDecoder As VoidPtr) As DWord
+    Virtual Function CreateDecoderFromFileHandle(hFile As VoidPtr, pguidVendor As VoidPtr, metadataOptions As DWord, ppIDecoder As VoidPtr) As DWord
+    Virtual Function CreateComponentInfo(clsidComponent As VoidPtr, ppIInfo As VoidPtr) As DWord
+    Virtual Function CreateDecoder(guidContainerFormat As VoidPtr, pguidVendor As VoidPtr, ppIDecoder As VoidPtr) As DWord
+    Virtual Function CreateEncoder(guidContainerFormat As VoidPtr, pguidVendor As VoidPtr, ppIEncoder As VoidPtr) As DWord
+    Virtual Function CreatePalette(ppIPalette As VoidPtr) As DWord
+    Virtual Function CreateFormatConverter(ppIFormatConverter As VoidPtr) As DWord
+End Class
+
+Class IWICBitmapDecoder
+Public
+    Virtual Function QueryInterface(riid As VoidPtr, ppv As VoidPtr) As DWord
+    Virtual Function AddRef() As DWord
+    Virtual Function Release() As DWord
+    Virtual Function QueryCapability(pIStream As VoidPtr, pdwCapability As VoidPtr) As DWord
+    Virtual Function Initialize(pIStream As VoidPtr, cacheOptions As DWord) As DWord
+    Virtual Function GetContainerFormat(pguidContainerFormat As VoidPtr) As DWord
+    Virtual Function GetDecoderInfo(ppIDecoderInfo As VoidPtr) As DWord
+    Virtual Function CopyPalette(pIPalette As VoidPtr) As DWord
+    Virtual Function GetMetadataQueryReader(ppIMetadataQueryReader As VoidPtr) As DWord
+    Virtual Function GetPreview(ppIBitmapSource As VoidPtr) As DWord
+    Virtual Function GetColorContexts(cCount As DWord, ppIColorContexts As VoidPtr, pcActualCount As VoidPtr) As DWord
+    Virtual Function GetThumbnail(ppIThumbnail As VoidPtr) As DWord
+    Virtual Function GetFrameCount(pCount As VoidPtr) As DWord
+    Virtual Function GetFrame(index As DWord, ppIBitmapFrame As VoidPtr) As DWord
+End Class
+
+' IWICBitmapFrameDecode も IWICFormatConverter も、頭は IWICBitmapSource と同じ並び
+Class IWICBitmapSource
+Public
+    Virtual Function QueryInterface(riid As VoidPtr, ppv As VoidPtr) As DWord
+    Virtual Function AddRef() As DWord
+    Virtual Function Release() As DWord
+    Virtual Function GetSize(puiWidth As VoidPtr, puiHeight As VoidPtr) As DWord
+    Virtual Function GetPixelFormat(pPixelFormat As VoidPtr) As DWord
+    Virtual Function GetResolution(pDpiX As VoidPtr, pDpiY As VoidPtr) As DWord
+    Virtual Function CopyPalette(pIPalette As VoidPtr) As DWord
+    Virtual Function CopyPixels(prc As VoidPtr, cbStride As DWord, cbBufferSize As DWord, pbBuffer As VoidPtr) As DWord
+End Class
+
+Class IWICFormatConverter
+Public
+    Virtual Function QueryInterface(riid As VoidPtr, ppv As VoidPtr) As DWord
+    Virtual Function AddRef() As DWord
+    Virtual Function Release() As DWord
+    Virtual Function GetSize(puiWidth As VoidPtr, puiHeight As VoidPtr) As DWord
+    Virtual Function GetPixelFormat(pPixelFormat As VoidPtr) As DWord
+    Virtual Function GetResolution(pDpiX As VoidPtr, pDpiY As VoidPtr) As DWord
+    Virtual Function CopyPalette(pIPalette As VoidPtr) As DWord
+    Virtual Function CopyPixels(prc As VoidPtr, cbStride As DWord, cbBufferSize As DWord, pbBuffer As VoidPtr) As DWord
+    ' alphaThresholdPercent は本当は Double。いつも 0.0（ビットも 0）なので VoidPtr の 0 で渡す
+    Virtual Function Initialize(pISource As VoidPtr, dstFormat As VoidPtr, dither As DWord, pIPalette As VoidPtr, alphaThresholdPercent As VoidPtr, paletteTranslate As DWord) As DWord
+    Virtual Function CanConvert(srcPixelFormat As VoidPtr, dstPixelFormat As VoidPtr, pfCanConvert As VoidPtr) As DWord
+End Class
+
+Declare Function WicCoCreate Lib "ole32.dll" Alias "CoCreateInstance" (ByVal rclsid As VoidPtr, ByVal pUnkOuter As VoidPtr, ByVal dwClsContext As DWord, ByVal riid As VoidPtr, ByVal ppv As VoidPtr) As DWord
+
+Const WIC_MAX_PIXELS = 50000000     ' これより大きい画像は読まない（BGRA で 200MB）
+
+Dim g_wicGuid[63] As Byte           ' 0: CLSID_WICImagingFactory 16: IID_IWICImagingFactory 32: GUID_WICPixelFormat32bppBGRA
+
+Sub WicInitGuids()
+    WicGuid(0, "cacaf262-9370-4615-a13b-9f5539da4c0a")
+    WicGuid(16, "ec5ec8a9-c395-4314-9c77-54d7a935ff70")
+    WicGuid(32, "6fddc324-4e03-4bfe-b185-3d77768dc90f")
+End Sub
+
+' "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" を g_wicGuid[at] からの 16 バイト（GUID の並び）にする
+Sub WicGuid(at As Long, s As String)
+    Dim p As *Byte, i As Long
+    p = StrPtr(s)
+    For i = 0 To 3
+        g_wicGuid[at + i] = WicHexByte(p, 6 - i * 2)        ' Data1 は下のバイトから
+    Next
+    g_wicGuid[at + 4] = WicHexByte(p, 11)                   ' Data2
+    g_wicGuid[at + 5] = WicHexByte(p, 9)
+    g_wicGuid[at + 6] = WicHexByte(p, 16)                   ' Data3
+    g_wicGuid[at + 7] = WicHexByte(p, 14)
+    g_wicGuid[at + 8] = WicHexByte(p, 19)                   ' Data4 は書いた順
+    g_wicGuid[at + 9] = WicHexByte(p, 21)
+    For i = 0 To 5
+        g_wicGuid[at + 10 + i] = WicHexByte(p, 24 + i * 2)
+    Next
+End Sub
+
+Function WicHexByte(p As *Byte, i As Long) As Long
+    WicHexByte = WicHexDigit(p[i]) * 16 + WicHexDigit(p[i + 1])
+End Function
+
+Function WicHexDigit(c As Long) As Long
+    WicHexDigit = 0
+    If c >= &H30 And c <= &H39 Then WicHexDigit = c - &H30
+    If c >= &H61 And c <= &H66 Then WicHexDigit = c - &H61 + 10
+    If c >= &H41 And c <= &H46 Then WicHexDigit = c - &H41 + 10
+End Function
+
+' ANSI（A 版の API で受け取った CP932 など）のパスをワイド文字（calloc。使ったら free）に
+Function WicWidePath(path As String) As *Byte
+    Dim n As Long
+    n = MultiByteToWideChar(CP_ACP, 0, StrPtr(path), -1, 0, 0)
+    WicWidePath = calloc(n * 2 + 2)
+    MultiByteToWideChar(CP_ACP, 0, StrPtr(path), -1, WicWidePath As *Word, n)
+End Function
+
+' path の画像を読み、BGRA（malloc。使ったら free）を返す。w / h に大きさ。読めなければ 0
+Function WicLoadFile(path As String, ByRef w As Long, ByRef h As Long) As *Byte
+    Dim fac As *IWICImagingFactory
+    Dim hr As DWord
+    WicLoadFile = 0
+    WicInitGuids()
+    fac = 0
+    hr = WicCoCreate(VarPtr(g_wicGuid[0]), 0, CLSCTX_INPROC_SERVER, VarPtr(g_wicGuid[16]), VarPtr(fac))
+    If hr <> 0 Or fac = 0 Then Exit Function
+    WicLoadFile = WicDecode(fac, path, w, h)
+    fac->Release()
+End Function
+
+Function WicDecode(fac As *IWICImagingFactory, path As String, ByRef w As Long, ByRef h As Long) As *Byte
+    Dim dec As *IWICBitmapDecoder
+    Dim frm As *IWICBitmapSource
+    Dim wpath As *Byte
+    Dim hr As DWord
+    WicDecode = 0
+    dec = 0
+    wpath = WicWidePath(path)
+    hr = fac->CreateDecoderFromFilename(wpath, 0, GENERIC_READ, 0, VarPtr(dec))
+    free(wpath)
+    If hr <> 0 Or dec = 0 Then Exit Function
+    frm = 0
+    hr = dec->GetFrame(0, VarPtr(frm))
+    If hr = 0 And frm <> 0 Then
+        WicDecode = WicConvert(fac, frm, w, h)
+        frm->Release()
+    End If
+    dec->Release()
+End Function
+
+' 1 枚目の絵を 32 ビット BGRA に変えて写す
+Function WicConvert(fac As *IWICImagingFactory, frm As *IWICBitmapSource, ByRef w As Long, ByRef h As Long) As *Byte
+    Dim cnv As *IWICFormatConverter
+    Dim hr As DWord
+    WicConvert = 0
+    cnv = 0
+    hr = fac->CreateFormatConverter(VarPtr(cnv))
+    If hr <> 0 Or cnv = 0 Then Exit Function
+    hr = cnv->Initialize(frm, VarPtr(g_wicGuid[32]), 0, 0, 0, 0)
+    If hr = 0 Then WicConvert = WicCopy(cnv, w, h)
+    cnv->Release()
+End Function
+
+Function WicCopy(cnv As *IWICFormatConverter, ByRef w As Long, ByRef h As Long) As *Byte
+    Dim cw As DWord, ch As DWord
+    Dim buf As *Byte
+    Dim hr As DWord
+    WicCopy = 0
+    cw = 0 : ch = 0
+    hr = cnv->GetSize(VarPtr(cw), VarPtr(ch))
+    If hr <> 0 Or cw = 0 Or ch = 0 Then Exit Function
+    If cw > 30000 Or ch > 30000 Then Exit Function
+    If (cw As Double) * ch > WIC_MAX_PIXELS Then Exit Function
+    buf = malloc(cw * ch * 4)
+    If buf = 0 Then Exit Function
+    hr = cnv->CopyPixels(0, cw * 4, cw * ch * 4, buf)
+    If hr <> 0 Then free(buf) : Exit Function
+    w = cw
+    h = ch
+    WicCopy = buf
+End Function

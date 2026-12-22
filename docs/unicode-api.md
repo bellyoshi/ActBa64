@@ -12,6 +12,45 @@ ActBa64 の文字列は UTF-8 です（[ActiveBasic との相違 §文字列の�
 - `InsertMenuItem` / `SetMenuItemInfo` / `GetMenuItemInfo` は、`MIIM_STRING` または文字列の `MIIM_TYPE` のとき `dwTypeData` をワイド文字にする。`GetMenuItemInfo` は UTF-8 を書き、`cch` はそのバイト数。区切り・ビットマップ・オーナードローは変換しない。
 - `TextOut` / `GetTextExtentPoint32` / `DrawText` / `DrawTextEx` は UTF-8 をワイド文字数で渡す。長さが負のときは NUL まで。末尾 `A` はバイト数のまま。`DT_MODIFYSTRING` の書き換えは呼び出し側のバッファへ戻さない。
 - `CreateStatusWindow` の見出し、`RegisterClassEx` のクラス名とメニュー名、`UnregisterClass` は UTF-8 をワイド文字 API に渡す。65535 以下はアトムなので変換しない。`RegisterClassEx` は呼び出し側の `WNDCLASSEX` を変えない。登録はワイドなので窓は Unicode になり、無印の `DefWindowProc` / `DefFrameProc` / `DefMDIChildProc` は W 版。`GetClassName` は UTF-8 を書く。`GetClassInfoEx` が返すクラス名とメニュー名のポインタは、次に `GetClassInfoEx` を呼ぶまで有効な UTF-8。クラス名がアトム、NULL、または問い合わせに使った変換バッファのときは、引いた名前の UTF-8 を複製して返す。
+- コモンコントロール（リストビュー、ツリービュー、ツールチップなど）の通知（`WM_NOTIFY`）が A 版で来るか W 版で来るかは、コントロールが親の窓に `WM_NOTIFYFORMAT`（`&H55`、`lParam` が `NF_QUERY` = 3）で尋ねて決める。親が `NFR_ANSI`（1）と答えれば A 版（`LVN_GETDISPINFO` = `LVN_FIRST-50` = -150 など）、`NFR_UNICODE`（2）なら W 版（`LVN_GETDISPINFOW` = -177、`TVN_SELCHANGEDW` = -451、`TTN_NEEDTEXTW` = -530 など）。答えはコントロールを作ったときに一度だけ聞いて覚えておく。`CreateWindowExA` で作ったか `W` で作ったかは関係なく、親の答えで決まる。
+  - ActBa64 の窓は Unicode なので、`DefWindowProc` に任せると `NFR_UNICODE` と答え、通知は W 版で来る。AB4 のソースが `Case LVN_GETDISPINFO` などで待っていると、一度も当たらない（仮想リストビューに何も出ない、など）。
+  - コンパイラに **`-notifyansi`** を付けると `_NOTIFY_ANSI` を定義し、無印の `DefWindowProc` / `DefFrameProc` / `DefMDIChildProc` が `WM_NOTIFYFORMAT` の `NF_QUERY` に `NFR_ANSI` を返す（ほかのメッセージは W 版へそのまま渡す）。親の窓手続きが `WM_NOTIFYFORMAT` を自分で扱えば、その答えが使われる。付けなければこれまでどおり W 版。
+  - `-notifyansi` の A 版の通知では、コントロールは `pszText` などを CP932 として読み書きする。ActBa64 の文字列は UTF-8 なので、ASCII の文字は正しく出るが、日本語は文字化けする（`lstrcpy(pszText, "データ")` が化ける）。日本語を出すには、`NFR_ANSI` に頼らず W 版の通知を受け、UTF-8 をワイド文字にして書く。
+  - 例（仮想リストビュー。AB4 の「data0:%d」を出すサンプルを、日本語も出るように直したもの）。W 版の通知では `pszText` が WCHAR のバッファで `cchTextMax` は文字数なので、`lstrcpy` ではなく `MultiByteToWideChar` で書く。AB4 では A 版しか来ないので、同じソースが AB4 でもそのまま動く:
+
+    ```
+    'Unicode 版の通知。ActBa64 の窓は Unicode なので、リストビューはこちらを送ってくる
+    Const LVN_GETDISPINFOW = LVN_FIRST-77
+
+    'Data0[] の文字コード。ActBa64 の文字列は UTF-8、AB4 は Shift-JIS（CP_ACP）
+    #ifdef _ACTBA64
+    Const DATA_CODEPAGE = CP_UTF8
+    #else
+    Const DATA_CODEPAGE = CP_ACP
+    #endif
+
+    Select Case pDispInfo->hdr.code
+        Case LVN_GETDISPINFO, LVN_GETDISPINFOW
+            If pDispInfo->item.mask And LVIF_TEXT Then
+                If pDispInfo->hdr.code = LVN_GETDISPINFOW Then
+                    'W 版: 入らなければ 0 が返る
+                    If MultiByteToWideChar(DATA_CODEPAGE, 0, Data0[pDispInfo->item.iItem], -1, pDispInfo->item.pszText As WordPtr, pDispInfo->item.cchTextMax) = 0 Then
+                        MultiByteToWideChar(DATA_CODEPAGE, 0, "バッファ不足", -1, pDispInfo->item.pszText As WordPtr, pDispInfo->item.cchTextMax)
+                    End If
+                Else
+                    'A 版（AB4、または -notifyansi）
+                    If lstrlen(Data0[pDispInfo->item.iItem]) < pDispInfo->item.cchTextMax Then
+                        lstrcpy(pDispInfo->item.pszText, Data0[pDispInfo->item.iItem])
+                    Else
+                        lstrcpy(pDispInfo->item.pszText, "バッファ不足")
+                    End If
+                End If
+            End If
+    End Select
+    ```
+
+    直す前は `Case LVN_GETDISPINFO` だけで、ActBa64 では一度も当たらず何も出なかった。`-177` を足しただけで `lstrcpy` のままだと、ワイドのバッファに UTF-8 のバイトを入れることになり、文字が化ける。
+  - 自分の窓手続きで決めるときは、`If dwMsg = WM_NOTIFYFORMAT Then` で `NFR_ANSI` か `NFR_UNICODE` を返す（`NF_REQUERY` = 4 は `DefWindowProc` へ渡す）。定数 `WM_NOTIFYFORMAT` / `NFR_ANSI` / `NFR_UNICODE` / `NF_QUERY` / `NF_REQUERY` は `Include\default`（`ab_wm_msg.sbp` / `ab_wm_nf.sbp`）にある。
 - ステータスバーへの `SendMessage` の `SB_SETTEXT` / `SB_SETTIPTEXT` は、UTF-8 をワイド文字にして `SB_SETTEXTW` / `SB_SETTIPTEXTW` で送る。`CreateStatusWindow` の窓は Unicode なので、A 版のままだと UTF-8 が CP932 として表示され文字化けするため。窓のクラスが `msctls_statusbar32` のときだけ変換し、ほかのコントロールの `WM_USER+1` などはそのまま。妥当な UTF-8 でなければ A 版のまま。`SB_GETTEXT` は A 版のままなので CP932 を返す。
 - `CreateFontIndirect` の `lfFaceName` は UTF-8 をワイド文字 API に渡す。呼び出し側の `LOGFONT` はそのまま。`GetObject` でフォントを読むと、W 版で読んで `lfFaceName` を UTF-8 で書く（32 バイトに入らなければ CP932、それも入らなければ文字の境目で切る）。フォントでない GDI オブジェクトは A 版。`ImmSetCompositionFont` も `lfFaceName` をワイドにして W 版に渡す。
 - `ChooseFont` は W 版で開き、選んだフォントの `LOGFONT`（`lfFaceName` は UTF-8）と `lpszStyle`（UTF-8）・`iPointSize`・`rgbColors`・`nFontType`・`Flags` を書き戻す。フック（`CF_ENABLEHOOK`）を使うときは A 版のまま。
