@@ -1,0 +1,192 @@
+' ===================================================
+'  IrArg - x64 の引数のレジスター渡し
+'   下ろした直後は、引数を全部 [rsp+N] に置いてから、最初の 4 つをレジスターへ読み直す。
+'   IaRun:  読み直すまでにそのレジスターを壊さないなら、置く代わりに初めからレジスターへ入れる。
+'           自作の関数（OP_CALL_LAB）だけ。DLL の呼び出しでは、コールバックの中の GC が
+'           引数の一時文字列を見つけられるように、スタックにも残す
+'   IaFuse: rax を通す 2 命令（mov rax, X / mov reg, rax）を 1 命令にする。
+'           -actba32 では mov eax, X / push eax を push X にする
+' ===================================================
+
+Const IA_SCAN_MAX = 64
+Const IA_HOME_BYTES = 32
+
+' rax をレジスターへ写す命令なら、そのレジスターの番号。ほかは 0
+Function IaRegOf(opv As Long) As Long
+    IaRegOf = 0
+    If opv = OP_MOV_RCX_RAX Then IaRegOf = 1
+    If opv = OP_MOV_RDX_RAX Then IaRegOf = 2
+    If opv = OP_MOV_R8_RAX Then IaRegOf = 8
+    If opv = OP_MOV_R9_RAX Then IaRegOf = 9
+End Function
+
+' rcx を使うが、rdx / r8 / r9・スタックの置き場・手続きの流れには触らない命令
+Function IaIsRcxOp(opv As Long) As Long
+    IaIsRcxOp = 0
+    If opv = OP_MOV_ECX_EAX Or opv = OP_MOV_ECX Or opv = OP_MOVSXD_RCX_ECX Then IaIsRcxOp = 1
+    If opv = OP_ADD_EAX_ECX Or opv = OP_SUB_EAX_ECX Or opv = OP_IMUL_EAX_ECX Then IaIsRcxOp = 1
+    If opv = OP_ADD_RAX_RCX Or opv = OP_SUB_RAX_RCX Or opv = OP_IMUL_RAX_RCX Then IaIsRcxOp = 1
+    If opv = OP_AND_EAX_ECX Or opv = OP_OR_EAX_ECX Or opv = OP_XOR_EAX_ECX Then IaIsRcxOp = 1
+    If opv = OP_SHL_ECX_2 Or opv = OP_SHL_ECX_3 Or opv = OP_XCHG_RAX_RCX Then IaIsRcxOp = 1
+End Function
+
+' 間にあっても reg の値が残る命令
+Function IaKeepsReg(opv As Long, reg As Long) As Long
+    IaKeepsReg = IpIsRhs(opv)
+    If opv = OP_STORE_RSP_RAX Or opv = OP_LOAD_RSP_RAX Or opv = OP_XOR_EAX Then IaKeepsReg = 1
+    If opv = OP_MOVSXD_RAX_EAX Then IaKeepsReg = 1
+    If IaRegOf(opv) <> 0 And IaRegOf(opv) <> reg Then IaKeepsReg = 1
+    If reg <> 1 And IaIsRcxOp(opv) <> 0 Then IaKeepsReg = 1
+End Function
+
+' 読み直し（ld）から戻って、枠 disp へ置いた命令を探す。reg が壊れるなら -1
+Function IaFindStore(ops As *IrOp, ld As Long, disp As DWord, reg As Long) As Long
+    Dim i As Long, cnt As Long
+    IaFindStore = -1
+    i = ld - 1
+    For cnt = 1 To IA_SCAN_MAX
+        If i < 0 Then Exit Function
+        If ops[i].op = OP_STORE_RSP_RAX And ops[i].arg1 = disp Then IaFindStore = i : Exit Function
+        If IaKeepsReg(ops[i].op, reg) = 0 Then Exit Function
+        i = i - 1
+    Next
+End Function
+
+Function IaIsCall(opv As Long) As Long
+    IaIsCall = 0
+    If opv = OP_CALL_LAB Or opv = OP_CALL_API Or opv = OP_CALL_RAX Then IaIsCall = 1
+End Function
+
+' i から先の最初の呼び出しが自作の関数で、そこまでに枠 disp を読まなければ 1
+Function IaSlotFree(ops As *IrOp, i As Long, n As Long, disp As DWord) As Long
+    Dim cnt As Long
+    IaSlotFree = 0
+    For cnt = 1 To IA_SCAN_MAX
+        If i >= n Then Exit Function
+        If IaIsCall(ops[i].op) <> 0 Then Exit For
+        If IaKeepsReg(ops[i].op, 1) = 0 And IaKeepsReg(ops[i].op, 2) = 0 Then Exit Function
+        If ops[i].op = OP_LOAD_RSP_RAX And ops[i].arg1 = disp Then Exit Function
+        i = i + 1
+    Next
+    If i < n Then IaSlotFree = IaCallIsLab(ops[i].op)
+End Function
+
+Function IaCallIsLab(opv As Long) As Long
+    IaCallIsLab = 0
+    If opv = OP_CALL_LAB Then IaCallIsLab = 1
+End Function
+
+' i が mov rax, [rsp+disp]、次が mov reg, rax のとき
+Sub IaLoadOne(ops As *IrOp, i As Long, n As Long)
+    Dim k As Long, st As Long
+    k = IjNext(ops, i + 1, n)
+    If k >= n Then Exit Sub
+    If IaRegOf(ops[k].op) = 0 Then Exit Sub
+    If IaSlotFree(ops, k + 1, n, ops[i].arg1) = 0 Then Exit Sub
+    st = IaFindStore(ops, i, ops[i].arg1, IaRegOf(ops[k].op))
+    If st < 0 Then Exit Sub
+    ops[st].op = ops[k].op
+    ops[i].op = OP_NOP
+    ops[k].op = OP_NOP
+End Sub
+
+' 置いてすぐレジスターへ写す（メソッドの This）なら、置くほうは要らない
+Sub IaStoreOne(ops As *IrOp, i As Long, n As Long)
+    Dim k As Long
+    If ops[i].arg1 >= IA_HOME_BYTES Then Exit Sub
+    k = IjNext(ops, i + 1, n)
+    If k >= n Then Exit Sub
+    If IaRegOf(ops[k].op) = 0 Then Exit Sub
+    If ops[i].arg1 <> IaHomeOf(IaRegOf(ops[k].op)) Then Exit Sub
+    If IaSlotFree(ops, k + 1, n, ops[i].arg1) <> 0 Then ops[i].op = OP_NOP
+End Sub
+
+' レジスターの引数の枠
+Function IaHomeOf(reg As Long) As DWord
+    IaHomeOf = 0
+    If reg = 2 Then IaHomeOf = 8
+    If reg = 8 Then IaHomeOf = 16
+    If reg = 9 Then IaHomeOf = 24
+End Function
+
+Sub IaRun(list As *IrList)
+    Dim i As Long, ops As *IrOp
+    ops = list->ops
+    For i = 0 To list->count - 1
+        If ops[i].op = OP_LOAD_RSP_RAX And ops[i].arg1 < IA_HOME_BYTES Then IaLoadOne(ops, i, list->count)
+    Next
+    For i = 0 To list->count - 1
+        If ops[i].op = OP_STORE_RSP_RAX Then IaStoreOne(ops, i, list->count)
+    Next
+End Sub
+
+' ---- 2 命令を 1 つに ----
+
+' rax を使わずに rax を作る命令
+Function IaSetsRax(opv As Long) As Long
+    IaSetsRax = 0
+    If opv = OP_MOV_EAX_IMM Or opv = OP_MOV_RAX_IMM64 Or opv = OP_XOR_EAX Then IaSetsRax = 1
+    If opv = OP_LOAD_LOCAL Or opv = OP_LOAD_RSP_RAX Or opv = OP_LOAD_DBL Then IaSetsRax = 1
+    If opv = OP_LEA_LOCAL Or opv = OP_LEA_RAX_GLOB Or opv = OP_LEA_RAX_STR Or opv = OP_LEA_RAX_LAB Then IaSetsRax = 1
+    If opv = OP_CALL_LAB Or opv = OP_CALL_API Then IaSetsRax = 1
+End Function
+
+' rax に触らない命令
+Function IaSkipsRax(opv As Long) As Long
+    IaSkipsRax = IjIsMark(opv)
+    If opv = OP_API_XMM_ARGS Or opv = OP_SUB_RSP Then IaSkipsRax = 1
+    If opv >= OP_ARG_LOCAL And opv <= OP_PUSH_IMM Then IaSkipsRax = 1
+End Function
+
+' i から先で、今の rax を使わないと分かれば 1
+Function IaRaxDead(ops As *IrOp, i As Long, n As Long) As Long
+    IaRaxDead = 0
+    While i < n
+        If IaSkipsRax(ops[i].op) = 0 Then Exit While
+        i = i + 1
+    Wend
+    If i < n Then IaRaxDead = IaSetsRax(ops[i].op)
+End Function
+
+' mov rax, X の X をレジスターへ直接入れる命令（無ければ OP_NOP）
+Function IaDirectOp(opv As Long) As Long
+    IaDirectOp = OP_NOP
+    If opv = OP_LOAD_LOCAL Then IaDirectOp = OP_ARG_LOCAL
+    If opv = OP_LOAD_RSP_RAX Then IaDirectOp = OP_ARG_RSP
+    If opv = OP_MOV_EAX_IMM Then IaDirectOp = OP_ARG_IMM
+    If opv = OP_XOR_EAX Then IaDirectOp = OP_ARG_ZERO
+End Function
+
+Function IaPushOp(opv As Long) As Long
+    IaPushOp = OP_NOP
+    If opv = OP_LOAD_LOCAL Then IaPushOp = OP_PUSH_LOCAL
+    If opv = OP_MOV_EAX_IMM Or opv = OP_XOR_EAX Then IaPushOp = OP_PUSH_IMM
+End Function
+
+' i（mov rax, X）を newOp に替え、次の命令 k を消す
+Sub IaJoin(ops As *IrOp, i As Long, k As Long, newOp As Long, reg As Long)
+    If newOp = OP_NOP Then Exit Sub
+    If ops[i].op = OP_XOR_EAX Then ops[i].arg1 = 0
+    ops[i].op = newOp
+    ops[i].arg2 = reg
+    ops[k].op = OP_NOP
+End Sub
+
+Sub IaFuseOne(ops As *IrOp, i As Long, n As Long)
+    Dim k As Long
+    If IaDirectOp(ops[i].op) = OP_NOP Then Exit Sub
+    k = IjNext(ops, i + 1, n)
+    If k >= n Then Exit Sub
+    If IaRaxDead(ops, k + 1, n) = 0 Then Exit Sub
+    If TyIs32() <> 0 And ops[k].op = OP_PUSH_RAX Then IaJoin(ops, i, k, IaPushOp(ops[i].op), 0)
+    If TyIs32() <> 0 Then Exit Sub
+    If IaRegOf(ops[k].op) <> 0 Then IaJoin(ops, i, k, IaDirectOp(ops[i].op), IaRegOf(ops[k].op))
+End Sub
+
+' 後ろから見る（後ろの組が先に 1 命令になっていると、前の組の rax が要らないと分かる）
+Sub IaFuse(list As *IrList)
+    Dim i As Long
+    For i = list->count - 1 To 0 Step -1
+        IaFuseOne(list->ops, i, list->count)
+    Next
+End Sub
