@@ -1,0 +1,239 @@
+' ===================================================
+'  IrPeep - 覗き穴の最適化（IR の並びを見て、要らない命令を OP_NOP にする）
+'   ・rax がもうその値のときの、ローカル変数・引数の置き場の読み直しと同じ即値の代入
+'   ・上位が 0 と分かっている eax への and eax, 0FFFFFFFFh など
+'   ・push rax / 右辺を rax へ / pop rcx → mov rcx, rax / 右辺を rax へ
+'   ・mov eax, 0 → xor eax, eax（IrPeepFlag。フラグを使う所の手前では変えない）
+'   ラベル・呼び出し・知らない命令では、覚えたことを忘れる。
+'   文の始まり（OP_STMT）では、変数の値を忘れる（デバッガーで止まっている間に変わることがある）。
+'   -debug の印（OP_DBG_*）は見ないので、-debug の有無で出る機械語は変わらない
+' ===================================================
+
+' push と pop の間に見る命令の数の上限
+Const IP_PUSH_MAX = 8
+
+' rax が [rbp+g_ipDisp] と同じ（g_ipHasDisp）、即値 g_ipImm と同じ（g_ipHasImm）
+Dim g_ipHasDisp As Long
+Dim g_ipDisp As DWord
+Dim g_ipHasImm As Long
+Dim g_ipImm As DWord
+' rax が [rsp+g_ipRspDisp] と同じ（引数の置き場）
+Dim g_ipHasRsp As Long
+Dim g_ipRspDisp As DWord
+' rax の上位 32bit が 0
+Dim g_ipHighZero As Long
+' -actba32: edx:eax が [ebp+g_ipDblDisp] の 8 バイトと同じ
+Dim g_ipHasDbl As Long
+Dim g_ipDblDisp As DWord
+
+Sub IpForgetMem()
+    g_ipHasDisp = 0
+    g_ipHasDbl = 0
+    g_ipHasRsp = 0
+End Sub
+
+Sub IpForget()
+    IpForgetMem()
+    g_ipHasImm = 0
+    g_ipHighZero = 0
+End Sub
+
+Function IpSameDisp(op As *IrOp) As Long
+    IpSameDisp = 0
+    If g_ipHasDisp <> 0 And g_ipDisp = op->arg1 Then IpSameDisp = 1
+End Function
+
+Sub IpSetDisp(d As DWord)
+    g_ipHasDisp = 1
+    g_ipDisp = d
+End Sub
+
+Sub IpLoad(op As *IrOp)
+    If IpSameDisp(op) <> 0 Then
+        op->op = OP_NOP
+        Exit Sub
+    End If
+    IpForget()
+    IpSetDisp(op->arg1)
+End Sub
+
+Sub IpStore(op As *IrOp)
+    g_ipHasDbl = 0
+    IpSetDisp(op->arg1)
+End Sub
+
+Sub IpLoadRsp(op As *IrOp)
+    If g_ipHasRsp <> 0 And g_ipRspDisp = op->arg1 Then
+        op->op = OP_NOP
+        Exit Sub
+    End If
+    IpForget()
+    IpStoreRsp(op)
+End Sub
+
+Sub IpStoreRsp(op As *IrOp)
+    g_ipHasRsp = 1
+    g_ipRspDisp = op->arg1
+End Sub
+
+Sub IpImm(op As *IrOp)
+    If g_ipHasImm <> 0 And g_ipImm = op->arg1 Then
+        op->op = OP_NOP
+        Exit Sub
+    End If
+    IpForget()
+    g_ipHasImm = 1
+    g_ipImm = op->arg1
+    g_ipHighZero = 1
+End Sub
+
+' and をしても rax が変わらないか
+Function IpAndIsNop(mask As DWord) As Long
+    IpAndIsNop = 0
+    Dim m As Long
+    m = mask
+    If g_ipHasImm <> 0 Then
+        If (g_ipImm And mask) = g_ipImm Then IpAndIsNop = 1
+    End If
+    If m <> -1 Then Exit Function
+    If g_ipHighZero <> 0 Or TyIs32() <> 0 Then IpAndIsNop = 1
+End Function
+
+Sub IpAnd(list As *IrList, i As Long)
+    Dim ops As *IrOp
+    ops = list->ops
+    If IpAndIsNop(ops[i].arg1) <> 0 And IpFlagsLive(list, i + 1) = 0 Then
+        ops[i].op = OP_NOP
+        Exit Sub
+    End If
+    IpForget()
+    g_ipHighZero = 1
+End Sub
+
+Sub IpLoadDbl(op As *IrOp)
+    If g_ipHasDbl <> 0 And g_ipDblDisp = op->arg1 Then op->op = OP_NOP
+    IpForget()
+    g_ipHasDbl = 1
+    g_ipDblDisp = op->arg1
+End Sub
+
+Sub IpStoreDbl(op As *IrOp)
+    IpForget()
+    g_ipHasDbl = 1
+    g_ipDblDisp = op->arg1
+End Sub
+
+' rsp を動かすが、rax もローカル変数も変えない命令
+Function IpMovesRsp(opv As Long) As Long
+    IpMovesRsp = 0
+    If opv = OP_PUSH_RAX Or opv = OP_POP_RCX Or opv = OP_SUB_RSP Then IpMovesRsp = 1
+End Function
+
+' rax もメモリも rsp も変えない命令
+Function IpKeepsAll(opv As Long) As Long
+    IpKeepsAll = IjIsMark(opv)
+    If opv = OP_MOV_RCX_RAX Or opv = OP_MOV_ECX_EAX Then IpKeepsAll = 1
+    If opv = OP_CMP_ECX_EAX Or opv = OP_CMP_RCX_RAX Then IpKeepsAll = 1
+    If opv = OP_TEST_EAX Or opv = OP_TEST_RAX Then IpKeepsAll = 1
+End Function
+
+' eax に書き、上位 32bit を 0 にする命令
+Function IpZeroHigh(opv As Long) As Long
+    IpZeroHigh = 0
+    If opv = OP_ADD_EAX_ECX Or opv = OP_SUB_EAX_ECX Or opv = OP_IMUL_EAX_ECX Then IpZeroHigh = 1
+    If opv = OP_AND_EAX_ECX Or opv = OP_OR_EAX_ECX Or opv = OP_XOR_EAX_ECX Then IpZeroHigh = 1
+    If opv = OP_NEG_EAX Or opv = OP_NOT_EAX Or opv = OP_XOR_EAX Then IpZeroHigh = 1
+    If opv = OP_LOADZX_BYTE_RAX Or opv = OP_LOADZX_WORD_RAX Then IpZeroHigh = 1
+    If opv = OP_LOAD_DWORD_RAX Or opv = OP_MOVZX_EAX_BYTE Then IpZeroHigh = 1
+    If opv = OP_MOVSX_EAX_AX Or opv = OP_MOV_EAX_EDX Then IpZeroHigh = 1
+End Function
+
+Sub IpOther(opv As Long)
+    If opv = OP_STMT Then IpForgetMem() : Exit Sub
+    If IpKeepsAll(opv) <> 0 Then Exit Sub
+    If IpMovesRsp(opv) <> 0 Then g_ipHasRsp = 0 : Exit Sub
+    IpForget()
+    g_ipHighZero = IpZeroHigh(opv)
+End Sub
+
+Sub IpMem(op As *IrOp)
+    Select Case op->op
+        Case OP_STORE_LOCAL : IpStore(op)
+        Case OP_LOAD_RSP_RAX : IpLoadRsp(op)
+        Case OP_STORE_RSP_RAX : IpStoreRsp(op)
+        Case OP_LOAD_DBL : IpLoadDbl(op)
+        Case OP_STORE_DBL : IpStoreDbl(op)
+        Case Else : IpOther(op->op)
+    End Select
+End Sub
+
+Sub IpValueOne(list As *IrList, i As Long)
+    Dim ops As *IrOp
+    ops = list->ops
+    Select Case ops[i].op
+        Case OP_LOAD_LOCAL : IpLoad(VarPtr(ops[i]))
+        Case OP_MOV_EAX_IMM : IpImm(VarPtr(ops[i]))
+        Case OP_AND_EAX_IMM : IpAnd(list, i)
+        Case Else : IpMem(VarPtr(ops[i]))
+    End Select
+End Sub
+
+Sub IpValues(list As *IrList)
+    Dim i As Long
+    IpForget()
+    For i = 0 To list->count - 1
+        IpValueOne(list, i)
+    Next
+End Sub
+
+' ---- push rax / 右辺 / pop rcx ----
+
+' rax だけを作り、rcx とスタックに触らない命令
+Function IpIsRhs(opv As Long) As Long
+    IpIsRhs = IjIsMark(opv)
+    If opv = OP_MOV_EAX_IMM Or opv = OP_MOV_RAX_IMM64 Or opv = OP_LOAD_LOCAL Then IpIsRhs = 1
+    If opv = OP_LEA_LOCAL Or opv = OP_LEA_RAX_GLOB Or opv = OP_LEA_RAX_STR Then IpIsRhs = 1
+    If opv = OP_LOAD_DWORD_RAX Or opv = OP_LOAD_QWORD_RAX Or opv = OP_LOAD_PTR Then IpIsRhs = 1
+    If opv = OP_LOADZX_BYTE_RAX Or opv = OP_LOADZX_WORD_RAX Then IpIsRhs = 1
+    If opv = OP_MOVZX_EAX_BYTE Or opv = OP_MOVSX_EAX_AX Then IpIsRhs = 1
+    If opv = OP_ADD_RAX_IMM Or opv = OP_AND_EAX_IMM Or opv = OP_NEG_EAX Then IpIsRhs = 1
+End Function
+
+' push（i）に対の pop rcx の番号。間に右辺でない命令があれば -1
+Function IpFindPop(ops As *IrOp, i As Long, n As Long) As Long
+    Dim k As Long, cnt As Long
+    IpFindPop = -1
+    k = IjNext(ops, i + 1, n)
+    For cnt = 0 To IP_PUSH_MAX
+        If k >= n Then Exit Function
+        If ops[k].op = OP_POP_RCX Then IpFindPop = k : Exit Function
+        If IpIsRhs(ops[k].op) = 0 Then Exit Function
+        k = IjNext(ops, k + 1, n)
+    Next
+End Function
+
+Sub IpPushOne(ops As *IrOp, i As Long, n As Long)
+    Dim k As Long
+    If ops[i].op <> OP_PUSH_RAX Then Exit Sub
+    k = IpFindPop(ops, i, n)
+    If k < 0 Then Exit Sub
+    ops[i].op = OP_MOV_RCX_RAX
+    ops[k].op = OP_NOP
+End Sub
+
+Sub IpPushes(list As *IrList)
+    Dim i As Long
+    For i = 0 To list->count - 1
+        IpPushOne(list->ops, i, list->count)
+    Next
+End Sub
+
+' AstToIr の最後（IjClean の後）に呼ぶ。メモリが取れなければ何もしない
+Sub IpRun(list As *IrList)
+    If IpLabInit(list) <> 0 Then
+        IpPushes(list)
+        IpValues(list)
+        IpZeros(list)
+    End If
+    IpLabFree()
+End Sub

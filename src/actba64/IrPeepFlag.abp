@@ -1,0 +1,96 @@
+' ===================================================
+'  IrPeepFlag - mov eax, 0 → xor eax, eax
+'   xor はフラグを壊すので、先の命令をたどって、フラグを使う jcc より前に
+'   フラグを作り直す（か手続きを出る）と分かる所だけを変える。
+'   分からないときは「使う」とみなす
+' ===================================================
+
+' フラグをたどる命令の数の上限（-debug の印は数えない。数えると -debug の有無で機械語が変わる）
+Const IP_FLAG_MAX = 40
+
+' ラベル番号 → OP_LABEL の番号（無ければ -1）
+Dim g_ipLabAt As *Long
+Dim g_ipLabN As Long
+
+Sub IpLabNote(op As *IrOp)
+    Dim t As Long
+    If op->op <> OP_LABEL Then Exit Sub
+    t = op->arg1
+    If t >= g_ipLabN Then g_ipLabN = t + 1
+End Sub
+
+Sub IpLabFill(ops As *IrOp, n As Long)
+    Dim i As Long
+    For i = 0 To g_ipLabN - 1
+        g_ipLabAt[i] = -1
+    Next
+    For i = 0 To n - 1
+        If ops[i].op = OP_LABEL Then g_ipLabAt[ops[i].arg1] = i
+    Next
+End Sub
+
+Function IpLabInit(list As *IrList) As Long
+    Dim i As Long, ops As *IrOp
+    ops = list->ops
+    IpLabInit = 0
+    g_ipLabN = 0
+    For i = 0 To list->count - 1
+        IpLabNote(VarPtr(ops[i]))
+    Next
+    g_ipLabAt = LxPrCalloc(g_ipLabN)
+    If g_ipLabAt <> NULL Then IpLabFill(ops, list->count) : IpLabInit = 1
+End Function
+
+Sub IpLabFree()
+    LxPrFreeOne(g_ipLabAt)
+End Sub
+
+' フラグを必ず作り直す命令か、フラグを持ち越さない呼び出しと手続きの出口
+Function IpKillsFlags(opv As Long) As Long
+    IpKillsFlags = 0
+    If opv = OP_CMP_ECX_EAX Or opv = OP_CMP_RCX_RAX Or opv = OP_CMP_R8_RAX Then IpKillsFlags = 1
+    If opv = OP_TEST_EAX Or opv = OP_TEST_RAX Or opv = OP_TEST_ECX Then IpKillsFlags = 1
+    If opv = OP_ADD_EAX_ECX Or opv = OP_SUB_EAX_ECX Or opv = OP_ADD_RAX_RCX Then IpKillsFlags = 1
+    If opv = OP_ADD_RAX_IMM Or opv = OP_AND_EAX_ECX Or opv = OP_OR_EAX_ECX Then IpKillsFlags = 1
+    If opv = OP_SUB_RSP Or opv = OP_ADD_RSP Or opv = OP_UCOMISD Then IpKillsFlags = 1
+    If opv = OP_CALL_API Or opv = OP_CALL_LAB Or opv = OP_CALL_RAX Then IpKillsFlags = 1
+    If opv = OP_LEAVE Or opv = OP_RET Then IpKillsFlags = 1
+End Function
+
+Function IpIsJcc(opv As Long) As Long
+    IpIsJcc = LxPrIsJump(opv)
+    If opv = OP_JMP Then IpIsJcc = 0
+End Function
+
+' i の次に動く命令。jmp なら飛び先（分からなければ -1）
+Function IpFollow(op As *IrOp, i As Long) As Long
+    IpFollow = i + 1
+    If op->op <> OP_JMP Then Exit Function
+    IpFollow = -1
+    If op->arg1 < g_ipLabN Then IpFollow = g_ipLabAt[op->arg1]
+End Function
+
+' i から先で、今のフラグを使うことがあれば 1
+Function IpFlagsLive(list As *IrList, i As Long) As Long
+    Dim ops As *IrOp, cnt As Long
+    ops = list->ops
+    IpFlagsLive = 1
+    For cnt = 1 To IP_FLAG_MAX
+        If i < 0 Then Exit Function
+        i = IjNext(ops, i, list->count)
+        If i >= list->count Then Exit Function
+        If IpIsJcc(ops[i].op) <> 0 Then Exit Function
+        If IpKillsFlags(ops[i].op) <> 0 Then IpFlagsLive = 0 : Exit Function
+        i = IpFollow(VarPtr(ops[i]), i)
+    Next
+End Function
+
+Sub IpZeros(list As *IrList)
+    Dim i As Long, ops As *IrOp
+    ops = list->ops
+    For i = 0 To list->count - 1
+        If ops[i].op = OP_MOV_EAX_IMM And ops[i].arg1 = 0 Then
+            If IpFlagsLive(list, i + 1) = 0 Then ops[i].op = OP_XOR_EAX
+        End If
+    Next
+End Sub
