@@ -79,7 +79,7 @@ line <RVA> <file の番号> <行> <文の始まりなら 1>
 | `DbgInfoUdt.abp` | `type` / `field`。メンバの型の名前は、型表に残らないのでパーサー（`ParseFieldTypeSize`）が読んだときに写しておく |
 | `DbgInfoType.abp` / `DbgInfoWrite.abp` / `DbgInfoLines.abp` | 書き出し。結合したソースの行は `PpMapFind` でファイルと行に戻す |
 
-`OP_DBG_*` は `-debug` のときだけ入るので、リリースの IR と機械語は前と同じです。`-X`（`LinuxPrune`）は手続きの最後の命令を見て次の手続きへ落ちるかを決めるので、`OP_DBG_*` を飛ばして見ます。
+`OP_DBG_*` は `-debug` のときだけ入るので、リリースの IR と機械語は前と同じです。`-X`（`LinuxPrune`）は手続きの最後の命令を見て次の手続きへ落ちるかを決めるので、`OP_DBG_*` を飛ばして見ます。要らない `jmp` を消す `IrJump` も同じく飛ばして見るので、消す `jmp` は `-debug` の有無で変わりません。`Exit` / `Continue` / `Goto` の `jmp`（`IR_JMP_STMT`）は、すぐ次へ飛ぶだけでも残します。消すとその行の機械語が無くなり、ブレークポイントで止まれないためです。
 
 ## abdbg.exe（D1）
 
