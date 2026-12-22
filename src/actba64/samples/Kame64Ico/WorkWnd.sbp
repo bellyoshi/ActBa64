@@ -452,47 +452,107 @@ Sub WorkConvertActive()
     CanvasChanged()
 End Sub
 
-' 32x32 の 1 ドットごとに、元の絵の受け持ちの範囲を平均する（色はアルファで重みを付ける）
+' 32x32 の 1 ドットごとに、元の絵の受け持ちの範囲（端の画素は掛かっている割合だけ）を平均する。
+' 色は sRGB のまま混ぜると暗く濁るので、線形の明るさに直してアルファで重みを付けて混ぜる。
+' アルファも平均して、縁は半透明のまま g_alpha に残す
+Dim g_wkLin[255] As Double          ' sRGB の 0〜255 → 線形の明るさ 0〜1
+Dim g_wkLinReady As Long
+Dim g_wkAvgA As Long                ' WorkAverage が求めたアルファ（1〜255。透明なら 0）
+
+Sub WorkInitLin()
+    Dim i As Long, v As Double
+    If g_wkLinReady <> 0 Then Exit Sub
+    For i = 0 To 255
+        v = i / 255
+        If v <= 0.04045 Then
+            g_wkLin[i] = v / 12.92
+        Else
+            g_wkLin[i] = ((v + 0.055) / 1.055) ^ 2.4
+        End If
+    Next
+    g_wkLinReady = 1
+End Sub
+
+' 線形の明るさ 0〜1 → sRGB の 0〜255
+Function WorkToSrgb(v As Double) As Long
+    Dim t As Double
+    If v <= 0 Then WorkToSrgb = 0 : Exit Function
+    If v >= 1 Then WorkToSrgb = 255 : Exit Function
+    If v <= 0.0031308 Then
+        t = v * 12.92
+    Else
+        t = 1.055 * v ^ (1 / 2.4) - 0.055
+    End If
+    WorkToSrgb = Int(t * 255 + 0.5)
+End Function
+
 Sub WorkResample(k As Long)
-    Dim dx As Long, dy As Long, s As Long, x0 As Long, x1 As Long, y0 As Long, y1 As Long
+    Dim dx As Long, dy As Long, i As Long
+    Dim s As Double, fx0 As Double, fx1 As Double, fy0 As Double, fy1 As Double
+    WorkInitLin()
     s = g_wkSs[k]
     For dy = 0 To ICON_N - 1
-        y0 = g_wkSy[k] + (dy * s) \ ICON_N
-        y1 = g_wkSy[k] + ((dy + 1) * s) \ ICON_N
-        If y1 <= y0 Then y1 = y0 + 1
+        fy0 = g_wkSy[k] + dy * s / ICON_N
+        fy1 = g_wkSy[k] + (dy + 1) * s / ICON_N
         For dx = 0 To ICON_N - 1
-            x0 = g_wkSx[k] + (dx * s) \ ICON_N
-            x1 = g_wkSx[k] + ((dx + 1) * s) \ ICON_N
-            If x1 <= x0 Then x1 = x0 + 1
-            g_pix[dy * ICON_N + dx] = WorkAverage(k, x0, y0, x1, y1)
+            fx0 = g_wkSx[k] + dx * s / ICON_N
+            fx1 = g_wkSx[k] + (dx + 1) * s / ICON_N
+            i = dy * ICON_N + dx
+            g_pix[i] = WorkAverage(k, fx0, fy0, fx1, fy1)
+            g_alpha[i] = g_wkAvgA
         Next
     Next
 End Sub
 
-' [x0, x1) x [y0, y1) の平均。アルファの平均が半分より小さければ透明
-Function WorkAverage(k As Long, x0 As Long, y0 As Long, x1 As Long, y1 As Long) As Long
+' [x0, x1) x [y0, y1)（小数のところで切れる）の平均。アルファが 1 に満たなければ透明
+Function WorkAverage(k As Long, x0 As Double, y0 As Double, x1 As Double, y1 As Double) As Long
     Dim src As *Byte
-    Dim x As Long, y As Long, p As Long, w As Long, a As Long, r As Long, g As Long, b As Long
+    Dim x As Long, y As Long, p As Long, w As Long, h As Long, a As Long, r As Long, g As Long, b As Long
+    Dim xa As Long, xb As Long, ya As Long, yb As Long
+    Dim wy As Double, wt As Double, aw As Double
     Dim sa As Double, sr As Double, sg As Double, sb As Double, n As Double
     src = g_wkBits[k]
     w = g_wkW[k]
-    sa = 0 : sr = 0 : sg = 0 : sb = 0
-    For y = y0 To y1 - 1
-        For x = x0 To x1 - 1
+    h = g_wkH[k]
+    xa = Int(x0) : xb = Int(x1 - 0.000001)
+    ya = Int(y0) : yb = Int(y1 - 0.000001)
+    If xb >= w Then xb = w - 1
+    If yb >= h Then yb = h - 1
+    sa = 0 : sr = 0 : sg = 0 : sb = 0 : n = 0
+    For y = ya To yb
+        wy = WorkOverlap(y, y0, y1)
+        For x = xa To xb
+            wt = wy * WorkOverlap(x, x0, x1)
             p = (y * w + x) * 4
             a = src[p + 3]
-            sa = sa + a
-            sb = sb + src[p] * a
-            sg = sg + src[p + 1] * a
-            sr = sr + src[p + 2] * a
+            aw = a * wt
+            n = n + wt
+            sa = sa + aw
+            sb = sb + g_wkLin[src[p]] * aw
+            sg = sg + g_wkLin[src[p + 1]] * aw
+            sr = sr + g_wkLin[src[p + 2]] * aw
         Next
     Next
-    n = (x1 - x0) * (y1 - y0)
     WorkAverage = TRANSPARENT_PIX
-    If sa / n < 128 Then Exit Function
+    g_wkAvgA = 0
+    If n <= 0 Then Exit Function
+    a = Int(sa / n + 0.5)
+    If a < 1 Then Exit Function
+    If a > 255 Then a = 255
+    g_wkAvgA = a
     ' RGB(Int(..), ..) と Double を直に渡すと 0 になる（コンパイラの不具合）ので Long に入れてから
-    r = Int(sr / sa + 0.5)
-    g = Int(sg / sa + 0.5)
-    b = Int(sb / sa + 0.5)
+    r = WorkToSrgb(sr / sa)
+    g = WorkToSrgb(sg / sa)
+    b = WorkToSrgb(sb / sa)
     WorkAverage = RGB(r, g, b)
+End Function
+
+' 画素 [i, i + 1) と [lo, hi) の重なりの長さ
+Function WorkOverlap(i As Long, lo As Double, hi As Double) As Double
+    Dim a As Double, b As Double
+    a = i : b = i + 1
+    If lo > a Then a = lo
+    If hi < b Then b = hi
+    WorkOverlap = 0
+    If b > a Then WorkOverlap = b - a
 End Function
