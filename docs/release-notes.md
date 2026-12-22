@@ -15,6 +15,9 @@
 - `-notifyansi` を足しました。`_NOTIFY_ANSI` を定義し、Include の `DefWindowProc` / `DefFrameProc` / `DefMDIChildProc` が `WM_NOTIFYFORMAT` に `NFR_ANSI` を返すので、リストビューなどの通知が AB4 と同じ A 版（`LVN_GETDISPINFO` など）で来ます。ActBa64 の窓は Unicode なので、付けなければ今までどおり W 版（`LVN_GETDISPINFOW` など）で来て、`Case LVN_GETDISPINFO` だけを待つ AB4 のソースでは仮想リストビューに何も出ません。A 版では文字列を CP932 として読むので、日本語は化けます。日本語も出す W 版の受け方は [unicode-api.md](./unicode-api.md#api-別の詳細) にあります。
 - `RGB` / `MAKELONG` / `MAKEWORD` / `LOWORD` / `HIWORD` / `LOBYTE` / `HIBYTE` に `Double` / `Single` の式（`Int(x)` など）を渡すと、値が壊れていたのを直しました。`Chr$` と同じく、整数にしてから組みます。
 - `Const` のマクロ（`Const RGB(r, g, b) = ...` など）を展開するとき、`(r) As Long` の型と、`0.5` などの実数の値が落ちていたのを直しました。`Double` を渡した `RGB` が 0 になり、`Const HALF(x) = (x) * 0.5` も 0 になっていました。
+- `As String` を返すメソッドの呼び出し（`a.T()`、`p->T()`、クラスの中の `T()`）を、文字列として扱わなかったのを直しました。`a.T() = b.T()` が中身ではなくポインタの比較に、`a.T() + b.T()` がポインタの足し算になっていました。
+- `Inherits` で親の `Virtual` を写すとき、表を広げたあとの解放済みの領域から名前を読んでいたのを直しました。Class の多いプログラムで、ときどき `Override: no Virtual 'CreateHandle'` のようなエラーになっていました。
+- `-js` を足しました。exe の代わりに JavaScript を出します。実行時ライブラリー（`actba64_jsrt.js`）を埋め込むので、Node やブラウザーでそのまま動きます。`node actba64.js` で ActBa64 自身をビルドでき、ネイティブと同じ exe になります。
 
 ### ランタイム（String）
 
@@ -24,7 +27,8 @@
 
 - `samples/viewer`: 動画（mp4 / avi / mov / wmv）を映せるようにしました。Lazarus 版の libvlc の代わりに Windows に入っている MFPlay（Media Foundation）を使うので、ほかの DLL は要りません。プレビューとスクリーンで同じ動画を開き、再生・一時停止・停止と、つまみでの位置の移動をそろえて行います。同じ動画をスクリーンにも出しているあいだ、プレビューは音を消します。動画には拡大・回転・ページはありません。
 - `samples/iconedit`: 32x32 のアイコンを 1 ドットずつ描くアイコンエディタです（Win32）。16 色のパレットと色の選択ダイアログ、透明、左右・上下の反転、等倍と 2 倍の見本があります。32 ビット（アルファ付き）の .ico で保存し、32x32 の 24 / 32 ビットの .ico を開きます。
-- `samples/Kame64Ico`: iconedit を MDI にし、「作業用」の子ウインドウを足したものです。WebP などの画像を開いて正方形の範囲を選び、32x32 に縮めてアイコンへ写します。.ico と画像は、ドラッグアンドドロップでもコマンドラインからも開けます。
+- `samples/Kame64Ico`: iconedit を MDI にし、「作業用」の子ウインドウを足したものです。WebP などの画像を開いて正方形の範囲を選び、32x32 に縮めてアイコンへ写します。.ico と画像は、ドラッグアンドドロップでもコマンドラインからも開けます。画像から写したアイコンは、縁を半透明のまま残します。日本語を含むパスの画像も開けます。
+- `samples/browser`: 作って学ぶブラウザーのサンプルです（v0.0.7）。URL を分け、HTTP / https でページを取ってきて、HTML・CSS から DOM とスタイルを作り、レイアウトして窓に描きます。リンク・戻る・`<img>`・フォーム（GET / POST）・ダウンロードした exe の保存と実行に対応します。JavaScript のエンジンはバイトコードの VM と x64 機械語の JIT を持ち、ページの中で `-js` で出した ActBa64 自身をビルドできます。
 
 ## v0.3.2（v0.3.1 からの変更点）
 
