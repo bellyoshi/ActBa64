@@ -1,7 +1,7 @@
 ' ============================================================
 ' OperationForm - 操作画面（frmOperation 相当）
 '
-' 左にファイルの一覧、真ん中にスクリーンのプレビュー、右にページ・拡大・回転のボタン。
+' 左にファイルの一覧、真ん中にスクリーンのプレビュー、右にページ・拡大・回転・動画のボタン。
 ' プレビューは WM_PAINT で描き、つかんで動かす・ホイールで送る（Ctrl で拡大）。
 ' ファイルは「開く」のほか、窓へのドロップでも足せる。
 ' ============================================================
@@ -41,6 +41,14 @@ Private
     PrevButton As Button
     NextButton As Button
     LastButton As Button
+    PlayButton As Button
+    PauseButton As Button
+    StopButton As Button
+    SeekBar As TrackBar
+    TimeLabel As Label
+    seeking As Long             ' 位置のつまみを引いている（タイマーで動かさない）
+    shownSec As Long            ' TimeLabel に出している秒（変わったときだけ書き直す）
+    shownDur As Long
     dragging As Long
     dragX As Long
     dragY As Long
@@ -58,8 +66,17 @@ Public
         LoadList()
         SetLabels()
         SetEnables()
+        SetEnablesMovie(MovieAny())
         MenuCheck(IDM_AUTO, IsAuto())
         InvalidateRect(Handle, 0, FALSE)
+    End Sub
+
+    ' 動画の 位置 と 長さ（ミリ秒）を、つまみと時間の表示に出す
+    Sub ShowMovieTime(pos As Long, dur As Long)
+        If seeking = 0 Then SeekBar.SetMax(dur) : SeekBar.SetPos(pos)
+        If pos \ 1000 = shownSec And dur \ 1000 = shownDur Then Exit Sub
+        shownSec = pos \ 1000 : shownDur = dur \ 1000
+        TimeLabel.SetCaption(MovieTimeText(pos, dur))
     End Sub
 
     Function IsAuto() As Long
@@ -71,15 +88,6 @@ Public
         AppUpdate()
     End Sub
 
-    ' プレビューの場所（クライアントの座標）
-    Sub PreviewRect(ByRef x As Long, ByRef y As Long, ByRef w As Long, ByRef h As Long)
-        Dim sw As Long, sh As Long
-        g_screen.ClientSize(sw, sh)
-        x = PV_X : y = PV_Y : w = PV_W
-        h = PV_W * sh \ sw
-        If h > PV_HMAX Then h = PV_HMAX : w = PV_HMAX * sw \ sh : x = PV_X + (PV_W - w) \ 2
-    End Sub
-
 Private
     Override Sub InitializeComponent()
         Left = 80 : Top = 80 : Width = 900 : Height = 600
@@ -87,9 +95,9 @@ Private
         LayoutFiles()
         LayoutPreview()
         LayoutScreen()
-        LayoutRotate()
-        LayoutZoom()
+        LayoutRotate() : LayoutZoom()
         LayoutPage()
+        LayoutMovie()
     End Sub
 
     Sub Place(ByRef c As Control, x As Long, y As Long, w As Long, h As Long, s As String)
@@ -143,11 +151,21 @@ Private
         Place(LastButton, 806, 240, 58, 28, "最後")
     End Sub
 
+    Sub LayoutMovie()
+        Place(PlayButton, 620, 296, 80, 28, "再生")
+        Place(PauseButton, 704, 296, 80, 28, "一時停止")
+        Place(StopButton, 788, 296, 76, 28, "停止")
+        Place(SeekBar, 614, 330, 262, 30, "")
+        Place(TimeLabel, 620, 362, 254, 18, "")
+    End Sub
+
     Sub OnCreate()
         SetMenu(Handle, MenuCreateBar())
         DragAcceptFiles(Handle, TRUE)
         SetWindowLongPtr(ZoomRateLabel.Handle, GWL_STYLE, (WS_CHILD Or WS_VISIBLE Or SS_CENTER) As LONG_PTR)
         SetWindowLongPtr(PageLabel.Handle, GWL_STYLE, (WS_CHILD Or WS_VISIBLE Or SS_CENTER) As LONG_PTR)
+        SetWindowLongPtr(TimeLabel.Handle, GWL_STYLE, (WS_CHILD Or WS_VISIBLE Or SS_CENTER) As LONG_PTR)
+        shownSec = -1
     End Sub
 
     ' 扱ったら True
@@ -168,9 +186,25 @@ Private
             Case WM_MOUSEMOVE : OnMouseMove(WheelX(lParam), WheelY(lParam))
             Case WM_LBUTTONUP : OnMouseUp()
             Case WM_MOUSEWHEEL : OnWheel(wParam, lParam)
-            Case Else : OnMouseMessage = FALSE
+            Case Else : OnMouseMessage = OnMovieMessage(msg, wParam, lParam)
         End Select
     End Function
+
+    Function OnMovieMessage(msg As DWord, wParam As WPARAM, lParam As LPARAM) As Long
+        OnMovieMessage = TRUE
+        Select Case msg
+            Case WM_TIMER : If wParam = MOVIE_TIMER Then MovieTick()
+            Case WM_HSCROLL : OnSeek(LOWORD(wParam), lParam As HWND)
+            Case Else : OnMovieMessage = FALSE
+        End Select
+    End Function
+
+    ' 位置のつまみを動かした
+    Sub OnSeek(code As Long, h As HWND)
+        If h <> SeekBar.Handle Then Exit Sub
+        seeking = (code = TB_THUMBTRACK)
+        MovieSeek(SeekBar.GetPos())
+    End Sub
 
     Sub OnPaint()
         Dim ps As PAINTSTRUCT, hdc As HDC, x As Long, y As Long, w As Long, h As Long, hb As HBITMAP
@@ -181,17 +215,6 @@ Private
         DeleteObject(hb)
         PaintPreviewFrame(hdc, x, y, w, h)
         EndPaint(Handle, ps)
-    End Sub
-
-    ' プレビューの周りを消して、枠を描く（大きさが変わったときの残りを消す）
-    Sub PaintPreviewFrame(hdc As HDC, x As Long, y As Long, w As Long, h As Long)
-        Dim rc As RECT
-        rc.left = PV_X - 2 : rc.top = PV_Y - 2 : rc.right = PV_X + PV_W + 2 : rc.bottom = PV_Y + PV_HMAX + 2
-        ExcludeClipRect(hdc, x, y, x + w, y + h)
-        FillRect(hdc, rc, (COLOR_BTNFACE + 1) As HBRUSH)
-        SelectClipRgn(hdc, 0)
-        rc.left = x - 1 : rc.top = y - 1 : rc.right = x + w + 1 : rc.bottom = y + h + 1
-        FrameRect(hdc, rc, GetStockObject(GRAY_BRUSH) As HBRUSH)
     End Sub
 
     Sub OnCommand(wParam As WPARAM, lParam As LPARAM)
@@ -219,6 +242,7 @@ Private
         If PageButton(h) Then Exit Sub
         If ZoomButton(h) Then Exit Sub
         If RotateButton(h) Then Exit Sub
+        If MovieButton(h) Then Exit Sub
     End Sub
 
     Function FileButton(h As HWND) As Long
@@ -268,6 +292,14 @@ Private
         RotateButton = FALSE
     End Function
 
+    Function MovieButton(h As HWND) As Long
+        MovieButton = TRUE
+        If h = PlayButton.Handle Then OpMenuCommand(IDM_PLAY) : Exit Function
+        If h = PauseButton.Handle Then OpMenuCommand(IDM_PAUSE) : Exit Function
+        If h = StopButton.Handle Then OpMenuCommand(IDM_STOP) : MovieTick() : Exit Function
+        MovieButton = FALSE
+    End Function
+
     ' プレビューをつかむ
     Sub OnMouseDown(mx As Long, my As Long)
         Dim x As Long, y As Long, w As Long, h As Long
@@ -280,7 +312,7 @@ Private
 
     Sub OnMouseMove(mx As Long, my As Long)
         Dim x As Long, y As Long, w As Long, h As Long, d As *DocFile
-        d = CurDoc()
+        d = CurPic()
         If dragging = 0 Or d = 0 Then Exit Sub
         PreviewRect(x, y, w, h)
         d->Zoom.DragBy(d->Ratio(), w, h, mx - dragX, my - dragY)
@@ -300,7 +332,7 @@ Private
         ScreenToClient(Handle, pt)
         PreviewRect(x, y, w, h)
         If pt.x < x Or pt.y < y Or pt.x >= x + w Or pt.y >= y + h Then Exit Sub
-        DoWheel(CurDoc(), w, h, WheelDelta(wParam), pt.x - x, pt.y - y, (LOWORD(wParam) And MK_CONTROL) <> 0)
+        DoWheel(CurPic(), w, h, WheelDelta(wParam), pt.x - x, pt.y - y, (LOWORD(wParam) And MK_CONTROL) <> 0)
         AppUpdate()
     End Sub
 
@@ -347,16 +379,16 @@ Private
         EnablePair(Rot270Button, IDM_ROT270, b)
     End Sub
 
+    Sub SetEnablesMovie(b As Long)
+        EnablePair(PlayButton, IDM_PLAY, b)
+        EnablePair(PauseButton, IDM_PAUSE, b)
+        EnablePair(StopButton, IDM_STOP, b)
+        If SeekBar.Enabled <> b Then SeekBar.SetEnabled(b)
+        If b = 0 Then TimeLabel.SetCaption("") : shownSec = -1 : SeekBar.SetPos(0)
+    End Sub
+
     Sub EnablePair(ByRef c As Control, id As Long, b As Long)
         If c.Enabled <> b Then c.SetEnabled(b)
         MenuEnable(id, b)
     End Sub
 End Class
-
-' ステータスに出すスクリーンの様子
-Function ScreenStateText() As String
-    ScreenStateText = "（非表示）"
-    If g_screen.IsShown() = 0 Then Exit Function
-    ScreenStateText = "（ウインドウ）"
-    If g_screen.IsFullScreen() Then ScreenStateText = "（フルスクリーン: モニター " + Str$(g_screen.Monitor + 1) + "）"
-End Function
