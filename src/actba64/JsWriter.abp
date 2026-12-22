@@ -1,0 +1,901 @@
+' ===================================================
+'  JsWriter - -js: IR を JavaScript に写す
+' ===================================================
+'
+' 機械語は作らず、IR の 1 命令を JS の文に 1 つずつ写す。
+'   - メモリーは 1 つの ArrayBuffer。アドレスはそのまま数（PE の RVA と同じ並び。ImageBase は 0）
+'       JS_GLOB_BASE から大域変数、そのあとに文字列（.idata をそのまま置く）、そのあとがヒープ
+'       スタックはいちばん上（実行時ライブラリーが決める）
+'   - 64 ビットのレジスターは 32 ビットずつ 2 つの数（下位 ax と上位 ah など）。
+'     eax へ書く命令は x64 と同じく上位を 0 にする
+'   - 手続き（OP_ENTER で始まる領域）を JS の関数 1 つにする。
+'     中のラベルは switch の case、ジャンプは L = ラベル : continue
+'     ほかの領域のラベルへのジャンプは return Fn(ラベル)、CALL は Fn(ラベル)
+'   - 実行時ライブラリー（actba64_jsrt.js。actba64.exe と同じフォルダー）を先頭にそのまま入れる
+'
+' 出したファイルは node で動く: node out.js 引数...
+
+Const JS_GLOB_BASE = &H10000
+Const JS_CODE_BASE = &H60000000
+Const JS_RT_FILE = "actba64_jsrt.js"
+
+Dim g_joBuf As *Byte
+Dim g_joLen As Long
+Dim g_joCap As Long
+Dim g_joFail As Long
+Dim g_jsRegOf As *Long
+Dim g_jsRegStart As *Long
+Dim g_jsNReg As Long
+Dim g_jsNLab As Long
+Dim g_jsCur As Long
+Dim g_jsBadOp As Long
+Dim g_jsStrBase As DWord
+
+' -js
+Dim g_TargetJs As Long
+
+Sub TySetJs(v As Long)
+    g_TargetJs = v
+End Sub
+
+Function TyIsJs() As Long
+    TyIsJs = g_TargetJs
+End Function
+
+' --- 出力バッファー ---
+
+Function JoReserve(n As Long) As Long
+    Dim newCap As Long
+    Dim p As *Byte
+    JoReserve = 1
+    If g_joLen + n + 1 < g_joCap Then Exit Function
+    newCap = g_joCap
+    If newCap < 65536 Then newCap = 65536
+    While newCap < g_joLen + n + 1
+        newCap = newCap * 2
+    Wend
+    p = MemGrow(g_joBuf, g_joLen, newCap)
+    If p = NULL Then
+        g_joFail = 1
+        JoReserve = 0
+        Exit Function
+    End If
+    g_joBuf = p
+    g_joCap = newCap
+End Function
+
+Sub JoBytes(s As *Byte, n As Long)
+    Dim i As Long
+    If n <= 0 Then Exit Sub
+    If JoReserve(n) = 0 Then Exit Sub
+    i = 0
+    While i < n
+        g_joBuf[g_joLen] = s[i]
+        g_joLen = g_joLen + 1
+        i = i + 1
+    Wend
+End Sub
+
+Sub JoS(s As String)
+    JoBytes(StrPtr(s), Len(s))
+End Sub
+
+Sub JoZ(s As *Byte)
+    Dim n As Long
+    n = 0
+    While s[n] <> 0
+        n = n + 1
+    Wend
+    JoBytes(s, n)
+End Sub
+
+Sub JoC(c As Long)
+    If JoReserve(1) = 0 Then Exit Sub
+    g_joBuf[g_joLen] = c
+    g_joLen = g_joLen + 1
+End Sub
+
+' 符号付き 32 ビットの 10 進（負の数は 1 桁ずつ符号を外す）
+Sub JoN(v As Long)
+    Dim d[23] As Byte
+    Dim n As Long
+    Dim r As Long
+    Dim w As Long
+    w = v
+    If w < 0 Then JoC(45)
+    n = 0
+    Do
+        r = w Mod 10
+        If r < 0 Then r = 0 - r
+        d[n] = 48 + r
+        w = w \ 10
+        n = n + 1
+        If w = 0 Then Exit Do
+    Loop
+    While n > 0
+        n = n - 1
+        JoC(d[n])
+    Wend
+End Sub
+
+Sub JoHex(v As Long)
+    If v < 10 Then
+        JoC(48 + v)
+    Else
+        JoC(87 + v)
+    End If
+End Sub
+
+Sub JoNL()
+    JoC(10)
+End Sub
+
+' --- 領域（JS の関数）の切り分け ---
+
+Function JsIsMark(opv As Long) As Long
+    JsIsMark = 0
+    If opv = OP_LABEL Or opv = OP_NOP Or opv = OP_DBG_LINE Or opv = OP_DBG_FUNC Or opv = OP_DBG_FEND Then JsIsMark = 1
+End Function
+
+' 戻り値 1 : 正常
+Function JsSplitRegions(list As *IrList) As Long
+    Dim ops As *IrOp
+    Dim n As Long
+    Dim i As Long
+    Dim j As Long
+    Dim r As Long
+    Dim isStart As *Long
+
+    JsSplitRegions = 0
+    ops = list->ops
+    n = list->count
+    g_jsNLab = 0
+    For i = 0 To n - 1
+        If ops[i].op = OP_LABEL Then
+            If ops[i].arg1 + 1 > g_jsNLab Then g_jsNLab = ops[i].arg1 + 1
+        End If
+    Next
+    isStart = calloc(BytesN(n + 1, SizeOf(Long)))
+    g_jsRegOf = calloc(BytesN(g_jsNLab + 1, SizeOf(Long)))
+    If isStart = NULL Or g_jsRegOf = NULL Then Exit Function
+    isStart[0] = 1
+    For i = 0 To n - 1
+        If ops[i].op = OP_ENTER Then
+            j = i
+            While j > 0 And JsIsMark(ops[j - 1].op) <> 0
+                j = j - 1
+            Wend
+            isStart[j] = 1
+        End If
+    Next
+    g_jsNReg = 0
+    For i = 0 To n - 1
+        If isStart[i] <> 0 Then g_jsNReg = g_jsNReg + 1
+    Next
+    g_jsRegStart = calloc(BytesN(g_jsNReg + 1, SizeOf(Long)))
+    If g_jsRegStart = NULL Then Exit Function
+    r = -1
+    For i = 0 To n - 1
+        If isStart[i] <> 0 Then
+            r = r + 1
+            g_jsRegStart[r] = i
+        End If
+        If ops[i].op = OP_LABEL Then g_jsRegOf[ops[i].arg1] = r
+    Next
+    g_jsRegStart[g_jsNReg] = n
+    free(isStart)
+    JsSplitRegions = 1
+End Function
+
+' --- 文の部品 ---
+
+' [rbp + d] のアドレスの式
+Sub JoBp(d As Long)
+    JoS("bp")
+    If d >= 0 Then JoC(43)
+    JoN(d)
+End Sub
+
+' [rbp + d] の 32 ビット（下位 / 上位）を読む式
+Sub JoLd32Bp(d As Long)
+    If (d And 3) = 0 Then
+        JoS("I32[(")
+        JoBp(d)
+        JoS(")>>2]")
+    Else
+        JoS("ld32(")
+        JoBp(d)
+        JoS(")")
+    End If
+End Sub
+
+' [rbp + d] へ 32 ビットの値（式 v）を書く文
+Sub JoSt32Bp(d As Long, v As String)
+    If (d And 3) = 0 Then
+        JoS("I32[(")
+        JoBp(d)
+        JoS(")>>2]=")
+        JoS(v)
+    Else
+        JoS("st32(")
+        JoBp(d)
+        JoS(",")
+        JoS(v)
+        JoS(")")
+    End If
+    JoS(";")
+End Sub
+
+' [rbp + d] へ 64 ビットのレジスター（lo, hi の名前）を書く
+Sub JoSt64Bp(d As Long, lo As String, hi As String)
+    JoSt32Bp(d, lo)
+    JoSt32Bp(d + 4, hi)
+End Sub
+
+' [rsp + d] へ / から 64 ビット
+Sub JoSp(d As Long)
+    JoS("sp")
+    If d >= 0 Then JoC(43)
+    JoN(d)
+End Sub
+
+Sub JoJumpTo(lab As Long)
+    Dim r As Long
+    r = -1
+    If lab >= 0 And lab < g_jsNLab Then r = g_jsRegOf[lab]
+    If r = g_jsCur Then
+        JoS("{L=")
+        JoN(lab)
+        JoS(";continue;}")
+    Else
+        JoS("return F")
+        JoN(r)
+        JoS("(")
+        JoN(lab)
+        JoS(");")
+    End If
+End Sub
+
+Sub JoCallLab(lab As Long)
+    Dim r As Long
+    r = -1
+    If lab >= 0 And lab < g_jsNLab Then r = g_jsRegOf[lab]
+    JoS("sp-=8;F")
+    JoN(r)
+    JoS("(")
+    JoN(lab)
+    JoS(");")
+End Sub
+
+' 条件分岐
+Function JsTryJcc(op As *IrOp) As Long
+    Dim opv As Long
+    JsTryJcc = 1
+    opv = op->op
+    If opv = OP_JZ Or opv = OP_JE Then
+        JoS("if(zf)")
+    ElseIf opv = OP_JNZ Or opv = OP_JNE Then
+        JoS("if(!zf)")
+    ElseIf opv = OP_JL Then
+        JoS("if(lt)")
+    ElseIf opv = OP_JLE Then
+        JoS("if(zf||lt)")
+    ElseIf opv = OP_JG Then
+        JoS("if(!zf&&!lt)")
+    ElseIf opv = OP_JGE Then
+        JoS("if(!lt)")
+    ElseIf opv = OP_JB Then
+        JoS("if(ltu)")
+    ElseIf opv = OP_JAE Then
+        JoS("if(!ltu)")
+    ElseIf opv = OP_JBE Then
+        JoS("if(ltu||zf)")
+    ElseIf opv = OP_JA Then
+        JoS("if(!ltu&&!zf)")
+    ElseIf opv = OP_JMP Then
+    Else
+        JsTryJcc = 0
+        Exit Function
+    End If
+    JoJumpTo(op->arg1)
+End Function
+
+' 制御（ENTER / LEAVE / RET / CALL / API）
+Function JsTryCtrl(list As *IrList, i As Long, builder As *ImportBuilder) As Long
+    Dim ops As *IrOp
+    Dim op As *IrOp
+    Dim opv As Long
+    Dim dll(SYM_NAME_LEN - 1) As Byte
+    Dim api(SYM_NAME_LEN - 1) As Byte
+    Dim iat As DWord
+    JsTryCtrl = 1
+    ops = list->ops
+    op = VarPtr(ops[i])
+    opv = op->op
+    If opv = OP_ENTER Then
+        JoS("sp-=8;I32[sp>>2]=bp;I32[(sp>>2)+1]=0;bp=sp;sp-=")
+        JoN(op->arg1)
+        JoS(";if(sp<SPLIM)stkovf();")
+    ElseIf opv = OP_LEAVE Then
+        JoS("sp=bp;bp=I32[sp>>2];sp+=16;return;")
+    ElseIf opv = OP_RET Then
+        JoS("sp+=8;return;")
+    ElseIf opv = OP_CALL_LAB Then
+        JoCallLab(op->arg1)
+    ElseIf opv = OP_CALL_RAX Then
+        JoS("sp-=8;callp(ax);")
+    ElseIf opv = OP_LEA_RAX_LAB Then
+        JoS("ax=")
+        JoN(JS_CODE_BASE + op->arg1 * 16)
+        JoS(";ah=0;")
+    ElseIf opv = OP_CALL_API Then
+        If Not IrResolveApiNames(list, i, VarPtr(dll), VarPtr(api)) Then
+            JoS("bad('api');")
+        Else
+            ' IAT の 8 バイトの欄の番号（.idata の先頭から）。JS の配列を詰めて使うため
+            iat = (IbGetIatRva(builder, VarPtr(dll), VarPtr(api)) - g_jsStrBase) \ 8
+            JoS("(A[")
+            JoN(iat)
+            JoS("]||(A[")
+            JoN(iat)
+            JoS("]=api(")
+            JoC(34)
+            JoZ(VarPtr(dll))
+            JoC(34)
+            JoC(44)
+            JoC(34)
+            JoZ(VarPtr(api))
+            JoC(34)
+            JoS(")))();")
+        End If
+    ElseIf opv = OP_API_XMM_ARGS Then
+    ElseIf opv = OP_MOV_RAX_GS8 Then
+        JoS("ax=STKTOP;ah=0;")
+    ElseIf opv = OP_MOVQ_RAX_XMM0 Then
+        JoS("setd(x0);")
+    ElseIf opv = OP_MOVD_EAX_XMM0 Then
+        JoS("ax=f32b(x0);ah=0;")
+    ElseIf opv = OP_LABEL Then
+        JoS("case ")
+        JoN(op->arg1)
+        JoS(":")
+    ElseIf JsIsMark(opv) <> 0 Then
+    Else
+        JsTryCtrl = JsTryJcc(op)
+    End If
+End Function
+
+' 即値・レジスター間・スタック
+Function JsTryMov(op As *IrOp, builder As *ImportBuilder, strBase As DWord) As Long
+    Dim opv As Long
+    Dim d As Long
+    JsTryMov = 1
+    opv = op->op
+    d = op->arg1
+    If opv = OP_XOR_ECX Then
+        JoS("cx=0;ch=0;")
+    ElseIf opv = OP_XOR_R9D Then
+        JoS("r9=0;r9h=0;")
+    ElseIf opv = OP_XOR_EAX Then
+        JoS("ax=0;ah=0;")
+    ElseIf opv = OP_XOR_EDX Then
+        JoS("dx=0;dh=0;")
+    ElseIf opv = OP_MOV_ECX Then
+        JoS("cx=")
+        JoN(d)
+        JoS(";ch=0;")
+    ElseIf opv = OP_MOV_EAX_IMM Then
+        JoS("ax=")
+        JoN(d)
+        JoS(";ah=0;")
+    ElseIf opv = OP_MOV_EDX_IMM Then
+        JoS("dx=")
+        JoN(d)
+        JoS(";dh=0;")
+    ElseIf opv = OP_MOV_RAX_IMM64 Then
+        JoS("ax=")
+        JoN(d)
+        JoS(";ah=")
+        JoN(op->arg2)
+        JoS(";")
+    ElseIf opv = OP_LEA_RAX_STR Then
+        JoS("ax=")
+        JoN(IbGetStringRva(builder, op->strId))
+        JoS(";ah=0;")
+    ElseIf opv = OP_LEA_RDX_STR Then
+        JoS("dx=")
+        JoN(IbGetStringRva(builder, op->strId))
+        JoS(";dh=0;")
+    ElseIf opv = OP_LEA_R8_STR Then
+        JoS("r8=")
+        JoN(IbGetStringRva(builder, op->strId))
+        JoS(";r8h=0;")
+    ElseIf opv = OP_LEA_RAX_GLOB Then
+        JoS("ax=")
+        JoN(JS_GLOB_BASE + d)
+        JoS(";ah=0;")
+    ElseIf opv = OP_LEA_LOCAL Then
+        JoS("ax=")
+        JoBp(d)
+        JoS(";ah=0;")
+    ElseIf opv = OP_MOV_RCX_RAX Then
+        JoS("cx=ax;ch=ah;")
+    ElseIf opv = OP_MOV_RDX_RAX Then
+        JoS("dx=ax;dh=ah;")
+    ElseIf opv = OP_MOV_R8_RAX Then
+        JoS("r8=ax;r8h=ah;")
+    ElseIf opv = OP_MOV_R9_RAX Then
+        JoS("r9=ax;r9h=ah;")
+    ElseIf opv = OP_MOV_RAX_R8 Then
+        JoS("ax=r8;ah=r8h;")
+    ElseIf opv = OP_MOV_RAX_RDX Then
+        JoS("ax=dx;ah=dh;")
+    ElseIf opv = OP_MOV_ECX_EAX Then
+        JoS("cx=ax;ch=0;")
+    ElseIf opv = OP_MOV_EDX_EAX Then
+        JoS("dx=ax;dh=0;")
+    ElseIf opv = OP_MOV_EAX_EDX Then
+        JoS("ax=dx;ah=0;")
+    ElseIf opv = OP_XCHG_RAX_RCX Then
+        JoS("t=ax;ax=cx;cx=t;t=ah;ah=ch;ch=t;")
+    ElseIf opv = OP_MOVSXD_RAX_EAX Then
+        JoS("ah=ax>>31;")
+    ElseIf opv = OP_MOVSXD_RCX_ECX Then
+        JoS("ch=cx>>31;")
+    ElseIf opv = OP_PUSH_RAX Then
+        JoS("sp-=8;I32[sp>>2]=ax;I32[(sp>>2)+1]=ah;")
+    ElseIf opv = OP_POP_RCX Then
+        JoS("cx=I32[sp>>2];ch=I32[(sp>>2)+1];sp+=8;")
+    ElseIf opv = OP_POP_RDX Then
+        JoS("dx=I32[sp>>2];dh=I32[(sp>>2)+1];sp+=8;")
+    ElseIf opv = OP_POP_RAX Then
+        JoS("ax=I32[sp>>2];ah=I32[(sp>>2)+1];sp+=8;")
+    ElseIf opv = OP_POP_R8 Then
+        JoS("r8=I32[sp>>2];r8h=I32[(sp>>2)+1];sp+=8;")
+    ElseIf opv = OP_SUB_RSP Then
+        JoS("sp-=")
+        JoN(d)
+        JoS(";")
+    ElseIf opv = OP_ADD_RSP Then
+        JoS("sp+=")
+        JoN(d)
+        JoS(";")
+    ElseIf opv = OP_STORE_RSP_RAX Then
+        ' rsp はいつも 8 の倍数（push / pop も I32[sp>>2] で読み書きしている）
+        If (d And 3) = 0 Then
+            JoS("I32[(")
+            JoSp(d)
+            JoS(")>>2]=ax;I32[(")
+            JoSp(d + 4)
+            JoS(")>>2]=ah;")
+        Else
+            JoS("st32(")
+            JoSp(d)
+            JoS(",ax);st32(")
+            JoSp(d + 4)
+            JoS(",ah);")
+        End If
+    ElseIf opv = OP_LOAD_RSP_RAX Then
+        If (d And 3) = 0 Then
+            JoS("ax=I32[(")
+            JoSp(d)
+            JoS(")>>2];ah=I32[(")
+            JoSp(d + 4)
+            JoS(")>>2];")
+        Else
+            JoS("ax=ld32(")
+            JoSp(d)
+            JoS(");ah=ld32(")
+            JoSp(d + 4)
+            JoS(");")
+        End If
+    ElseIf opv = OP_MOV_R8_RSP Then
+        JoS("r8=sp;r8h=0;")
+    ElseIf opv = OP_ADD_R8_IMM Then
+        ' add r8, imm8（符号拡張）
+        d = op->arg1 And &HFF
+        If d >= 128 Then d = d - 256
+        JoS("t=add64(r8,r8h,")
+        JoN(d)
+        If d < 0 Then
+            JoS(",-1);r8=t;r8h=HI;")
+        Else
+            JoS(",0);r8=t;r8h=HI;")
+        End If
+    Else
+        JsTryMov = 0
+    End If
+End Function
+
+' ローカル変数と [rax] のメモリー
+Function JsTryMem(op As *IrOp) As Long
+    Dim opv As Long
+    Dim d As Long
+    JsTryMem = 1
+    opv = op->op
+    d = op->arg1
+    If opv = OP_LOAD_LOCAL Then
+        JoS("ax=")
+        JoLd32Bp(d)
+        JoS(";ah=")
+        JoLd32Bp(d + 4)
+        JoS(";")
+    ElseIf opv = OP_STORE_LOCAL Then
+        JoSt64Bp(d, "ax", "ah")
+    ElseIf opv = OP_STORE_LOCAL_ECX Then
+        JoSt64Bp(d, "cx", "ch")
+    ElseIf opv = OP_STORE_LOCAL_EDX Then
+        JoSt64Bp(d, "dx", "dh")
+    ElseIf opv = OP_STORE_LOCAL_R8 Then
+        JoSt64Bp(d, "r8", "r8h")
+    ElseIf opv = OP_STORE_LOCAL_R9 Then
+        JoSt64Bp(d, "r9", "r9h")
+    ElseIf opv = OP_INC_LOCAL Then
+        If (d And 3) = 0 Then
+            JoS("I32[(")
+            JoBp(d)
+            JoS(")>>2]++;")
+        Else
+            JoS("st32(")
+            JoBp(d)
+            JoS(",ld32(")
+            JoBp(d)
+            JoS(")+1);")
+        End If
+    ElseIf opv = OP_MOVZX_EAX_BYTE Or opv = OP_LOADZX_BYTE_RAX Then
+        JoS("ax=U8[ax];ah=0;")
+    ElseIf opv = OP_STORE_BYTE_RAX_CL Then
+        JoS("U8[ax]=cx;")
+    ElseIf opv = OP_LOADZX_WORD_RAX Then
+        JoS("ax=U8[ax]|(U8[ax+1]<<8);ah=0;")
+    ElseIf opv = OP_MOVSX_EAX_AX Then
+        JoS("ax=(ax<<16)>>16;ah=0;")
+    ElseIf opv = OP_STORE_WORD_RAX_CX Then
+        JoS("U8[ax]=cx;U8[ax+1]=cx>>8;")
+    ElseIf opv = OP_LOAD_DWORD_RAX Then
+        ' 4 の倍数のアドレスなら I32 を直に読む（関数を呼ぶより速い。とくに自作ブラウザーの JsRun で）
+        JoS("if((ax&3)===0){ax=I32[ax>>2];}else{ax=ld32(ax);}ah=0;")
+    ElseIf opv = OP_STORE_DWORD_RAX_ECX Then
+        JoS("if((ax&3)===0){I32[ax>>2]=cx;}else{st32(ax,cx);}")
+    ElseIf opv = OP_LOAD_QWORD_RAX Or opv = OP_LOAD_PTR Then
+        JoS("if((ax&3)===0){ah=I32[(ax>>2)+1];ax=I32[ax>>2];}else{ah=ld32(ax+4);ax=ld32(ax);}")
+    ElseIf opv = OP_STORE_QWORD_RAX_RCX Or opv = OP_STORE_PTR Then
+        JoS("if((ax&3)===0){I32[ax>>2]=cx;I32[(ax>>2)+1]=ch;}else{st32(ax,cx);st32(ax+4,ch);}")
+    Else
+        JsTryMem = 0
+    End If
+End Function
+
+' 32 ビットの演算と比較
+Function JsTryAlu32(op As *IrOp) As Long
+    Dim opv As Long
+    JsTryAlu32 = 1
+    opv = op->op
+    If opv = OP_ADD_EAX_ECX Then
+        JoS("ax=(ax+cx)|0;ah=0;")
+    ElseIf opv = OP_SUB_EAX_ECX Then
+        JoS("ax=(ax-cx)|0;ah=0;")
+    ElseIf opv = OP_IMUL_EAX_ECX Then
+        JoS("ax=Math.imul(ax,cx);ah=0;")
+    ElseIf opv = OP_IMUL_EAX_EDX Then
+        JoS("ax=Math.imul(ax,dx);ah=0;")
+    ElseIf opv = OP_AND_EAX_ECX Then
+        JoS("ax&=cx;ah=0;")
+    ElseIf opv = OP_OR_EAX_ECX Then
+        JoS("ax|=cx;ah=0;")
+    ElseIf opv = OP_XOR_EAX_ECX Then
+        JoS("ax^=cx;ah=0;")
+    ElseIf opv = OP_AND_EAX_IMM Then
+        JoS("ax&=")
+        JoN(op->arg1)
+        JoS(";ah=0;")
+    ElseIf opv = OP_NEG_EAX Then
+        JoS("ax=(-ax)|0;ah=0;")
+    ElseIf opv = OP_NOT_EAX Then
+        JoS("ax=~ax;ah=0;")
+    ElseIf opv = OP_SHL_EAX_CL Then
+        JoS("ax<<=(cx&31);ah=0;")
+    ElseIf opv = OP_SAR_EAX_CL Then
+        JoS("ax>>=(cx&31);ah=0;")
+    ElseIf opv = OP_SHL_ECX_3 Then
+        JoS("cx<<=3;ch=0;")
+    ElseIf opv = OP_SHL_ECX_2 Then
+        JoS("cx<<=2;ch=0;")
+    ElseIf opv = OP_DEC_ECX Then
+        JoS("cx=(cx-1)|0;ch=0;zf=cx===0;lt=cx<0;")
+    ElseIf opv = OP_DIV_ECX Then
+        JoS("divu32();")
+    ElseIf opv = OP_IDIV_ECX Then
+        JoS("idiv32();")
+    ElseIf opv = OP_CMP_ECX_EAX Then
+        JoS("zf=cx===ax;lt=cx<ax;ltu=(cx>>>0)<(ax>>>0);")
+    ElseIf opv = OP_TEST_EAX Then
+        JoS("zf=ax===0;lt=ax<0;ltu=false;")
+    ElseIf opv = OP_TEST_ECX Then
+        JoS("zf=cx===0;lt=cx<0;ltu=false;")
+    ElseIf opv = OP_TEST_RAX Then
+        JoS("zf=(ax|ah)===0;lt=ah<0;ltu=false;")
+    ElseIf opv = OP_CMP_RCX_RAX Then
+        JoS("cmp64(cx,ch,ax,ah);")
+    ElseIf opv = OP_CMP_R8_RAX Then
+        JoS("cmp64(r8,r8h,ax,ah);")
+    Else
+        JsTryAlu32 = 0
+    End If
+End Function
+
+' 64 ビットの演算と浮動小数点
+Function JsTryAlu64(op As *IrOp) As Long
+    Dim opv As Long
+    JsTryAlu64 = 1
+    opv = op->op
+    If opv = OP_ADD_RAX_RCX Then
+        ' 64 ビットの足し算をその場で: 下位を符号なしで足し、2^32 で割った商が繰り上がり
+        JoS("t=(ax>>>0)+(cx>>>0);ax=t|0;ah=(ah+ch+(t/4294967296|0))|0;")
+    ElseIf opv = OP_ADD_RAX_IMM Then
+        If (op->arg1 And &H80000000) <> 0 Then
+            ' 負の数を足す: 上位は -1、下位は 2^32 + 値
+            JoS("t=(ax>>>0)+4294967296")
+            JoN(op->arg1)
+            JoS(";ax=t|0;ah=(ah-1+(t/4294967296|0))|0;")
+        Else
+            JoS("t=(ax>>>0)+")
+            JoN(op->arg1)
+            JoS(";ax=t|0;ah=(ah+(t/4294967296|0))|0;")
+        End If
+    ElseIf opv = OP_SUB_RAX_RCX Then
+        JoS("ax=sub64(ax,ah,cx,ch);ah=HI;")
+    ElseIf opv = OP_IMUL_RAX_RCX Then
+        JoS("ax=mul64(ax,ah,cx,ch);ah=HI;")
+    ElseIf opv = OP_AND_RAX_RCX Then
+        JoS("ax&=cx;ah&=ch;")
+    ElseIf opv = OP_OR_RAX_RCX Then
+        JoS("ax|=cx;ah|=ch;")
+    ElseIf opv = OP_XOR_RAX_RCX Then
+        JoS("ax^=cx;ah^=ch;")
+    ElseIf opv = OP_NEG_RAX Then
+        JoS("ax=sub64(0,0,ax,ah);ah=HI;")
+    ElseIf opv = OP_NOT_RAX Then
+        JoS("ax=~ax;ah=~ah;")
+    ElseIf opv = OP_SHL_RAX_CL Then
+        JoS("ax=shl64(ax,ah,cx&63);ah=HI;")
+    ElseIf opv = OP_SAR_RAX_CL Then
+        JoS("ax=sar64(ax,ah,cx&63);ah=HI;")
+    ElseIf opv = OP_SHR_RAX_CL Then
+        JoS("ax=shr64(ax,ah,cx&63);ah=HI;")
+    ElseIf opv = OP_IDIV_RCX Then
+        JoS("idiv64();")
+    ElseIf opv = OP_DIV_RCX Then
+        JoS("divu64();")
+    ElseIf opv = OP_CVT_I32_TO_SS Then
+        JoS("ax=f32b(ax);ah=0;")
+    ElseIf opv = OP_CVT_I32_TO_SD Then
+        JoS("setd(ax);")
+    ElseIf opv = OP_CVT_U32_TO_SD Then
+        JoS("setd(ax>>>0);")
+    ElseIf opv = OP_CVT_SS_TO_SD Then
+        JoS("setd(f32v(ax));")
+    ElseIf opv = OP_CVT_SD_TO_SS Then
+        JoS("ax=f32b(dbl(ax,ah));ah=0;")
+    ElseIf opv = OP_CVT_I64_TO_SD Then
+        JoS("setd(ah*4294967296+(ax>>>0));")
+    ElseIf opv = OP_CVT_U64_TO_SD Then
+        JoS("setd((ah>>>0)*4294967296+(ax>>>0));")
+    ElseIf opv = OP_CVT_SD_TO_I32 Then
+        JoS("ax=d2i32(dbl(ax,ah));ah=0;")
+    ElseIf opv = OP_CVT_SD_TO_I64 Then
+        JoS("ax=d2i64(dbl(ax,ah));ah=HI;")
+    ElseIf opv = OP_CVT_SD_TO_U64 Then
+        JoS("ax=d2u64(dbl(ax,ah));ah=HI;")
+    ElseIf opv = OP_ADD_SD Then
+        JoS("setd(dbl(cx,ch)+dbl(ax,ah));")
+    ElseIf opv = OP_SUB_SD Then
+        JoS("setd(dbl(cx,ch)-dbl(ax,ah));")
+    ElseIf opv = OP_MUL_SD Then
+        JoS("setd(dbl(cx,ch)*dbl(ax,ah));")
+    ElseIf opv = OP_DIV_SD Then
+        JoS("setd(dbl(cx,ch)/dbl(ax,ah));")
+    ElseIf opv = OP_NEG_SD Then
+        JoS("setd(0-dbl(ax,ah));")
+    ElseIf opv = OP_UCOMISD Then
+        JoS("ucomisd(dbl(cx,ch),dbl(ax,ah));")
+    Else
+        JsTryAlu64 = 0
+    End If
+End Function
+
+Sub JsEmitOp(list As *IrList, i As Long, builder As *ImportBuilder, strBase As DWord)
+    Dim ops As *IrOp
+    Dim op As *IrOp
+    ops = list->ops
+    op = VarPtr(ops[i])
+    If JsTryCtrl(list, i, builder) <> 0 Then Exit Sub
+    If JsTryMov(op, builder, strBase) <> 0 Then Exit Sub
+    If JsTryMem(op) <> 0 Then Exit Sub
+    If JsTryAlu32(op) <> 0 Then Exit Sub
+    If JsTryAlu64(op) <> 0 Then Exit Sub
+    JoS("bad(")
+    JoN(op->op)
+    JoS(");")
+    g_jsBadOp = g_jsBadOp + 1
+End Sub
+
+' 文字列の領域（.idata の形のまま）を JS の文字列にする。0..255 を 1 文字ずつ
+Sub JsEmitBlob(p As *Byte, n As Long)
+    Dim i As Long
+    Dim c As Long
+    JoC(34)
+    For i = 0 To n - 1
+        c = p[i]
+        If c = 34 Or c = 92 Then
+            JoC(92)
+            JoC(c)
+        ElseIf c >= 32 And c < 127 Then
+            JoC(c)
+        Else
+            JoC(92)
+            JoC(120)
+            JoHex(c >> 4)
+            JoHex(c And 15)
+        End If
+        If (i And 1023) = 1023 Then
+            JoC(34)
+            JoS("+")
+            JoNL()
+            JoC(34)
+        End If
+    Next
+    JoC(34)
+End Sub
+
+Sub JsEmitRegion(list As *IrList, r As Long, builder As *ImportBuilder, strBase As DWord)
+    Dim ops As *IrOp
+    Dim i As Long
+    Dim a As Long
+    Dim b As Long
+    Dim opv As Long
+    Dim lastOp As Long
+    ops = list->ops
+    a = g_jsRegStart[r]
+    b = g_jsRegStart[r + 1]
+    g_jsCur = r
+    JoS("function F")
+    JoN(r)
+    JoS("(L){var t;for(;;){switch(L){case -1:")
+    JoNL()
+    lastOp = OP_NOP
+    For i = a To b - 1
+        opv = ops[i].op
+        JsEmitOp(list, i, builder, strBase)
+        If opv = OP_LABEL Then
+        ElseIf JsIsMark(opv) = 0 Then
+            lastOp = opv
+            JoNL()
+        End If
+    Next
+    ' 最後で落ちれば次の領域へ
+    If lastOp <> OP_JMP And lastOp <> OP_LEAVE And lastOp <> OP_RET Then
+        If r + 1 < g_jsNReg Then
+            JoS("return F")
+            JoN(r + 1)
+            JoS("(-1);")
+        Else
+            JoS("return;")
+        End If
+        JoNL()
+    End If
+    JoS("default:bad('label '+L);}}}")
+    JoNL()
+End Sub
+
+' 呼び出せるラベル（LEA_RAX_LAB）の表
+Sub JsEmitCodeTable(list As *IrList)
+    Dim ops As *IrOp
+    Dim i As Long
+    Dim lab As Long
+    ops = list->ops
+    For i = 0 To list->count - 1
+        If ops[i].op = OP_LEA_RAX_LAB Then
+            lab = ops[i].arg1
+            JoS("CT[")
+            JoN(lab)
+            JoS("]=F")
+            JoN(g_jsRegOf[lab])
+            JoS(";")
+            JoNL()
+        End If
+    Next
+End Sub
+
+' 実行時ライブラリーを読んでそのまま入れる
+Function JsEmitRuntime() As Long
+    Dim path(MAX_PATH) As Byte
+    Dim p As *Byte
+    Dim sz As Long
+    JsEmitRuntime = 0
+    If Not PpToolDir(VarPtr(path)) Then Exit Function
+    lstrcat(VarPtr(path), JS_RT_FILE)
+    p = LoadFile(VarPtr(path), sz)
+    If p = NULL Then
+        Print "error: cannot open " + MakeStr(VarPtr(path))
+        Exit Function
+    End If
+    JoBytes(p, sz)
+    JoNL()
+    free(p)
+    JsEmitRuntime = 1
+End Function
+
+Function CompileIrToJs(list As *IrList, outPath As *Byte) As Long
+    Dim builder As *ImportBuilder
+    Dim idataBuf As *Byte
+    Dim idataSize As DWord
+    Dim codeMem As *Byte
+    Dim strBase As DWord
+    Dim heapBase As DWord
+    Dim r As Long
+
+    CompileIrToJs = 0
+    g_joBuf = NULL
+    g_joLen = 0
+    g_joCap = 0
+    g_joFail = 0
+    g_jsBadOp = 0
+    If Not CompAllocScratch(builder, idataBuf, codeMem) Then Exit Function
+    IrCollect(list, builder)
+    strBase = AlignUp(JS_GLOB_BASE + list->globSize, &H1000)
+    IbFinalize(builder, strBase, idataBuf, idataSize)
+    g_jsStrBase = strBase
+    heapBase = AlignUp(strBase + idataSize, &H10000)
+    If JsSplitRegions(list) = 0 Then
+        Print "error: out of memory (js)"
+        CompFreePe(codeMem, idataBuf, builder)
+        Exit Function
+    End If
+
+    JoS("// generated by actba64 -js")
+    JoNL()
+    JoS("'use strict';")
+    JoNL()
+    JoS("var GLOB=")
+    JoN(JS_GLOB_BASE)
+    JoS(",STRB=")
+    JoN(strBase)
+    JoS(",HEAPB=")
+    JoN(heapBase)
+    JoS(",CODEB=")
+    JoN(JS_CODE_BASE)
+    JoS(";")
+    JoNL()
+    If JsEmitRuntime() = 0 Then
+        CompFreePe(codeMem, idataBuf, builder)
+        Exit Function
+    End If
+    JoS("var STRDATA=")
+    JsEmitBlob(idataBuf, idataSize)
+    JoS(";")
+    JoNL()
+    For r = 0 To g_jsNReg - 1
+        JsEmitRegion(list, r, builder, strBase)
+    Next
+    JsEmitCodeTable(list)
+    JoS("start(F0);")
+    JoNL()
+
+    CompFreePe(codeMem, idataBuf, builder)
+    free(g_jsRegOf)
+    free(g_jsRegStart)
+    If g_joFail <> 0 Then
+        Print "error: out of memory (js output)"
+        Exit Function
+    End If
+    If g_jsBadOp > 0 Then
+        Print "warning: -js: " + Str$(g_jsBadOp) + " IR ops are not supported"
+    End If
+    CompileIrToJs = WriteAll(outPath, g_joBuf, g_joLen)
+    If CompileIrToJs = 0 Then
+        Print "error: " + Tr1$(1083, "cannot write: {0} (is the program still running?)", PpUtf8Path$(MakeStr(outPath)))
+    End If
+    free(g_joBuf)
+    g_joBuf = NULL
+End Function

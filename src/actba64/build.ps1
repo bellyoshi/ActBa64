@@ -56,6 +56,8 @@ function Copy-IncludeToStages {
         }
         Write-Host "=== copy Include -> bin\$stage\Include ==="
         Copy-Item -LiteralPath $src -Destination $incDst -Recurse
+        # -js が出力の先頭に入れる実行時ライブラリー（actba64.exe の隣に置く）
+        Copy-Item -LiteralPath (Join-Path $Root "actba64_jsrt.js") -Destination (Join-Path $stageDir "actba64_jsrt.js") -Force
     }
 }
 

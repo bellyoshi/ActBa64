@@ -81,31 +81,176 @@ Const JN_NEW = 43        ' A=作るもの B=最初の引数
 Const JN_THIS = 44
 Const JN_METHOD = 45     ' Text=名前 A=関数（JN_FUNCEXPR） Num=1 なら static
 
-Const JS_MAX_TOKENS = 60000
-Const JS_MAX_NODES = 60000
+' トークンとノードの表は、長いスクリプト（数百万トークン）も読めるよう、malloc で取って足りなくなったら倍にする。
+' 名前・記号・文字列は「文字列の表」JsStrTab に 1 回だけ入れ、表には番号だけを持つ（同じ名前は同じ番号）。
+'   文字の取り出し: JsStrTab[JsNText[n]]・JsStrTab[JsTokText[i]]
+'   入れる: JsNText[n] = JsInternS(s)（番号 0 は ""）
+Const JS_STR_MAX = 524288
+Const JS_STR_HASH = 1048576
+
+Dim JsStrTab[JS_STR_MAX] As String
+Dim g_jsStrN As Long
+Dim g_jsStrHash As *Long         ' ハッシュの位置 → 番号（0 なら空き）
+Dim g_jsBlank As String          ' 長さ n の String を作るための元（Mid$ で切ってから中身を書く）
 
 Dim JsTokCount As Long
-Dim JsTokKind[JS_MAX_TOKENS] As Long
-Dim JsTokText[JS_MAX_TOKENS] As String
-Dim JsTokText2[JS_MAX_TOKENS] As String
-Dim JsTokNum[JS_MAX_TOKENS] As Double
-Dim JsTokNL[JS_MAX_TOKENS] As Long      ' 前に改行があれば 1（; を省いたとき用）
-Dim JsTokLine[JS_MAX_TOKENS] As Long
+Dim JsTokCap As Long
+Dim JsTokKind As *Long
+Dim JsTokText As *Long           ' JsStrTab の番号
+Dim JsTokText2 As *Long
+Dim JsTokNum As *Double
+Dim JsTokNL As *Long             ' 前に改行があれば 1（; を省いたとき用）
+Dim JsTokLine As *Long
 
 Dim JsNCount As Long
-Dim JsNKind[JS_MAX_NODES] As Long
-Dim JsNA[JS_MAX_NODES] As Long
-Dim JsNB[JS_MAX_NODES] As Long
-Dim JsNC[JS_MAX_NODES] As Long
-Dim JsND[JS_MAX_NODES] As Long
-Dim JsNNext[JS_MAX_NODES] As Long
-Dim JsNText[JS_MAX_NODES] As String
-Dim JsNText2[JS_MAX_NODES] As String
-Dim JsNNum[JS_MAX_NODES] As Double
-Dim JsNLine[JS_MAX_NODES] As Long
+Dim JsNCap As Long
+Dim JsNKind As *Long
+Dim JsNA As *Long
+Dim JsNB As *Long
+Dim JsNC As *Long
+Dim JsND As *Long
+Dim JsNNext As *Long
+Dim JsNText As *Long             ' JsStrTab の番号
+Dim JsNText2 As *Long
+Dim JsNNum As *Double
+Dim JsNLine As *Long
+Dim JsNFlag As *Long
+Dim g_jsParseGen As Long        ' ノードの番号を最初から使い直すたびに増える   ' 実行の覚え書き（JsRun が使う。JSF_*）
 
 Dim JsError As String
 Dim g_jsPos As Long          ' 今のトークン
+
+' --- 文字列の表 ---
+
+' バイト列 p[0..n-1] と同じ中身の String を作る（途中に 0 があってもよい）
+Function JsBytesToStr(p As *Byte, n As Long) As String
+    Dim s As String
+    If n <= 0 Then
+        JsBytesToStr = ""
+        Exit Function
+    End If
+    If Len(g_jsBlank) = 0 Then g_jsBlank = "                                "
+    While Len(g_jsBlank) < n
+        g_jsBlank = g_jsBlank + g_jsBlank
+    Wend
+    s = Mid$(g_jsBlank, 1, n)
+    RtlMoveMemory(StrPtr(s), p, n)
+    JsBytesToStr = s
+End Function
+
+Sub JsStrReset()
+    If g_jsStrHash = 0 Then g_jsStrHash = calloc(JS_STR_HASH * 4)
+    RtlFillMemory(g_jsStrHash, JS_STR_HASH * 4, 0)
+    g_jsStrN = 0
+    JsStrTab[0] = ""
+End Sub
+
+' バイト列を文字列の表に入れて、番号を返す（もうあればその番号）
+Function JsInternB(p As *Byte, n As Long) As Long
+    Dim h As Long, i As Long, id As Long, q As *Byte, same As Long
+    JsInternB = 0
+    If n <= 0 Then Exit Function
+    If g_jsStrHash = 0 Then JsStrReset()
+    h = n
+    For i = 0 To n - 1
+        h = ((h * 31) + p[i]) And &HFFFFFFF
+    Next i
+    h = (h Xor (h >> 11)) And (JS_STR_HASH - 1)
+    id = g_jsStrHash[h]
+    While id <> 0
+        If Len(JsStrTab[id]) = n Then
+            q = StrPtr(JsStrTab[id])
+            same = 1
+            For i = 0 To n - 1
+                If q[i] <> p[i] Then
+                    same = 0
+                    Exit For
+                End If
+            Next i
+            If same Then
+                JsInternB = id
+                Exit Function
+            End If
+        End If
+        h = (h + 1) And (JS_STR_HASH - 1)
+        id = g_jsStrHash[h]
+    Wend
+    If g_jsStrN >= JS_STR_MAX - 1 Then
+        If Len(JsError) = 0 Then JsError = "名前や文字列の種類が多すぎます"
+        Exit Function
+    End If
+    g_jsStrN = g_jsStrN + 1
+    JsStrTab[g_jsStrN] = JsBytesToStr(p, n)
+    g_jsStrHash[h] = g_jsStrN
+    JsInternB = g_jsStrN
+End Function
+
+Function JsInternS(s As String) As Long
+    JsInternS = JsInternB(StrPtr(s), Len(s))
+End Function
+
+' --- 表を大きくする ---
+
+Function JsGrowL(p As *Long, n As Long) As *Long
+    If p = 0 Then
+        JsGrowL = calloc(n * 4)
+    Else
+        JsGrowL = realloc(p, n * 4)
+    End If
+End Function
+
+Function JsGrowD(p As *Double, n As Long) As *Double
+    If p = 0 Then
+        JsGrowD = calloc(n * 8)
+    Else
+        JsGrowD = realloc(p, n * 8)
+    End If
+End Function
+
+' トークンの表を、少なくとも need 個（と先読みの余り）入るようにする
+Sub JsTokReserve(need As Long)
+    Dim c As Long
+    If need + 32 < JsTokCap Then Exit Sub
+    c = JsTokCap * 2
+    If c < 65536 Then c = 65536
+    While c <= need + 32
+        c = c * 2
+    Wend
+    JsTokKind = JsGrowL(JsTokKind, c)
+    JsTokText = JsGrowL(JsTokText, c)
+    JsTokText2 = JsGrowL(JsTokText2, c)
+    JsTokNum = JsGrowD(JsTokNum, c)
+    JsTokNL = JsGrowL(JsTokNL, c)
+    JsTokLine = JsGrowL(JsTokLine, c)
+    If JsTokKind = 0 Or JsTokText = 0 Or JsTokText2 = 0 Or JsTokNum = 0 Or JsTokNL = 0 Or JsTokLine = 0 Then
+        JsError = "スクリプトが長すぎます（メモリーが足りません）"
+        JsTokCap = 0
+        Exit Sub
+    End If
+    JsTokCap = c
+End Sub
+
+Sub JsNodeReserve(need As Long)
+    Dim c As Long
+    If need + 2 < JsNCap Then Exit Sub
+    c = JsNCap * 2
+    If c < 65536 Then c = 65536
+    While c <= need + 2
+        c = c * 2
+    Wend
+    JsNKind = JsGrowL(JsNKind, c)
+    JsNA = JsGrowL(JsNA, c)
+    JsNB = JsGrowL(JsNB, c)
+    JsNC = JsGrowL(JsNC, c)
+    JsND = JsGrowL(JsND, c)
+    JsNNext = JsGrowL(JsNNext, c)
+    JsNText = JsGrowL(JsNText, c)
+    JsNText2 = JsGrowL(JsNText2, c)
+    JsNNum = JsGrowD(JsNNum, c)
+    JsNLine = JsGrowL(JsNLine, c)
+    JsNFlag = JsGrowL(JsNFlag, c)
+    JsNCap = c
+End Sub
 
 ' --- 字句解析 ---
 
@@ -120,22 +265,44 @@ Function JsIsDigit(c As Long) As Long
 End Function
 
 Sub JsAddTok(kind As Long, text As String, num As Double, nl As Long, lineNo As Long)
-    If JsTokCount >= JS_MAX_TOKENS - 1 Then
-        JsError = "スクリプトが長すぎます"
-        Exit Sub
+    JsAddTokId(kind, JsInternS(text), num, nl, lineNo)
+End Sub
+
+' 文字列の表の番号 id のトークンを足す
+Sub JsAddTokId(kind As Long, id As Long, num As Double, nl As Long, lineNo As Long)
+    If JsTokCount + 1 + 32 >= JsTokCap Then
+        JsTokReserve(JsTokCount + 1)
+        If JsTokCap = 0 Then Exit Sub
     End If
     JsTokCount = JsTokCount + 1
     JsTokKind[JsTokCount] = kind
-    JsTokText[JsTokCount] = text
-    JsTokText2[JsTokCount] = ""
+    JsTokText[JsTokCount] = id
+    JsTokText2[JsTokCount] = 0
     JsTokNum[JsTokCount] = num
     JsTokNL[JsTokCount] = nl
     JsTokLine[JsTokCount] = lineNo
 End Sub
 
 ' コード位置 cp を UTF-8 の文字にする
+' 1 バイトの文字（0..127）の String を使い回す（Chr$ は呼ぶたびに String の場所を取るので）
+Dim g_jsChar1[128] As String
+Dim g_jsChar1Ready As Long
+
+Function JsAsciiChar(c As Long) As String
+    Dim k As Long
+    If g_jsChar1Ready = 0 Then
+        For k = 0 To 127
+            g_jsChar1[k] = Chr$(k)
+        Next k
+        g_jsChar1Ready = 1
+    End If
+    JsAsciiChar = g_jsChar1[c]
+End Function
+
 Function JsUtf8Char(cp As Long) As String
-    If cp < &H80 Then
+    If cp >= 0 And cp < &H80 Then
+        JsUtf8Char = JsAsciiChar(cp)
+    ElseIf cp < &H80 Then
         JsUtf8Char = Chr$(cp)
     ElseIf cp < &H800 Then
         JsUtf8Char = Chr$(&HC0 Or (cp >> 6)) + Chr$(&H80 Or (cp And &H3F))
@@ -210,11 +377,98 @@ Function JsRegexAllowed() As Long
     Case JT_NUM, JT_STR, JT_REGEX, JT_BIGINT
         JsRegexAllowed = 0
     Case JT_NAME
-        t = JsTokText[JsTokCount]
+        t = JsStrTab[JsTokText[JsTokCount]]
         If t <> "return" And t <> "typeof" And t <> "case" And t <> "of" And t <> "in" And t <> "new" And t <> "delete" And t <> "void" And t <> "throw" Then JsRegexAllowed = 0
     Case JT_PUNCT
-        t = JsTokText[JsTokCount]
+        t = JsStrTab[JsTokText[JsTokCount]]
         If t = ")" Or t = "]" Or t = "}" Or t = "}$" Or t = ")`" Or t = "++" Or t = "--" Then JsRegexAllowed = 0
+    End Select
+End Function
+
+' 文字列のリテラルを組み立てる場所（s = s + ... だと長い文字列で遅いので）
+Dim g_jsLexBuf As *Byte
+Dim g_jsLexCap As Long
+Dim g_jsLexLen As Long
+
+Sub JsBufAddByte(c As Long)
+    If g_jsLexLen + 1 >= g_jsLexCap Then
+        If g_jsLexCap = 0 Then
+            g_jsLexCap = 4096
+            g_jsLexBuf = malloc(g_jsLexCap)
+        Else
+            g_jsLexCap = g_jsLexCap * 2
+            g_jsLexBuf = realloc(g_jsLexBuf, g_jsLexCap)
+        End If
+    End If
+    g_jsLexBuf[g_jsLexLen] = c
+    g_jsLexLen = g_jsLexLen + 1
+End Sub
+
+Sub JsBufAddStr(t As String)
+    Dim q As *Byte, k As Long
+    q = StrPtr(t)
+    For k = 0 To Len(t) - 1
+        JsBufAddByte(q[k])
+    Next k
+End Sub
+
+' p[i] から記号 t が始まるか
+Function JsBytesAre(p As *Byte, i As Long, n As Long, t As String) As Long
+    Dim q As *Byte, k As Long, m As Long
+    JsBytesAre = 0
+    m = Len(t)
+    If i + m > n Then Exit Function
+    q = StrPtr(t)
+    For k = 0 To m - 1
+        If p[i + k] <> q[k] Then Exit Function
+    Next k
+    JsBytesAre = 1
+End Function
+
+' p[i] から始まる記号の長さ（4 文字から順に探す。なければ 0）
+Function JsPunctLen(p As *Byte, i As Long, n As Long) As Long
+    Dim c As Long
+    JsPunctLen = 0
+    If JsBytesAre(p, i, n, ">>>=") Then
+        JsPunctLen = 4
+        Exit Function
+    End If
+    If JsBytesAre(p, i, n, "===") Or JsBytesAre(p, i, n, "!==") Or JsBytesAre(p, i, n, ">>>") Or JsBytesAre(p, i, n, "<<=") Or JsBytesAre(p, i, n, ">>=") Or JsBytesAre(p, i, n, "...") Or JsBytesAre(p, i, n, "**=") Or JsBytesAre(p, i, n, "??=") Then
+        JsPunctLen = 3
+        Exit Function
+    End If
+    ' 2 文字: == != <= >= && ++ -- += -= *= /= %= &= ^= => << >> ?? ** ?. || |=
+    If i + 1 < n Then
+        c = p[i + 1]
+        Select Case p[i]
+        Case &H3D                              ' =
+            If c = &H3D Or c = &H3E Then JsPunctLen = 2
+        Case &H21                              ' !
+            If c = &H3D Then JsPunctLen = 2
+        Case &H3C                              ' <
+            If c = &H3D Or c = &H3C Then JsPunctLen = 2
+        Case &H3E                              ' >
+            If c = &H3D Or c = &H3E Then JsPunctLen = 2
+        Case &H26                              ' &
+            If c = &H26 Or c = &H3D Then JsPunctLen = 2
+        Case &H7C                              ' |
+            If c = &H7C Or c = &H3D Then JsPunctLen = 2
+        Case &H2B                              ' +
+            If c = &H2B Or c = &H3D Then JsPunctLen = 2
+        Case &H2D                              ' -
+            If c = &H2D Or c = &H3D Then JsPunctLen = 2
+        Case &H2A                              ' *
+            If c = &H3D Or c = &H2A Then JsPunctLen = 2
+        Case &H2F, &H25, &H5E                  ' / % ^
+            If c = &H3D Then JsPunctLen = 2
+        Case &H3F                              ' ?
+            If c = &H3F Or c = &H2E Then JsPunctLen = 2
+        End Select
+        If JsPunctLen = 2 Then Exit Function
+    End If
+    Select Case p[i]
+    Case &H7B, &H7D, &H28, &H29, &H5B, &H5D, &H3B, &H2C, &H2E, &H2B, &H2D, &H2A, &H2F, &H25, &H3C, &H3E, &H3D, &H21, &H3F, &H3A, &H26, &H7C, &H5E, &H7E
+        JsPunctLen = 1
     End Select
 End Function
 
@@ -293,7 +547,7 @@ Sub JsLex(src As String)
                 j = j + 1
             Wend
             JsAddTok(JT_REGEX, s, 0, nl, lineNo)
-            JsTokText2[JsTokCount] = flags
+            JsTokText2[JsTokCount] = JsInternS(flags)
             nl = 0
             i = j
         ElseIf JsIsDigit(c) Or (c = &H2E And i + 1 < n And JsIsDigit(p[i + 1])) Then
@@ -308,22 +562,29 @@ Sub JsLex(src As String)
                     j = j + 1
                 Wend
                 If j < n And p[j] = &H6E Then
-                    JsAddTok(JT_BIGINT, Mid$(src, i + 1, j - i), 0, nl, lineNo)
+                    JsAddTokId(JT_BIGINT, JsInternB(VarPtr(p[i]), j - i), 0, nl, lineNo)
                     j = j + 1
                 Else
-                    JsAddTok(JT_NUM, Mid$(src, i + 1, j - i), mant, nl, lineNo)
+                    JsAddTokId(JT_NUM, JsInternB(VarPtr(p[i]), j - i), mant, nl, lineNo)
                 End If
             Else
+                k = 1                        ' 小数点がなければ、数は自分で読む（Val は String を作るので）
+                mant = 0
                 While j < n
                     If JsIsDigit(p[j]) = 0 And p[j] <> &H2E Then Exit While
+                    If p[j] = &H2E Then
+                        k = 0
+                    Else
+                        mant = mant * 10 + (p[j] - &H30)
+                    End If
                     j = j + 1
                 Wend
                 If j < n And p[j] = &H6E Then
                     ' BigInt 12n
-                    JsAddTok(JT_BIGINT, Mid$(src, i + 1, j - i), 0, nl, lineNo)
+                    JsAddTokId(JT_BIGINT, JsInternB(VarPtr(p[i]), j - i), 0, nl, lineNo)
                     j = j + 1
                 Else
-                    mant = Val(Mid$(src, i + 1, j - i))
+                    If k = 0 Or j - i > 15 Then mant = Val(Mid$(src, i + 1, j - i))
                     ' 指数 1e3（Val は e を読まないので、自分で掛ける）
                     If j < n And (p[j] = &H65 Or p[j] = &H45) Then
                         j = j + 1
@@ -340,7 +601,7 @@ Sub JsLex(src As String)
                         Wend
                         mant = mant * (10.0 ^ (expSign * k))
                     End If
-                    JsAddTok(JT_NUM, Mid$(src, i + 1, j - i), mant, nl, lineNo)
+                    JsAddTokId(JT_NUM, JsInternB(VarPtr(p[i]), j - i), mant, nl, lineNo)
                 End If
             End If
             nl = 0
@@ -354,13 +615,13 @@ Sub JsLex(src As String)
                 End If
                 j = j + 1
             Wend
-            JsAddTok(JT_NAME, Mid$(src, i + 1, j - i), 0, nl, lineNo)
+            JsAddTokId(JT_NAME, JsInternB(VarPtr(p[i]), j - i), 0, nl, lineNo)
             nl = 0
             i = j
         ElseIf c = &H22 Or c = &H27 Then
             ' 文字列
             q = c
-            s = ""
+            g_jsLexLen = 0
             j = i + 1
             While j < n
                 c = p[j]
@@ -369,9 +630,9 @@ Sub JsLex(src As String)
                 If c = &H5C And j + 1 < n Then
                     j = j + 1
                     If p[j] = 10 Then lineNo = lineNo + 1
-                    s = s + JsReadEscape(p, n, j)
+                    JsBufAddStr(JsReadEscape(p, n, j))
                 Else
-                    s = s + Chr$(c)
+                    JsBufAddByte(c)
                 End If
                 j = j + 1
             Wend
@@ -379,7 +640,7 @@ Sub JsLex(src As String)
                 JsError = Str$(lineNo) + " 行: 文字列が閉じていません"
                 Exit Sub
             End If
-            JsAddTok(JT_STR, s, 0, nl, lineNo)
+            JsAddTokId(JT_STR, JsInternB(g_jsLexBuf, g_jsLexLen), 0, nl, lineNo)
             nl = 0
             i = j + 1
         ElseIf c = &H60 Or (c = &H7D And tplTop > 0 And braceDepth = tplDepth[tplTop]) Then
@@ -426,23 +687,12 @@ Sub JsLex(src As String)
             End If
         Else
             ' 記号（長いものから）
-            four = Mid$(src, i + 1, 4)
-            three = Mid$(src, i + 1, 3)
-            two = Mid$(src, i + 1, 2)
-            If four = ">>>=" Then
-                JsAddTok(JT_PUNCT, four, 0, nl, lineNo)
-                i = i + 4
-            ElseIf InStr(1, " === !== >>> <<= >>= ... **= ??= ", " " + three + " ") > 0 Then
-                JsAddTok(JT_PUNCT, three, 0, nl, lineNo)
-                i = i + 3
-            ElseIf InStr(1, " == != <= >= && ++ -- += -= *= /= %= &= ^= => << >> ?? ** ?. ", " " + two + " ") > 0 Or two = "||" Or two = "|=" Then
-                JsAddTok(JT_PUNCT, two, 0, nl, lineNo)
-                i = i + 2
-            ElseIf InStr(1, "{}()[];,.+-*/%<>=!?:&|^~", Chr$(c)) > 0 Then
-                If c = &H7B Then braceDepth = braceDepth + 1
-                If c = &H7D Then braceDepth = braceDepth - 1
-                JsAddTok(JT_PUNCT, Chr$(c), 0, nl, lineNo)
-                i = i + 1
+            k = JsPunctLen(p, i, n)
+            If k > 0 Then
+                If c = &H7B And k = 1 Then braceDepth = braceDepth + 1
+                If c = &H7D And k = 1 Then braceDepth = braceDepth - 1
+                JsAddTokId(JT_PUNCT, JsInternB(VarPtr(p[i]), k), 0, nl, lineNo)
+                i = i + k
             Else
                 JsError = Str$(lineNo) + " 行: 読めない文字 " + Chr$(c)
                 Exit Sub
@@ -452,25 +702,27 @@ Sub JsLex(src As String)
         If Len(JsError) > 0 Then Exit Sub
     Wend
     JsAddTok(JT_EOF, "", 0, 1, lineNo)
+    ' 先読みが表の外を見ても EOF のあとは 0 にしておく
+    For k = 1 To 16
+        JsTokKind[JsTokCount + k] = 0
+        JsTokText[JsTokCount + k] = 0
+    Next k
 End Sub
 
 ' --- 構文解析 ---
 
 Function JsNew(kind As Long) As Long
-    If JsNCount >= JS_MAX_NODES - 1 Then
-        If Len(JsError) = 0 Then JsError = "スクリプトが大きすぎます"
-        JsNew = JS_MAX_NODES
-        Exit Function
-    End If
+    If JsNCount + 2 >= JsNCap Then JsNodeReserve(JsNCount + 1)
     JsNCount = JsNCount + 1
     JsNKind[JsNCount] = kind
+    JsNFlag[JsNCount] = 0
     JsNA[JsNCount] = 0
     JsNB[JsNCount] = 0
     JsNC[JsNCount] = 0
     JsND[JsNCount] = 0
     JsNNext[JsNCount] = 0
-    JsNText[JsNCount] = ""
-    JsNText2[JsNCount] = ""
+    JsNText[JsNCount] = 0
+    JsNText2[JsNCount] = 0
     JsNNum[JsNCount] = 0
     JsNLine[JsNCount] = JsTokLine[g_jsPos]
     JsNew = JsNCount
@@ -480,7 +732,7 @@ End Function
 Function JsIs(s As String) As Long
     JsIs = 0
     If JsTokKind[g_jsPos] = JT_PUNCT Then
-        If JsTokText[g_jsPos] = s Then JsIs = 1
+        If JsStrTab[JsTokText[g_jsPos]] = s Then JsIs = 1
     End If
 End Function
 
@@ -489,7 +741,7 @@ Function JsIsAt(k As Long, s As String) As Long
     JsIsAt = 0
     If g_jsPos + k > JsTokCount Then Exit Function
     If JsTokKind[g_jsPos + k] = JT_PUNCT Then
-        If JsTokText[g_jsPos + k] = s Then JsIsAt = 1
+        If JsStrTab[JsTokText[g_jsPos + k]] = s Then JsIsAt = 1
     End If
 End Function
 
@@ -497,7 +749,7 @@ End Function
 Function JsIsName(s As String) As Long
     JsIsName = 0
     If JsTokKind[g_jsPos] = JT_NAME Then
-        If JsTokText[g_jsPos] = s Then JsIsName = 1
+        If JsStrTab[JsTokText[g_jsPos]] = s Then JsIsName = 1
     End If
 End Function
 
@@ -513,7 +765,7 @@ Sub JsExpect(s As String)
         If JsTokKind[g_jsPos] = JT_EOF Then
             JsFail(s + " がありません（スクリプトの終わり）")
         Else
-            JsFail(s + " がありません（" + JsTokText[g_jsPos] + " の前）")
+            JsFail(s + " がありません（" + JsStrTab[JsTokText[g_jsPos]] + " の前）")
         End If
     End If
 End Sub
@@ -525,7 +777,7 @@ Sub JsEndStatement()
     ElseIf JsIs("}") Or JsTokKind[g_jsPos] = JT_EOF Or JsTokNL[g_jsPos] Then
         ' 省いた ;
     Else
-        JsFail("; がありません（" + JsTokText[g_jsPos] + " の前）")
+        JsFail("; がありません（" + JsStrTab[JsTokText[g_jsPos]] + " の前）")
     End If
 End Sub
 
@@ -728,7 +980,7 @@ Function JsParseStatement(depth As Long) As Long
         Exit Function
     End If
     If JsTokKind[g_jsPos] = JT_NAME Then
-        t = JsTokText[g_jsPos]
+        t = JsStrTab[JsTokText[g_jsPos]]
         Select Case t
         Case "var", "let", "const"
             g_jsPos = g_jsPos + 1
@@ -837,7 +1089,7 @@ Function JsParseStatement(depth As Long) As Long
             JsExpect("(")
             ' for (const x of y) / for (x of y)
             If (JsIsName("var") Or JsIsName("let") Or JsIsName("const")) And JsTokKind[g_jsPos + 1] = JT_NAME And JsTokKind[g_jsPos + 2] = JT_NAME Then
-                If JsTokText[g_jsPos + 2] = "of" Then
+                If JsStrTab[JsTokText[g_jsPos + 2]] = "of" Then
                     n = JsNew(JN_FOROF)
                     JsNNum[n] = 1
                     JsNText[n] = JsTokText[g_jsPos + 1]
@@ -850,7 +1102,7 @@ Function JsParseStatement(depth As Long) As Long
                 End If
             End If
             If JsTokKind[g_jsPos] = JT_NAME And JsTokKind[g_jsPos + 1] = JT_NAME Then
-                If JsTokText[g_jsPos + 1] = "of" Then
+                If JsStrTab[JsTokText[g_jsPos + 1]] = "of" Then
                     n = JsNew(JN_FOROF)
                     JsNText[n] = JsTokText[g_jsPos]
                     g_jsPos = g_jsPos + 2
@@ -940,14 +1192,14 @@ Function JsParseAssign(depth As Long) As Long
     End If
     lhs = JsParseCond()
     If JsTokKind[g_jsPos] = JT_PUNCT Then
-        op = JsTokText[g_jsPos]
+        op = JsStrTab[JsTokText[g_jsPos]]
         If JsIsAssignOp(op) Then
             If JsNKind[lhs] <> JN_NAME And JsNKind[lhs] <> JN_MEMBER And JsNKind[lhs] <> JN_INDEX Then
                 JsFail("代入できないものに代入しています")
             End If
             g_jsPos = g_jsPos + 1
             n = JsNew(JN_ASSIGN)
-            JsNText[n] = op
+            JsNText[n] = JsInternS(op)
             JsNA[n] = lhs
             JsNB[n] = JsParseAssign(depth + 1)
             JsParseAssign = n
@@ -977,7 +1229,7 @@ End Function
 Function JsMakeBin(kind As Long, op As String, a As Long, b As Long) As Long
     Dim n As Long
     n = JsNew(kind)
-    JsNText[n] = op
+    JsNText[n] = JsInternS(op)
     JsNA[n] = a
     JsNB[n] = b
     JsMakeBin = n
@@ -987,7 +1239,7 @@ Function JsParseOr() As Long
     Dim a As Long, op As String
     a = JsParseAnd()
     While JsIs("||") Or JsIs("??")
-        op = JsTokText[g_jsPos]
+        op = JsStrTab[JsTokText[g_jsPos]]
         g_jsPos = g_jsPos + 1
         a = JsMakeBin(JN_LOGICAL, op, a, JsParseAnd())
     Wend
@@ -1038,7 +1290,7 @@ Function JsParseEquality() As Long
     Dim a As Long, op As String
     a = JsParseRelational()
     While JsIs("==") Or JsIs("!=") Or JsIs("===") Or JsIs("!==")
-        op = JsTokText[g_jsPos]
+        op = JsStrTab[JsTokText[g_jsPos]]
         g_jsPos = g_jsPos + 1
         a = JsMakeBin(JN_BINARY, op, a, JsParseRelational())
     Wend
@@ -1049,7 +1301,7 @@ Function JsParseRelational() As Long
     Dim a As Long, op As String
     a = JsParseShift()
     While JsIs("<") Or JsIs(">") Or JsIs("<=") Or JsIs(">=") Or JsIsName("instanceof") Or JsIsName("in")
-        op = JsTokText[g_jsPos]
+        op = JsStrTab[JsTokText[g_jsPos]]
         g_jsPos = g_jsPos + 1
         a = JsMakeBin(JN_BINARY, op, a, JsParseShift())
     Wend
@@ -1060,7 +1312,7 @@ Function JsParseShift() As Long
     Dim a As Long, op As String
     a = JsParseAdditive()
     While JsIs("<<") Or JsIs(">>") Or JsIs(">>>")
-        op = JsTokText[g_jsPos]
+        op = JsStrTab[JsTokText[g_jsPos]]
         g_jsPos = g_jsPos + 1
         a = JsMakeBin(JN_BINARY, op, a, JsParseAdditive())
     Wend
@@ -1071,7 +1323,7 @@ Function JsParseAdditive() As Long
     Dim a As Long, op As String
     a = JsParseMultiplicative()
     While JsIs("+") Or JsIs("-")
-        op = JsTokText[g_jsPos]
+        op = JsStrTab[JsTokText[g_jsPos]]
         g_jsPos = g_jsPos + 1
         a = JsMakeBin(JN_BINARY, op, a, JsParseMultiplicative())
     Wend
@@ -1082,7 +1334,7 @@ Function JsParseMultiplicative() As Long
     Dim a As Long, op As String
     a = JsParseUnary(0)
     While JsIs("*") Or JsIs("/") Or JsIs("%") Or JsIs("**")
-        op = JsTokText[g_jsPos]
+        op = JsStrTab[JsTokText[g_jsPos]]
         g_jsPos = g_jsPos + 1
         a = JsMakeBin(JN_BINARY, op, a, JsParseUnary(0))
     Wend
@@ -1097,19 +1349,19 @@ Function JsParseUnary(depth As Long) As Long
         Exit Function
     End If
     If JsIs("-") Or JsIs("+") Or JsIs("!") Or JsIs("~") Or JsIsName("typeof") Or JsIsName("void") Then
-        op = JsTokText[g_jsPos]
+        op = JsStrTab[JsTokText[g_jsPos]]
         g_jsPos = g_jsPos + 1
         n = JsNew(JN_UNARY)
-        JsNText[n] = op
+        JsNText[n] = JsInternS(op)
         JsNA[n] = JsParseUnary(depth + 1)
         JsParseUnary = n
         Exit Function
     End If
     If JsIs("++") Or JsIs("--") Then
-        op = JsTokText[g_jsPos]
+        op = JsStrTab[JsTokText[g_jsPos]]
         g_jsPos = g_jsPos + 1
         n = JsNew(JN_UPDATE)
-        JsNText[n] = op
+        JsNText[n] = JsInternS(op)
         JsNNum[n] = 1
         JsNA[n] = JsParseUnary(depth + 1)
         JsParseUnary = n
@@ -1201,13 +1453,13 @@ Function JsArrowAhead() As Long
     While k <= JsTokCount
         If JsTokKind[k] = JT_EOF Then Exit Function
         If JsTokKind[k] = JT_PUNCT Then
-            If JsTokText[k] = "(" Then depth = depth + 1
-            If JsTokText[k] = ")" Then
+            If JsStrTab[JsTokText[k]] = "(" Then depth = depth + 1
+            If JsStrTab[JsTokText[k]] = ")" Then
                 depth = depth - 1
                 If depth = 0 Then
                     If k + 1 <= JsTokCount Then
                         If JsTokKind[k + 1] = JT_PUNCT Then
-                            If JsTokText[k + 1] = "=>" Then JsArrowAhead = 1
+                            If JsStrTab[JsTokText[k + 1]] = "=>" Then JsArrowAhead = 1
                         End If
                     End If
                     Exit Function
@@ -1282,13 +1534,13 @@ Function JsParsePrimary() As Long
         JsNText2[n] = JsTokText2[g_jsPos]
         g_jsPos = g_jsPos + 1
     Case JT_NAME
-        t = JsTokText[g_jsPos]
+        t = JsStrTab[JsTokText[g_jsPos]]
         If JsIsAt(1, "=>") And JsIsKeyword(t) = 0 Then
             ' x => ...
             n = JsNew(JN_FUNCEXPR)
             JsNNum[n] = 1
             p = JsNew(JN_PARAM)
-            JsNText[p] = t
+            JsNText[p] = JsInternS(t)
             JsNA[n] = p
             g_jsPos = g_jsPos + 2
             JsNB[n] = JsParseArrowBody()
@@ -1325,7 +1577,7 @@ Function JsParsePrimary() As Long
             Exit Function
         Else
             n = JsNew(JN_NAME)
-            JsNText[n] = t
+            JsNText[n] = JsInternS(t)
             g_jsPos = g_jsPos + 1
         End If
     Case JT_PUNCT
@@ -1372,14 +1624,14 @@ Function JsParsePrimary() As Long
             last = 0
             While JsIs("}") = 0 And Len(JsError) = 0
                 If JsTokKind[g_jsPos] = JT_NAME Or JsTokKind[g_jsPos] = JT_STR Or JsTokKind[g_jsPos] = JT_NUM Then
-                    key = JsTokText[g_jsPos]
+                    key = JsStrTab[JsTokText[g_jsPos]]
                     If JsTokKind[g_jsPos] = JT_NUM Then key = JsNumText(JsTokNum[g_jsPos])
                 Else
                     JsFail("プロパティの名前がありません")
                     Exit While
                 End If
                 e = JsNew(JN_PROP)
-                JsNText[e] = key
+                JsNText[e] = JsInternS(key)
                 g_jsPos = g_jsPos + 1
                 If JsIs(":") Then
                     g_jsPos = g_jsPos + 1
@@ -1387,14 +1639,14 @@ Function JsParsePrimary() As Long
                 ElseIf JsIs("(") Then
                     ' メソッド f() { }
                     p = JsNew(JN_FUNCEXPR)
-                    JsNText[p] = key
+                    JsNText[p] = JsInternS(key)
                     JsNA[p] = JsParseParams()
                     JsNB[p] = JsParseBlock()
                     JsNA[e] = p
                 Else
                     ' { a } は { a: a }
                     p = JsNew(JN_NAME)
-                    JsNText[p] = key
+                    JsNText[p] = JsInternS(key)
                     JsNA[e] = p
                 End If
                 JsLinkOne(first, last, e)
@@ -1430,7 +1682,7 @@ Function JsParsePrimary() As Long
             Wend
             JsNA[n] = first
         Else
-            JsFail(JsTokText[g_jsPos] + " はここには書けません")
+            JsFail(JsStrTab[JsTokText[g_jsPos]] + " はここには書けません")
             Exit Function
         End If
     Case Else
@@ -1443,6 +1695,8 @@ End Function
 ' ソースを読んで、根（JN_PROGRAM）を返す。失敗なら 0
 Function JsParse(src As String) As Long
     JsNCount = 0
+    JsStrReset()
+    g_jsParseGen = g_jsParseGen + 1
     JsParse = JsParseAppend(src)
 End Function
 
@@ -1496,29 +1750,29 @@ Function JsTreeText(n As Long) As String
         s = s + " }"
     Case JN_VAR
         If JsNNum[n] <> 0 Then
-            s = "(let " + JsNText[n] + " " + JsTreeText(JsNA[n]) + ")"
+            s = "(let " + JsStrTab[JsNText[n]] + " " + JsTreeText(JsNA[n]) + ")"
         Else
-            s = "(var " + JsNText[n] + " " + JsTreeText(JsNA[n]) + ")"
+            s = "(var " + JsStrTab[JsNText[n]] + " " + JsTreeText(JsNA[n]) + ")"
         End If
     Case JN_FUNCDECL, JN_FUNCEXPR
         If JsNKind[n] = JN_FUNCEXPR And JsNNum[n] <> 0 Then
             s = "(=> ("
         Else
-            s = "(function " + JsNText[n] + " ("
+            s = "(function " + JsStrTab[JsNText[n]] + " ("
         End If
         c = JsNA[n]
         While c <> 0
             If JsNNum[c] <> 0 Then s = s + "..."
-            s = s + JsNText[c]
+            s = s + JsStrTab[JsNText[c]]
             If JsNNext[c] <> 0 Then s = s + " "
             c = JsNNext[c]
         Wend
         s = s + ") " + JsTreeText(JsNB[n]) + ")"
     Case JN_CLASS
-        s = "(class " + JsNText[n] + " " + JsTreeText(JsNA[n])
+        s = "(class " + JsStrTab[JsNText[n]] + " " + JsTreeText(JsNA[n])
         c = JsNB[n]
         While c <> 0
-            s = s + " " + JsNText[c] + "=" + JsTreeText(JsNA[c])
+            s = s + " " + JsStrTab[JsNText[c]] + "=" + JsTreeText(JsNA[c])
             c = JsNNext[c]
         Wend
         s = s + ")"
@@ -1527,7 +1781,7 @@ Function JsTreeText(n As Long) As String
     Case JN_THROW
         s = "(throw " + JsTreeText(JsNA[n]) + ")"
     Case JN_TRY
-        s = "(try " + JsTreeText(JsNA[n]) + " " + JsNText[n] + " " + JsTreeText(JsNB[n]) + " " + JsTreeText(JsNC[n]) + ")"
+        s = "(try " + JsTreeText(JsNA[n]) + " " + JsStrTab[JsNText[n]] + " " + JsTreeText(JsNB[n]) + " " + JsTreeText(JsNC[n]) + ")"
     Case JN_IF
         s = "(if " + JsTreeText(JsNA[n]) + " " + JsTreeText(JsNB[n]) + " " + JsTreeText(JsNC[n]) + ")"
     Case JN_WHILE
@@ -1539,7 +1793,7 @@ Function JsTreeText(n As Long) As String
     Case JN_FOR
         s = "(for " + JsTreeText(JsNA[n]) + " " + JsTreeText(JsNB[n]) + " " + JsTreeText(JsNC[n]) + " " + JsTreeText(JsND[n]) + ")"
     Case JN_FOROF
-        s = "(for-of " + JsNText[n] + " " + JsTreeText(JsNA[n]) + " " + JsTreeText(JsNB[n]) + ")"
+        s = "(for-of " + JsStrTab[JsNText[n]] + " " + JsTreeText(JsNA[n]) + " " + JsTreeText(JsNB[n]) + ")"
     Case JN_SWITCH
         s = "(switch " + JsTreeText(JsNA[n])
         c = JsNB[n]
@@ -1565,13 +1819,13 @@ Function JsTreeText(n As Long) As String
     Case JN_NUM
         s = JsNumText(JsNNum[n])
     Case JN_BIGINT
-        s = JsNText[n] + "n"
+        s = JsStrTab[JsNText[n]] + "n"
     Case JN_STR
-        s = Chr$(34) + JsNText[n] + Chr$(34)
+        s = Chr$(34) + JsStrTab[JsNText[n]] + Chr$(34)
     Case JN_REGEX
-        s = "/" + JsNText[n] + "/" + JsNText2[n]
+        s = "/" + JsStrTab[JsNText[n]] + "/" + JsStrTab[JsNText2[n]]
     Case JN_NAME
-        s = JsNText[n]
+        s = JsStrTab[JsNText[n]]
     Case JN_THIS
         s = "this"
     Case JN_BOOL
@@ -1582,14 +1836,14 @@ Function JsTreeText(n As Long) As String
     Case JN_UNDEF
         s = "undefined"
     Case JN_ASSIGN, JN_BINARY, JN_LOGICAL
-        s = "(" + JsNText[n] + " " + JsTreeText(JsNA[n]) + " " + JsTreeText(JsNB[n]) + ")"
+        s = "(" + JsStrTab[JsNText[n]] + " " + JsTreeText(JsNA[n]) + " " + JsTreeText(JsNB[n]) + ")"
     Case JN_UNARY
-        s = "(" + JsNText[n] + " " + JsTreeText(JsNA[n]) + ")"
+        s = "(" + JsStrTab[JsNText[n]] + " " + JsTreeText(JsNA[n]) + ")"
     Case JN_UPDATE
         If JsNNum[n] <> 0 Then
-            s = "(pre" + JsNText[n] + " " + JsTreeText(JsNA[n]) + ")"
+            s = "(pre" + JsStrTab[JsNText[n]] + " " + JsTreeText(JsNA[n]) + ")"
         Else
-            s = "(post" + JsNText[n] + " " + JsTreeText(JsNA[n]) + ")"
+            s = "(post" + JsStrTab[JsNText[n]] + " " + JsTreeText(JsNA[n]) + ")"
         End If
     Case JN_CALL
         s = "(call " + JsTreeText(JsNA[n])
@@ -1600,7 +1854,7 @@ Function JsTreeText(n As Long) As String
         If JsNB[n] <> 0 Then s = s + " " + JsListText(JsNB[n])
         s = s + ")"
     Case JN_MEMBER
-        s = "(. " + JsTreeText(JsNA[n]) + " " + JsNText[n] + ")"
+        s = "(. " + JsTreeText(JsNA[n]) + " " + JsStrTab[JsNText[n]] + ")"
     Case JN_INDEX
         s = "([] " + JsTreeText(JsNA[n]) + " " + JsTreeText(JsNB[n]) + ")"
     Case JN_COND
@@ -1611,7 +1865,7 @@ Function JsTreeText(n As Long) As String
         s = "{"
         c = JsNA[n]
         While c <> 0
-            s = s + " " + JsNText[c] + ":" + JsTreeText(JsNA[c])
+            s = s + " " + JsStrTab[JsNText[c]] + ":" + JsTreeText(JsNA[c])
             c = JsNNext[c]
         Wend
         s = s + " }"
@@ -1638,8 +1892,48 @@ Function JsFloor(x As Double) As Double
 End Function
 
 ' 数を JavaScript と同じように書く（整数なら小数点なし）
+' 整数を 10 進の文字列に。String の場所を取るのは MakeStr の 1 回だけ（0..1023 は作ったものを使い回す）
+Dim g_jsIntText[1024] As String
+Dim g_jsIntBuf As *Byte
+
+Function JsIntText(v As Int64) As String
+    Dim n As Int64, i As Long, k As Long, neg As Long, small As Long
+    If v >= 0 And v < 1024 Then
+        small = v
+        If Len(g_jsIntText[small]) > 0 Then
+            JsIntText = g_jsIntText[small]
+            Exit Function
+        End If
+    End If
+    If g_jsIntBuf = 0 Then g_jsIntBuf = malloc(32)
+    n = v
+    neg = 0
+    If n < 0 Then
+        neg = 1
+        n = 0 - n
+    End If
+    ' 後ろから数字を書く
+    i = 30
+    g_jsIntBuf[31] = 0
+    Do
+        g_jsIntBuf[i] = &H30 + (n Mod 10)
+        n = n \ 10
+        i = i - 1
+    Loop While n > 0
+    If neg Then
+        g_jsIntBuf[i] = &H2D
+        i = i - 1
+    End If
+    JsIntText = MakeStr(g_jsIntBuf + i + 1)
+    If v >= 0 And v < 1024 Then g_jsIntText[small] = JsIntText
+End Function
+
 Function JsNumText(v As Double) As String
     Dim s As String
+    If v < 1E15 And v > -1E15 And v = JsFloor(v) Then
+        JsNumText = JsIntText((v) As Int64)
+        Exit Function
+    End If
     If v < 1E15 And v > -1E15 And v = JsFloor(v) Then
         s = Str$((v) As Int64)
     Else
