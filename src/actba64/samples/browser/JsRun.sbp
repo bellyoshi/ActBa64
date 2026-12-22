@@ -72,6 +72,13 @@ Const JS_MAX_LISTENERS = 2000
 Const JS_MAX_TIMERS = 200
 Const JS_MAX_STEPS = 20000000
 Dim g_jsMaxSteps As Long      ' 0 なら JS_MAX_STEPS。長い計算を走らせるホストは大きくする
+' 長い計算の途中でホストを呼ぶ（窓を描き直すなど）。g_jsPollSteps 回ごとに g_jsPollFn を呼ぶ。
+'   g_jsStepLim は「次に調べる回数」。g_jsSteps がこれを越えたら JsStepCheck を呼ぶ。
+'   ホストが計算を止めたいときは、g_jsPollFn の中で JsAbortRun を呼ぶ。
+Typedef JsPollFn = *Function() As Long
+Dim g_jsPollFn As JsPollFn
+Dim g_jsPollSteps As Long
+Dim g_jsStepLim As Long
 Const JS_MAX_CALL_DEPTH = 100       ' ActBa64 のスタック（1 MB）では 150 段くらいまでなので、余裕を見て 100
 
 ' 文の終わり方
@@ -525,6 +532,40 @@ End Sub
 Function JsStop() As Long
     JsStop = 0
     If g_jsThrowing Or g_jsAbort Then JsStop = 1
+End Function
+
+' 動いた数の本当の上限
+Function JsStepMax() As Long
+    JsStepMax = JS_MAX_STEPS
+    If g_jsMaxSteps > JsStepMax Then JsStepMax = g_jsMaxSteps
+End Function
+
+' 次に調べる回数を決める
+Sub JsStepNext()
+    Dim m As Long
+    m = JsStepMax()
+    g_jsStepLim = m
+    If g_jsPollFn <> 0 And g_jsPollSteps > 0 Then
+        If g_jsSteps < m - g_jsPollSteps Then g_jsStepLim = g_jsSteps + g_jsPollSteps
+    End If
+End Sub
+
+' 動き始めるとき
+Sub JsStepReset()
+    g_jsSteps = 0
+    JsStepNext()
+End Sub
+
+' g_jsSteps が g_jsStepLim を越えたとき。止めるなら 1
+Function JsStepCheck() As Long
+    JsStepCheck = 1
+    If g_jsSteps > JsStepMax() Then
+        JsAbortRun("スクリプトが長く動きすぎたので止めました（終わらないループ？）")
+        Exit Function
+    End If
+    If g_jsPollFn <> 0 Then g_jsPollFn()
+    JsStepNext()
+    JsStepCheck = JsStop()
 End Function
 
 ' --- NaN と数 ---
@@ -4888,9 +4929,8 @@ Function JsExecStmt(n As Long) As Long
     JsExecStmt = JC_NORMAL
     If JsStop() Then Exit Function
     g_jsSteps = g_jsSteps + 1
-    If g_jsSteps > JS_MAX_STEPS And (g_jsMaxSteps = 0 Or g_jsSteps > g_jsMaxSteps) Then
-        JsAbortRun("スクリプトが長く動きすぎたので止めました（終わらないループ？）")
-        Exit Function
+    If g_jsSteps > g_jsStepLim Then
+        If JsStepCheck() Then Exit Function
     End If
     saveTop = g_jsTop
     k = JsNKind[n]
@@ -5219,7 +5259,7 @@ Function JsRunScriptThis(code As String, thisNode As Long) As Long
     End If
     g_jsAbort = 0
     g_jsThrowing = 0
-    g_jsSteps = 0
+    JsStepReset()
     JsError = ""
     g_jsTop = 0
     g_jsCallDepth = 0
@@ -5310,7 +5350,7 @@ End Function
 Function JsDispatchClick(target As Long) As Long
     g_jsAbort = 0
     g_jsThrowing = 0
-    g_jsSteps = 0
+    JsStepReset()
     g_jsTop = 0
     g_jsCallDepth = 0
     JsDispatchClick = JsDispatchClickInner(target)
@@ -5335,7 +5375,7 @@ Sub JsRunTimers()
         If best = 0 Then Exit While
         g_jsAbort = 0
         g_jsThrowing = 0
-        g_jsSteps = 0
+        JsStepReset()
         g_jsTop = 0
         g_jsCallDepth = 0
         args = JsNewArray(0)
