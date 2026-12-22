@@ -1,0 +1,170 @@
+' ============================================================
+' Settings.sbp - 設定の保存（settings.ini。Lazarus 版の SettingLoaderUnit 相当）
+'
+' exe と同じフォルダの settings.ini に、Lazarus 版と同じ節とキーで書く:
+'   [Display] ScreenIndex（モニターの番号）/ IsFullScreen（1 / 0）/ BackgroundColor（COLORREF）
+'   [Window]  Left / Top / Width / Height（ウインドウのときのスクリーンの窓）
+'   [FileList] Count / File0, File1, ...（一覧のファイルのパス）
+' 起動したときに読み、操作画面を閉じるときに書く。モニターの番号が今のモニターの数を
+' 越えていたり、窓がどのモニターにも掛かっていなければ、その値は使わない。
+' INI は UTF-16（BOM 付き）で作るので、W の API で日本語のパスもそのまま残る。
+' ============================================================
+
+Const INI_BUF = 32768                   ' 1 つの値の長さの上限（UTF-16 の文字）
+
+Declare Function IniGetW Lib "kernel32.dll" Alias "GetPrivateProfileStringW" (ByVal lpAppName As VoidPtr, ByVal lpKeyName As VoidPtr, ByVal lpDefault As VoidPtr, ByVal lpReturnedString As VoidPtr, ByVal nSize As DWord, ByVal lpFileName As VoidPtr) As DWord
+Declare Function IniPutW Lib "kernel32.dll" Alias "WritePrivateProfileStringW" (ByVal lpAppName As VoidPtr, ByVal lpKeyName As VoidPtr, ByVal lpString As VoidPtr, ByVal lpFileName As VoidPtr) As Long
+Declare Function IniModuleNameW Lib "kernel32.dll" Alias "GetModuleFileNameW" (ByVal hModule As VoidPtr, ByVal lpFilename As VoidPtr, ByVal nSize As DWord) As DWord
+Declare Function IniCreateFileW Lib "kernel32.dll" Alias "CreateFileW" (ByVal lpFileName As VoidPtr, ByVal dwDesiredAccess As DWord, ByVal dwShareMode As DWord, ByVal lpSecurityAttributes As VoidPtr, ByVal dwCreationDisposition As DWord, ByVal dwFlagsAndAttributes As DWord, ByVal hTemplateFile As VoidPtr) As HANDLE
+
+Dim g_iniPath As *Word                  ' settings.ini のパス（UTF-16）
+Dim g_setMonitor As Long                ' 読んだ値（無ければ -1）
+Dim g_setFull As Long
+Dim g_setX As Long
+Dim g_setY As Long
+Dim g_setW As Long                      ' 0 なら窓の場所は無し
+Dim g_setH As Long
+
+' s（UTF-8）を UTF-16 にした写し。呼んだ側が free する
+Function IniWide(s As String) As *Word
+    IniWide = calloc((Len(s) + 1) * 2)
+    ViewerToWide(s, IniWide, Len(s) + 1)
+End Function
+
+' [sec] key の値（無ければ def）
+Function IniRead(sec As String, key As String, def As String) As String
+    Dim s As *Word, k As *Word, d As *Word, buf As *Word
+    s = IniWide(sec) : k = IniWide(key) : d = IniWide(def)
+    buf = calloc(INI_BUF * 2)
+    IniGetW(s, k, d, buf, INI_BUF, g_iniPath)
+    IniRead = ViewerFromWide(buf)
+    free(s) : free(k) : free(d) : free(buf)
+End Function
+
+Function IniReadInt(sec As String, key As String, def As Long) As Long
+    IniReadInt = Val(IniRead(sec, key, Str$(def)))
+End Function
+
+Sub IniWrite(sec As String, key As String, v As String)
+    Dim s As *Word, k As *Word, w As *Word
+    s = IniWide(sec) : k = IniWide(key) : w = IniWide(v)
+    IniPutW(s, k, w, g_iniPath)
+    free(s) : free(k) : free(w)
+End Sub
+
+Sub IniWriteInt(sec As String, key As String, v As Long)
+    IniWrite(sec, key, Str$(v))
+End Sub
+
+' [sec] を丸ごと消す
+Sub IniDeleteSection(sec As String)
+    Dim s As *Word
+    s = IniWide(sec)
+    IniPutW(s, 0, 0, g_iniPath)
+    free(s)
+End Sub
+
+' settings.ini のパスを、exe と同じフォルダに決める
+Sub SettingsInit()
+    Dim buf As *Word, exe As String
+    buf = calloc(VIEWER_WPATH * 2)
+    IniModuleNameW(0, buf, VIEWER_WPATH)
+    exe = ViewerFromWide(buf)
+    free(buf)
+    g_iniPath = IniWide(Left$(exe, Len(exe) - Len(ExtractFileName(exe))) + "settings.ini")
+End Sub
+
+' まだ無ければ、UTF-16 の BOM だけのファイルを作る（W の API が UTF-16 で書くように）
+Sub SettingsEnsureFile()
+    Dim h As HANDLE, bom[1] As Byte, n As DWord
+    h = IniCreateFileW(g_iniPath, GENERIC_WRITE, 0, 0, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, 0)
+    If h = INVALID_HANDLE_VALUE Then Exit Sub
+    bom[0] = &HFF : bom[1] = &HFE
+    WriteFile(h, VarPtr(bom[0]), 2, VarPtr(n), 0)
+    CloseHandle(h)
+End Sub
+
+' --- 読む ---
+
+' 背景色・モニター・全画面・窓の場所を読む（窓を出す前に呼ぶ）
+Sub SettingsLoad()
+    SettingsInit()
+    g_setMonitor = IniReadInt("Display", "ScreenIndex", -1)
+    g_setFull = IniReadInt("Display", "IsFullScreen", -1)
+    g_model.BgColor = IniReadInt("Display", "BackgroundColor", RGB(0, 0, 0))
+    g_setX = IniReadInt("Window", "Left", 0) : g_setY = IniReadInt("Window", "Top", 0)
+    g_setW = IniReadInt("Window", "Width", 0) : g_setH = IniReadInt("Window", "Height", 0)
+    If SettingsRectOk() = 0 Then g_setW = 0
+End Sub
+
+' 読んだモニターの番号が今も使えるか
+Function SettingsMonitorOk() As Long
+    SettingsMonitorOk = (g_setMonitor >= 0 And g_setMonitor < g_monCount)
+End Function
+
+' スクリーンのモニター（読んだ番号が使えなければ、メインでない最初のもの）
+Function SettingsMonitor() As Long
+    SettingsMonitor = MonitorDefault()
+    If SettingsMonitorOk() Then SettingsMonitor = g_setMonitor
+End Function
+
+' 初めから全画面にするか（読んだ値が無いか、モニターが変わっていれば、2 台以上なら全画面）
+Function SettingsFullScreen() As Long
+    SettingsFullScreen = (g_monCount > 1)
+    If g_setFull >= 0 And SettingsMonitorOk() Then SettingsFullScreen = (g_setFull <> 0)
+End Function
+
+' 読んだ窓が、小さすぎず、真ん中がどれかのモニターの中にあるか
+Function SettingsRectOk() As Long
+    Dim i As Long, cx As Long, cy As Long
+    SettingsRectOk = FALSE
+    If g_setW < 160 Or g_setH < 120 Then Exit Function
+    cx = g_setX + g_setW \ 2 : cy = g_setY + g_setH \ 2
+    For i = 0 To g_monCount - 1
+        If cx >= MonitorX(i) And cx < MonitorX(i) + MonitorW(i) And cy >= MonitorY(i) And cy < MonitorY(i) + MonitorH(i) Then SettingsRectOk = TRUE
+    Next
+End Function
+
+' スクリーンの窓を、読んだ場所と大きさで出せるようにする（Show の前）
+Sub SettingsPlaceScreen()
+    If g_setW > 0 Then g_screen.SetStartRect(g_setX, g_setY, g_setW, g_setH)
+End Sub
+
+' 一覧のファイルを開き直す（無くなったものは、開けなかったファイルとしてあとで知らせる）
+Sub SettingsLoadFiles()
+    Dim n As Long, i As Long, p As String
+    n = IniReadInt("FileList", "Count", 0)
+    For i = 0 To n - 1
+        p = IniRead("FileList", "File" + Str$(i), "")
+        If p <> "" Then OpAddPath(p)
+    Next
+End Sub
+
+' --- 書く ---
+
+' 今の設定を settings.ini に書く（操作画面を閉じるとき）
+Sub SettingsSave()
+    SettingsEnsureFile()
+    IniWriteInt("Display", "ScreenIndex", g_screen.Monitor)
+    IniWriteInt("Display", "IsFullScreen", Abs(g_screen.IsFullScreen() <> 0))
+    IniWriteInt("Display", "BackgroundColor", g_model.BgColor)
+    SettingsSaveWindow()
+    SettingsSaveFiles()
+End Sub
+
+Sub SettingsSaveWindow()
+    Dim x As Long, y As Long, w As Long, h As Long
+    g_screen.WindowBounds(x, y, w, h)
+    IniWriteInt("Window", "Left", x) : IniWriteInt("Window", "Top", y)
+    IniWriteInt("Window", "Width", w) : IniWriteInt("Window", "Height", h)
+End Sub
+
+Sub SettingsSaveFiles()
+    Dim i As Long, d As *DocFile
+    IniDeleteSection("FileList")
+    IniWriteInt("FileList", "Count", g_model.Count())
+    For i = 0 To g_model.Count() - 1
+        d = g_model.FileAt(i)
+        IniWrite("FileList", "File" + Str$(i), d->Path())
+    Next
+End Sub
