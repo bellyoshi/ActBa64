@@ -12,6 +12,9 @@
 '     中のラベルは switch の case、ジャンプは L = ラベル : continue
 '     ほかの領域のラベルへのジャンプは return Fn(ラベル)、CALL は Fn(ラベル)
 '   - 実行時ライブラリー（actba64_jsrt.js。actba64.exe と同じフォルダー）を先頭にそのまま入れる
+'   - 手続きのローカル変数のうち、アドレスを取られないものは、メモリー（I32[(bp-8)>>2]）ではなく
+'     JS の関数の変数（l2 など。番号は -オフセット / 4）に置く。I32 の読み書きより速い（とくに自作ブラウザーの JsRun で）。
+'     手続きの途中へほかの関数から飛び込まないこと、LEA で取られたアドレスより下にあることを確かめる
 '
 ' 出したファイルは node で動く: node out.js 引数...
 
@@ -30,6 +33,12 @@ Dim g_jsNLab As Long
 Dim g_jsCur As Long
 Dim g_jsBadOp As Long
 Dim g_jsStrBase As DWord
+Dim g_jsLabIdx As *Long        ' ラベル → IR の命令の番号
+Dim g_jsRegEnter As *Long      ' 領域 → 最初の OP_ENTER の番号（ないなら -1）
+Dim g_jsRegBad As *Long        ' 領域 → 1 ならローカル変数を JS の変数に置かない
+Dim g_jsPromo As Long          ' いまの領域でローカル変数を JS の変数に置くなら 1
+Dim g_jsMinLea As Long         ' いまの領域で LEA されたいちばん下のオフセット（0 = なし）
+Dim g_jsUsedN As Long          ' いまの領域の JS の変数の番号の上限
 
 ' -js
 Dim g_TargetJs As Long
@@ -184,8 +193,138 @@ Function JsSplitRegions(list As *IrList) As Long
     Next
     g_jsRegStart[g_jsNReg] = n
     free(isStart)
+    If JsScanRegions(list) = 0 Then Exit Function
     JsSplitRegions = 1
 End Function
+
+Function JsIsJump(opv As Long) As Long
+    JsIsJump = 0
+    Select Case opv
+    Case OP_JMP, OP_JZ, OP_JE, OP_JNZ, OP_JNE, OP_JL, OP_JLE, OP_JG, OP_JGE, OP_JB, OP_JAE, OP_JBE, OP_JA
+        JsIsJump = 1
+    End Select
+End Function
+
+' ローカル変数を JS の変数に置けない領域を調べる（g_jsRegBad）
+'   ・ほかの領域へ飛ぶ・ほかの領域から飛び込まれる・次の領域へ落ちる
+'   ・OP_ENTER より後ろのラベルを、呼ばれたりアドレスを取られたりする
+' 戻り値 1 : 正常
+Function JsScanRegions(list As *IrList) As Long
+    Dim ops As *IrOp
+    Dim i As Long, r As Long, lab As Long, tr As Long, last As Long, opv As Long
+    JsScanRegions = 0
+    ops = list->ops
+    g_jsLabIdx = calloc(BytesN(g_jsNLab + 1, SizeOf(Long)))
+    g_jsRegEnter = calloc(BytesN(g_jsNReg + 1, SizeOf(Long)))
+    g_jsRegBad = calloc(BytesN(g_jsNReg + 1, SizeOf(Long)))
+    If g_jsLabIdx = NULL Or g_jsRegEnter = NULL Or g_jsRegBad = NULL Then Exit Function
+    For r = 0 To g_jsNReg - 1
+        g_jsRegEnter[r] = -1
+        last = OP_NOP
+        For i = g_jsRegStart[r] To g_jsRegStart[r + 1] - 1
+            opv = ops[i].op
+            If opv = OP_LABEL Then g_jsLabIdx[ops[i].arg1] = i
+            If opv = OP_ENTER Then
+                If g_jsRegEnter[r] < 0 Then
+                    g_jsRegEnter[r] = i
+                Else
+                    g_jsRegBad[r] = 1
+                End If
+            End If
+            If JsIsMark(opv) = 0 Then last = opv
+        Next
+        If last <> OP_JMP And last <> OP_LEAVE And last <> OP_RET Then
+            g_jsRegBad[r] = 1
+            If r + 1 < g_jsNReg Then g_jsRegBad[r + 1] = 1
+        End If
+    Next
+    For r = 0 To g_jsNReg - 1
+        For i = g_jsRegStart[r] To g_jsRegStart[r + 1] - 1
+            opv = ops[i].op
+            If JsIsJump(opv) Or opv = OP_CALL_LAB Or opv = OP_LEA_RAX_LAB Then
+                lab = ops[i].arg1
+                tr = -1
+                If lab >= 0 And lab < g_jsNLab Then tr = g_jsRegOf[lab]
+                If tr < 0 Then
+                    g_jsRegBad[r] = 1
+                ElseIf JsIsJump(opv) Then
+                    If tr <> r Then
+                        g_jsRegBad[r] = 1
+                        g_jsRegBad[tr] = 1
+                    End If
+                ElseIf g_jsRegEnter[tr] < 0 Or g_jsLabIdx[lab] > g_jsRegEnter[tr] Then
+                    g_jsRegBad[tr] = 1
+                End If
+            End If
+        Next
+    Next
+    JsScanRegions = 1
+End Function
+
+' 領域 r のローカル変数を JS の変数に置けるか決め、置く変数を宣言する（",l2=0,l3=0" を出す）
+Sub JsPlanLocals(list As *IrList, r As Long)
+    Dim ops As *IrOp
+    Dim i As Long, d As Long, opv As Long, n As Long, w As Long
+    Dim used As *Byte
+    ops = list->ops
+    g_jsPromo = 0
+    g_jsMinLea = 0
+    g_jsUsedN = 0
+    If g_jsRegBad[r] <> 0 Or g_jsRegEnter[r] < 0 Then Exit Sub
+    n = ops[g_jsRegEnter[r]].arg1 \ 4 + 4
+    If n < 4 Or n > 1000000 Then Exit Sub
+    used = calloc(n + 1)
+    If used = NULL Then Exit Sub
+    g_jsPromo = 1
+    For i = g_jsRegStart[r] To g_jsRegStart[r + 1] - 1
+        opv = ops[i].op
+        d = ops[i].arg1
+        If opv = OP_LEA_LOCAL Then
+            If d < g_jsMinLea Then g_jsMinLea = d
+        ElseIf opv = OP_LOAD_LOCAL Or opv = OP_STORE_LOCAL Or opv = OP_STORE_LOCAL_ECX Or opv = OP_STORE_LOCAL_EDX Or opv = OP_STORE_LOCAL_R8 Or opv = OP_STORE_LOCAL_R9 Or opv = OP_INC_LOCAL Then
+            If (d And 3) <> 0 Then
+                g_jsPromo = 0
+            Else
+                For w = d To d + 4 Step 4
+                    If w < 0 Then
+                        If (0 - w) \ 4 <= n Then
+                            used[(0 - w) \ 4] = 1
+                        Else
+                            g_jsPromo = 0
+                        End If
+                    End If
+                Next
+            End If
+        End If
+    Next
+    If g_jsPromo <> 0 Then
+        g_jsUsedN = n
+        For i = 1 To n
+            If used[i] <> 0 And 0 - i * 4 < g_jsMinLea Then
+                JoS(",l")
+                JoN(i)
+                JoS("=0")
+            End If
+        Next
+    End If
+    free(used)
+End Sub
+
+' [rbp + d] の 32 ビットを JS の変数に置いているか
+Function JsLocOk(d As Long) As Long
+    JsLocOk = 0
+    If g_jsPromo = 0 Then Exit Function
+    If d >= 0 Or (d And 3) <> 0 Then Exit Function
+    If d >= g_jsMinLea Then Exit Function
+    If (0 - d) \ 4 > g_jsUsedN Then Exit Function
+    JsLocOk = 1
+End Function
+
+' その JS の変数の名前
+Sub JoLoc(d As Long)
+    JoS("l")
+    JoN((0 - d) \ 4)
+End Sub
 
 ' --- 文の部品 ---
 
@@ -198,7 +337,9 @@ End Sub
 
 ' [rbp + d] の 32 ビット（下位 / 上位）を読む式
 Sub JoLd32Bp(d As Long)
-    If (d And 3) = 0 Then
+    If JsLocOk(d) Then
+        JoLoc(d)
+    ElseIf (d And 3) = 0 Then
         JoS("I32[(")
         JoBp(d)
         JoS(")>>2]")
@@ -211,7 +352,12 @@ End Sub
 
 ' [rbp + d] へ 32 ビットの値（式 v）を書く文
 Sub JoSt32Bp(d As Long, v As String)
-    If (d And 3) = 0 Then
+    If JsLocOk(d) Then
+        JoLoc(d)
+        JoS("=")
+        JoS(v)
+        JoS("|0")
+    ElseIf (d And 3) = 0 Then
         JoS("I32[(")
         JoBp(d)
         JoS(")>>2]=")
@@ -531,7 +677,12 @@ Function JsTryMem(op As *IrOp) As Long
     ElseIf opv = OP_STORE_LOCAL_R9 Then
         JoSt64Bp(d, "r9", "r9h")
     ElseIf opv = OP_INC_LOCAL Then
-        If (d And 3) = 0 Then
+        If JsLocOk(d) Then
+            JoLoc(d)
+            JoS("=(")
+            JoLoc(d)
+            JoS("+1)|0;")
+        ElseIf (d And 3) = 0 Then
             JoS("I32[(")
             JoBp(d)
             JoS(")>>2]++;")
@@ -761,7 +912,9 @@ Sub JsEmitRegion(list As *IrList, r As Long, builder As *ImportBuilder, strBase 
     g_jsCur = r
     JoS("function F")
     JoN(r)
-    JoS("(L){var t;for(;;){switch(L){case -1:")
+    JoS("(L){var t")
+    JsPlanLocals(list, r)
+    JoS(";for(;;){switch(L){case -1:")
     JoNL()
     lastOp = OP_NOP
     For i = a To b - 1
@@ -881,10 +1034,14 @@ Function CompileIrToJs(list As *IrList, outPath As *Byte) As Long
     JsEmitCodeTable(list)
     JoS("start(F0);")
     JoNL()
+    g_jsPromo = 0
 
     CompFreePe(codeMem, idataBuf, builder)
     free(g_jsRegOf)
     free(g_jsRegStart)
+    free(g_jsLabIdx)
+    free(g_jsRegEnter)
+    free(g_jsRegBad)
     If g_joFail <> 0 Then
         Print "error: out of memory (js output)"
         Exit Function
