@@ -15,6 +15,11 @@
 '   - 手続きのローカル変数のうち、アドレスを取られないものは、メモリー（I32[(bp-8)>>2]）ではなく
 '     JS の関数の変数（l2 など。番号は -オフセット / 4）に置く。I32 の読み書きより速い（とくに自作ブラウザーの JsRun で）。
 '     手続きの途中へほかの関数から飛び込まないこと、LEA で取られたアドレスより下にあることを確かめる
+'   - レジスター（ax・ah・cx … r9h）・フラグ（zf・lt・ltu）・sp・bp も、関数の中の変数（qax など）に置く。
+'     関数に入るときに大域から読み、呼び出し・API・戻る・ほかの関数へ飛ぶ・それを読み書きする実行時ライブラリーの
+'     手続きの前後だけ、大域と写し合う。関数を書いたあとで、その文の名前を一度に書きかえる（JsRenameRegs）。
+'     写し合う文は "@ax=%ax;"（大域へ）・"%ax=@ax;"（大域から）と書く。その関数がほかで使わないレジスターの文は、
+'     書きかえのときに消す（使わないレジスターは写さなくてよい: その値は呼ばれた関数の外と同じ）
 '
 ' 出したファイルは node で動く: node out.js 引数...
 
@@ -326,6 +331,140 @@ Sub JoLoc(d As Long)
     JoN((0 - d) \ 4)
 End Sub
 
+Function JsIdStart(c As Long) As Long
+    JsIdStart = 0
+    If (c >= &H61 And c <= &H7A) Or (c >= &H41 And c <= &H5A) Or c = &H5F Or c = &H24 Then JsIdStart = 1
+End Function
+
+Function JsIdChar(c As Long) As Long
+    JsIdChar = JsIdStart(c)
+    If c >= &H30 And c <= &H39 Then JsIdChar = 1
+End Function
+
+' レジスターの名前の番号（0..14）。名前でなければ -1
+Function JsRegIndex(s As *Byte, a As Long, b As Long) As Long
+    Dim n As Long, c0 As Long, c1 As Long, c2 As Long
+    JsRegIndex = -1
+    n = b - a
+    If n < 2 Or n > 3 Then Exit Function
+    c0 = s[a]
+    c1 = s[a + 1]
+    c2 = 0
+    If n = 3 Then c2 = s[a + 2]
+    If n = 2 Then
+        If c1 = &H78 Then
+            If c0 = &H61 Then JsRegIndex = 0
+            If c0 = &H63 Then JsRegIndex = 2
+            If c0 = &H64 Then JsRegIndex = 4
+        ElseIf c1 = &H68 Then
+            If c0 = &H61 Then JsRegIndex = 1
+            If c0 = &H63 Then JsRegIndex = 3
+            If c0 = &H64 Then JsRegIndex = 5
+        End If
+        If c0 = &H72 And c1 = &H38 Then JsRegIndex = 6
+        If c0 = &H72 And c1 = &H39 Then JsRegIndex = 8
+        If c0 = &H73 And c1 = &H70 Then JsRegIndex = 10
+        If c0 = &H62 And c1 = &H70 Then JsRegIndex = 11
+        If c0 = &H7A And c1 = &H66 Then JsRegIndex = 12
+        If c0 = &H6C And c1 = &H74 Then JsRegIndex = 13
+    Else
+        If c0 = &H72 And c1 = &H38 And c2 = &H68 Then JsRegIndex = 7
+        If c0 = &H72 And c1 = &H39 And c2 = &H68 Then JsRegIndex = 9
+        If c0 = &H6C And c1 = &H74 And c2 = &H75 Then JsRegIndex = 14
+    End If
+End Function
+
+' g_joBuf[start..g_joLen) の JS の文で、レジスターの名前を関数の中の変数（q を付ける）にする。
+'   "@名前" は大域の名前、"%名前" は関数の中の変数。
+'   "@" か "%" で始まる文（; まで）は、そのレジスターを関数がほかで使わなければ消す。
+'   "#名前;" は、使うなら "var q名前;"（宣言）にし、使わなければ消す。
+'   文字列（' と "）の中は変えない
+Sub JsRenameRegs(start As Long)
+    Dim src As *Byte
+    Dim n As Long, i As Long, j As Long, c As Long, q As Long, mark As Long, k As Long, pass As Long
+    Dim used[15] As Long
+    n = g_joLen - start
+    If n <= 0 Then Exit Sub
+    src = malloc(n + 1)
+    If src = NULL Then
+        g_joFail = 1
+        Exit Sub
+    End If
+    For i = 0 To n - 1
+        src[i] = g_joBuf[start + i]
+    Next
+    For k = 0 To 14
+        used[k] = 0
+    Next
+    g_joLen = start
+    For pass = 1 To 2
+        i = 0
+        While i < n
+            c = src[i]
+            If c = &H27 Or c = &H22 Then
+                ' 文字列はそのまま
+                q = c
+                If pass = 2 Then JoC(c)
+                i = i + 1
+                While i < n
+                    c = src[i]
+                    If pass = 2 Then JoC(c)
+                    i = i + 1
+                    If c = &H5C And i < n Then
+                        If pass = 2 Then JoC(src[i])
+                        i = i + 1
+                    ElseIf c = q Then
+                        Exit While
+                    End If
+                Wend
+            ElseIf c >= &H30 And c <= &H39 Then
+                ' 数（1e5 などの字も続けてそのまま）
+                While i < n
+                    If JsIdChar(src[i]) = 0 Then Exit While
+                    If pass = 2 Then JoC(src[i])
+                    i = i + 1
+                Wend
+            ElseIf JsIdStart(c) <> 0 Or c = &H40 Or c = &H25 Or c = &H23 Then
+                mark = 0
+                If c = &H40 Or c = &H25 Or c = &H23 Then
+                    mark = c
+                    i = i + 1
+                End If
+                j = i
+                While j < n
+                    If JsIdChar(src[j]) = 0 Then Exit While
+                    j = j + 1
+                Wend
+                k = JsRegIndex(src, i, j)
+                If pass = 1 Then
+                    If mark = 0 And k >= 0 Then used[k] = 1
+                    i = j
+                ElseIf mark <> 0 And k >= 0 And used[k] = 0 Then
+                    ' 使わないレジスターを写す文は消す（; まで）
+                    While j < n
+                        If src[j] = &H3B Then Exit While
+                        j = j + 1
+                    Wend
+                    i = j + 1
+                ElseIf mark = &H23 Then
+                    ' 宣言: var q名前（あとの ; はそのまま）
+                    JoS("var q")
+                    JoBytes(VarPtr(src[i]), j - i)
+                    i = j
+                Else
+                    If k >= 0 And mark <> &H40 Then JoC(&H71)
+                    JoBytes(VarPtr(src[i]), j - i)
+                    i = j
+                End If
+            Else
+                If pass = 2 Then JoC(c)
+                i = i + 1
+            End If
+        Wend
+    Next
+    free(src)
+End Sub
+
 ' --- 文の部品 ---
 
 ' [rbp + d] のアドレスの式
@@ -394,11 +533,12 @@ Sub JoJumpTo(lab As Long)
         JoN(lab)
         JoS(";continue;}")
     Else
+        JoS("{@ax=%ax;@ah=%ah;@cx=%cx;@ch=%ch;@dx=%dx;@dh=%dh;@r8=%r8;@r8h=%r8h;@r9=%r9;@r9h=%r9h;@sp=%sp;@bp=%bp;@zf=%zf;@lt=%lt;@ltu=%ltu;")
         JoS("return F")
         JoN(r)
         JoS("(")
         JoN(lab)
-        JoS(");")
+        JoS(");}")
     End If
 End Sub
 
@@ -406,11 +546,12 @@ Sub JoCallLab(lab As Long)
     Dim r As Long
     r = -1
     If lab >= 0 And lab < g_jsNLab Then r = g_jsRegOf[lab]
-    JoS("sp-=8;F")
+    JoS("sp-=8;@ax=%ax;@ah=%ah;@cx=%cx;@ch=%ch;@dx=%dx;@dh=%dh;@r8=%r8;@r8h=%r8h;@r9=%r9;@r9h=%r9h;@sp=%sp;@bp=%bp;")
+    JoS("F")
     JoN(r)
     JoS("(")
     JoN(lab)
-    JoS(");")
+    JoS(");%ax=@ax;%ah=@ah;%sp=@sp;%bp=@bp;")
 End Sub
 
 ' 条件分岐
@@ -463,13 +604,13 @@ Function JsTryCtrl(list As *IrList, i As Long, builder As *ImportBuilder) As Lon
         JoN(op->arg1)
         JoS(";if(sp<SPLIM)stkovf();")
     ElseIf opv = OP_LEAVE Then
-        JoS("sp=bp;bp=I32[sp>>2];sp+=16;return;")
+        JoS("sp=bp;bp=I32[sp>>2];sp+=16;@ax=%ax;@ah=%ah;@sp=%sp;@bp=%bp;return;")
     ElseIf opv = OP_RET Then
-        JoS("sp+=8;return;")
+        JoS("sp+=8;@ax=%ax;@ah=%ah;@sp=%sp;@bp=%bp;return;")
     ElseIf opv = OP_CALL_LAB Then
         JoCallLab(op->arg1)
     ElseIf opv = OP_CALL_RAX Then
-        JoS("sp-=8;callp(ax);")
+        JoS("sp-=8;@ax=%ax;@ah=%ah;@cx=%cx;@ch=%ch;@dx=%dx;@dh=%dh;@r8=%r8;@r8h=%r8h;@r9=%r9;@r9h=%r9h;@sp=%sp;@bp=%bp;callp(ax);%ax=@ax;%ah=@ah;%sp=@sp;%bp=@bp;")
     ElseIf opv = OP_LEA_RAX_LAB Then
         JoS("ax=")
         JoN(JS_CODE_BASE + op->arg1 * 16)
@@ -480,7 +621,7 @@ Function JsTryCtrl(list As *IrList, i As Long, builder As *ImportBuilder) As Lon
         Else
             ' IAT の 8 バイトの欄の番号（.idata の先頭から）。JS の配列を詰めて使うため
             iat = (IbGetIatRva(builder, VarPtr(dll), VarPtr(api)) - g_jsStrBase) \ 8
-            JoS("(A[")
+            JoS("@ax=%ax;@ah=%ah;@cx=%cx;@ch=%ch;@dx=%dx;@dh=%dh;@r8=%r8;@r8h=%r8h;@r9=%r9;@r9h=%r9h;@sp=%sp;@bp=%bp;(A[")
             JoN(iat)
             JoS("]||(A[")
             JoN(iat)
@@ -492,13 +633,13 @@ Function JsTryCtrl(list As *IrList, i As Long, builder As *ImportBuilder) As Lon
             JoC(34)
             JoZ(VarPtr(api))
             JoC(34)
-            JoS(")))();")
+            JoS(")))();%ax=@ax;%ah=@ah;%sp=@sp;%bp=@bp;")
         End If
     ElseIf opv = OP_API_XMM_ARGS Then
     ElseIf opv = OP_MOV_RAX_GS8 Then
         JoS("ax=STKTOP;ah=0;")
     ElseIf opv = OP_MOVQ_RAX_XMM0 Then
-        JoS("setd(x0);")
+        JoS("setd(x0);%ax=@ax;%ah=@ah;")
     ElseIf opv = OP_MOVD_EAX_XMM0 Then
         JoS("ax=f32b(x0);ah=0;")
     ElseIf opv = OP_LABEL Then
@@ -755,9 +896,9 @@ Function JsTryAlu32(op As *IrOp) As Long
     ElseIf opv = OP_DEC_ECX Then
         JoS("cx=(cx-1)|0;ch=0;zf=cx===0;lt=cx<0;")
     ElseIf opv = OP_DIV_ECX Then
-        JoS("divu32();")
+        JoS("@ax=%ax;@ah=%ah;@cx=%cx;@ch=%ch;@dx=%dx;@dh=%dh;divu32();%ax=@ax;%ah=@ah;%dx=@dx;%dh=@dh;")
     ElseIf opv = OP_IDIV_ECX Then
-        JoS("idiv32();")
+        JoS("@ax=%ax;@ah=%ah;@cx=%cx;@ch=%ch;@dx=%dx;@dh=%dh;idiv32();%ax=@ax;%ah=@ah;%dx=@dx;%dh=@dh;")
     ElseIf opv = OP_CMP_ECX_EAX Then
         JoS("zf=cx===ax;lt=cx<ax;ltu=(cx>>>0)<(ax>>>0);")
     ElseIf opv = OP_TEST_EAX Then
@@ -767,9 +908,9 @@ Function JsTryAlu32(op As *IrOp) As Long
     ElseIf opv = OP_TEST_RAX Then
         JoS("zf=(ax|ah)===0;lt=ah<0;ltu=false;")
     ElseIf opv = OP_CMP_RCX_RAX Then
-        JoS("cmp64(cx,ch,ax,ah);")
+        JoS("cmp64(cx,ch,ax,ah);%zf=@zf;%lt=@lt;%ltu=@ltu;")
     ElseIf opv = OP_CMP_R8_RAX Then
-        JoS("cmp64(r8,r8h,ax,ah);")
+        JoS("cmp64(r8,r8h,ax,ah);%zf=@zf;%lt=@lt;%ltu=@ltu;")
     Else
         JsTryAlu32 = 0
     End If
@@ -815,23 +956,23 @@ Function JsTryAlu64(op As *IrOp) As Long
     ElseIf opv = OP_SHR_RAX_CL Then
         JoS("ax=shr64(ax,ah,cx&63);ah=HI;")
     ElseIf opv = OP_IDIV_RCX Then
-        JoS("idiv64();")
+        JoS("@ax=%ax;@ah=%ah;@cx=%cx;@ch=%ch;@dx=%dx;@dh=%dh;idiv64();%ax=@ax;%ah=@ah;%dx=@dx;%dh=@dh;")
     ElseIf opv = OP_DIV_RCX Then
-        JoS("divu64();")
+        JoS("@ax=%ax;@ah=%ah;@cx=%cx;@ch=%ch;@dx=%dx;@dh=%dh;divu64();%ax=@ax;%ah=@ah;%dx=@dx;%dh=@dh;")
     ElseIf opv = OP_CVT_I32_TO_SS Then
         JoS("ax=f32b(ax);ah=0;")
     ElseIf opv = OP_CVT_I32_TO_SD Then
-        JoS("setd(ax);")
+        JoS("setd(ax);%ax=@ax;%ah=@ah;")
     ElseIf opv = OP_CVT_U32_TO_SD Then
-        JoS("setd(ax>>>0);")
+        JoS("setd(ax>>>0);%ax=@ax;%ah=@ah;")
     ElseIf opv = OP_CVT_SS_TO_SD Then
-        JoS("setd(f32v(ax));")
+        JoS("setd(f32v(ax));%ax=@ax;%ah=@ah;")
     ElseIf opv = OP_CVT_SD_TO_SS Then
         JoS("ax=f32b(dbl(ax,ah));ah=0;")
     ElseIf opv = OP_CVT_I64_TO_SD Then
-        JoS("setd(ah*4294967296+(ax>>>0));")
+        JoS("setd(ah*4294967296+(ax>>>0));%ax=@ax;%ah=@ah;")
     ElseIf opv = OP_CVT_U64_TO_SD Then
-        JoS("setd((ah>>>0)*4294967296+(ax>>>0));")
+        JoS("setd((ah>>>0)*4294967296+(ax>>>0));%ax=@ax;%ah=@ah;")
     ElseIf opv = OP_CVT_SD_TO_I32 Then
         JoS("ax=d2i32(dbl(ax,ah));ah=0;")
     ElseIf opv = OP_CVT_SD_TO_I64 Then
@@ -839,17 +980,17 @@ Function JsTryAlu64(op As *IrOp) As Long
     ElseIf opv = OP_CVT_SD_TO_U64 Then
         JoS("ax=d2u64(dbl(ax,ah));ah=HI;")
     ElseIf opv = OP_ADD_SD Then
-        JoS("setd(dbl(cx,ch)+dbl(ax,ah));")
+        JoS("setd(dbl(cx,ch)+dbl(ax,ah));%ax=@ax;%ah=@ah;")
     ElseIf opv = OP_SUB_SD Then
-        JoS("setd(dbl(cx,ch)-dbl(ax,ah));")
+        JoS("setd(dbl(cx,ch)-dbl(ax,ah));%ax=@ax;%ah=@ah;")
     ElseIf opv = OP_MUL_SD Then
-        JoS("setd(dbl(cx,ch)*dbl(ax,ah));")
+        JoS("setd(dbl(cx,ch)*dbl(ax,ah));%ax=@ax;%ah=@ah;")
     ElseIf opv = OP_DIV_SD Then
-        JoS("setd(dbl(cx,ch)/dbl(ax,ah));")
+        JoS("setd(dbl(cx,ch)/dbl(ax,ah));%ax=@ax;%ah=@ah;")
     ElseIf opv = OP_NEG_SD Then
-        JoS("setd(0-dbl(ax,ah));")
+        JoS("setd(0-dbl(ax,ah));%ax=@ax;%ah=@ah;")
     ElseIf opv = OP_UCOMISD Then
-        JoS("ucomisd(dbl(cx,ch),dbl(ax,ah));")
+        JoS("ucomisd(dbl(cx,ch),dbl(ax,ah));%zf=@zf;%lt=@lt;%ltu=@ltu;")
     Else
         JsTryAlu64 = 0
     End If
@@ -906,15 +1047,19 @@ Sub JsEmitRegion(list As *IrList, r As Long, builder As *ImportBuilder, strBase 
     Dim b As Long
     Dim opv As Long
     Dim lastOp As Long
+    Dim regStart As Long
     ops = list->ops
     a = g_jsRegStart[r]
     b = g_jsRegStart[r + 1]
     g_jsCur = r
     JoS("function F")
     JoN(r)
+    regStart = g_joLen
     JoS("(L){var t")
     JsPlanLocals(list, r)
-    JoS(";for(;;){switch(L){case -1:")
+    JoS(";#ax;#ah;#cx;#ch;#dx;#dh;#r8;#r8h;#r9;#r9h;#sp;#bp;#zf;#lt;#ltu;")
+    JoS("%ax=@ax;%ah=@ah;%cx=@cx;%ch=@ch;%dx=@dx;%dh=@dh;%r8=@r8;%r8h=@r8h;%r9=@r9;%r9h=@r9h;%sp=@sp;%bp=@bp;%zf=@zf;%lt=@lt;%ltu=@ltu;")
+    JoS("for(;;){switch(L){case -1:")
     JoNL()
     lastOp = OP_NOP
     For i = a To b - 1
@@ -928,6 +1073,7 @@ Sub JsEmitRegion(list As *IrList, r As Long, builder As *ImportBuilder, strBase 
     Next
     ' 最後で落ちれば次の領域へ
     If lastOp <> OP_JMP And lastOp <> OP_LEAVE And lastOp <> OP_RET Then
+        JoS("@ax=%ax;@ah=%ah;@cx=%cx;@ch=%ch;@dx=%dx;@dh=%dh;@r8=%r8;@r8h=%r8h;@r9=%r9;@r9h=%r9h;@sp=%sp;@bp=%bp;@zf=%zf;@lt=%lt;@ltu=%ltu;")
         If r + 1 < g_jsNReg Then
             JoS("return F")
             JoN(r + 1)
@@ -938,6 +1084,7 @@ Sub JsEmitRegion(list As *IrList, r As Long, builder As *ImportBuilder, strBase 
         JoNL()
     End If
     JoS("default:bad('label '+L);}}}")
+    JsRenameRegs(regStart)
     JoNL()
 End Sub
 
