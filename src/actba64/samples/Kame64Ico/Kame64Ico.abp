@@ -1,0 +1,343 @@
+' Kame64Ico - WebP などの画像から正方形の範囲を選んで 32x32 のアイコンを作る（MDI 版。iconedit に「作業用」の子ウインドウを足したもの）
+' Build from src\actba64:
+'   .\bin\stage2\actba64.exe .\samples\Kame64Ico\Kame64Ico.pj
+'   .\samples\Kame64Ico\Kame64Ico.exe
+'
+' 子ウインドウは 2 種類:
+'   アイコン  32x32 を 1 ドットずつ描く（1 つだけ。閉じられない）
+'   作業用    WebP などの画像を開いて、正方形の範囲を選ぶ（いくつでも開ける）
+' 作業用で範囲を選んで「変換」→「選択範囲をアイコンへ」で、32x32 に縮めてアイコンへ写す。
+'
+' アイコン: 左ボタンで今の色で描く・右ボタンで消す（透明）・右のパレットを左クリックで色を選ぶ
+' 作業用:   左ドラッグで正方形を選ぶ（画像からはみ出さない）。角のハンドルで大きさを変える
+'           矢印キーで範囲を丸ごと 1 ドット動かす（Shift で 10 ドット）
+' ドラッグアンドドロップ: .ico はアイコンで、ほか（WebP など）は作業用で開く
+' コマンドライン:         Kame64Ico.exe a.ico b.webp も同じに開く
+
+#USEWINDOW=1
+#resource "Kame64Ico.rc"           ' 亀のアイコン（exe とウインドウの題の左）。作り直すときは tools\make_icon.py
+
+Const ICON_N = 32                   ' 縦横のドット数
+Const CELL = 12                     ' 1 ドットを描く大きさ
+Const CV_X = 10                     ' 描く場所
+Const CV_Y = 10
+Const PAL_X = 410                   ' パレット（4 列 x 8 段）
+Const PAL_COLS = 4
+Const PAL_ROWS = 8
+Const PAL_N = 32
+Const PAL_Y = 10
+Const SW = 24                       ' パレットの 1 色の大きさ
+Const CLEAR_Y = 210                 ' 透明の見本
+Const CUR_Y = 246                   ' 今の色
+Const PV_Y = 292                    ' 実寸と 2 倍の見本
+Const TRANSPARENT_PIX = -1          ' g_pix で透明を表す値
+Const IDI_KAME = 101                ' Kame64Ico.rc の亀のアイコン
+Const IDM_FIRSTCHILD = 4000         ' ウィンドウメニューに並ぶ子の番号（メニューの ID はこれより小さく）
+
+Type CLIENTCREATESTRUCT
+    hWindowMenu As HMENU
+    idFirstChild As DWord
+End Type
+
+Declare Function TranslateMDISysAccel Lib "user32.dll" (ByVal hWndClient As HWND, ByRef lpMsg As MSG) As Long
+Declare Function CreateWindowExWPtr Lib "user32.dll" Alias "CreateWindowExW" (ByVal dwExStyle As DWord, ByVal lpClassName As *Byte, ByVal lpWindowName As *Byte, ByVal dwStyle As DWord, ByVal x As Long, ByVal y As Long, ByVal nWidth As Long, ByVal nHeight As Long, ByVal hWndParent As HWND, ByVal hMenu As HMENU, ByVal hInstance As HINSTANCE, ByVal lpParam As VoidPtr) As HWND
+
+Dim g_hInst As HINSTANCE
+Dim g_hFrame As HWND                ' 枠の窓（ダイアログの持ち主）
+Dim g_hClient As HWND               ' MDICLIENT
+Dim g_hWnd As HWND                  ' アイコンの子ウインドウ
+Dim g_pix[1023] As Long             ' y * 32 + x。COLORREF か TRANSPARENT_PIX
+Dim g_alpha[1023] As Long           ' g_pix の不透明さ 1〜255（画像から変換した縁は半透明になる）
+Dim g_pal[31] As Long               ' パレットの 32 色（使っている色をよく使う順に。余りは既定の色）
+Dim g_cur As Long                   ' 今の色（COLORREF か TRANSPARENT_PIX）
+Dim g_drag As Long                  ' 0: 離している 1: 左で描いている 2: 右で消している
+Dim g_dirty As Long                 ' 保存してから描いたら 1
+Dim g_path As String                ' 開いた／保存したファイル。"" なら名前なし
+Dim g_wc As WNDCLASSEX
+Dim g_ccs As CLIENTCREATESTRUCT
+
+Sub AppStartup()
+    g_hInst = GetModuleHandle(0)
+    CoInitialize(0)
+    PalInit()
+    CanvasClear()
+    PalFromIcon()
+    g_path = ""
+    AppRegClass("Kame64IcoFrame", AddressOf(FrameProc), COLOR_APPWORKSPACE + 1)
+    AppRegClass("Kame64IcoIcon", AddressOf(IconProc), 0)
+    AppRegClass("Kame64IcoWork", AddressOf(WorkProc), 0)
+    AppCreateFrame()
+    IconCreateChild()
+    AppOpenArgs()
+End Sub
+
+Sub AppRegClass(cls As String, proc As VoidPtr, brush As Long)
+    FillMemory(VarPtr(g_wc), SizeOf(WNDCLASSEX), 0)
+    g_wc.cbSize = SizeOf(WNDCLASSEX)
+    g_wc.hInstance = g_hInst
+    g_wc.style = CS_HREDRAW Or CS_VREDRAW
+    g_wc.lpfnWndProc = proc
+    g_wc.hCursor = LoadCursor(NULL, MAKEINTRESOURCE(IDC_ARROW))
+    g_wc.hIcon = LoadIcon(g_hInst, MAKEINTRESOURCE(IDI_KAME))
+    g_wc.lpszClassName = StrPtr(cls)
+    g_wc.hbrBackground = brush As HBRUSH
+    RegisterClassEx(g_wc)
+End Sub
+
+Sub AppCreateFrame()
+    Dim style As DWord
+    style = WS_OVERLAPPEDWINDOW Or WS_CLIPCHILDREN
+    g_hFrame = CreateWindowEx(0, "Kame64IcoFrame", "Kame64Ico", style, -2147483648, -2147483648, 1100, 720, 0, MenuCreateBar(), g_hInst, 0)
+    If g_hFrame = 0 Then ExitProcess(1)
+    DragAcceptFiles(g_hFrame, TRUE)     ' 子の上に落としても枠へ届く
+    ShowWindow(g_hFrame, SW_SHOW)
+    UpdateWindow(g_hFrame)
+End Sub
+
+' 枠の窓。WM_CREATE で MDICLIENT を作り、ほかは DefFrameProc へ
+Function FrameProc(hWnd As HWND, message As DWord, wParam As WPARAM, lParam As LPARAM) As LRESULT
+    FrameProc = 0
+    If message = WM_CREATE Then FrameOnCreate(hWnd) : Exit Function
+    If message = WM_COMMAND Then
+        If MenuRun(LOWORD(wParam)) <> 0 Then Exit Function
+    End If
+    If message = WM_DROPFILES Then AppDropFiles(wParam As HDROP) : Exit Function
+    If message = WM_CLOSE Then AppOnClose() : Exit Function
+    If message = WM_DESTROY Then PostQuitMessage(0) : Exit Function
+    FrameProc = DefFrameProc(hWnd, g_hClient, message, wParam, lParam)
+End Function
+
+Sub FrameOnCreate(hWnd As HWND)
+    Dim style As DWord
+    Dim wCls As *Byte
+    FillMemory(VarPtr(g_ccs), SizeOf(CLIENTCREATESTRUCT), 0)
+    g_hFrame = hWnd
+    g_ccs.hWindowMenu = MenuWindowMenu()
+    g_ccs.idFirstChild = IDM_FIRSTCHILD
+    style = WS_CHILD Or WS_CLIPCHILDREN Or WS_VISIBLE Or WS_HSCROLL Or WS_VSCROLL
+    wCls = BasicWidePtr("MDICLIENT")
+    g_hClient = CreateWindowExWPtr(WS_EX_CLIENTEDGE, wCls, 0, style, 0, 0, 0, 0, hWnd, 1 As HMENU, g_hInst, VarPtr(g_ccs))
+    BasicFreeAnsi(wCls, "MDICLIENT")
+End Sub
+
+' MDI の子を作る（WS_EX_MDICHILD を付けて MDICLIENT の子にする）
+Function AppNewChild(cls As String, title As String, w As Long, h As Long) As HWND
+    Dim style As DWord
+    style = WS_CHILD Or WS_VISIBLE Or WS_OVERLAPPEDWINDOW
+    AppNewChild = CreateWindowEx(WS_EX_MDICHILD, StrPtr(cls), StrPtr(title), style, -2147483648, -2147483648, w, h, g_hClient, 0, g_hInst, 0)
+End Function
+
+Function AppActiveChild() As HWND
+    AppActiveChild = SendMessage(g_hClient, WM_MDIGETACTIVE, 0, 0) As HWND
+End Function
+
+' ドロップされたファイル: .ico はアイコンの子へ、ほか（WebP など）は作業用の子で開く
+Sub AppDropFiles(hDrop As HDROP)
+    Dim n As Long, i As Long
+    Dim buf[1023] As Byte
+    Dim path As String
+    n = DragQueryFile(hDrop, &HFFFFFFFF, 0, 0)
+    For i = 0 To n - 1
+        buf[0] = 0
+        DragQueryFile(hDrop, i, VarPtr(buf[0]), 1024)
+        path = MakeStr(VarPtr(buf[0]))
+        If path <> "" Then AppOpenDropped(path)
+    Next
+    DragFinish(hDrop)
+    SetForegroundWindow(g_hFrame)
+End Sub
+
+Sub AppOpenDropped(path As String)
+    If AppIsIco(path) <> 0 Then
+        If IconAskDiscard() <> 0 Then FileOpenPath(path)
+    Else
+        WorkOpenPath(path)
+    End If
+End Sub
+
+' コマンドラインのファイル（1 つ目のプログラム名は飛ばす）も、ドロップと同じに開く
+'   Kame64Ico.exe a.ico b.webp "c d.png"
+Sub AppOpenArgs()
+    Dim p As *Byte, i As Long, first As Long
+    Dim buf[1023] As Byte
+    p = GetCommandLine()
+    If p = 0 Then Exit Sub
+    i = 0
+    first = 1
+    Do
+        While p[i] = &H20 Or p[i] = &H09
+            i = i + 1
+        Wend
+        If p[i] = 0 Then Exit Do
+        i = AppReadArg(p, i, VarPtr(buf[0]), 1024)
+        If first = 0 And buf[0] <> 0 Then AppOpenDropped(MakeStr(VarPtr(buf[0])))
+        first = 0
+    Loop
+End Sub
+
+' p[i] からの引数 1 つを dst（n バイト、0 で終わる）へ。" で囲んだところは空白も含む。戻り値は次の位置
+Function AppReadArg(p As *Byte, i As Long, dst As *Byte, n As Long) As Long
+    Dim m As Long, inQ As Long
+    m = 0
+    inQ = 0
+    While p[i] <> 0
+        If p[i] = &H22 Then
+            inQ = 1 - inQ
+        ElseIf inQ = 0 And (p[i] = &H20 Or p[i] = &H09) Then
+            Exit While
+        ElseIf m < n - 1 Then
+            dst[m] = p[i]
+            m = m + 1
+        End If
+        i = i + 1
+    Wend
+    dst[m] = 0
+    AppReadArg = i
+End Function
+
+' 拡張子が .ico（大文字小文字を問わない）なら 1
+Function AppIsIco(path As String) As Long
+    Dim p As *Byte, n As Long
+    AppIsIco = 0
+    n = Len(path)
+    If n < 4 Then Exit Function
+    p = StrPtr(path)
+    If p[n - 4] <> &H2E Then Exit Function
+    If (p[n - 3] Or &H20) <> &H69 Then Exit Function        ' i
+    If (p[n - 2] Or &H20) <> &H63 Then Exit Function        ' c
+    If (p[n - 1] Or &H20) <> &H6F Then Exit Function        ' o
+    AppIsIco = 1
+End Function
+
+Sub AppOnClose()
+    If IconAskDiscard() = 0 Then Exit Sub
+    DestroyWindow(g_hFrame)
+End Sub
+
+' アイコンの子ウインドウ
+
+Sub IconCreateChild()
+    g_hWnd = AppNewChild("Kame64IcoIcon", "アイコン", 545, 470)
+    IconUpdateTitle()
+End Sub
+
+Function IconProc(hWnd As HWND, message As DWord, wParam As WPARAM, lParam As LPARAM) As LRESULT
+    IconProc = 0
+    If message = WM_PAINT Then IconOnPaint(hWnd) : Exit Function
+    If message = WM_ERASEBKGND Then IconProc = 1 : Exit Function
+    If message = WM_LBUTTONDOWN Then IconMouseDown(1, lParam) : Exit Function
+    If message = WM_RBUTTONDOWN Then IconMouseDown(2, lParam) : Exit Function
+    If message = WM_MOUSEMOVE Then IconMouseMove(lParam) : Exit Function
+    If message = WM_LBUTTONUP Or message = WM_RBUTTONUP Then IconMouseUp() : Exit Function
+    If message = WM_CLOSE Then Exit Function            ' アイコンは 1 つだけなので閉じない
+    IconProc = DefMDIChildProc(hWnd, message, wParam, lParam)
+End Function
+
+Sub IconOnPaint(hWnd As HWND)
+    Dim ps As PAINTSTRUCT
+    Dim hdc As HDC
+    hdc = BeginPaint(hWnd, ps)
+    CanvasPaint(hdc)
+    EndPaint(hWnd, ps)
+End Sub
+
+' lParam の下 16 ビットを符号付きで（窓の外へドラッグすると負になる）
+Function IconLoX(lParam As LPARAM) As Long
+    IconLoX = LOWORD(lParam)
+    If IconLoX > 32767 Then IconLoX = IconLoX - 65536
+End Function
+
+Function IconHiY(lParam As LPARAM) As Long
+    IconHiY = HIWORD(lParam)
+    If IconHiY > 32767 Then IconHiY = IconHiY - 65536
+End Function
+
+Sub IconMouseDown(btn As Long, lParam As LPARAM)
+    Dim x As Long, y As Long
+    x = IconLoX(lParam)
+    y = IconHiY(lParam)
+    If btn = 1 Then
+        If PalHit(x, y) <> 0 Then Exit Sub
+    End If
+    If CanvasInside(x, y) = 0 Then Exit Sub
+    g_drag = btn
+    SetCapture(g_hWnd)
+    CanvasDrawAt(x, y)
+End Sub
+
+Sub IconMouseMove(lParam As LPARAM)
+    If g_drag = 0 Then Exit Sub
+    CanvasDrawAt(IconLoX(lParam), IconHiY(lParam))
+End Sub
+
+Sub IconMouseUp()
+    If g_drag = 0 Then Exit Sub
+    g_drag = 0
+    ReleaseCapture()
+End Sub
+
+Sub IconRedraw()
+    InvalidateRect(g_hWnd, 0, FALSE)
+End Sub
+
+' 子の題に「アイコン - ファイル名」、描きかけなら * を付ける
+Sub IconUpdateTitle()
+    Dim s As String
+    s = "アイコン - "
+    If g_path = "" Then s = s + "(名前なし)"
+    If g_path <> "" Then s = s + IconBaseName(g_path)
+    If g_dirty <> 0 Then s = s + " *"
+    SetWindowText(g_hWnd, StrPtr(s))
+End Sub
+
+' パスの最後の \ より後ろ
+Function IconBaseName(path As String) As String
+    Dim i As Long, k As Long, p As *Byte
+    p = StrPtr(path)
+    k = 0
+    For i = 0 To Len(path) - 1
+        If p[i] = &H5C Then k = i + 1
+    Next
+    IconBaseName = Mid$(path, k + 1)
+End Function
+
+Sub IconSetDirty(d As Long)
+    If g_dirty = d Then Exit Sub
+    g_dirty = d
+    IconUpdateTitle()
+End Sub
+
+' 描きかけを捨ててよければ 1（保存するか聞く）
+Function IconAskDiscard() As Long
+    Dim r As Long
+    IconAskDiscard = 1
+    If g_dirty = 0 Then Exit Function
+    r = MessageBox(g_hFrame, "アイコンの変更を保存しますか？", "Kame64Ico", MB_YESNOCANCEL Or MB_ICONQUESTION)
+    If r = IDCANCEL Then IconAskDiscard = 0
+    If r = IDYES Then IconAskDiscard = FileSave()
+End Function
+
+' アイコンの子を前に出す
+Sub IconActivate()
+    SendMessage(g_hClient, WM_MDIACTIVATE, g_hWnd As WPARAM, 0)
+End Sub
+
+Sub AppLoop()
+    Dim msg As MSG
+    Dim r As Long
+    Do
+        r = GetMessage(msg, 0, 0, 0)
+        If r = 0 Then Exit Do
+        If r = -1 Then Exit Do
+        If TranslateMDISysAccel(g_hClient, msg) = 0 Then
+            TranslateMessage(msg)
+            DispatchMessage(msg)
+        End If
+    Loop
+End Sub
+
+AppStartup()
+AppLoop()
+WorkFreeAll()
+CoUninitialize()
+End

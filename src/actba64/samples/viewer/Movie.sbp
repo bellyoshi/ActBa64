@@ -1,0 +1,264 @@
+' ============================================================
+' Movie.sbp - 動画のプレーヤー（Lazarus 版の libvlc の代わりに、Windows の MFPlay）
+'
+' MFPlay（mfplay.dll）は Media Foundation で動画を再生し、渡した窓に映す。
+' Windows に入っているので、ほかの DLL は要らない（mp4 / wmv / avi / mov）。
+' MoviePlayer は子窓を 1 つ持ち、プレーヤーはそこに映す。
+'
+' COM のインターフェースは、本体の無い Virtual を vtable の順に並べたクラスで書く
+' （samples/Kame64Ico/WicLoad.sbp と同じ）。名前は vtable には関係ないので、
+' Play / Stop などは、言語の言葉とぶつからないよう頭に M を付けてある。
+' ============================================================
+
+Class IMFPMediaPlayer
+Public
+    Virtual Function QueryInterface(riid As VoidPtr, ppv As VoidPtr) As DWord
+    Virtual Function AddRef() As DWord
+    Virtual Function Release() As DWord
+    Virtual Function MPlay() As DWord
+    Virtual Function MPause() As DWord
+    Virtual Function MStop() As DWord
+    Virtual Function FrameStep() As DWord
+    Virtual Function SetPosition(guidPositionType As VoidPtr, pvPositionValue As VoidPtr) As DWord
+    Virtual Function GetPosition(guidPositionType As VoidPtr, pvPositionValue As VoidPtr) As DWord
+    Virtual Function GetDuration(guidPositionType As VoidPtr, pvDurationValue As VoidPtr) As DWord
+    ' SetRate の引数は本当は float（使わないので並びだけ合わせる）
+    Virtual Function SetRate(flRate As VoidPtr) As DWord
+    Virtual Function GetRate(pflRate As VoidPtr) As DWord
+    Virtual Function GetSupportedRates(fForwardDirection As Long, pflSlowestRate As VoidPtr, pflFastestRate As VoidPtr) As DWord
+    Virtual Function GetState(peState As VoidPtr) As DWord
+    Virtual Function CreateMediaItemFromURL(pwszURL As VoidPtr, fSync As Long, dwUserData As VoidPtr, ppMediaItem As VoidPtr) As DWord
+    Virtual Function CreateMediaItemFromObject(pIUnknownObj As VoidPtr, fSync As Long, dwUserData As VoidPtr, ppMediaItem As VoidPtr) As DWord
+    Virtual Function SetMediaItem(pIMFPMediaItem As VoidPtr) As DWord
+    Virtual Function ClearMediaItem() As DWord
+    Virtual Function GetMediaItem(ppIMFPMediaItem As VoidPtr) As DWord
+    Virtual Function GetVolume(pflVolume As VoidPtr) As DWord
+    Virtual Function SetVolume(flVolume As VoidPtr) As DWord
+    Virtual Function GetBalance(pflBalance As VoidPtr) As DWord
+    Virtual Function SetBalance(flBalance As VoidPtr) As DWord
+    Virtual Function GetMute(pfMute As VoidPtr) As DWord
+    Virtual Function SetMute(fMute As Long) As DWord
+    Virtual Function GetNativeVideoSize(pszVideo As VoidPtr, pszARVideo As VoidPtr) As DWord
+    Virtual Function GetIdealVideoSize(pszMin As VoidPtr, pszMax As VoidPtr) As DWord
+    Virtual Function SetVideoSourceRect(pnrcSource As VoidPtr) As DWord
+    Virtual Function GetVideoSourceRect(pnrcSource As VoidPtr) As DWord
+    Virtual Function SetAspectRatioMode(dwAspectRatioMode As DWord) As DWord
+    Virtual Function GetAspectRatioMode(pdwAspectRatioMode As VoidPtr) As DWord
+    Virtual Function GetVideoWindow(phwndVideo As VoidPtr) As DWord
+    Virtual Function UpdateVideo() As DWord
+    Virtual Function SetBorderColor(Clr As DWord) As DWord
+    Virtual Function GetBorderColor(pClr As VoidPtr) As DWord
+    Virtual Function InsertEffect(pEffect As VoidPtr, fOptional As Long) As DWord
+    Virtual Function RemoveEffect(pEffect As VoidPtr) As DWord
+    Virtual Function RemoveAllEffects() As DWord
+    Virtual Function Shutdown() As DWord
+End Class
+
+' 使うのは GetDuration まで（後ろのメソッドは並べなくてよい）
+Class IMFPMediaItem
+Public
+    Virtual Function QueryInterface(riid As VoidPtr, ppv As VoidPtr) As DWord
+    Virtual Function AddRef() As DWord
+    Virtual Function Release() As DWord
+    Virtual Function GetMediaPlayer(ppMediaPlayer As VoidPtr) As DWord
+    Virtual Function GetURL(ppwszURL As VoidPtr) As DWord
+    Virtual Function GetObject(ppIUnknown As VoidPtr) As DWord
+    Virtual Function GetUserData(pdwUserData As VoidPtr) As DWord
+    Virtual Function SetUserData(dwUserData As VoidPtr) As DWord
+    Virtual Function GetStartStopPosition(pguidStartPositionType As VoidPtr, pvStartValue As VoidPtr, pguidStopPositionType As VoidPtr, pvStopValue As VoidPtr) As DWord
+    Virtual Function SetStartStopPosition(pguidStartPositionType As VoidPtr, pvStartValue As VoidPtr, pguidStopPositionType As VoidPtr, pvStopValue As VoidPtr) As DWord
+    Virtual Function HasVideo(pfHasVideo As VoidPtr, pfSelected As VoidPtr) As DWord
+    Virtual Function HasAudio(pfHasAudio As VoidPtr, pfSelected As VoidPtr) As DWord
+    Virtual Function IsProtected(pfProtected As VoidPtr) As DWord
+    Virtual Function GetDuration(guidPositionType As VoidPtr, pvDurationValue As VoidPtr) As DWord
+End Class
+
+' PROPVARIANT（64bit で 24 バイト）。時間は VT_I8 / VT_UI8 の 100ns 単位
+Type MOVIE_PROPVARIANT
+    vt As Word
+    r1 As Word
+    r2 As Word
+    r3 As Word
+    hVal As Int64
+    pad As Int64
+End Type
+
+Const MOVIE_VT_I8 = 20
+Const MOVIE_CLASS = "ViewerMovie"
+
+Declare Function MFPCreateMediaPlayer Lib "mfplay.dll" (ByVal pwszURL As VoidPtr, ByVal fStartPlayback As Long, ByVal creationOptions As DWord, ByVal pCallback As VoidPtr, ByVal hWnd As HWND, ByVal ppMediaPlayer As VoidPtr) As DWord
+Declare Function CoInitializeEx Lib "ole32.dll" (ByVal pvReserved As VoidPtr, ByVal dwCoInit As DWord) As DWord
+Declare Function GetFileAttributesW Lib "kernel32.dll" (ByVal lpFileName As VoidPtr) As DWord
+
+Dim g_movieGuidNull[15] As Byte     ' MFP_POSITIONTYPE_100NS（GUID_NULL）
+Dim g_movieClass As Word
+
+' path（UTF-8）のファイルがあるか
+Function MovieFileExists(path As String) As Long
+    Dim w As *Word
+    w = calloc(VIEWER_WPATH * 2)
+    ViewerToWide(path, w, VIEWER_WPATH)
+    MovieFileExists = (GetFileAttributesW(w) <> &HFFFFFFFF)
+    free(w)
+End Function
+
+' 動画を映す子窓（WM_PAINT でプレーヤーに描き直させる）
+Function MovieWndProc(hWnd As HWND, msg As DWord, wParam As WPARAM, lParam As LPARAM) As LRESULT
+    MovieWndProc = 0
+    If msg = WM_PAINT Then MoviePaint(hWnd) : Exit Function
+    If msg = WM_ERASEBKGND Then MovieWndProc = 1 : Exit Function
+    MovieWndProc = DefWindowProcW(hWnd, msg, wParam, lParam)
+End Function
+
+' まだ映っていないところは背景の色。映っていればプレーヤーが上に描く
+Sub MoviePaint(hWnd As HWND)
+    Dim ps As PAINTSTRUCT, hdc As HDC, rc As RECT, br As HBRUSH
+    hdc = BeginPaint(hWnd, ps)
+    GetClientRect(hWnd, rc)
+    br = CreateSolidBrush(g_model.BgColor)
+    FillRect(hdc, rc, br)
+    DeleteObject(br)
+    EndPaint(hWnd, ps)
+    MovieRepaint(hWnd)
+End Sub
+
+Sub MovieRegisterClass()
+    Dim wc As WNDCLASSEX
+    If g_movieClass <> 0 Then Exit Sub
+    wc.cbSize = SizeOf(WNDCLASSEX)
+    wc.lpfnWndProc = AddressOf(MovieWndProc)
+    wc.hInstance = GetModuleHandle(0)
+    wc.hCursor = LoadCursor(0, IDC_ARROW)
+    wc.lpszClassName = MOVIE_CLASS
+    g_movieClass = RegisterClassEx(wc)
+End Sub
+
+' parent の子に、隠した動画の窓を作る（親は子の上に描かないようにする）
+Function MovieCreateWindow(parent As HWND) As HWND
+    Dim st As LONG_PTR
+    MovieRegisterClass()
+    st = GetWindowLong(parent, GWL_STYLE)
+    SetWindowLongPtr(parent, GWL_STYLE, st Or WS_CLIPCHILDREN)
+    MovieCreateWindow = CreateWindowEx(0, MOVIE_CLASS, 0, WS_CHILD Or WS_CLIPSIBLINGS, 0, 0, 1, 1, parent, 0, GetModuleHandle(0), 0)
+End Function
+
+' 100ns の Int64 をミリ秒に
+Function MovieMs(ByRef pv As MOVIE_PROPVARIANT) As Long
+    MovieMs = (pv.hVal \ 10000) As Long
+End Function
+
+Class MoviePlayer
+Private
+    mp As *IMFPMediaPlayer
+    item As *IMFPMediaItem
+    pathBuf As *Byte            ' 開いている動画のパス（New しないが、String はやめて DocFile とそろえる）
+Public
+    Wnd As HWND
+    Playing As Long
+
+    ' parent の子に窓を作り、プレーヤーをつなぐ。作れなければ False
+    Function Create(parent As HWND) As Long
+        Wnd = MovieCreateWindow(parent)
+        Create = (MFPCreateMediaPlayer(0, FALSE, 0, 0, Wnd, VarPtr(mp)) = 0)
+        If Create = 0 Then mp = 0
+    End Function
+
+    Sub Destroy()
+        Unload()
+        If mp <> 0 Then mp->Shutdown() : mp->Release()
+        mp = 0
+    End Sub
+
+    ' 開いている動画のパス（無ければ ""）
+    Function PathText() As String
+        PathText = ""
+        If pathBuf <> 0 Then PathText = MakeStr(pathBuf)
+    End Function
+
+    ' path の動画を開く（もう開いていれば何もしない）。初めは止まっている
+    Sub Load(path As String)
+        Dim w As *Word
+        If mp = 0 Or (pathBuf <> 0 And PathText() = path) Then Exit Sub
+        Unload()
+        w = calloc(VIEWER_WPATH * 2)
+        ViewerToWide(path, w, VIEWER_WPATH)
+        If mp->CreateMediaItemFromURL(w, TRUE, 0, VarPtr(item)) = 0 Then mp->SetMediaItem(item) Else item = 0
+        free(w)
+        SetPath(path)
+    End Sub
+
+    Sub Unload()
+        If item <> 0 Then mp->MStop() : mp->ClearMediaItem() : item->Release()
+        item = 0
+        If pathBuf <> 0 Then free(pathBuf)
+        pathBuf = 0
+        Playing = FALSE
+    End Sub
+
+    Function IsLoaded() As Long
+        IsLoaded = (item <> 0)
+    End Function
+
+    Sub PlayMovie()
+        If item <> 0 Then mp->MPlay() : Playing = TRUE
+    End Sub
+
+    Sub PauseMovie()
+        If item <> 0 Then mp->MPause() : Playing = FALSE
+    End Sub
+
+    ' 止めて頭に戻す
+    Sub StopMovie()
+        If item <> 0 Then mp->MStop() : Playing = FALSE
+        SetPos(0)
+    End Sub
+
+    ' 長さ（ミリ秒。分からなければ 0）
+    Function Duration() As Long
+        Dim pv As MOVIE_PROPVARIANT
+        Duration = 0
+        If item = 0 Then Exit Function
+        If item->GetDuration(VarPtr(g_movieGuidNull[0]), VarPtr(pv)) = 0 Then Duration = MovieMs(pv)
+    End Function
+
+    ' 今の位置（ミリ秒）
+    Function Pos() As Long
+        Dim pv As MOVIE_PROPVARIANT
+        Pos = 0
+        If item = 0 Then Exit Function
+        If mp->GetPosition(VarPtr(g_movieGuidNull[0]), VarPtr(pv)) = 0 Then Pos = MovieMs(pv)
+    End Function
+
+    Sub SetPos(ms As Long)
+        Dim pv As MOVIE_PROPVARIANT
+        If item = 0 Then Exit Sub
+        pv.vt = MOVIE_VT_I8
+        pv.hVal = ms
+        pv.hVal = pv.hVal * 10000
+        mp->SetPosition(VarPtr(g_movieGuidNull[0]), VarPtr(pv))
+    End Sub
+
+    Sub SetMute(b As Long)
+        If mp <> 0 Then mp->SetMute(b <> 0)
+    End Sub
+
+    ' 窓を (x, y, w, h) に出す。周りの余白は bg の色
+    Sub Place(x As Long, y As Long, w As Long, h As Long, bg As DWord)
+        SetWindowPos(Wnd, HWND_TOP, x, y, w, h, SWP_SHOWWINDOW)
+        If mp <> 0 Then mp->SetBorderColor(bg) : mp->UpdateVideo()
+    End Sub
+
+    Sub Hide()
+        If IsWindowVisible(Wnd) Then ShowWindow(Wnd, SW_HIDE)
+    End Sub
+
+    Sub Repaint()
+        If item <> 0 Then mp->UpdateVideo()
+    End Sub
+
+Private
+    Sub SetPath(path As String)
+        pathBuf = calloc(Len(path) + 1)
+        memcpy(pathBuf, StrPtr(path), Len(path))
+    End Sub
+End Class

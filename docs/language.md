@@ -159,6 +159,7 @@ PSET (x, y) [, color]       ' 1 ドット。color 省略は 7（白）
 - `Dim name`（型も `$` も無いスカラー）は `Double`。N88 の無印変数（単精度）の受け皿
 - `Input "prompt"; var` はプロンプトの直後に `? ` を出してから 1 行読む。`,` 区切りは `? ` を出さない
 - `Input var`（プロンプトなし）は窓に `? ` を出してから待つ（コンソールと同じ）。入力中は入力位置に点滅するカーソル（キャレット）を出し、Enter で消す。`#N88BASIC`・`-pN88`・`-pAB2` で同じ
+- `Input` の日本語入力: IME の変換中の文字は入力位置に出し、確定した文字（UTF-16）を UTF-8 にして入れる。Backspace は 1 文字消し、全角の文字は 2 桁ぶん戻す
 - 変数が複数の `Input` は、その 1 行をカンマで分ける。項目が足りなければ次の行を読む
 - `Inkey$()` は窓の `WM_KEYDOWN` を 1 文字取り、無ければ `""`。`Input$(n)` は同じキーを `n` 文字そろうまで待つ。`#n88basic` / `#prompt` のときだけ使える
 
@@ -605,7 +606,8 @@ ExitProcess(式)
 |---|---|
 | `+ - *`（整数） | ○ |
 | `+ - * /`（`Double`） | ○（IEEE。64bit と `-actba32`） |
-| 文字列 `+` / `&`（連結・同義） | ○ |
+| 文字列 `+` / `&`（連結・同義） | ○（`String` の変数と数の `+` / `&` は型が違いますのエラー） |
+| 文字列リテラル `+` 数 | ○（AB 4.24 と同じくポインタの足し算で、連結ではない。`"Hello" + 1` は `"ello"` を指す。`GetByte(" A" + n)` のように先頭を飛ばす書き方で使う。`String` へ入れるときは指す先から複製する） |
 | 単項 `-` / `Not` | ○（`Not` はビット反転。条件でも同じで、`If Not 1 Then` は `Not 1` = -2 なので真。中身が比較のときは結果が同じなので飛び先を入れ替えるだけ） |
 | `= <> >< < > <= >=` | ○（値は -1/0。文字列は辞書順。`Double` 比較は 64bit と `-actba32`）。`=>` は `>=`、`=<` は `<=` と同じ |
 | `And` / `Or` / `Xor` | ○（ビット。`If` / `While` などの条件でも同じビット演算で、`If 2 And 1 Then` は偽。両辺が比較（とその `Not` / `And` / `Or`）だけのときは結果が同じなので短絡する） |
@@ -706,7 +708,7 @@ SetByte(p, n) / SetWord(p, n) / SetDWord(p, n) / SetSingle(p, sng) / SetDouble(p
 - コンソール画面への `Print` は、出力コードページが 932 のときだけ CP932 で出す。パイプとファイルへは UTF-8 のまま。`#n88basic` の窓文字は UTF-8 をワイド文字にして描く
 - 無印の `SetWindowText` / `GetWindowText` / `GetWindowTextLength` / `CreateWindowEx` / `CreateFont` / `CreateFontIndirect` / `SetDlgItemText` / `GetDlgItemText` / `TextOut` / `GetTextExtentPoint32` / `DrawText` / `DrawTextEx` / `CreateStatusWindow` / `RegisterClassEx` / `UnregisterClass` / `InsertMenu` / `AppendMenu` / `ModifyMenu` / `InsertMenuItem` / `SetMenuItemInfo` は UTF-8 をワイド文字 API に渡す。末尾 `A` は変換しない
 - `GetWindowText` / `GetClassName` / `GetMenuString` のバッファと、`GetMenuItemInfo` の文字列は UTF-8。戻り値や `cch` は NUL を含まないバイト数
-- `RegisterClassEx` で作った窓は Unicode。無印の `DefWindowProc` / `DefFrameProc` / `DefMDIChildProc` は W 版
+- `RegisterClassEx` で作った窓は Unicode。無印の `DefWindowProc` / `DefFrameProc` / `DefMDIChildProc` は W 版。コモンコントロールの通知も W 版で来る。`-notifyansi` を付けると、この 3 つが `WM_NOTIFYFORMAT` に `NFR_ANSI` を返し、通知が AB4 と同じ A 版になる（日本語は化ける。[unicode-api.md](./unicode-api.md#api-別の詳細)）
 - `GetClassInfoEx` のクラス名とメニュー名は、次に呼ぶまで有効な UTF-8。クラス名がアトム、NULL、または問い合わせ用の変換バッファのときは、引いた名前の UTF-8 を返す
 - `ChooseFont` / `FindText` / `PrintDlg` / `PageSetupDlg` は A 版のまま。ダイアログが呼び出し側の ANSI バッファへ書き戻す
 - `Len(s)` はその長さを返す（`lstrlen` ではない）。`Chr$(0)` は長さ 1
@@ -984,7 +986,7 @@ pMouse->GetState(VarPtr(ms))                  ' DIMOUSESTATE の lX / lY（カ�
 - `#define 名前` はその名前を定義する（置換テキストは持たない）。無効な分岐の中では定義しない
 - `#ifdef` / `#ifndef` / `#else` / `#endif`。ネストできる（深さ 32）。`.abp` 単体、`.pj` の各ソース、`#include` のどれでも有効。指令行と無効な行は空行として残り、行番号はソースと一致する
 - 名前の比較は大小文字を無視する
-- 自動定義は **`_AB_VER4`** と **`_ACTBA64`**。64bit のときだけ **`_WIN64`**。**`_INT64`**（Int64 / QWord を 64bit として読むコンパイラ）は `-actba32` でも定義する。**`_DEBUG` は自動定義しない**。`-debug` を付けたときだけ定義する（AB4 のデバッグ実行で `#IFDEF _DEBUG` の部分が入るのに合わせるため。`-debug` はデバッグ情報 `.abdbg` も書く。[debugger.md](./debugger.md)）
+- 自動定義は **`_AB_VER4`** と **`_ACTBA64`**。64bit のときだけ **`_WIN64`**。**`_INT64`**（Int64 / QWord を 64bit として読むコンパイラ）は `-actba32` でも定義する。**`_DEBUG` は自動定義しない**。`-debug` を付けたときだけ定義する（AB4 のデバッグ実行で `#IFDEF _DEBUG` の部分が入るのに合わせるため。`-debug` はデバッグ情報 `.abdbg` も書く。[debugger.md](./debugger.md)）。**`_NOTIFY_ANSI`** は `-notifyansi` を付けたときだけ定義する（コモンコントロールの通知を A 版にする。[unicode-api.md](./unicode-api.md#api-別の詳細)）
 
 ---
 
@@ -1025,19 +1027,19 @@ Application.Run(mainForm)
 | `Button` | `Left` / `Top` / `Width` / `Height` / `Caption` / `Handle`。押されると、フォームの `WndProc` に `WM_COMMAND`（`HIWORD(wParam) = BN_CLICKED`、`lParam` = ボタンの `Handle`）が届く。文字は `DEFAULT_GUI_FONT` |
 | `Label` | 文字だけの部品（`STATIC`）。メンバーは `Button` と同じ。押しても何も届かない |
 | `SetCaption(s)` | 部品の `Caption` を `s` にし、窓がもうあれば窓の文字も変える。窓ができたあとで `Caption` に入れるだけでは窓は変わらない（プロパティが無いため） |
-| `Enabled` / `SetEnabled(b)` | 部品が使えるか。初めは `True`（`Control` の ctor）。`InitializeComponent` で `Enabled = False` と書けば使えない子窓で作る。窓ができたあとは `SetEnabled(b)`（`EnableWindow`） |
+| `Enabled` / `SetEnabled(b)` | 部品が使えるか。初めは `TRUE`（`Control` の ctor）。`InitializeComponent` で `Enabled = FALSE` と書けば使えない子窓で作る。窓ができたあとは `SetEnabled(b)`（`EnableWindow`） |
 | `SetBounds(x, y, w, h)` | 部品の位置と大きさを変える。窓がもうあれば `MoveWindow` で窓も動かす |
 | `Panel` | 板（`STATIC`、縁がへこみ `Caption` を真ん中に出す。Lazarus の `TPanel`）。メンバーは `Button` と同じ。中に部品を載せることはまだできない |
 | `CheckBox` | チェックボックス（`BUTTON` の `BS_AUTOCHECKBOX`。Lazarus の `TCheckBox`）。メンバーは `Button` と同じに `Checked`（窓ができる前の初めの値）。押すと印が切り替わり、`Button` と同じ `WM_COMMAND`（`BN_CLICKED`）が届く |
-| `GetChecked()` / `SetChecked(b)` | 印が付いているか（`True` / `False`）と、印を付ける・外す。窓ができたあとはこちらを使う（押して変わった印は `Checked` に入らない）。-linux ではまだ子窓が無いので `Checked` を読み書きするだけ |
-| `RadioButton` | ラジオボタン（`BUTTON` の `BS_AUTORADIOBUTTON`。Lazarus の `TRadioButton`）。メンバーは `CheckBox` と同じ（`Checked` / `GetChecked()` / `SetChecked(b)`）。押すと印が付き、同じフォームのほかのラジオボタンの印が外れる（フォームのラジオボタンはすべて 1 つの組。組を分けることはまだできない）。`SetChecked(True)` もほかの印を外す。-linux では `Checked` を読み書きするだけで、ほかの印は外さない |
+| `GetChecked()` / `SetChecked(b)` | 印が付いているか（`TRUE` / `FALSE`）と、印を付ける・外す。窓ができたあとはこちらを使う（押して変わった印は `Checked` に入らない）。-linux ではまだ子窓が無いので `Checked` を読み書きするだけ |
+| `RadioButton` | ラジオボタン（`BUTTON` の `BS_AUTORADIOBUTTON`。Lazarus の `TRadioButton`）。メンバーは `CheckBox` と同じ（`Checked` / `GetChecked()` / `SetChecked(b)`）。押すと印が付き、同じフォームのほかのラジオボタンの印が外れる（フォームのラジオボタンはすべて 1 つの組。組を分けることはまだできない）。`SetChecked(TRUE)` もほかの印を外す。-linux では `Checked` を読み書きするだけで、ほかの印は外さない |
 | `EditBox` | 1 行の文字を打ち込む部品（`EDIT`。縁がへこみ、長い文字は横に流れる。Lazarus の `TEdit`）。初めの文字は `Caption`。文字が変わると、フォームの `WndProc` に `WM_COMMAND`（`HIWORD(wParam) = EN_CHANGE`、`lParam` = `Handle`）が届く |
 | `GetText()` / `SetText(s)` | `EditBox` の今の文字（UTF-8）と、文字を変える（`SetCaption` と同じ）。打ち込んで変わった文字は `Caption` に入らないので、窓ができたあとは `GetText()` で読む。-linux では `Caption` を読み書きするだけ |
 | `GroupBox` | 囲みの枠（`BUTTON` の `BS_GROUPBOX`。Lazarus の `TGroupBox`）。彫った線の枠と、左上に `Caption`。メンバーは `Label` と同じで、押しても何も届かない。中に部品を載せること・ラジオボタンの組を分けることはまだできない（枠の上に置いた部品もフォームに載る） |
 | `PictureBox` | 絵を出す部品（`STATIC` の `SS_BITMAP`。Lazarus の `TImage`）。絵は左上に元の大きさで出る（`SS_BITMAP` の `STATIC` は絵の大きさに縮むので、`SetBounds` で広げても次の `SetBitmap` でまた絵の大きさになる） |
 | `SetBitmap(hbmp)` | 絵を出す。`hbmp` の持ち主になり、前の絵は `DeleteObject` する（Lazarus の `Picture.Assign(Bitmap)` と `Bitmap.Free` を合わせたもの）。`0` で絵を消す。窓ができる前に渡せば、窓ができたときに出す。今の絵は `Bitmap` |
 | `OpenFileDialog` | ファイルを開くダイアログ（`GetOpenFileName`）。窓を持たないので `AddControl` しない。`Filter`（`"説明\|*.pdf\|説明\|*.*"`、Lazarus と同じ `\|` 区切り）、`FileName`（UTF-8 のパス。初めの値はダイアログの初めのファイル名）、`Title` |
-| `Execute(hOwner)` | ダイアログを出す。`hOwner` は持ち主の窓（フォームの中なら `Handle`）。選んだら `True` で `FileName` に入る。やめたら `False` |
+| `Execute(hOwner)` | ダイアログを出す。`hOwner` は持ち主の窓（フォームの中なら `Handle`）。選んだら `TRUE` で `FileName` に入る。やめたら `FALSE` |
 | `ExtractFileName(path)` | パスからファイル名だけ（`\` / `/` / `:` のあと）。Lazarus の `ExtractFileName` |
 | `Application.Initialize()` | 今は何もしない |
 | `Application.Run(form)` | `form.Show()` のあと、窓が閉じるまでメッセージループを回す |
@@ -1056,7 +1058,7 @@ Application.Run(mainForm)
   - `Button` / `CheckBox` / `RadioButton` は押して離すと親の `WndProc` に `WM_COMMAND`（`BN_CLICKED`）が届く。`CheckBox` は印が切り替わり、`RadioButton` はフォームのほかのラジオボタンの印を外す（印は `Checked` に入る）。押した部品はキーを受け、空白キーでも押せる（Tab で移るのはまだ無い。Windows 版も同じ）
   - `EditBox` は押すとキャレットが入り、英数字・記号・BackSpace・Delete・← →・Home・End が効く。文字が変わると `WM_COMMAND`（`EN_CHANGE`）。日本語の入力（IME）はまだ無い
   - 部品の上の左ボタンと、部品が受けているキーは部品へ行き、フォームの `WndProc` には届かない（使えない部品の上は届く。Windows 版と同じ）
-  - `SetCaption` / `SetEnabled` / `SetBounds` は描き直す。`PictureBox` の絵はまだ描かない（`SetBitmap` は値を覚えるだけ）。`OpenFileDialog.Execute` はいつも `False`
+  - `SetCaption` / `SetEnabled` / `SetBounds` は描き直す。`PictureBox` の絵はまだ描かない（`SetBitmap` は値を覚えるだけ）。`OpenFileDialog.Execute` はいつも `FALSE`
   - `MsgBox` / `MessageBox` は X の窓になる（`Forms\MsgBox.sbp`。`Forms.sbp` を使うプログラムだけ。使わなければ標準エラーへ 1 行）。閉じるまでほかのフォームの入力を止める。ボタンは `MB_OK` / `MB_OKCANCEL` / `MB_ABORTRETRYIGNORE` / `MB_YESNOCANCEL` / `MB_YESNO` / `MB_RETRYCANCEL`（文字は英語）、`MB_DEFBUTTON2` / `3` も効く。Enter は今のボタン、Esc と閉じるボタンは Cancel（`MB_OK` は OK。Cancel の無い組では効かない）、Tab・← → でボタンを移る。アイコン（`MB_ICON*`）はまだ出さない。X につながらなければ標準エラーへ書く
 
 ## 8. WinAPI / IAT
