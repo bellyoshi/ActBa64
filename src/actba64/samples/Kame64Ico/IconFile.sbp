@@ -1,0 +1,284 @@
+' .ico を読む・書く
+'
+' 書くのは 1 枚だけの 32x32・32 ビットの .ico:
+'   ICONDIR（6 バイト） + ICONDIRENTRY（16） + BITMAPINFOHEADER（40）
+'   + 色（BGRA、下の行から 32 x 32 x 4 = 4096） + AND マスク（1 ビット、下の行から 32 x 4 = 128）
+' 読むのは 32x32 の 24 / 32 ビットの絵（PNG で詰めたものは読めない）。
+
+Const ICO_HEAD = 22                 ' ICONDIR + ICONDIRENTRY 1 つ
+Const ICO_XOR = 4096
+Const ICO_AND = 128
+Const ICO_IMAGE = 4264              ' 40 + ICO_XOR + ICO_AND
+Const ICO_FILE = 4286               ' ICO_HEAD + ICO_IMAGE
+
+Dim g_ofn As OPENFILENAME
+Dim g_ofnFile[519] As Byte
+Dim g_ofnFilter[511] As Byte
+
+Sub PutW(buf As *Byte, i As Long, v As Long)
+    buf[i] = v And &HFF
+    buf[i + 1] = (v >> 8) And &HFF
+End Sub
+
+Sub PutD(buf As *Byte, i As Long, v As Long)
+    PutW(buf, i, v And &HFFFF)
+    PutW(buf, i + 2, (v >> 16) And &HFFFF)
+End Sub
+
+Function GetW(buf As *Byte, i As Long) As Long
+    GetW = (buf[i] As Long) Or ((buf[i + 1] As Long) << 8)
+End Function
+
+Function GetD(buf As *Byte, i As Long) As Long
+    GetD = GetW(buf, i) Or (GetW(buf, i + 2) << 16)
+End Function
+
+' 保存
+
+' 名前があれば上書き、なければ名前を聞く。保存できたら 1
+Function FileSave() As Long
+    If g_path = "" Then
+        FileSave = FileSaveAs()
+        Exit Function
+    End If
+    FileSave = FileWriteTo(g_path)
+End Function
+
+Function FileSaveAs() As Long
+    Dim path As String
+    FileSaveAs = 0
+    If FileAsk(ASK_SAVEICO, path) = 0 Then Exit Function
+    FileSaveAs = FileWriteTo(path)
+End Function
+
+Function FileWriteTo(path As String) As Long
+    Dim buf As *Byte
+    FileWriteTo = 0
+    buf = calloc(ICO_FILE)
+    IcoBuild(buf)
+    If FileWriteBytes(path, buf, ICO_FILE) <> 0 Then FileWriteTo = 1
+    free(buf)
+    If FileWriteTo = 0 Then
+        MessageBox(g_hFrame, "保存できませんでした。", "Kame64Ico", MB_OK Or MB_ICONERROR)
+        Exit Function
+    End If
+    g_path = path
+    g_dirty = 0
+    IconUpdateTitle()
+End Function
+
+Function FileWriteBytes(path As String, buf As *Byte, n As Long) As Long
+    Dim h As HANDLE
+    Dim done As DWord
+    FileWriteBytes = 0
+    h = CreateFile(StrPtr(path), GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0)
+    If h = INVALID_HANDLE_VALUE Then Exit Function
+    done = 0
+    WriteFile(h, buf, n, VarPtr(done), 0)
+    CloseHandle(h)
+    If done = n Then FileWriteBytes = 1
+End Function
+
+Sub IcoBuild(buf As *Byte)
+    PutW(buf, 0, 0)                 ' ICONDIR
+    PutW(buf, 2, 1)
+    PutW(buf, 4, 1)
+    buf[6] = ICON_N                 ' ICONDIRENTRY
+    buf[7] = ICON_N
+    PutW(buf, 10, 1)
+    PutW(buf, 12, 32)
+    PutD(buf, 14, ICO_IMAGE)
+    PutD(buf, 18, ICO_HEAD)
+    PutD(buf, 22, 40)               ' BITMAPINFOHEADER（高さは色と AND マスクの 2 枚分）
+    PutD(buf, 26, ICON_N)
+    PutD(buf, 30, ICON_N * 2)
+    PutW(buf, 34, 1)
+    PutW(buf, 36, 32)
+    PutD(buf, 42, ICO_XOR + ICO_AND)
+    IcoBuildPixels(buf, ICO_HEAD + 40, ICO_HEAD + 40 + ICO_XOR)
+End Sub
+
+' 下の行から。アルファは g_alpha。透明は BGRA を 0 に、アルファが半分より小さければ AND マスクのビットを立てる
+Sub IcoBuildPixels(buf As *Byte, xorAt As Long, andAt As Long)
+    Dim r As Long, x As Long, c As Long, p As Long, m As Long, a As Long
+    For r = 0 To ICON_N - 1
+        For x = 0 To ICON_N - 1
+            c = g_pix[(ICON_N - 1 - r) * ICON_N + x]
+            p = xorAt + (r * ICON_N + x) * 4
+            a = g_alpha[(ICON_N - 1 - r) * ICON_N + x]
+            If c = TRANSPARENT_PIX Then a = 0
+            If a < 128 Then                         ' アルファを見ない古い描き方のために AND マスクも
+                m = andAt + r * 4 + x \ 8
+                buf[m] = buf[m] Or (&H80 >> (x Mod 8))
+            End If
+            If a > 0 Then
+                buf[p] = (c >> 16) And &HFF
+                buf[p + 1] = (c >> 8) And &HFF
+                buf[p + 2] = c And &HFF
+                buf[p + 3] = a
+            End If
+        Next
+    Next
+End Sub
+
+' 開く
+
+Sub FileOpen()
+    Dim path As String
+    If IconAskDiscard() = 0 Then Exit Sub
+    If FileAsk(ASK_OPENICO, path) = 0 Then Exit Sub
+    FileOpenPath(path)
+End Sub
+
+' path の .ico をアイコンの子へ読む（描きかけを捨ててよいかは呼ぶ側で聞く）
+Sub FileOpenPath(path As String)
+    If FileReadFrom(path) = 0 Then
+        MessageBox(g_hFrame, "32x32 の 24 / 32 ビットのアイコンだけ開けます。", "Kame64Ico", MB_OK Or MB_ICONERROR)
+        Exit Sub
+    End If
+    g_path = path
+    g_dirty = 0
+    PalFromIcon()
+    IconUpdateTitle()
+    IconRedraw()
+    IconActivate()
+End Sub
+
+Function FileReadFrom(path As String) As Long
+    Dim h As HANDLE
+    Dim n As Long, done As DWord
+    Dim buf As *Byte
+    FileReadFrom = 0
+    h = CreateFile(StrPtr(path), GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0)
+    If h = INVALID_HANDLE_VALUE Then Exit Function
+    n = GetFileSize(h, 0)
+    buf = calloc(n + 1)
+    done = 0
+    ReadFile(h, buf, n, VarPtr(done), 0)
+    CloseHandle(h)
+    If done = n Then FileReadFrom = IcoParse(buf, n)
+    free(buf)
+End Function
+
+' 32x32 の絵を探して g_pix へ。読めたら 1
+Function IcoParse(buf As *Byte, n As Long) As Long
+    Dim cnt As Long, i As Long, e As Long, off As Long
+    IcoParse = 0
+    If n < ICO_HEAD Then Exit Function
+    If GetW(buf, 0) <> 0 Or GetW(buf, 2) <> 1 Then Exit Function
+    cnt = GetW(buf, 4)
+    If 6 + cnt * 16 > n Then Exit Function
+    For i = 0 To cnt - 1
+        e = 6 + i * 16
+        If buf[e] = ICON_N And buf[e + 1] = ICON_N Then
+            off = GetD(buf, e + 12)
+            IcoParse = IcoParseImage(buf, n, off)
+            If IcoParse <> 0 Then Exit Function
+        End If
+    Next
+End Function
+
+Function IcoParseImage(buf As *Byte, n As Long, off As Long) As Long
+    Dim bpp As Long, rowBytes As Long, andAt As Long
+    IcoParseImage = 0
+    If off < 0 Or off + 40 > n Then Exit Function
+    If GetD(buf, off) <> 40 Then Exit Function          ' PNG で詰めたもの
+    If GetD(buf, off + 4) <> ICON_N Then Exit Function
+    bpp = GetW(buf, off + 14)
+    If bpp <> 24 And bpp <> 32 Then Exit Function
+    If GetD(buf, off + 16) <> 0 Then Exit Function      ' BI_RGB だけ
+    rowBytes = ICON_N * bpp \ 8
+    andAt = off + 40 + rowBytes * ICON_N
+    If andAt + ICO_AND > n Then Exit Function
+    IcoReadPixels(buf, off + 40, andAt, bpp, IcoHasAlpha(buf, off + 40, bpp))
+    IcoParseImage = 1
+End Function
+
+' 32 ビットでアルファが 1 つでも 0 でなければ、透明はアルファで決める（古い 32 ビットは AND マスク）
+Function IcoHasAlpha(buf As *Byte, at As Long, bpp As Long) As Long
+    Dim i As Long
+    IcoHasAlpha = 0
+    If bpp <> 32 Then Exit Function
+    For i = 0 To ICON_N * ICON_N - 1
+        If buf[at + i * 4 + 3] <> 0 Then IcoHasAlpha = 1 : Exit Function
+    Next
+End Function
+
+Sub IcoReadPixels(buf As *Byte, at As Long, andAt As Long, bpp As Long, useAlpha As Long)
+    Dim r As Long, x As Long, p As Long, isClr As Long, bytes As Long, a As Long
+    bytes = bpp \ 8
+    For r = 0 To ICON_N - 1
+        For x = 0 To ICON_N - 1
+            p = at + (r * ICON_N + x) * bytes
+            isClr = (buf[andAt + r * 4 + x \ 8] >> (7 - x Mod 8)) And 1
+            a = 255
+            If useAlpha <> 0 Then
+                a = buf[p + 3]
+                isClr = 0
+                If a = 0 Then isClr = 1
+            End If
+            IcoSetPix(x, ICON_N - 1 - r, buf, p, isClr, a)
+        Next
+    Next
+End Sub
+
+Sub IcoSetPix(x As Long, y As Long, buf As *Byte, p As Long, isClr As Long, a As Long)
+    g_alpha[y * ICON_N + x] = a
+    If isClr <> 0 Then
+        g_pix[y * ICON_N + x] = TRANSPARENT_PIX
+        Exit Sub
+    End If
+    g_pix[y * ICON_N + x] = RGB(buf[p + 2], buf[p + 1], buf[p])
+End Sub
+
+' ファイルのダイアログ
+
+Const ASK_OPENICO = 0               ' アイコンを開く
+Const ASK_SAVEICO = 1               ' アイコンを保存
+Const ASK_OPENIMG = 2               ' 作業用に画像を開く
+
+' kind は ASK_*。選んだら 1 で path に入る
+Function FileAsk(kind As Long, ByRef path As String) As Long
+    FileAsk = 0
+    FileFillOfn(kind)
+    If kind = ASK_SAVEICO Then
+        If GetSaveFileName(g_ofn) = 0 Then Exit Function
+    Else
+        If GetOpenFileName(g_ofn) = 0 Then Exit Function
+    End If
+    path = MakeStr(VarPtr(g_ofnFile[0]))
+    FileAsk = 1
+End Function
+
+Sub FileFillOfn(kind As Long)
+    FillMemory(VarPtr(g_ofn), SizeOf(OPENFILENAME), 0)
+    FillMemory(VarPtr(g_ofnFile[0]), 520, 0)
+    If kind = ASK_OPENIMG Then
+        FileCopyFilter("画像 (*.webp;*.png;*.jpg;*.bmp;*.gif)|*.webp;*.png;*.jpg;*.jpeg;*.bmp;*.gif|WebP (*.webp)|*.webp|すべてのファイル (*.*)|*.*|")
+    Else
+        FileCopyFilter("アイコン (*.ico)|*.ico|すべてのファイル (*.*)|*.*|")
+        If g_path <> "" Then memcpy(VarPtr(g_ofnFile[0]), StrPtr(g_path), Len(g_path))
+        g_ofn.lpstrDefExt = StrPtr("ico")
+    End If
+    g_ofn.lStructSize = SizeOf(OPENFILENAME)
+    g_ofn.hwndOwner = g_hFrame
+    g_ofn.lpstrFilter = VarPtr(g_ofnFilter[0])
+    g_ofn.lpstrFile = VarPtr(g_ofnFile[0])
+    g_ofn.nMaxFile = 260
+    g_ofn.Flags = OFN_PATHMUSTEXIST Or OFN_HIDEREADONLY
+    If kind = ASK_SAVEICO Then g_ofn.Flags = g_ofn.Flags Or OFN_OVERWRITEPROMPT
+    If kind <> ASK_SAVEICO Then g_ofn.Flags = g_ofn.Flags Or OFN_FILEMUSTEXIST
+End Sub
+
+' "a|b|" を "a NUL b NUL NUL" にして g_ofnFilter へ
+Sub FileCopyFilter(s As String)
+    Dim i As Long, p As *Byte
+    FillMemory(VarPtr(g_ofnFilter[0]), 512, 0)
+    p = StrPtr(s)
+    For i = 0 To Len(s) - 1
+        If i < 510 Then
+            g_ofnFilter[i] = p[i]
+            If p[i] = &H7C Then g_ofnFilter[i] = 0
+        End If
+    Next
+End Sub

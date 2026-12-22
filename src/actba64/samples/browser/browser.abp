@@ -1,4 +1,4 @@
-' browser.abp - ActBa64 で作ったブラウザ（ウィンドウ版）
+' browser.abp - ActBa64 で作ったブラウザ（ウィンドウ版）v0.0.7
 '   アドレス欄に http:// の URL を入れて Enter（か「移動」）で、そのページを取ってきて描く。
 '   Url → Http → HtmlToken → Dom → CssToken / CssParse → Style → Layout → ここで描く
 '   ホイールとスクロールバーで上下に動かせる。ウィンドウの幅を変えると並べ直す。
@@ -24,6 +24,8 @@
 ' （環境変数 ACTBA64_DOWNLOAD_DIR があればそこ）に保存する。.exe なら「実行しますか？」と聞き、
 ' はいならコマンドプロンプトで実行する（終わっても窓が残るように cmd /k）。
 ' <details> は閉じていて、<summary> を押すと開く。setTimeout はタイマーで呼ぶ。
+' JavaScript の長い計算の間も、ときどき窓のメッセージを回す（描き直す・動かす・閉じる）。
+' その間のページへのクリックやキーは捨てる。ページは計算の前の絵のまま見せる。
 '
 ' まだしないこと: CSS の background-image、<label> のクリック、ファイルの送信。
 
@@ -75,6 +77,16 @@ Dim g_hist[HIST_MAX] As String
 Dim g_histCount As Long
 Dim g_hoverLink As Long    ' カーソルの下にあるリンクの a 要素（なければ 0）
 
+Const JS_POLL_STEPS = 20000   ' JavaScript がこの回数だけ後ろへ飛ぶたびに、窓のメッセージを見る
+Const JS_POLL_MS = 30         ' メッセージを回す間隔（ミリ秒）
+Dim g_jsBusy As Long          ' JavaScript を動かしている間は 1 以上
+Dim g_jsPollTick As DWord
+Dim g_closeAfterJs As Long    ' 計算中に閉じるボタンが押されたら 1（計算を止めてから閉じる）
+Dim g_layoutPending As Long   ' 計算中に窓の大きさが変わったら 1
+Dim g_viewCache As HBITMAP    ' 最後に描いたページの絵（計算中はこれを見せる）
+Dim g_cacheW As Long
+Dim g_cacheH As Long
+
 ' &HRRGGBB を GDI の色（&H00BBGGRR）にする
 Function ToColorRef(c As Long) As DWord
     ToColorRef = ((c And &HFF) << 16) Or (c And &HFF00) Or ((c >> 16) And &HFF)
@@ -110,6 +122,7 @@ Sub DoLayout()
     ReleaseDC(g_view, hdc)
     UpdateScroll()
     FormPlaceControls()
+    g_layoutPending = 0
 End Sub
 
 Sub UpdateScroll()
@@ -198,7 +211,9 @@ Sub NavigateEx(target As String, push As Long, method As String, body As String)
     FormScan(g_doc)
     g_knownNodes = DomCount
     JsAlertWnd = g_main
+    JsBusyBegin()
     JsRunPage(g_doc, url)
+    JsBusyEnd()
     ClearNewNodes()
     StyCompute(g_doc)
     ' 画像を読む（ページの URL から見た src）
@@ -343,7 +358,16 @@ Function RunClickHandlers(target As Long) As Long
     RunClickHandlers = 0
     If target = 0 Then Exit Function
     FormReadControls()
-    If JsDispatchClick(target) = 0 Then Exit Function
+    JsBusyBegin()
+    i = JsDispatchClick(target)
+    JsBusyEnd()
+    If i = 0 Then
+        If g_layoutPending Then
+            DoLayout()
+            InvalidateRect(g_view, 0, 0)
+        End If
+        Exit Function
+    End If
     RunClickHandlers = 1
     ' JavaScript が入れた値を画面の部品に戻す
     For i = 1 To FormCtlCount
@@ -983,6 +1007,59 @@ End Sub
 
 ' setTimeout で待っているものがあれば、少しあとで呼ぶ
 Const ID_JS_TIMER = 7
+' --- JavaScript の長い計算の間 ---
+
+Sub JsBusyBegin()
+    If g_jsBusy = 0 Then
+        g_jsPollTick = GetTickCount()
+        SetWindowText(g_status, StrPtr("JavaScript を実行しています…"))
+    End If
+    g_jsBusy = g_jsBusy + 1
+End Sub
+
+Sub JsBusyEnd()
+    g_jsBusy = g_jsBusy - 1
+    If g_jsBusy > 0 Then Exit Sub
+    SetWindowText(g_status, StrPtr(""))
+    If g_closeAfterJs Then PostMessageA(g_main, WM_CLOSE, 0, 0)
+End Sub
+
+' JsRun が計算の途中で呼ぶ。窓のメッセージを回す（描き直し・動かす・大きさ・閉じる）。
+' ページへのマウスとキー、JavaScript のタイマーは捨てる（計算の途中で別の JavaScript を動かさない）
+Function BrowserPoll() As Long
+    Dim msg As MSG, now As DWord, m As DWord
+    BrowserPoll = 0
+    now = GetTickCount()
+    If now - g_jsPollTick < JS_POLL_MS Then Exit Function
+    g_jsPollTick = now
+    While PeekMessageA(VarPtr(msg), 0, 0, 0, PM_REMOVE) <> 0
+        m = msg.message
+        If m = WM_QUIT Then
+            PostQuitMessage(msg.wParam As Long)
+            JsAbortRun("ブラウザーを閉じたので止めました")
+            Exit Function
+        End If
+        If m = WM_KEYDOWN Or m = WM_KEYUP Or m = WM_CHAR Or m = WM_DEADCHAR Then
+            ' 捨てる
+        ElseIf m >= WM_MOUSEFIRST And m <= &H20E Then
+            ' 捨てる（窓の枠やタイトルバーは WM_NC... なので、動かす・閉じるはできる）
+        ElseIf m = WM_TIMER Then
+            ' 捨てる（タイマーはまた来る）
+        Else
+            TranslateMessage(VarPtr(msg))
+            DispatchMessageA(VarPtr(msg))
+        End If
+    Wend
+End Function
+
+' 最後に描いたページの絵を取っておく（bmp は ViewWndProc が作ったもの）
+Sub KeepViewCache(bmp As HBITMAP)
+    If g_viewCache <> 0 Then DeleteObject(g_viewCache)
+    g_viewCache = bmp
+    g_cacheW = g_viewW
+    g_cacheH = g_viewH
+End Sub
+
 Sub ScheduleTimers()
     If JsTimersPending() Then SetTimer(g_main, ID_JS_TIMER, 30, 0)
 End Sub
@@ -997,6 +1074,19 @@ Function ViewWndProc(hWnd As HWND, message As DWord, wParam As WPARAM, lParam As
     Select Case message
     Case WM_PAINT
         hdc = BeginPaint(hWnd, VarPtr(ps))
+        If g_jsBusy > 0 Then
+            ' JavaScript の計算中は DOM が途中なので、前に描いた絵を写す
+            PatBlt(hdc, 0, 0, g_viewW, g_viewH, WHITENESS)
+            If g_viewCache <> 0 Then
+                mem = CreateCompatibleDC(hdc)
+                oldBmp = SelectObject(mem, g_viewCache)
+                BitBlt(hdc, 0, 0, g_cacheW, g_cacheH, mem, 0, 0, SRCCOPY)
+                SelectObject(mem, oldBmp)
+                DeleteDC(mem)
+            End If
+            EndPaint(hWnd, VarPtr(ps))
+            Exit Function
+        End If
         ' ちらつかないように、裏の画面に描いてから写す
         mem = CreateCompatibleDC(hdc)
         bmp = CreateCompatibleBitmap(hdc, g_viewW, g_viewH)
@@ -1004,7 +1094,7 @@ Function ViewWndProc(hWnd As HWND, message As DWord, wParam As WPARAM, lParam As
         PaintPage(mem)
         BitBlt(hdc, 0, 0, g_viewW, g_viewH, mem, 0, 0, SRCCOPY)
         SelectObject(mem, oldBmp)
-        DeleteObject(bmp)
+        KeepViewCache(bmp)
         DeleteDC(mem)
         EndPaint(hWnd, VarPtr(ps))
     Case WM_ERASEBKGND
@@ -1012,9 +1102,15 @@ Function ViewWndProc(hWnd As HWND, message As DWord, wParam As WPARAM, lParam As
     Case WM_SIZE
         g_viewW = LOWORD(lParam)
         g_viewH = HIWORD(lParam)
-        DoLayout()
+        If g_jsBusy > 0 Then
+            ' 計算が終わってから並べ直す
+            g_layoutPending = 1
+        Else
+            DoLayout()
+        End If
         InvalidateRect(hWnd, 0, 0)
     Case WM_VSCROLL
+        If g_jsBusy > 0 Then Exit Function
         FillMemory(VarPtr(si), SizeOf(SCROLLINFO), 0)
         si.cbSize = SizeOf(SCROLLINFO)
         si.fMask = SIF_ALL
@@ -1050,7 +1146,10 @@ Function ViewWndProc(hWnd As HWND, message As DWord, wParam As WPARAM, lParam As
             End If
         End If
     Case WM_SETCURSOR
-        If g_hoverLink <> 0 And LOWORD(lParam) = HTCLIENT Then
+        If g_jsBusy > 0 And LOWORD(lParam) = HTCLIENT Then
+            SetCursor(LoadCursorA(0, MAKEINTRESOURCE(IDC_APPSTARTING)))
+            ViewWndProc = 1
+        ElseIf g_hoverLink <> 0 And LOWORD(lParam) = HTCLIENT Then
             SetCursor(LoadCursorA(0, MAKEINTRESOURCE(IDC_HAND_CURSOR)))
             ViewWndProc = 1
         Else
@@ -1106,7 +1205,9 @@ Function MainWndProc(hWnd As HWND, message As DWord, wParam As WPARAM, lParam As
         If wParam = ID_JS_TIMER Then
             KillTimer(hWnd, ID_JS_TIMER)
             FormReadControls()
+            JsBusyBegin()
             JsRunTimers()
+            JsBusyEnd()
             ClearNewNodes()
             StyCompute(g_doc)
             DoLayout()
@@ -1118,6 +1219,14 @@ Function MainWndProc(hWnd As HWND, message As DWord, wParam As WPARAM, lParam As
     Case WM_COMMAND
         If LOWORD(wParam) = ID_GO Then Navigate(EditText(), 1)
         If LOWORD(wParam) = ID_BACK Then GoBack()
+    Case WM_CLOSE
+        If g_jsBusy > 0 Then
+            ' 計算を止めてから閉じる（JsBusyEnd がもう一度 WM_CLOSE を送る）
+            g_closeAfterJs = 1
+            JsAbortRun("ブラウザーを閉じたので止めました")
+        Else
+            DestroyWindow(hWnd)
+        End If
     Case WM_DESTROY
         PostQuitMessage(0)
     Case Else
@@ -1154,6 +1263,13 @@ Sub BrowserMain()
 
     hInst = GetModuleHandleA(0)
     ImgStartup()
+    ' JavaScript は長い計算（ページの中でコンパイラーを動かすなど）も止めない
+    '   （JS_MAX_STEPS の 2000 万では、actba64.js が hello をコンパイルするだけで足りない。
+'     ActBa64 自身のビルドは 20 億回もこえるので、上限なし。止めたいときは窓を閉じる）
+    g_jsMaxSteps = -1
+    ' 長い計算の間も窓が止まらないように、ときどき BrowserPoll を呼んでもらう
+    g_jsPollFn = AddressOf(BrowserPoll)
+    g_jsPollSteps = JS_POLL_STEPS
     RegisterClasses(hInst)
     mainCls = "ActBa64Browser"
     viewCls = "ActBa64BrowserView"
