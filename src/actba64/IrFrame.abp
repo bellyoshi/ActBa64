@@ -1,0 +1,176 @@
+' ===================================================
+'  IrFrame - x64 の呼び出しごとの sub rsp, N / add rsp, N を無くす
+'   引数の場所を、手続きのフレームの一番下にまとめて取る（一番大きい呼び出しの分）。
+'   呼び出しの引数の中の呼び出しは、外側がもう引数を置いていれば今までどおり sub rsp する。
+'   rsp の動きを先頭から順に数え、ラベルで食い違う手続き、途中のラベルが呼ばれたり
+'   アドレスを取られたりする手続き（GoSub など）、ret で終わる手続きには何もしない
+' ===================================================
+
+Const IF_DEPTH_MAX = 64
+
+' 開いている呼び出し（sub rsp）: 大きさ、フレームに移すか、sub の命令の番号
+Dim g_ifSize(IF_DEPTH_MAX) As Long
+Dim g_ifFlat(IF_DEPTH_MAX) As Long
+Dim g_ifAt(IF_DEPTH_MAX) As Long
+Dim g_ifN As Long
+' rsp がフレームの一番下からどれだけ下にあるか、引数を置いてあるか、必要な大きさ
+Dim g_ifRsp As Long
+Dim g_ifStored As Long
+Dim g_ifNeed As Long
+Dim g_ifBad As Long
+' 直前が jmp などで、上から落ちてこない
+Dim g_ifCut As Long
+' ラベル → そこでの rsp と開いている数（rsp * 256 + 数 + 1。0 はまだ分からない）
+Dim g_ifLab As *Long
+' ラベル → 呼ばれるかアドレスを取られるなら 1
+Dim g_ifRef As *Long
+
+' rbp からの位置を arg1 に持つ命令か
+Function LowIsLocalOp(opv As Long) As Long
+    LowIsLocalOp = 0
+    If opv = OP_LOAD_LOCAL Or opv = OP_STORE_LOCAL Or opv = OP_LEA_LOCAL Then LowIsLocalOp = 1
+    If opv = OP_INC_LOCAL Or opv = OP_LOAD_DBL Or opv = OP_STORE_DBL Then LowIsLocalOp = 1
+    If opv = OP_STORE_LOCAL_ECX Or opv = OP_STORE_LOCAL_EDX Then LowIsLocalOp = 1
+    If opv = OP_STORE_LOCAL_R8 Or opv = OP_STORE_LOCAL_R9 Then LowIsLocalOp = 1
+End Function
+
+Sub IfReset()
+    g_ifN = 0
+    g_ifRsp = 0
+    g_ifStored = 0
+    g_ifNeed = 0
+    g_ifBad = 0
+    g_ifCut = 0
+End Sub
+
+Function IfState() As Long
+    IfState = g_ifRsp * 256 + g_ifN + 1
+End Function
+
+Sub IfMeet(lab As Long)
+    If lab < 0 Or lab >= g_ipLabN Then g_ifBad = 1 : Exit Sub
+    If g_ifLab[lab] = 0 Then g_ifLab[lab] = IfState()
+    If g_ifLab[lab] <> IfState() Then g_ifBad = 1
+End Sub
+
+' ラベル。上から落ちてこなければ、飛んでくる所の rsp に合わせる（まだ分からなければ文の外の 0）
+Sub IfLabel(lab As Long)
+    If g_ifRef[lab] <> 0 Then g_ifBad = 1
+    If g_ifCut <> 0 And g_ifLab[lab] = 0 And IfState() <> 1 Then g_ifBad = 1
+    g_ifCut = 0
+    IfMeet(lab)
+End Sub
+
+Sub IfOpen(n As Long, i As Long)
+    If g_ifN >= IF_DEPTH_MAX Then g_ifBad = 1 : Exit Sub
+    g_ifSize[g_ifN] = n
+    g_ifAt[g_ifN] = i
+    g_ifFlat[g_ifN] = 0
+    If g_ifRsp = 0 And g_ifStored = 0 And (n And 15) = 0 Then g_ifFlat[g_ifN] = 1
+    If g_ifFlat[g_ifN] = 0 Then g_ifRsp = g_ifRsp + n
+    If g_ifFlat[g_ifN] <> 0 And n > g_ifNeed Then g_ifNeed = n
+    g_ifN = g_ifN + 1
+End Sub
+
+Sub IfClose(ops As *IrOp, n As Long, i As Long)
+    If g_ifN <= 0 Then g_ifBad = 1 : Exit Sub
+    g_ifN = g_ifN - 1
+    If g_ifSize[g_ifN] <> n Then g_ifBad = 1
+    If g_ifFlat[g_ifN] = 0 Then g_ifRsp = g_ifRsp - n : Exit Sub
+    If g_ifRsp <> 0 Then g_ifBad = 1
+    g_ifStored = 0
+    ops[i].arg2 = 1
+    ops[g_ifAt[g_ifN]].arg2 = 1
+End Sub
+
+Sub IfPush(opv As Long)
+    If opv = OP_PUSH_RAX Then g_ifRsp = g_ifRsp + 8
+    If opv = OP_POP_RCX Or opv = OP_POP_RDX Or opv = OP_POP_RAX Or opv = OP_POP_R8 Then g_ifRsp = g_ifRsp - 8
+    If opv = OP_PUSH_DBL Or opv = OP_POP_DBL Or opv = OP_SYSV_TO_WIN64 Or opv = OP_RET Then g_ifBad = 1
+    If g_ifRsp < 0 Then g_ifBad = 1
+End Sub
+
+Sub IfStep(ops As *IrOp, i As Long)
+    Dim opv As Long
+    opv = ops[i].op
+    If opv = OP_SUB_RSP Then IfOpen(ops[i].arg1, i)
+    If opv = OP_ADD_RSP Then IfClose(ops, ops[i].arg1, i)
+    If opv = OP_STORE_RSP_RAX And g_ifRsp = 0 Then g_ifStored = 1
+    If opv = OP_LABEL Then IfLabel(ops[i].arg1)
+    If LxPrIsJump(opv) <> 0 Then IfMeet(ops[i].arg1)
+    If opv = OP_JMP Or opv = OP_LEAVE Then g_ifCut = 1
+    IfPush(opv)
+End Sub
+
+' 手続き s〜e-1 の sub / add に印（arg2）を付ける。s + 1 は OP_ENTER
+Sub IfScan(ops As *IrOp, s As Long, e As Long)
+    Dim i As Long
+    IfReset()
+    For i = s + 2 To e - 1
+        If g_ifBad = 0 Then IfStep(ops, i)
+    Next
+    If g_ifN <> 0 Then g_ifBad = 1
+End Sub
+
+' フレームの下に余っている大きさ（OP_ENTER の arg2 は変数が使う深さ。書いていない手続きは命令から調べる）
+Function IfFree(ops As *IrOp, s As Long, e As Long) As Long
+    Dim i As Long, d As Long, deep As Long
+    deep = ops[s + 1].arg2
+    For i = s To e - 1
+        d = ops[i].arg1
+        If LowIsLocalOp(ops[i].op) <> 0 And 0 - d > deep Then deep = 0 - d
+    Next
+    IfFree = ops[s + 1].arg1
+    IfFree = IfFree - deep
+    If IfFree < 0 Then IfFree = 0
+End Function
+
+Sub IfApply(ops As *IrOp, s As Long, e As Long)
+    Dim i As Long, more As Long
+    more = g_ifNeed - IfFree(ops, s, e)
+    If more > 0 And g_ifBad = 0 Then ops[s + 1].arg1 = ops[s + 1].arg1 + ((more + 15) And (0 - 16))
+    For i = s To e - 1
+        If ops[i].op = OP_SUB_RSP Or ops[i].op = OP_ADD_RSP Then
+            If ops[i].arg2 <> 0 And g_ifBad = 0 Then ops[i].op = OP_NOP
+            ops[i].arg2 = 0
+        End If
+    Next
+End Sub
+
+Sub IfProc(ops As *IrOp, s As Long, e As Long)
+    If LxPrIsStart(ops, s, e) = 0 Then Exit Sub
+    IfScan(ops, s, e)
+    IfApply(ops, s, e)
+End Sub
+
+' 手続きの先頭でないラベルのうち、呼ばれるかアドレスを取られるもの
+Sub IfNoteRefs(ops As *IrOp, n As Long)
+    Dim i As Long, lab As Long
+    For i = 0 To n - 1
+        lab = ops[i].arg1
+        If ops[i].op = OP_CALL_LAB Or ops[i].op = OP_LEA_RAX_LAB Then g_ifRef[lab] = 1
+    Next
+End Sub
+
+Sub IfProcs(ops As *IrOp, n As Long)
+    Dim i As Long, s As Long
+    s = 0
+    For i = 1 To n - 1
+        If LxPrIsStart(ops, i, n) <> 0 Then
+            IfProc(ops, s, i)
+            s = i
+        End If
+    Next
+    IfProc(ops, s, n)
+End Sub
+
+Sub IfRun(list As *IrList)
+    g_ifLab = LxPrCalloc(g_ipLabN)
+    g_ifRef = LxPrCalloc(g_ipLabN)
+    If g_ifLab <> NULL And g_ifRef <> NULL Then
+        IfNoteRefs(list->ops, list->count)
+        IfProcs(list->ops, list->count)
+    End If
+    LxPrFreeOne(g_ifLab)
+    LxPrFreeOne(g_ifRef)
+End Sub
