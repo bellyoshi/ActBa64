@@ -1,0 +1,203 @@
+' ============================================================
+' Wic.sbp - GDI+ で読めない画像（WebP など）を WIC で読み、GDI+ の Bitmap にする
+'
+' WIC（Windows Imaging Component）は Windows に入っているデコーダーで読む。
+' WebP は Windows 11 なら初めから読める（Windows 10 は「WebP 画像拡張機能」が要る）。
+' 32 ビット BGRA に変えてから、GDI+ が持つ Bitmap に写すので、あとは JPEG などと同じに
+' 回したり拡大したりできる。COM は project1.abp の AppStartLibraries が初期化する。
+'
+' COM のインターフェースは samples/Kame64Ico/WicLoad.sbp と同じ書き方（本体の無い Virtual を
+' vtable の順に並べる）。パスは UTF-8 から UTF-16 にするので、日本語のパスも読める。
+' ============================================================
+
+Class IWICImagingFactory
+Public
+    Virtual Function QueryInterface(riid As VoidPtr, ppv As VoidPtr) As DWord
+    Virtual Function AddRef() As DWord
+    Virtual Function Release() As DWord
+    Virtual Function CreateDecoderFromFilename(wzFilename As VoidPtr, pguidVendor As VoidPtr, dwDesiredAccess As DWord, metadataOptions As DWord, ppIDecoder As VoidPtr) As DWord
+    Virtual Function CreateDecoderFromStream(pIStream As VoidPtr, pguidVendor As VoidPtr, metadataOptions As DWord, ppIDecoder As VoidPtr) As DWord
+    Virtual Function CreateDecoderFromFileHandle(hFile As VoidPtr, pguidVendor As VoidPtr, metadataOptions As DWord, ppIDecoder As VoidPtr) As DWord
+    Virtual Function CreateComponentInfo(clsidComponent As VoidPtr, ppIInfo As VoidPtr) As DWord
+    Virtual Function CreateDecoder(guidContainerFormat As VoidPtr, pguidVendor As VoidPtr, ppIDecoder As VoidPtr) As DWord
+    Virtual Function CreateEncoder(guidContainerFormat As VoidPtr, pguidVendor As VoidPtr, ppIEncoder As VoidPtr) As DWord
+    Virtual Function CreatePalette(ppIPalette As VoidPtr) As DWord
+    Virtual Function CreateFormatConverter(ppIFormatConverter As VoidPtr) As DWord
+End Class
+
+' 使うのは GetFrame まで
+Class IWICBitmapDecoder
+Public
+    Virtual Function QueryInterface(riid As VoidPtr, ppv As VoidPtr) As DWord
+    Virtual Function AddRef() As DWord
+    Virtual Function Release() As DWord
+    Virtual Function QueryCapability(pIStream As VoidPtr, pdwCapability As VoidPtr) As DWord
+    Virtual Function Initialize(pIStream As VoidPtr, cacheOptions As DWord) As DWord
+    Virtual Function GetContainerFormat(pguidContainerFormat As VoidPtr) As DWord
+    Virtual Function GetDecoderInfo(ppIDecoderInfo As VoidPtr) As DWord
+    Virtual Function CopyPalette(pIPalette As VoidPtr) As DWord
+    Virtual Function GetMetadataQueryReader(ppIMetadataQueryReader As VoidPtr) As DWord
+    Virtual Function GetPreview(ppIBitmapSource As VoidPtr) As DWord
+    Virtual Function GetColorContexts(cCount As DWord, ppIColorContexts As VoidPtr, pcActualCount As VoidPtr) As DWord
+    Virtual Function GetThumbnail(ppIThumbnail As VoidPtr) As DWord
+    Virtual Function GetFrameCount(pCount As VoidPtr) As DWord
+    Virtual Function GetFrame(index As DWord, ppIBitmapFrame As VoidPtr) As DWord
+End Class
+
+' IWICBitmapFrameDecode も、頭はこれと同じ並び
+Class IWICFormatConverter
+Public
+    Virtual Function QueryInterface(riid As VoidPtr, ppv As VoidPtr) As DWord
+    Virtual Function AddRef() As DWord
+    Virtual Function Release() As DWord
+    Virtual Function GetSize(puiWidth As VoidPtr, puiHeight As VoidPtr) As DWord
+    Virtual Function GetPixelFormat(pPixelFormat As VoidPtr) As DWord
+    Virtual Function GetResolution(pDpiX As VoidPtr, pDpiY As VoidPtr) As DWord
+    Virtual Function CopyPalette(pIPalette As VoidPtr) As DWord
+    Virtual Function CopyPixels(prc As VoidPtr, cbStride As DWord, cbBufferSize As DWord, pbBuffer As VoidPtr) As DWord
+    ' alphaThresholdPercent は本当は Double。いつも 0.0（ビットも 0）なので VoidPtr の 0 で渡す
+    Virtual Function Initialize(pISource As VoidPtr, dstFormat As VoidPtr, dither As DWord, pIPalette As VoidPtr, alphaThresholdPercent As VoidPtr, paletteTranslate As DWord) As DWord
+End Class
+
+' GDI+ の BitmapData（64bit で 32 バイト）
+Type GDIP_BITMAPDATA
+    Width As DWord
+    Height As DWord
+    Stride As Long
+    PixelFormat As Long
+    Scan0 As VoidPtr
+    Reserved As VoidPtr
+End Type
+
+Const GDIP_PIXFMT_32ARGB = &H26200A     ' PixelFormat32bppARGB（BGRA の並び。アルファは掛けていない）
+Const GDIP_PIXFMT_32PARGB = &HE200B     ' PixelFormat32bppPARGB（アルファを掛けた BGRA。Direct2D が描いたもの）
+Const GDIP_LOCK_WRITE = 2
+Const WIC_MAX_SIDE = 30000
+
+Declare Function WicCoCreate Lib "ole32.dll" Alias "CoCreateInstance" (ByVal rclsid As VoidPtr, ByVal pUnkOuter As VoidPtr, ByVal dwClsContext As DWord, ByVal riid As VoidPtr, ByVal ppv As VoidPtr) As DWord
+Declare Function GdipCreateBitmapFromScan0 Lib "gdiplus.dll" (w As Long, h As Long, stride As Long, format As Long, scan0 As VoidPtr, ByRef bitmap As VoidPtr) As Long
+Declare Function GdipBitmapLockBits Lib "gdiplus.dll" (bitmap As VoidPtr, rect As VoidPtr, flags As DWord, format As Long, ByRef data As GDIP_BITMAPDATA) As Long
+Declare Function GdipBitmapUnlockBits Lib "gdiplus.dll" (bitmap As VoidPtr, ByRef data As GDIP_BITMAPDATA) As Long
+
+Dim g_wicGuid[47] As Byte           ' 0: CLSID_WICImagingFactory 16: IID_IWICImagingFactory 32: GUID_WICPixelFormat32bppBGRA
+Dim g_wicGuidReady As Long
+
+' 画像を読む: SVG は Direct2D で描く（Svg.sbp）。ほかはまず GDI+、読めなければ WIC。読めなければ 0
+Function ImageLoad(path As String) As VoidPtr
+    If IsSvgFile(path) Then ImageLoad = SvgLoadImage(path) : Exit Function
+    ImageLoad = GdipLoad(path)
+    If ImageLoad = 0 Then ImageLoad = WicLoadImage(path)
+End Function
+
+' path を WIC で読み、GDI+ の Bitmap にする。読めなければ 0
+Function WicLoadImage(path As String) As VoidPtr
+    Dim fac As *IWICImagingFactory, buf As *Byte, w As Long, h As Long
+    WicLoadImage = 0
+    WicInitGuids()
+    fac = 0
+    If WicCoCreate(VarPtr(g_wicGuid[0]), 0, CLSCTX_INPROC_SERVER, VarPtr(g_wicGuid[16]), VarPtr(fac)) <> 0 Or fac = 0 Then Exit Function
+    buf = WicDecode(fac, path, w, h)
+    fac->Release()
+    If buf <> 0 Then WicLoadImage = GdipFromBgra(buf, w, h, GDIP_PIXFMT_32ARGB) : free(buf)
+End Function
+
+' 1 枚目の絵を 32 ビット BGRA（malloc。使ったら free）にする。w / h に大きさ
+Function WicDecode(fac As *IWICImagingFactory, path As String, ByRef w As Long, ByRef h As Long) As *Byte
+    Dim dec As *IWICBitmapDecoder, wp As *Word
+    WicDecode = 0
+    dec = 0
+    wp = calloc(VIEWER_WPATH * 2)
+    ViewerToWide(path, wp, VIEWER_WPATH)
+    If fac->CreateDecoderFromFilename(wp, 0, GENERIC_READ, 0, VarPtr(dec)) = 0 And dec <> 0 Then WicDecode = WicFirstFrame(fac, dec, w, h) : dec->Release()
+    free(wp)
+End Function
+
+Function WicFirstFrame(fac As *IWICImagingFactory, dec As *IWICBitmapDecoder, ByRef w As Long, ByRef h As Long) As *Byte
+    Dim frm As VoidPtr
+    WicFirstFrame = 0
+    frm = 0
+    If dec->GetFrame(0, VarPtr(frm)) = 0 And frm <> 0 Then WicFirstFrame = WicConvert(fac, frm, w, h)
+End Function
+
+' frm（IWICBitmapFrameDecode）を BGRA に変えて写す。frm はここで Release する
+Function WicConvert(fac As *IWICImagingFactory, frm As VoidPtr, ByRef w As Long, ByRef h As Long) As *Byte
+    Dim cnv As *IWICFormatConverter, src As *IWICFormatConverter
+    WicConvert = 0
+    cnv = 0 : src = frm
+    If fac->CreateFormatConverter(VarPtr(cnv)) = 0 And cnv <> 0 Then
+        If cnv->Initialize(frm, VarPtr(g_wicGuid[32]), 0, 0, 0, 0) = 0 Then WicConvert = WicCopy(cnv, w, h)
+        cnv->Release()
+    End If
+    src->Release()
+End Function
+
+Function WicCopy(cnv As *IWICFormatConverter, ByRef w As Long, ByRef h As Long) As *Byte
+    Dim cw As DWord, ch As DWord, buf As *Byte
+    WicCopy = 0
+    cw = 0 : ch = 0
+    If cnv->GetSize(VarPtr(cw), VarPtr(ch)) <> 0 Or cw = 0 Or ch = 0 Or cw > WIC_MAX_SIDE Or ch > WIC_MAX_SIDE Then Exit Function
+    buf = malloc(cw * ch * 4)
+    If buf = 0 Then Exit Function
+    If cnv->CopyPixels(0, cw * 4, cw * ch * 4, buf) <> 0 Then free(buf) : Exit Function
+    w = cw : h = ch : WicCopy = buf
+End Function
+
+' BGRA（w x h、上の行から。fmt は GDIP_PIXFMT_*）を写した GDI+ の Bitmap（GDI+ が画素を持つ）。できなければ 0
+Function GdipFromBgra(buf As *Byte, w As Long, h As Long, fmt As Long) As VoidPtr
+    Dim bmp As VoidPtr, bd As GDIP_BITMAPDATA
+    GdipFromBgra = 0
+    bmp = 0
+    If GdipCreateBitmapFromScan0(w, h, 0, fmt, 0, bmp) <> 0 Or bmp = 0 Then Exit Function
+    If GdipBitmapLockBits(bmp, 0, GDIP_LOCK_WRITE, fmt, bd) <> 0 Then GdipDisposeImage(bmp) : Exit Function
+    GdipCopyRows(bd, buf, w, h)
+    GdipBitmapUnlockBits(bmp, bd)
+    GdipFromBgra = bmp
+End Function
+
+' 行ごとに写す（Bitmap の 1 行は Stride バイト）
+Sub GdipCopyRows(ByRef bd As GDIP_BITMAPDATA, buf As *Byte, w As Long, h As Long)
+    Dim y As Long
+    For y = 0 To h - 1
+        memcpy(bd.Scan0 + y * bd.Stride, buf + y * w * 4, w * 4)
+    Next
+End Sub
+
+Sub WicInitGuids()
+    If g_wicGuidReady Then Exit Sub
+    GuidFromText(VarPtr(g_wicGuid[0]), "cacaf262-9370-4615-a13b-9f5539da4c0a")
+    GuidFromText(VarPtr(g_wicGuid[16]), "ec5ec8a9-c395-4314-9c77-54d7a935ff70")
+    GuidFromText(VarPtr(g_wicGuid[32]), "6fddc324-4e03-4bfe-b185-3d77768dc90f")
+    g_wicGuidReady = TRUE
+End Sub
+
+' "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" を dst からの 16 バイト（GUID の並び）にする（Svg.sbp も使う）
+Sub GuidFromText(dst As *Byte, s As String)
+    Dim p As *Byte, i As Long
+    p = StrPtr(s)
+    For i = 0 To 3
+        dst[i] = WicHexByte(p, 6 - i * 2)                   ' Data1 は下のバイトから
+    Next
+    dst[4] = WicHexByte(p, 11) : dst[5] = WicHexByte(p, 9)  ' Data2
+    dst[6] = WicHexByte(p, 16) : dst[7] = WicHexByte(p, 14) ' Data3
+    GuidData4(dst, p)
+End Sub
+
+' Data4 は書いた順（"xxxx-xxxxxxxxxxxx" の 8 バイト）
+Sub GuidData4(dst As *Byte, p As *Byte)
+    Dim i As Long
+    dst[8] = WicHexByte(p, 19) : dst[9] = WicHexByte(p, 21)
+    For i = 0 To 5
+        dst[10 + i] = WicHexByte(p, 24 + i * 2)
+    Next
+End Sub
+
+Function WicHexByte(p As *Byte, i As Long) As Long
+    WicHexByte = WicHexDigit(p[i]) * 16 + WicHexDigit(p[i + 1])
+End Function
+
+Function WicHexDigit(c As Long) As Long
+    WicHexDigit = 0
+    If c >= &H30 And c <= &H39 Then WicHexDigit = c - &H30
+    If c >= &H61 And c <= &H66 Then WicHexDigit = c - &H61 + 10
+    If c >= &H41 And c <= &H46 Then WicHexDigit = c - &H41 + 10
+End Function
