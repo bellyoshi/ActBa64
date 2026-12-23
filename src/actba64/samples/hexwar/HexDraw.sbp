@@ -1,0 +1,298 @@
+' ============================================================
+' HexDraw.sbp - 六角マップと部隊を描く・どのマスを押したか（GDI）
+'
+' ヘックスは幅 48、高さ 56。段は 42 ずつ下がる（上下の段と 14 重なる）。
+' ============================================================
+
+Const HEX_CW = 48               ' ヘックスの幅
+Const HEX_RH = 42               ' 段の高さ
+Const HEX_S = 28                ' 中心から上下の角まで
+Const HEX_L = 40                ' (0, 0) の中心
+Const HEX_T = 44
+Const HEX_PANEL_L = 770         ' 右の欄
+Const HEX_CLIENT_W = 1010
+Const HEX_CLIENT_H = 512
+
+' 色（COLORREF は &HBBGGRR）
+Const HEX_C_BACK = &H40342C
+Const HEX_C_GRID = &H506858
+Const HEX_C_TEXT = &HF0F0F0
+Const HEX_C_DIM = &HB0A8A0
+Const HEX_C_BLUE = &HD07830
+Const HEX_C_RED = &H4040D8
+Const HEX_C_FREE = &HD8E0E0     ' 持ち主のいない拠点
+Const HEX_C_MOVE = &HFFF0A0     ' 行けるマス
+Const HEX_C_PICK = &H00F0FF     ' 選んでいるマス
+Const HEX_C_HIT = &H2020FF      ' 攻められる相手
+
+Dim g_hexFont As HFONT          ' 駒の字
+Dim g_hexFontNum As HFONT       ' 兵力
+Dim g_hexFontText As HFONT      ' 右の欄
+Dim g_hexFontBig As HFONT       ' 勝ち負け
+
+' ---- 位置 ----
+
+Function HexCx(c As Long) As Long
+    HexCx = HEX_L + (c Mod HEX_W) * HEX_CW + ((c \ HEX_W) And 1) * (HEX_CW \ 2)
+End Function
+
+Function HexCy(c As Long) As Long
+    HexCy = HEX_T + (c \ HEX_W) * HEX_RH
+End Function
+
+' 点 (px, py) のマス。中心が一番近いヘックスが、その点を含むヘックス
+Function HexHit(px As Long, py As Long) As Long
+    Dim c As Long, v As Long, best As Long
+    best = HEX_S * HEX_S
+    HexHit = -1
+    For c = 0 To HEX_LAST
+        v = (px - HexCx(c)) * (px - HexCx(c)) + (py - HexCy(c)) * (py - HexCy(c))
+        If v < best And HexMapTerr(c Mod HEX_W, c \ HEX_W) <> HT_NONE Then best = v : HexHit = c
+    Next
+End Function
+
+' ---- 道具 ----
+
+Function HexMakeFont(h As Long, w As Long) As HFONT
+    HexMakeFont = CreateFont(-h, 0, 0, 0, w, 0, 0, 0, SHIFTJIS_CHARSET, 0, 0, 0, 0, "MS UI Gothic")
+End Function
+
+Sub HexMakeFonts()
+    If g_hexFont <> 0 Then Exit Sub
+    g_hexFont = HexMakeFont(20, FW_BOLD)
+    g_hexFontNum = HexMakeFont(12, FW_BOLD)
+    g_hexFontText = HexMakeFont(15, FW_NORMAL)
+    g_hexFontBig = HexMakeFont(40, FW_BOLD)
+End Sub
+
+Sub HexFreeFonts()
+    If g_hexFont = 0 Then Exit Sub
+    DeleteObject(g_hexFont)
+    DeleteObject(g_hexFontNum)
+    DeleteObject(g_hexFontText)
+    DeleteObject(g_hexFontBig)
+    g_hexFont = 0
+End Sub
+
+' 色 a に色 b を p% 混ぜる
+Function HexMix(a As Long, b As Long, p As Long) As Long
+    Dim i As Long, m As Long, v As Long
+    For i = 0 To 16 Step 8
+        m = ((a >> i) And 255) * (100 - p) + ((b >> i) And 255) * p
+        v = v Or ((m \ 100) << i)
+    Next
+    HexMix = v
+End Function
+
+Sub HexBox(hdc As HDC, l As Long, t As Long, r As Long, b As Long, fillC As DWord)
+    Dim brush As HBRUSH, rc As RECT
+    rc.left = l : rc.top = t : rc.right = r : rc.bottom = b
+    brush = CreateSolidBrush(fillC)
+    FillRect(hdc, rc, brush)
+    DeleteObject(brush)
+End Sub
+
+Sub HexText(hdc As HDC, font As HFONT, col As DWord, x As Long, y As Long, s As String)
+    SelectObject(hdc, font)
+    SetTextColor(hdc, col)
+    TextOut(hdc, x, y, StrPtr(s), Len(s))
+End Sub
+
+' (cx, y) を真ん中に、影を付けて書く
+Sub HexTextMid(hdc As HDC, font As HFONT, col As DWord, cx As Long, y As Long, s As String)
+    Dim sz As SIZE
+    SelectObject(hdc, font)
+    GetTextExtentPoint32(hdc, StrPtr(s), Len(s), sz)
+    HexText(hdc, font, &H202020, cx - sz.cx \ 2 + 1, y + 1, s)
+    HexText(hdc, font, col, cx - sz.cx \ 2, y, s)
+End Sub
+
+' ---- 図形 ----
+
+' 中心 (cx, cy)、角まで s のヘックス。塗る色と枠
+Sub HexShape(hdc As HDC, cx As Long, cy As Long, s As Long, brush As HBRUSH, pen As HPEN)
+    Dim p[5] As POINTAPI, i As Long
+    For i = 0 To 5
+        p[i].x = cx + HexCornerX(i) * s \ HEX_S
+        p[i].y = cy + HexCornerY(i) * s \ HEX_S
+    Next
+    HexPoly(hdc, p[0], 6, brush, pen)
+End Sub
+
+Function HexCornerX(i As Long) As Long
+    HexCornerX = HEX_CW \ 2
+    If i = 0 Or i = 3 Then HexCornerX = 0
+    If i > 3 Then HexCornerX = -HEX_CW \ 2
+End Function
+
+Function HexCornerY(i As Long) As Long
+    HexCornerY = HEX_S \ 2
+    If i = 1 Or i = 5 Then HexCornerY = -HEX_S \ 2
+    If i = 0 Then HexCornerY = -HEX_S
+    If i = 3 Then HexCornerY = HEX_S
+End Function
+
+' 筆とペンを選んで多角形を描き、元へ戻す
+Sub HexPoly(hdc As HDC, ByRef p As POINTAPI, n As Long, brush As HBRUSH, pen As HPEN)
+    Dim ob As HANDLE, op As HANDLE
+    ob = SelectObject(hdc, brush)
+    op = SelectObject(hdc, pen)
+    Polygon(hdc, p, n)
+    SelectObject(hdc, ob)
+    SelectObject(hdc, op)
+End Sub
+
+' 枠なしの三角（頂点 (cx, t)、底辺は b の高さで左右 w ずつ）
+Sub HexTri(hdc As HDC, cx As Long, t As Long, b As Long, w As Long, col As DWord)
+    Dim p[2] As POINTAPI, brush As HBRUSH
+    p[0].x = cx : p[0].y = t
+    p[1].x = cx + w : p[1].y = b
+    p[2].x = cx - w : p[2].y = b
+    brush = CreateSolidBrush(col)
+    HexPoly(hdc, p[0], 3, brush, GetStockObject(NULL_PEN))
+    DeleteObject(brush)
+End Sub
+
+' 太さ w の線
+Sub HexSeg(hdc As HDC, x1 As Long, y1 As Long, x2 As Long, y2 As Long, w As Long, col As DWord)
+    Dim pen As HPEN, op As HANDLE
+    pen = CreatePen(PS_SOLID, w, col)
+    op = SelectObject(hdc, pen)
+    MoveToEx(hdc, x1, y1, 0)
+    LineTo(hdc, x2, y2)
+    SelectObject(hdc, op)
+    DeleteObject(pen)
+End Sub
+
+' マス c の内側に枠だけ描く
+Sub HexRing(hdc As HDC, c As Long, col As DWord)
+    Dim pen As HPEN
+    pen = CreatePen(PS_SOLID, 3, col)
+    HexShape(hdc, HexCx(c), HexCy(c), HEX_S - 3, GetStockObject(NULL_BRUSH), pen)
+    DeleteObject(pen)
+End Sub
+
+' ---- 地形 ----
+
+Function HexTerrColor(t As Long) As Long
+    HexTerrColor = &H78C898                             ' 平地
+    If t = HT_FOREST Then HexTerrColor = &H509860
+    If t = HT_MOUNTAIN Then HexTerrColor = &H7898B0
+    If t = HT_SEA Then HexTerrColor = &HC89048
+    If t >= HT_CITY Then HexTerrColor = &H98B8C0
+End Function
+
+Function HexSideColor(s As Long) As Long
+    HexSideColor = HEX_C_FREE
+    If s = HS_BLUE Then HexSideColor = HEX_C_BLUE
+    If s = HS_RED Then HexSideColor = HEX_C_RED
+End Function
+
+Sub HexDrawCell(hdc As HDC, ByRef g As HexGame, c As Long, lit As Long)
+    Dim brush As HBRUSH, pen As HPEN, col As Long
+    col = HexTerrColor(g.terr[c])
+    If lit Then col = HexMix(col, HEX_C_MOVE, 65)
+    brush = CreateSolidBrush(col)
+    pen = CreatePen(PS_SOLID, 1, HEX_C_GRID)
+    HexShape(hdc, HexCx(c), HexCy(c), HEX_S, brush, pen)
+    DeleteObject(brush) : DeleteObject(pen)
+End Sub
+
+' 道路と拠点は、隣の道路・拠点へ線をのばす
+Sub HexDrawRoad(hdc As HDC, ByRef g As HexGame, c As Long)
+    Dim d As Long, n As Long
+    For d = 0 To 5
+        n = HexNext(c, d)
+        If n >= 0 Then
+            If HexIsRoad(g.terr[n]) Then HexSeg(hdc, HexCx(c), HexCy(c), (HexCx(c) + HexCx(n)) \ 2, (HexCy(c) + HexCy(n)) \ 2, 7, &HA8C8D8)
+        End If
+    Next
+End Sub
+
+Function HexIsRoad(t As Long) As Long
+    HexIsRoad = (t = HT_ROAD Or t >= HT_CITY)
+End Function
+
+Sub HexDrawIcon(hdc As HDC, ByRef g As HexGame, c As Long)
+    Dim x As Long, y As Long, t As Long
+    x = HexCx(c) : y = HexCy(c) : t = g.terr[c]
+    If t = HT_FOREST Then HexDrawForest(hdc, x, y)
+    If t = HT_MOUNTAIN Then HexTri(hdc, x + 7, y - 8, y + 14, 13, &H506878) : HexTri(hdc, x - 5, y - 17, y + 14, 15, &H587890) : HexTri(hdc, x - 5, y - 17, y - 9, 4, &HF8F8F8)
+    If t = HT_SEA Then HexSeg(hdc, x - 12, y - 5, x - 2, y - 5, 2, &HE0B880) : HexSeg(hdc, x + 1, y + 6, x + 12, y + 6, 2, &HE0B880)
+    If t >= HT_CITY Then HexDrawBase(hdc, x, y, t, HexSideColor(g.owner[c]))
+End Sub
+
+Sub HexDrawForest(hdc As HDC, x As Long, y As Long)
+    HexTri(hdc, x - 10, y - 14, y + 4, 8, &H306838)
+    HexTri(hdc, x + 9, y - 16, y + 2, 8, &H306838)
+    HexTri(hdc, x, y - 4, y + 16, 9, &H285830)
+End Sub
+
+' 街 = 家 2 軒、工場 = のこぎり屋根と煙突、首都 = 塔と旗。持ち主の色で塗る
+Sub HexDrawBase(hdc As HDC, x As Long, y As Long, t As Long, col As Long)
+    Dim dark As Long
+    dark = HexMix(col, 0, 45)
+    If t = HT_CITY Then HexHouse(hdc, x - 8, y + 2, col, dark) : HexHouse(hdc, x + 8, y + 8, col, dark)
+    If t = HT_FACTORY Then HexDrawFactory(hdc, x, y, col, dark)
+    If t = HT_HQ Then HexDrawHq(hdc, x, y, col, dark)
+End Sub
+
+Sub HexHouse(hdc As HDC, x As Long, y As Long, col As Long, dark As Long)
+    HexBox(hdc, x - 7, y - 6, x + 7, y + 6, col)
+    HexTri(hdc, x, y - 14, y - 5, 9, dark)
+    HexBox(hdc, x - 2, y, x + 2, y + 6, dark)
+End Sub
+
+Sub HexDrawFactory(hdc As HDC, x As Long, y As Long, col As Long, dark As Long)
+    HexBox(hdc, x + 7, y - 17, x + 13, y + 2, dark)
+    HexTri(hdc, x - 10, y - 9, y, 7, dark)
+    HexTri(hdc, x + 1, y - 9, y, 7, dark)
+    HexBox(hdc, x - 17, y - 1, x + 16, y + 13, col)
+    HexBox(hdc, x - 3, y + 5, x + 4, y + 13, dark)
+End Sub
+
+Sub HexDrawHq(hdc As HDC, x As Long, y As Long, col As Long, dark As Long)
+    HexBox(hdc, x - 16, y + 1, x + 16, y + 14, col)
+    HexBox(hdc, x - 7, y - 9, x + 7, y + 14, col)
+    HexBox(hdc, x - 3, y + 5, x + 3, y + 14, dark)
+    HexBox(hdc, x - 1, y - 22, x + 1, y - 9, dark)
+    HexBox(hdc, x + 1, y - 22, x + 12, y - 14, col)
+End Sub
+
+' ---- 部隊 ----
+
+' 軍の色。行動の終わった部隊は暗くする
+Function HexUnitColor(ByRef g As HexGame, u As Long) As Long
+    HexUnitColor = HexSideColor(g.side[u])
+    If g.state[u] = HX_DONE And g.side[u] = g.turnSide Then HexUnitColor = HexMix(HexSideColor(g.side[u]), &H505050, 60)
+End Function
+
+' 軍の色の板に兵種の 1 字と兵力
+Sub HexDrawUnit(hdc As HDC, ByRef g As HexGame, u As Long)
+    Dim x As Long, y As Long
+    x = HexCx(g.cell[u]) : y = HexCy(g.cell[u])
+    HexBox(hdc, x - 15, y - 16, x + 17, y + 18, &H303030)
+    HexBox(hdc, x - 16, y - 17, x + 16, y + 17, &HF0F0F0)
+    HexBox(hdc, x - 14, y - 15, x + 14, y + 15, HexUnitColor(g, u))
+    HexTextMid(hdc, g_hexFont, &HFFFFFF, x, y - 16, HexUnitMark$(g.kind[u]))
+    HexTextMid(hdc, g_hexFontNum, &H80FFFF, x, y + 3, Str$(g.hp[u]))
+End Sub
+
+' 占領の途中なら、残りを出す
+Sub HexDrawCap(hdc As HDC, ByRef g As HexGame, c As Long)
+    Dim m As Long
+    m = HEX_HP
+    If g.terr[c] = HT_HQ Then m = HEX_HP * 2
+    If g.IsBase(c) And g.cap[c] < m Then HexTextMid(hdc, g_hexFontNum, HEX_C_PICK, HexCx(c), HexCy(c) - 30, "占領 あと" + Str$(g.cap[c]))
+End Sub
+
+' 最後の戦闘で受けた損害
+Sub HexDrawFx(hdc As HDC, ByRef g As HexGame)
+    Dim i As Long, c As Long
+    If g.fxCell[0] < 0 Then Exit Sub
+    HexSeg(hdc, HexCx(g.fxCell[0]), HexCy(g.fxCell[0]), HexCx(g.fxCell[1]), HexCy(g.fxCell[1]), 3, HEX_C_PICK)
+    For i = 0 To 1
+        c = g.fxCell[i]
+        If g.fxDmg[i] > 0 Then HexTextMid(hdc, g_hexFont, &H60C0FF, HexCx(c) + 16, HexCy(c) - 32, "-" + Str$(g.fxDmg[i]))
+    Next
+End Sub
