@@ -1,0 +1,171 @@
+' バイナリエディタ - ファイルを 16 進と文字で見て、1 バイトずつ書き換える
+' Build from src\actba64:
+'   .\bin\stage2\actba64.exe .\samples\binedit\binedit.pj
+'   .\samples\binedit\binedit.exe
+'
+' 0-9 A-F: 書き換え  Tab: 16 進と文字の切り替え  Insert: 上書きと挿入の切り替え
+' Ctrl+F: バイト列を探す  F3: 次を探す  Ctrl+G: 番地へ移動  Ctrl+Z: 元に戻す
+' ファイルは窓へドラッグしても開ける。全体をメモリに読むので 64 MB まで。
+
+#USEWINDOW=1
+
+Dim g_hInst As HINSTANCE
+Dim g_hWnd As HWND
+Dim g_wc As WNDCLASSEX
+Dim g_cur As Long                   ' カーソルの位置。g_size なら末尾（足す場所）
+Dim g_nib As Long                   ' 1 なら下位の桁を待っている
+Dim g_side As Long                  ' 0: 16 進の側 1: 文字の側
+Dim g_ins As Long                   ' 0: 上書き 1: 挿入
+Dim g_dirty As Long                 ' 保存してから変えたら 1
+
+Sub BinStartup()
+    g_hInst = GetModuleHandle(0)
+    g_path = ""
+    g_askText = ""
+    g_note = ""
+    DocClear()
+    BinRegClass()
+    BinCreateWindow()
+End Sub
+
+Sub BinRegClass()
+    FillMemory(VarPtr(g_wc), SizeOf(WNDCLASSEX), 0)
+    g_wc.cbSize = SizeOf(WNDCLASSEX)
+    g_wc.hInstance = g_hInst
+    g_wc.style = CS_HREDRAW Or CS_VREDRAW
+    g_wc.lpfnWndProc = AddressOf(BinProc)
+    g_wc.hCursor = LoadCursor(NULL, MAKEINTRESOURCE(IDC_ARROW))
+    g_wc.hIcon = LoadIcon(NULL, MAKEINTRESOURCE(IDI_APPLICATION))
+    g_wc.lpszClassName = StrPtr("BinEditWnd")
+    RegisterClassEx(g_wc)
+End Sub
+
+Sub BinCreateWindow()
+    g_hWnd = CreateWindowEx(0, "BinEditWnd", APP_NAME, WS_OVERLAPPEDWINDOW Or WS_VSCROLL, -2147483648, -2147483648, 700, 520, 0, MenuCreateBar(), g_hInst, 0)
+    If g_hWnd = 0 Then ExitProcess(1)
+    ViewInit(g_hWnd)
+    DragAcceptFiles(g_hWnd, TRUE)
+    BinReset()
+    ShowWindow(g_hWnd, SW_SHOW)
+    UpdateWindow(g_hWnd)
+End Sub
+
+Function BinProc(hWnd As HWND, message As DWord, wParam As WPARAM, lParam As LPARAM) As LRESULT
+    BinProc = 0
+    If message = WM_PAINT Then BinOnPaint(hWnd) : Exit Function
+    If message = WM_ERASEBKGND Then BinProc = 1 : Exit Function
+    If message = WM_SIZE And g_ch > 0 Then ViewScrollTo(g_top) : Exit Function
+    If message = WM_VSCROLL Then ViewOnScroll(LOWORD(wParam)) : Exit Function
+    If message = WM_MOUSEWHEEL Then BinOnWheel(HIWORD(wParam)) : Exit Function
+    If message = WM_LBUTTONDOWN Then BinOnClick(LOWORD(lParam), HIWORD(lParam)) : Exit Function
+    If message = WM_KEYDOWN Then g_note = "" : KeyDown(wParam As Long) : Exit Function
+    If message = WM_CHAR Then KeyChar(wParam As Long) : Exit Function
+    If message = WM_COMMAND Then g_note = "" : MenuRun(LOWORD(wParam)) : Exit Function
+    If message = WM_DROPFILES Then BinOnDrop(wParam As HDROP) : Exit Function
+    If message = WM_CLOSE Then BinOnClose() : Exit Function
+    If message = WM_DESTROY Then PostQuitMessage(0) : Exit Function
+    BinProc = DefWindowProc(hWnd, message, wParam, lParam)
+End Function
+
+Sub BinOnPaint(hWnd As HWND)
+    Dim ps As PAINTSTRUCT, hdc As HDC
+    hdc = BeginPaint(hWnd, ps)
+    If g_ch > 0 Then ViewPaint(hdc)
+    EndPaint(hWnd, ps)
+End Sub
+
+' delta は 1 目盛り 120。上 16 ビットは符号付き
+Sub BinOnWheel(delta As Long)
+    If delta > 32767 Then delta = delta - 65536
+    ViewScrollTo(g_top - delta \ 40)
+End Sub
+
+Sub BinOnClick(x As Long, y As Long)
+    g_ask = ASK_NONE
+    g_note = ""
+    ViewClick(x, y)
+End Sub
+
+Sub BinOnDrop(hDrop As HDROP)
+    Dim buf[1039] As Byte
+    FillMemory(VarPtr(buf[0]), 1040, 0)
+    DragQueryFile(hDrop, 0, VarPtr(buf[0]), 1040)
+    DragFinish(hDrop)
+    g_ask = ASK_NONE
+    If BinAskDiscard() = 0 Then Exit Sub
+    FileOpenPath(MakeStr(VarPtr(buf[0])))
+End Sub
+
+' データを入れ替えたあと、先頭から見せる
+Sub BinReset()
+    g_cur = 0
+    g_nib = 0
+    g_top = 0
+    g_dirty = 0
+    BinUpdateTitle()
+    ViewUpdate()
+End Sub
+
+Sub BinMoveTo(pos As Long)
+    If pos > g_size Then pos = g_size
+    If pos < 0 Then pos = 0
+    g_cur = pos
+    g_nib = 0
+    ViewShowCursor()
+End Sub
+
+' 題に「ファイル名 - バイナリエディタ」、変えていれば * を付ける
+Sub BinUpdateTitle()
+    Dim s As String
+    s = "(名前なし)"
+    If g_path <> "" Then s = BinBaseName(g_path)
+    If g_dirty <> 0 Then s = s + " *"
+    s = s + " - " + APP_NAME
+    SetWindowText(g_hWnd, StrPtr(s))
+End Sub
+
+' パスの最後の \ より後ろ
+Function BinBaseName(path As String) As String
+    Dim i As Long, k As Long, p As *Byte
+    p = StrPtr(path)
+    k = 0
+    For i = 0 To Len(path) - 1
+        If p[i] = &H5C Then k = i + 1
+    Next
+    BinBaseName = Mid$(path, k + 1)
+End Function
+
+Sub BinSetDirty(d As Long)
+    If g_dirty = d Then Exit Sub
+    g_dirty = d
+    BinUpdateTitle()
+End Sub
+
+' 変更を捨ててよければ 1（保存するか聞く）
+Function BinAskDiscard() As Long
+    Dim r As Long
+    BinAskDiscard = 1
+    If g_dirty = 0 Then Exit Function
+    r = MessageBox(g_hWnd, "変更を保存しますか？", APP_NAME, MB_YESNOCANCEL Or MB_ICONQUESTION)
+    If r = IDCANCEL Then BinAskDiscard = 0
+    If r = IDYES Then BinAskDiscard = FileSave()
+End Function
+
+Sub BinOnClose()
+    If BinAskDiscard() = 0 Then Exit Sub
+    DestroyWindow(g_hWnd)
+End Sub
+
+Sub BinLoop()
+    Dim msg As MSG, r As Long
+    Do
+        r = GetMessage(msg, 0, 0, 0)
+        If r = 0 Or r = -1 Then Exit Do
+        TranslateMessage(msg)
+        DispatchMessage(msg)
+    Loop
+End Sub
+
+BinStartup()
+BinLoop()
+End
