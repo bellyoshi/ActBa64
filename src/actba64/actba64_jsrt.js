@@ -371,6 +371,21 @@ W.RtlCompareMemory = function () {
   ret32(i);
 };
 W.GetTickCount = function () { ret32(Date.now()); };
+// 待つ。HOST.sleep があればそれを使う（ブラウザーでは、待つ前にたまった出力を出すため）
+function sleepMs(ms) {
+  if (HOST.sleep) { HOST.sleep(ms); return; }
+  if (typeof SharedArrayBuffer !== 'undefined') { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); return; }
+  for (var end = Date.now() + ms; Date.now() < end;) { }
+}
+W.Sleep = function () { sleepMs(cx >>> 0); };
+// Include の Sleep はメッセージを待つ形で待つ。JS にメッセージは無いので、眠って WAIT_TIMEOUT を返すだけ
+W.MsgWaitForMultipleObjects = function () { sleepMs(r9 >>> 0); ret32(0x102); };
+W.PeekMessageA = function () { ret32(0); };
+W.GetLocalTime = function () {
+  var p = cx, d = new Date();
+  [d.getFullYear(), d.getMonth() + 1, d.getDay(), d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds(), d.getMilliseconds()]
+    .forEach(function (v, i) { U8[p + 2 * i] = v; U8[p + 2 * i + 1] = v >> 8; });
+};
 W.GetConsoleOutputCP = function () { ret32(65001); };
 W.SetConsoleOutputCP = function () { ret32(1); };
 W.GetConsoleCP = function () { ret32(65001); };
