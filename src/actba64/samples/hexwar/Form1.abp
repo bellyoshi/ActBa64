@@ -1,0 +1,205 @@
+' ============================================================
+' Form1 - 六角マップ戦略ゲームのフォーム
+'
+' 盤は WM_PAINT で裏の画用紙に描いてから写す。赤軍は WM_TIMER ごとに 1 部隊動く。
+'
+' 操作:
+'   部隊を押す → 行き先を押す → 赤い枠の敵を押すと攻撃（攻めないなら別の所を押す）
+'   右クリック: 移動の取り消し・選ぶのをやめる
+'   空いている自分の工場・首都を押す → 下のボタンで生産
+' ============================================================
+
+Const HEX_TIMER = 1
+Const HEX_TIMER_MS = 350
+
+Class Form1
+    Inherits Form
+Private
+    BuildInf As Button
+    BuildCar As Button
+    BuildGun As Button
+    BuildTank As Button
+    EndButton As Button
+    NewButton As Button
+    game As HexGame
+    view As HexView
+    fromC As Long               ' 動かす前のマス（取り消し用）
+
+Public
+    Override Function WndProc(msg As DWord, wParam As WPARAM, lParam As LPARAM) As LRESULT
+        WndProc = 0
+        If msg = WM_ERASEBKGND Then WndProc = 1 : Exit Function
+        If msg = WM_PAINT Then FormPaint() : Exit Function
+        FormOther(msg)
+        If msg = WM_COMMAND Then FormCommand(lParam As HWND)
+        FormMouse(msg, LOWORD(lParam), HIWORD(lParam))
+        WndProc = Super.WndProc(msg, wParam, lParam)
+    End Function
+
+Private
+    ' ---- ここからフォームデザイナが生成する部分 ----
+    Override Sub InitializeComponent()
+        Width = HEX_CLIENT_W + 16       ' 窓の縁と見出しの分
+        Height = HEX_CLIENT_H + 39
+        Caption = "六角マップ戦略"
+        PutButton(BuildInf, 0, 250, 108, "歩兵 100")
+        PutButton(BuildCar, 116, 250, 108, "装甲車 300")
+        PutButton(BuildGun, 0, 284, 108, "砲兵 400")
+        PutButton(BuildTank, 116, 284, 108, "戦車 600")
+        PutButton(EndButton, 0, 420, 224, "ターン終了") : PutButton(NewButton, 0, 460, 224, "最初から")
+    End Sub
+
+    Sub PutButton(ByRef b As Button, x As Long, y As Long, w As Long, s As String)
+        b.Left = HEX_PANEL_L + x
+        b.Top = y
+        b.Width = w
+        b.Height = 28
+        b.Caption = s
+        AddControl(b)
+    End Sub
+    ' ---- ここまで ----
+
+    Sub FormOther(msg As DWord)
+        If msg = WM_CREATE Then FormCreate()
+        If msg = WM_TIMER Then FormTimer()
+        If msg = WM_DESTROY Then KillTimer(Handle, HEX_TIMER) : HexFreeFonts()
+    End Sub
+
+    ' WS_CLIPCHILDREN を付けて、盤を写すときにボタンの上を塗らないようにする
+    Sub FormCreate()
+        SetWindowLongPtr(Handle, GWL_STYLE, GetWindowLong(Handle, GWL_STYLE) Or WS_CLIPCHILDREN)
+        SetTimer(Handle, HEX_TIMER, HEX_TIMER_MS, 0)
+        view.hover = -1
+        ClearSel()
+        Refresh()
+    End Sub
+
+    Sub FormPaint()
+        Dim ps As PAINTSTRUCT, hdc As HDC
+        hdc = BeginPaint(Handle, ps)
+        PaintTo(hdc)
+        EndPaint(Handle, ps)
+    End Sub
+
+    ' 裏の画用紙に全部描いてから、1 度で写す（ちらつかない）
+    Sub PaintTo(hdc As HDC)
+        Dim mem As HDC, bmp As HBITMAP, old As HANDLE
+        mem = CreateCompatibleDC(hdc)
+        bmp = CreateCompatibleBitmap(hdc, HEX_CLIENT_W, HEX_CLIENT_H)
+        old = SelectObject(mem, bmp)
+        HexDrawAll(mem, game, view)
+        BitBlt(hdc, 0, 0, HEX_CLIENT_W, HEX_CLIENT_H, mem, 0, 0, SRCCOPY)
+        SelectObject(mem, old) : DeleteObject(bmp) : DeleteDC(mem)
+    End Sub
+
+    ' 描き直しと、使えるボタンの切り替え
+    Sub Refresh()
+        BuildInf.SetEnabled(CanBuy(HU_INF))
+        BuildCar.SetEnabled(CanBuy(HU_CAR))
+        BuildGun.SetEnabled(CanBuy(HU_GUN))
+        BuildTank.SetEnabled(CanBuy(HU_TANK))
+        EndButton.SetEnabled(IsMyTurn())
+        InvalidateRect(Handle, 0, FALSE)
+    End Sub
+
+    Function CanBuy(k As Long) As Long
+        CanBuy = FALSE
+        If IsMyTurn() And view.buildC >= 0 And game.money[HS_BLUE] >= HexUnitCost(k) Then CanBuy = TRUE
+    End Function
+
+    Function IsMyTurn() As Long
+        IsMyTurn = FALSE
+        If game.turnSide = HS_BLUE And game.winner = HS_NONE Then IsMyTurn = TRUE
+    End Function
+
+    ' ---- 赤軍 ----
+
+    Sub FormTimer()
+        If game.turnSide <> HS_RED Or game.winner <> HS_NONE Then Exit Sub
+        If HexAiStep(game) = 0 Then game.EndTurn()
+        Refresh()
+    End Sub
+
+    ' ---- ボタン ----
+
+    Sub FormCommand(h As HWND)
+        If h = NewButton.Handle Then game.NewGame() : ClearSel()
+        If h = EndButton.Handle And IsMyTurn() Then ClearSel() : game.EndTurn()
+        If h = BuildInf.Handle Then BuyUnit(HU_INF)
+        If h = BuildCar.Handle Then BuyUnit(HU_CAR)
+        If h = BuildGun.Handle Then BuyUnit(HU_GUN)
+        If h = BuildTank.Handle Then BuyUnit(HU_TANK)
+        SetFocus(Handle)
+        Refresh()
+    End Sub
+
+    Sub BuyUnit(k As Long)
+        If CanBuy(k) = FALSE Then Exit Sub
+        game.Build(k, view.buildC)
+        view.buildC = -1
+    End Sub
+
+    ' ---- マウス ----
+
+    Sub FormMouse(msg As DWord, x As Long, y As Long)
+        Dim c As Long
+        If msg <> WM_MOUSEMOVE And msg <> WM_LBUTTONDOWN And msg <> WM_RBUTTONDOWN Then Exit Sub
+        c = HexHit(x, y)
+        If c = view.hover And msg = WM_MOUSEMOVE Then Exit Sub
+        view.hover = c
+        If msg = WM_LBUTTONDOWN And c >= 0 And IsMyTurn() Then ClickCell(c)
+        If msg = WM_RBUTTONDOWN Then CancelMove()
+        Refresh()
+    End Sub
+
+    Sub ClickCell(c As Long)
+        Dim same As Long
+        game.ClearFx()
+        If view.selU >= 0 Then
+            If ActUnit(c) Then Exit Sub
+            same = (game.cell[view.selU] = c)
+        End If
+        ClearSel()
+        If same = 0 Then SelectAt(c)
+    End Sub
+
+    ' 選んでいる部隊で敵を攻めるか、c へ動く。どちらかしたら 1
+    Function ActUnit(c As Long) As Long
+        Dim u As Long
+        u = view.selU
+        ActUnit = 1
+        If game.unitAt[c] >= 0 Then
+            If game.CanAttack(u, game.unitAt[c]) Then game.Attack(u, game.unitAt[c]) : ClearSel() : Exit Function
+        End If
+        If game.state[u] = HX_READY And c <> game.cell[u] And game.CanStop(c) Then fromC = game.cell[u] : game.MoveUnit(u, c) : Exit Function
+        ActUnit = 0
+    End Function
+
+    ' 自分の部隊を選ぶか、空いている工場・首都を選ぶ
+    Sub SelectAt(c As Long)
+        Dim u As Long
+        u = game.unitAt[c]
+        If u < 0 And game.CanBuildAt(HS_BLUE, c) Then view.buildC = c
+        If u < 0 Then Exit Sub
+        If game.side[u] <> HS_BLUE Or game.state[u] = HX_DONE Then Exit Sub
+        view.selU = u
+        game.CalcReach(u)
+    End Sub
+
+    ' 選ぶのをやめる。動いたあとなら、その部隊の行動は終わり
+    Sub ClearSel()
+        If view.selU >= 0 Then
+            If game.state[view.selU] = HX_MOVED Then game.FinishUnit(view.selU)
+        End If
+        view.selU = -1
+        view.buildC = -1
+    End Sub
+
+    ' 右クリック。動いたあとなら元のマスへ戻す（選んだまま）
+    Sub CancelMove()
+        If view.selU < 0 Then ClearSel() : Exit Sub
+        If game.state[view.selU] = HX_READY Then ClearSel() : Exit Sub
+        game.UndoMove(view.selU, fromC)
+        game.CalcReach(view.selU)
+    End Sub
+End Class
