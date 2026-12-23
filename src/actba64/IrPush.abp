@@ -1,0 +1,248 @@
+' ===================================================
+'  IrPush - -actba32 の sub esp, N / mov [esp+k], eax を push にする
+'   push は後ろの引数から積むので、評価の順が逆になる。変えても結果が同じ呼び出しだけを直す:
+'     ・引数が 1 つ
+'     ・どの引数も、読むだけの式（関数を呼ばず、変数を書きかえない）
+'     ・1 つだけ任意の式で、ほかは定数か変数のアドレス
+'   引数の中の呼び出しは、sub esp と、全部の枠を埋めた後の呼び出しの対で見分ける
+' ===================================================
+
+Const IU_ARG_MAX = 32
+Const IU_OPS_MAX = 512
+Const IU_OPEN_MAX = 32
+
+Const IU_CONST = 0
+Const IU_READ = 1
+Const IU_ANY = 2
+
+' 引数ごとの命令の範囲（置く命令は end）と種類
+Dim g_iuFrom(IU_ARG_MAX) As Long
+Dim g_iuTo(IU_ARG_MAX) As Long
+Dim g_iuKind(IU_ARG_MAX) As Long
+Dim g_iuN As Long
+' 開いている内側の呼び出しの、まだ埋まっていないバイト数
+Dim g_iuLeft(IU_OPEN_MAX) As Long
+Dim g_iuOpen As Long
+' OP_W32_FP_SAVE のときの g_iuOpen
+Dim g_iuSave(IU_OPEN_MAX) As Long
+Dim g_iuSaves As Long
+Dim g_iuBad As Long
+Dim g_iuOps As *IrOp
+Dim g_iuStrs As *Byte
+
+' 値がいつ評価しても同じ命令
+Function IuIsConst(opv As Long) As Long
+    IuIsConst = 0
+    If opv = OP_MOV_EAX_IMM Or opv = OP_MOV_RAX_IMM64 Or opv = OP_XOR_EAX Then IuIsConst = 1
+    If opv = OP_LEA_LOCAL Or opv = OP_LEA_RAX_GLOB Or opv = OP_LEA_RAX_STR Then IuIsConst = 1
+    If opv = OP_LEA_RAX_LAB Or opv = OP_ADD_RAX_IMM Or opv = OP_NOP Then IuIsConst = 1
+End Function
+
+' 読むだけの命令（スタックの一時退避はよい）
+Function IuIsRead(opv As Long) As Long
+    IuIsRead = IpIsRhs(opv)
+    If opv = OP_LOAD_DBL Or opv = OP_LOAD_DBL_MEM Or opv = OP_PUSH_RAX Or opv = OP_POP_RCX Then IuIsRead = 1
+    If IaIsRcxOp(opv) <> 0 Or opv = OP_MOV_RCX_RAX Then IuIsRead = 1
+    If opv = OP_W32_SX Or opv = OP_W32_ZX Then IuIsRead = 1
+End Function
+
+Function IuKindOf(opv As Long) As Long
+    IuKindOf = IU_ANY
+    If IuIsRead(opv) <> 0 Then IuKindOf = IU_READ
+    If IuIsConst(opv) <> 0 Then IuKindOf = IU_CONST
+End Function
+
+' 前の eax を使わずに始まる命令
+Function IuStarts(opv As Long) As Long
+    IuStarts = IaSetsRax(opv)
+    If opv = OP_SUB_RSP Or opv = OP_W32_FP_SAVE Then IuStarts = 1
+End Function
+
+Function IuStoreBytes(opv As Long) As Long
+    IuStoreBytes = 0
+    If opv = OP_STORE_RSP_RAX Then IuStoreBytes = 4
+    If opv = OP_STORE_RSP_DBL Then IuStoreBytes = 8
+End Function
+
+Sub IuOpenOne(n As Long)
+    If g_iuOpen >= IU_OPEN_MAX Then g_iuBad = 1 : Exit Sub
+    g_iuLeft[g_iuOpen] = n
+    g_iuOpen = g_iuOpen + 1
+End Sub
+
+Sub IuSaveOne()
+    If g_iuSaves >= IU_OPEN_MAX Then g_iuBad = 1 : Exit Sub
+    g_iuSave[g_iuSaves] = g_iuOpen
+    g_iuSaves = g_iuSaves + 1
+End Sub
+
+Sub IuRestOne()
+    If g_iuSaves <= 0 Then g_iuBad = 1 : Exit Sub
+    g_iuSaves = g_iuSaves - 1
+    g_iuOpen = g_iuSave[g_iuSaves]
+End Sub
+
+' 呼び出しは、枠が全部埋まった一番内側を閉じる（引数の無い呼び出しは何も閉じない）
+Sub IuCallOne()
+    If g_iuOpen <= 0 Then Exit Sub
+    If g_iuLeft[g_iuOpen - 1] <= 0 Then g_iuOpen = g_iuOpen - 1
+End Sub
+
+' 引数の式の中の命令 1 つ。内側の呼び出しの開け閉めを数える
+Sub IuInner(op As *IrOp)
+    If op->op = OP_SUB_RSP Then IuOpenOne(op->arg1)
+    If op->op = OP_W32_FP_SAVE Then IuSaveOne()
+    If op->op = OP_W32_FP_REST Then IuRestOne()
+    If IaIsCall(op->op) <> 0 Then IuCallOne()
+    If g_iuOpen > 0 Then g_iuLeft[g_iuOpen - 1] = g_iuLeft[g_iuOpen - 1] - IuStoreBytes(op->op)
+    If g_iuOpen = 0 And op->op = OP_LOAD_RSP_RAX Then g_iuBad = 1
+    If op->op = OP_LEAVE Or op->op = OP_RET Or op->op = OP_STMT Then g_iuBad = 1
+End Sub
+
+Sub IuBegin(i As Long)
+    g_iuFrom[g_iuN] = i
+    g_iuKind[g_iuN] = IU_CONST
+End Sub
+
+' 枠 home へ置く命令 i で、引数が 1 つ終わる
+Sub IuEndArg(op As *IrOp, i As Long, home As Long)
+    If op->arg1 <> home Or g_iuSaves <> 0 Then g_iuBad = 1
+    g_iuTo[g_iuN] = i
+    g_iuN = g_iuN + 1
+    If g_iuN >= IU_ARG_MAX Then g_iuBad = 1 : Exit Sub
+    IuBegin(i + 1)
+End Sub
+
+Sub IuNoteKind(opv As Long)
+    If IuKindOf(opv) > g_iuKind[g_iuN] Then g_iuKind[g_iuN] = IuKindOf(opv)
+End Sub
+
+' sub esp, size（i）の引数を分ける。答えは最後の枠へ置く命令の番号、だめなら -1
+Function IuSplit(ops As *IrOp, i As Long, n As Long, size As Long) As Long
+    Dim k As Long, home As Long
+    IuSplit = -1
+    g_iuN = 0 : g_iuOpen = 0 : g_iuSaves = 0 : g_iuBad = 0
+    home = 0
+    IuBegin(i + 1)
+    For k = i + 1 To i + IU_OPS_MAX
+        If k >= n Or g_iuBad <> 0 Then Exit Function
+        If g_iuOpen = 0 And IuStoreBytes(ops[k].op) > 0 Then
+            IuEndArg(VarPtr(ops[k]), k, home)
+            home = home + IuStoreBytes(ops[k].op)
+            If home >= size Then Exit For
+        Else
+            IuNoteKind(ops[k].op)
+            IuInner(VarPtr(ops[k]))
+        End If
+    Next
+    If g_iuBad = 0 And home = size Then IuSplit = k
+End Function
+
+' 引数の中の分岐が、その引数の中だけで閉じているか
+Function IuJumpsIn(ops As *IrOp, a As Long) As Long
+    Dim i As Long, t As Long
+    IuJumpsIn = 0
+    For i = g_iuFrom[a] To g_iuTo[a] - 1
+        If LxPrIsJump(ops[i].op) <> 0 Then
+            t = ops[i].arg1
+            t = g_ipLabAt[t]
+            If t < g_iuFrom[a] Or t >= g_iuTo[a] Then Exit Function
+        End If
+    Next
+    IuJumpsIn = 1
+End Function
+
+Function IuStartOk(ops As *IrOp, a As Long) As Long
+    Dim i As Long
+    i = IjNext(ops, g_iuFrom[a], g_iuTo[a])
+    IuStartOk = 0
+    If i < g_iuTo[a] Then IuStartOk = IuStarts(ops[i].op)
+    If IuJumpsIn(ops, a) = 0 Then IuStartOk = 0
+End Function
+
+' 種類 kind の引数の数
+Function IuCount(kind As Long) As Long
+    Dim a As Long
+    IuCount = 0
+    For a = 0 To g_iuN - 1
+        If g_iuKind[a] = kind Then IuCount = IuCount + 1
+    Next
+End Function
+
+' 後ろから評価しても結果が同じなら 1
+Function IuCanSwap(ops As *IrOp) As Long
+    Dim a As Long
+    IuCanSwap = 0
+    If g_iuN = 1 Then IuCanSwap = IuJumpsIn(ops, 0) : Exit Function
+    If IuCount(IU_ANY) > 1 Then Exit Function
+    If IuCount(IU_ANY) = 1 And IuCount(IU_READ) > 0 Then Exit Function
+    For a = 0 To g_iuN - 1
+        If IuStartOk(ops, a) = 0 Then Exit Function
+    Next
+    IuCanSwap = 1
+End Function
+
+Sub IuCopyStr(dst As *Byte, d As Long, src As *Byte, s As Long)
+    memcpy(VarPtr(dst[d * IR_STR_LEN]), VarPtr(src[s * IR_STR_LEN]), IR_STR_LEN)
+End Sub
+
+Sub IuCopyOp(dst As *IrOp, d As Long, src As *IrOp, s As Long)
+    dst[d].op = src[s].op
+    dst[d].arg1 = src[s].arg1
+    dst[d].arg2 = src[s].arg2
+    dst[d].strId = src[s].strId
+End Sub
+
+' 引数 a を写しから at へ書き、置く命令を push にする。次の場所を返す
+Function IuPutArg(list As *IrList, a As Long, base As Long, at As Long) As Long
+    Dim i As Long, ops As *IrOp
+    ops = list->ops
+    For i = g_iuFrom[a] To g_iuTo[a]
+        IuCopyOp(ops, at, g_iuOps, i - base)
+        IuCopyStr(list->strs, at, g_iuStrs, i - base)
+        at = at + 1
+    Next
+    If ops[at - 1].op = OP_STORE_RSP_DBL Then ops[at - 1].op = OP_PUSH_DBL Else ops[at - 1].op = OP_PUSH_RAX
+    IuPutArg = at
+End Function
+
+' sub esp（i）から最後の枠（e）までを、後ろの引数からの push に並べ替える
+Sub IuRewrite(list As *IrList, i As Long, e As Long)
+    Dim k As Long, a As Long, at As Long, ops As *IrOp
+    ops = list->ops
+    For k = i To e
+        IuCopyOp(g_iuOps, k - i, ops, k)
+        IuCopyStr(g_iuStrs, k - i, list->strs, k)
+    Next
+    ops[i].op = OP_NOP
+    at = i + 1
+    For a = g_iuN - 1 To 0 Step -1
+        at = IuPutArg(list, a, i, at)
+    Next
+    For k = i To e
+        If ops[k].op = OP_LABEL Then g_ipLabAt[ops[k].arg1] = k
+    Next
+End Sub
+
+Sub IuOne(list As *IrList, i As Long)
+    Dim e As Long, ops As *IrOp
+    ops = list->ops
+    If ops[i].op <> OP_SUB_RSP Then Exit Sub
+    e = IuSplit(ops, i, list->count, ops[i].arg1)
+    If e < 0 Then Exit Sub
+    If IuCanSwap(ops) <> 0 Then IuRewrite(list, i, e)
+End Sub
+
+' 後ろから見る（内側の呼び出しが先に push になる）
+Sub IuRun(list As *IrList)
+    Dim i As Long
+    g_iuOps = calloc(BytesN(IU_OPS_MAX + 2, SizeOf(IrOp)))
+    g_iuStrs = calloc(BytesN(IU_OPS_MAX + 2, IR_STR_LEN))
+    If g_iuOps <> NULL And g_iuStrs <> NULL Then
+        For i = list->count - 1 To 0 Step -1
+            IuOne(list, i)
+        Next
+    End If
+    If g_iuOps <> NULL Then free(g_iuOps)
+    If g_iuStrs <> NULL Then free(g_iuStrs)
+End Sub

@@ -70,6 +70,16 @@ Dim g_jkOff As Long            ' 1 なら使わない（比べる用）
 Dim g_jitTL As Long            ' 読む手続きの位置
 Dim g_jitTS As Long            ' 書く手続きの位置
 Dim g_jitCode0 As Long         ' 関数の機械語を置きはじめる位置
+' 大域のスロットごとの、型付き配列を読み書きする手続き（そのスロットが今さしているオブジェクト用）
+'   オブジェクトの番号と種類が同じかだけを確かめ、表は決まった場所から読む（番号から順にたどらないので速い）。
+'   ちがえば共通の手続き（g_jitTL / g_jitTS）へ。JitReset で作り直す
+Const JTS_MAX = 64
+Const JTS_SIZE = 256
+Dim g_jtsS[JTS_MAX] As Long    ' スロット
+Dim g_jtsSt[JTS_MAX] As Long   ' 0 = 読む、1 = 書く
+Dim g_jtsAt[JTS_MAX] As Long   ' 手続きの位置
+Dim g_jtsN As Long
+Dim g_jitSpec0 As Long         ' この手続きを置く場所の先頭（JTS_MAX × JTS_SIZE バイト）
 ' 呼び出しと戻りの共通の手続き（JitInit が作る）
 Dim g_jitCP As Long            ' 呼ぶ前に調べる: edx = 関数のスロット、eax = 引数の数 → eax = 0 なら r13・rcx などを決めた
 Dim g_jitCQ As Long            ' 呼ぶ: rax = pc+1 と a（上の 32 ビット）。呼ばれた関数が戻ると、ふつうに戻ってくる
@@ -158,6 +168,7 @@ Sub JBailIf(cc As Long, pc As Long)
     JJcc(cc, 1, pc)
 End Sub
 
+Const CC_O = 0
 Const CC_E = 4
 Const CC_NE = 5
 Const CC_A = 7
@@ -383,18 +394,17 @@ Sub JToI32(x As Long, dst As Long, pc As Long)
             Exit Sub
         End If
     End If
-    JB2(&H49, &HBB)
-    JQ(g_jitI64Min)                     ' mov r11, 8000000000000000h
+    ' 範囲の外なら 8000000000000000h。それから 1 を引くと桁があふれる（OF）のは、この値だけ
     If dst = 9 Then
         JB4(&HF2, &H4C, &H0F, &H2C)
         JB(&HC8 Or x)                   ' cvttsd2si r9, xmmX
-        JB3(&H4D, &H39, &HD9)           ' cmp r9, r11
+        JB4(&H49, &H83, &HF9, &H01)     ' cmp r9, 1
     Else
         JB4(&HF2, &H48, &H0F, &H2C)
         JB(&HC0 Or (dst << 3) Or x)     ' cvttsd2si rdst, xmmX
-        JB3(&H4C, &H39, &HD8 Or dst)    ' cmp rdst, r11
+        JB4(&H48, &H83, &HF8 Or dst, &H01)  ' cmp rdst, 1
     End If
-    JBailIf(CC_E, pc)
+    JBailIf(CC_O, pc)
 End Sub
 
 ' 後ろへ飛ぶとき: g_jsTop を戻し、g_jsSteps を数え、g_jsStepLim を越えれば pc で降りる
@@ -498,33 +508,6 @@ Sub JIndex(d As Long, e As Long, pc As Long)
     End If
 End Sub
 
-' 大域のセル cell のオブジェクトを調べ、r10 = 中身の先頭、r11d = 種類にする（r8d は添字）
-Sub JTypedBase(cell As Long, pc As Long)
-    Dim s As Long
-    s = g_vmCellSlot[cell]
-    If s = 0 Then
-        JBail(pc)
-        Exit Sub
-    End If
-    JMovRax(JAddrSK(s))
-    JB3(&H83, &H38, JV_OBJ)
-    JBailIf(CC_NE, pc)
-    JMovRax(VarPtr(JsSR[s]))
-    JB2(&H8B, &H00)                         ' mov eax, [rax]（オブジェクトの番号）
-    JMovRcx(VarPtr(JsOKind[0]))
-    JB4(&H44, &H8B, &H1C, &H81)             ' mov r11d, [rcx+rax*4]
-    JMovRcx(VarPtr(JsOLen[0]))
-    JB4(&H44, &H3B, &H04, &H81)             ' cmp r8d, [rcx+rax*4]
-    JBailIf(CC_AE, pc)
-    JMovRcx(VarPtr(JsOAux[0]))
-    JB3(&H8B, &H14, &H81)                   ' mov edx, [rcx+rax*4]
-    JMovRcx(VarPtr(JsOPtr[0]))
-    JB4(&H4C, &H8B, &H14, &HD1)             ' mov r10, [rcx+rdx*8]
-    JMovRcx(VarPtr(JsOOff[0]))
-    JB4(&H48, &H63, &H14, &H81)             ' movsxd rdx, [rcx+rax*4]
-    JB3(&H49, &H01, &HD2)                   ' add r10, rdx
-End Sub
-
 ' 型ごとに分かれて、終わりで合流する場所を直す
 Sub JPatchHere(at As Long)
     Dim rel As Long
@@ -544,7 +527,7 @@ Sub JLdxg(pc As Long)
         JBail(pc)
         Exit Sub
     End If
-    JCallTyped(s, g_jitTL, pc)
+    JCallTyped(s, JTypedAt(s, 0), pc)
     JStore(g_vmA[pc], VT_NUM, pc)
 End Sub
 
@@ -559,7 +542,7 @@ Sub JStxg(pc As Long)
         JBail(pc)
         Exit Sub
     End If
-    JCallTyped(s, g_jitTS, pc)
+    JCallTyped(s, JTypedAt(s, 1), pc)
 End Sub
 
 Sub JMov(pc As Long)
@@ -1445,6 +1428,8 @@ Sub JitInit()
     g_jitRT = g_jitN
     JRetThunk()
     g_jitN = (g_jitN + 15) And (Not 15)
+    g_jitSpec0 = g_jitN
+    g_jitN = g_jitN + JTS_MAX * JTS_SIZE
     g_jitCode0 = g_jitN
     g_jitOn = 1
 End Sub
@@ -1777,6 +1762,91 @@ Function JPack(lo As Long, hi As Long) As Int64
     JPack = q Or w
 End Function
 
+' スロット s を読む（st = 0）・書く（st = 1）手続きの位置。今の値が型付き配列なら、そのための手続きを作る
+Function JTypedAt(s As Long, st As Long) As Long
+    Dim i As Long, o As Long, k As Long, save As Long, gen As Long, fail As Long
+    gen = g_jitTL
+    If st Then gen = g_jitTS
+    JTypedAt = gen
+    For i = 0 To g_jtsN - 1
+        If g_jtsS[i] = s And g_jtsSt[i] = st Then
+            JTypedAt = g_jtsAt[i]
+            Exit Function
+        End If
+    Next i
+    If g_jtsN >= JTS_MAX Then Exit Function
+    If JsSK[s] <> JV_OBJ Then Exit Function
+    o = JsSR[s]
+    k = JsOKind[o]
+    If k <> JO_I32 And k <> JO_BYTES And k <> JO_F64 Then Exit Function
+    save = g_jitN
+    g_jitN = g_jitSpec0 + g_jtsN * JTS_SIZE
+    g_jtsS[g_jtsN] = s
+    g_jtsSt[g_jtsN] = st
+    g_jtsAt[g_jtsN] = g_jitN
+    JTypedAt = g_jitN
+    ' 同じオブジェクト・同じ種類か（ちがえば共通の手続きへ）
+    JMovRax(JAddrSK(s))
+    JB3(&H83, &H38, JV_OBJ)                 ' cmp dword [rax], JV_OBJ
+    JB2(&H0F, &H85)
+    JD(gen - (g_jitN + 4))
+    JMovRax(VarPtr(JsSR[s]))
+    JB2(&H81, &H38)
+    JD(o)                                   ' cmp dword [rax], o
+    JB2(&H0F, &H85)
+    JD(gen - (g_jitN + 4))
+    JMovRax(VarPtr(JsOKind[o]))
+    JB3(&H83, &H38, k)                      ' cmp dword [rax], 種類
+    JB2(&H0F, &H85)
+    JD(gen - (g_jitN + 4))
+    ' 長さ
+    JMovRax(VarPtr(JsOLen[o]))
+    JB3(&H44, &H3B, &H00)                   ' cmp r8d, [rax]
+    JB2(&H0F, &H83)
+    fail = g_jitN
+    JD(0)                                   ' jae 失敗
+    ' r10 = 中身の先頭
+    JMovRax(VarPtr(JsOAux[o]))
+    JB3(&H48, &H63, &H00)                   ' movsxd rax, [rax]
+    JMovRcx(VarPtr(JsOPtr[0]))
+    JB4(&H4C, &H8B, &H14, &HC1)             ' mov r10, [rcx+rax*8]
+    JMovRax(VarPtr(JsOOff[o]))
+    JB3(&H48, &H63, &H00)                   ' movsxd rax, [rax]
+    JB3(&H49, &H01, &HC2)                   ' add r10, rax
+    If k = JO_I32 Then
+        If st = 0 Then
+            JB4(&H43, &H8B, &H04, &H82)     ' mov eax, [r10+r8*4]
+            JB4(&HF2, &H0F, &H2A, &HC0)     ' cvtsi2sd xmm0, eax
+        Else
+            JB4(&H47, &H89, &H0C, &H82)     ' mov [r10+r8*4], r9d
+        End If
+    ElseIf k = JO_BYTES Then
+        If st = 0 Then
+            JB4(&H43, &H0F, &HB6, &H04)
+            JB(&H02)                        ' movzx eax, byte [r10+r8]
+            JB4(&HF2, &H0F, &H2A, &HC0)
+        Else
+            JB4(&H47, &H88, &H0C, &H02)     ' mov [r10+r8], r9b
+        End If
+    Else
+        If st = 0 Then
+            JB4(&HF2, &H43, &H0F, &H10)
+            JB2(&H04, &HC2)                 ' movsd xmm0, [r10+r8*8]
+        Else
+            JB4(&HF2, &H43, &H0F, &H11)
+            JB2(&H04, &HC2)                 ' movsd [r10+r8*8], xmm0
+        End If
+    End If
+    JB2(&H31, &HC0)                         ' xor eax, eax
+    JB(&HC3)
+    JPatchHere(fail)
+    JB(&HB8)
+    JD(1)                                   ' mov eax, 1
+    JB(&HC3)
+    g_jtsN = g_jtsN + 1
+    g_jitN = save
+End Function
+
 ' 共通の手続き（g_jitMem の位置 at）を call し、eax <> 0 なら pc で降りる
 Sub JCallTyped(slot As Long, at As Long, pc As Long)
     JB(&HBA)
@@ -1792,6 +1862,7 @@ Sub JitReset()
     If g_jitOn = 0 Then Exit Sub
     RtlFillMemory(g_jitPcOff, (VM_CODE + 2) * 4, 0)
     g_jitN = g_jitCode0
+    g_jtsN = 0
     g_jitFull = 0
 End Sub
 
