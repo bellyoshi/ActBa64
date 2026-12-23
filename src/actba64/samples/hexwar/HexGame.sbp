@@ -1,0 +1,389 @@
+' ============================================================
+' HexGame.sbp - 六角マップ戦略ゲームの状態と規則
+'
+' 部隊は番号 0〜HEX_UMAX で持つ。兵力 hp が 0 の番号は空き。
+' 軍は 0 = 青（人）、1 = 赤（コンピューター）。
+' ============================================================
+
+Const HEX_UMAX = 63
+Const HEX_HP = 10               ' 兵力の上限
+Const HEX_INCOME = 100          ' 拠点 1 つの収入（手番の初めに入る）
+Const HEX_HEAL = 2              ' 自分の拠点で手番を迎えたときの補充
+Const HEX_FAR = 9999
+
+' 部隊の様子
+Const HX_READY = 0              ' まだ動いていない
+Const HX_MOVED = 1              ' 動いた（隣なら攻められる）
+Const HX_DONE = 2               ' 行動が終わった
+
+Class HexGame
+Public
+    terr[HEX_LAST] As Long      ' 地形（HT_*）
+    owner[HEX_LAST] As Long     ' 拠点の持ち主（HS_*）
+    cap[HEX_LAST] As Long       ' 占領までの残り
+    unitAt[HEX_LAST] As Long    ' いる部隊の番号（-1 = いない）
+    reach[HEX_LAST] As Long     ' CalcReach の結果（使う移動力。HEX_FAR = 行けない）
+    dist[HEX_LAST] As Long      ' CalcDist の結果（目標までの移動力）
+
+    kind[HEX_UMAX] As Long
+    side[HEX_UMAX] As Long
+    hp[HEX_UMAX] As Long
+    cell[HEX_UMAX] As Long
+    state[HEX_UMAX] As Long
+
+    money[1] As Long
+    turnNo As Long              ' 何ターン目か（1 から）
+    turnSide As Long            ' 手番の軍
+    winner As Long              ' 勝った軍（HS_NONE = まだ）
+
+    fxCell[1] As Long           ' 最後の戦闘のマス（0 = 攻めた側、1 = 守った側）
+    fxDmg[1] As Long            ' そのとき受けた損害
+
+    Sub HexGame()
+        NewGame()
+    End Sub
+
+    ' ---- 初めの配置 ----
+
+    Sub NewGame()
+        ClearUnits()
+        SetupMap()
+        SetupSide(HS_BLUE)
+        SetupSide(HS_RED)
+        turnNo = 1
+        turnSide = HS_BLUE
+        winner = HS_NONE
+        ClearFx()
+    End Sub
+
+    ' ---- 調べる ----
+
+    ' マス c にいる軍（いなければ HS_NONE）
+    Function SideAt(c As Long) As Long
+        SideAt = HS_NONE
+        If unitAt[c] >= 0 Then SideAt = side[unitAt[c]]
+    End Function
+
+    Function IsBase(c As Long) As Long
+        IsBase = (terr[c] >= HT_CITY)
+    End Function
+
+    ' 軍 s がマス c で部隊を作れるか（お金は見ない）
+    Function CanBuildAt(s As Long, c As Long) As Long
+        CanBuildAt = (terr[c] >= HT_FACTORY And owner[c] = s And unitAt[c] < 0)
+    End Function
+
+    ' 軍 s から見て、マス c が敵の隣か（ZOC。入ったらそこで止まる）
+    Function InZoc(s As Long, c As Long) As Long
+        Dim d As Long, n As Long
+        InZoc = 0
+        For d = 0 To 5
+            n = HexNext(c, d)
+            If n >= 0 Then
+                If SideAt(n) = 1 - s Then InZoc = 1
+            End If
+        Next
+    End Function
+
+    ' 部隊 u が部隊 v を今の位置から攻められるか
+    Function CanAttack(u As Long, v As Long) As Long
+        CanAttack = 0
+        If side[u] = side[v] Or state[u] = HX_DONE Then Exit Function
+        If kind[u] = HU_GUN And state[u] = HX_MOVED Then Exit Function
+        CanAttack = HexInRange(kind[u], HexDist(cell[u], cell[v]))
+    End Function
+
+    ' 直前の CalcReach で、マス c に止まれるか
+    Function CanStop(c As Long) As Long
+        CanStop = (reach[c] < HEX_FAR And (unitAt[c] < 0 Or reach[c] = 0))
+    End Function
+
+    ' 軍 s の部隊の数（k が負なら全兵種）
+    Function CountUnits(s As Long, k As Long) As Long
+        Dim u As Long, n As Long
+        For u = 0 To HEX_UMAX
+            If hp[u] > 0 And side[u] = s And (k < 0 Or kind[u] = k) Then n = n + 1
+        Next
+        CountUnits = n
+    End Function
+
+    Function CountBases(s As Long) As Long
+        Dim c As Long, n As Long
+        For c = 0 To HEX_LAST
+            If owner[c] = s Then n = n + 1
+        Next
+        CountBases = n
+    End Function
+
+    ' ---- 移動 ----
+
+    ' 部隊 u の行ける範囲を reach に入れる。変わるマスが無くなるまで広げる
+    Sub CalcReach(u As Long)
+        Dim c As Long
+        For c = 0 To HEX_LAST
+            reach[c] = HEX_FAR
+        Next
+        reach[cell[u]] = 0
+        While ReachPass(u) <> 0
+        Wend
+    End Sub
+
+    ' 目標 goal までの移動力を dist に入れる（部隊と ZOC は見ない）
+    Sub CalcDist(k As Long, goal As Long)
+        Dim c As Long
+        For c = 0 To HEX_LAST
+            dist[c] = HEX_FAR
+        Next
+        dist[goal] = 0
+        While DistPass(k) <> 0
+        Wend
+    End Sub
+
+    Sub MoveUnit(u As Long, c As Long)
+        ClearFx()
+        PlaceUnit(u, c)
+        state[u] = HX_MOVED
+    End Sub
+
+    ' 動かす前のマス c へ戻す
+    Sub UndoMove(u As Long, c As Long)
+        PlaceUnit(u, c)
+        state[u] = HX_READY
+    End Sub
+
+    Sub FinishUnit(u As Long)
+        state[u] = HX_DONE
+    End Sub
+
+    ' ---- 戦闘 ----
+
+    ' 兵力 h の u が v へ与える損害（v の兵力まで）
+    Function HitOf(u As Long, h As Long, v As Long) As Long
+        HitOf = HexMin(HexDamage(kind[u], h, kind[v], terr[cell[v]]), hp[v])
+    End Function
+
+    ' u が v を攻めたときに v から受ける反撃（撃てない・全滅なら 0）
+    Function CounterOf(u As Long, v As Long) As Long
+        Dim h As Long
+        h = hp[v] - HitOf(u, hp[u], v)
+        CounterOf = 0
+        If h <= 0 Then Exit Function
+        If HexInRange(kind[v], HexDist(cell[u], cell[v])) = 0 Then Exit Function
+        CounterOf = HitOf(v, h, u)
+    End Function
+
+    Sub Attack(u As Long, v As Long)
+        fxCell[0] = cell[u]
+        fxCell[1] = cell[v]
+        fxDmg[0] = CounterOf(u, v)
+        fxDmg[1] = HitOf(u, hp[u], v)
+        state[u] = HX_DONE
+        Hurt(u, fxDmg[0])
+        Hurt(v, fxDmg[1])
+        CheckWiped()
+    End Sub
+
+    Sub ClearFx()
+        fxCell[0] = -1
+        fxCell[1] = -1
+    End Sub
+
+    ' ---- 生産 ----
+
+    ' 手番の軍がマス c で兵種 k を作る。作れたら 1（動けるのは次の手番から）
+    Function Build(k As Long, c As Long) As Long
+        Dim u As Long
+        Build = 0
+        If CanBuildAt(turnSide, c) = 0 Or money[turnSide] < HexUnitCost(k) Then Exit Function
+        u = AddUnit(k, turnSide, c)
+        If u < 0 Then Exit Function
+        state[u] = HX_DONE
+        money[turnSide] = money[turnSide] - HexUnitCost(k)
+        Build = 1
+    End Function
+
+    ' ---- 手番 ----
+
+    Sub EndTurn()
+        ClearFx()
+        CaptureAll()
+        If winner <> HS_NONE Then Exit Sub
+        turnSide = 1 - turnSide
+        If turnSide = HS_BLUE Then turnNo = turnNo + 1
+        StartTurn()
+    End Sub
+
+Private
+    Sub ClearUnits()
+        Dim i As Long
+        For i = 0 To HEX_UMAX
+            hp[i] = 0
+        Next
+        For i = 0 To HEX_LAST
+            unitAt[i] = -1
+        Next
+    End Sub
+
+    Sub SetupMap()
+        Dim c As Long
+        For c = 0 To HEX_LAST
+            terr[c] = HexMapTerr(c Mod HEX_W, c \ HEX_W)
+            owner[c] = HS_NONE
+            cap[c] = CapMax(c)
+        Next
+    End Sub
+
+    ' 軍 s の拠点と初めの部隊。青は赤を 180 度回した位置
+    Sub SetupSide(s As Long)
+        money[s] = 200
+        owner[SideCell(s, 14, 0)] = s
+        owner[SideCell(s, 12, 0)] = s
+        AddUnit(HU_INF, s, SideCell(s, 12, 1))
+        AddUnit(HU_INF, s, SideCell(s, 11, 0))
+        AddUnit(HU_CAR, s, SideCell(s, 11, 2))
+        AddUnit(HU_TANK, s, SideCell(s, 12, 2))
+    End Sub
+
+    ' 赤から見た (x, y) を、軍 s のマスに
+    Function SideCell(s As Long, x As Long, y As Long) As Long
+        SideCell = HexCell(x, y)
+        If s = HS_BLUE Then SideCell = HexCell(HEX_W - 1 - (y And 1) - x, HEX_H - 1 - y)
+    End Function
+
+    ' 占領にいる値（首都は 2 倍）
+    Function CapMax(c As Long) As Long
+        CapMax = HEX_HP
+        If terr[c] = HT_HQ Then CapMax = HEX_HP * 2
+    End Function
+
+    ' 空いている番号に部隊を作る。いっぱいなら -1
+    Function AddUnit(k As Long, s As Long, c As Long) As Long
+        Dim u As Long
+        u = FreeUnit()
+        AddUnit = u
+        If u < 0 Then Exit Function
+        kind[u] = k
+        side[u] = s
+        hp[u] = HEX_HP
+        cell[u] = c : state[u] = HX_READY : unitAt[c] = u
+    End Function
+
+    Function FreeUnit() As Long
+        Dim u As Long
+        FreeUnit = -1
+        For u = HEX_UMAX To 0 Step -1
+            If hp[u] <= 0 Then FreeUnit = u
+        Next
+    End Function
+
+    Sub PlaceUnit(u As Long, c As Long)
+        unitAt[cell[u]] = -1
+        cell[u] = c
+        unitAt[c] = u
+    End Sub
+
+    ' reach を 1 回り広げる。変わったマスがあれば 1
+    Function ReachPass(u As Long) As Long
+        Dim c As Long, r As Long
+        For c = 0 To HEX_LAST
+            If reach[c] < HEX_FAR Then
+                If c = cell[u] Or InZoc(side[u], c) = 0 Then r = r Or ReachFrom(u, c)
+            End If
+        Next
+        ReachPass = r
+    End Function
+
+    Function ReachFrom(u As Long, c As Long) As Long
+        Dim d As Long, n As Long, r As Long
+        For d = 0 To 5
+            n = HexNext(c, d)
+            If n >= 0 Then r = r Or ReachStep(u, n, reach[c])
+        Next
+        ReachFrom = r
+    End Function
+
+    ' 移動力 used を使った隣のマスから n へ入る。味方は通れるが、敵は通れない
+    Function ReachStep(u As Long, n As Long, used As Long) As Long
+        Dim v As Long
+        ReachStep = 0
+        v = used + HexTerrCost(kind[u], terr[n])
+        If v > HexUnitMove(kind[u]) Or v >= reach[n] Then Exit Function
+        If SideAt(n) = 1 - side[u] Then Exit Function
+        reach[n] = v
+        ReachStep = 1
+    End Function
+
+    Function DistPass(k As Long) As Long
+        Dim c As Long, r As Long
+        For c = 0 To HEX_LAST
+            If dist[c] < HEX_FAR Then r = r Or DistFrom(k, c)
+        Next
+        DistPass = r
+    End Function
+
+    ' 目標から逆にたどるので、出ていくマス c のコストを足す
+    Function DistFrom(k As Long, c As Long) As Long
+        Dim d As Long, n As Long, r As Long
+        For d = 0 To 5
+            n = HexNext(c, d)
+            If n >= 0 Then r = r Or DistStep(k, n, dist[c] + HexTerrCost(k, terr[c]))
+        Next
+        DistFrom = r
+    End Function
+
+    Function DistStep(k As Long, n As Long, v As Long) As Long
+        DistStep = 0
+        If HexTerrCost(k, terr[n]) = HEX_NOWAY Or v >= dist[n] Then Exit Function
+        dist[n] = v
+        DistStep = 1
+    End Function
+
+    ' 損害 n を受ける。兵力が無くなれば盤から消える
+    Sub Hurt(u As Long, n As Long)
+        hp[u] = hp[u] - n
+        If hp[u] <= 0 Then unitAt[cell[u]] = -1
+    End Sub
+
+    ' 部隊が 1 つも無くなった軍は負け
+    Sub CheckWiped()
+        If CountUnits(HS_BLUE, -1) = 0 Then winner = HS_RED
+        If CountUnits(HS_RED, -1) = 0 Then winner = HS_BLUE
+    End Sub
+
+    ' 手番の終わり。相手の拠点にいる歩兵が占領を進め、いなくなった拠点は元へ戻る
+    Sub CaptureAll()
+        Dim c As Long
+        For c = 0 To HEX_LAST
+            If IsBase(c) Then
+                If IsCapturing(c) = 0 Then cap[c] = CapMax(c)
+                If IsCapturing(c) And SideAt(c) = turnSide Then CaptureStep(c)
+            End If
+        Next
+    End Sub
+
+    Function IsCapturing(c As Long) As Long
+        IsCapturing = 0
+        If unitAt[c] < 0 Then Exit Function
+        IsCapturing = (kind[unitAt[c]] = HU_INF And SideAt(c) <> owner[c])
+    End Function
+
+    Sub CaptureStep(c As Long)
+        cap[c] = cap[c] - hp[unitAt[c]]
+        If cap[c] > 0 Then Exit Sub
+        owner[c] = turnSide
+        cap[c] = CapMax(c)
+        If terr[c] = HT_HQ Then winner = turnSide
+    End Sub
+
+    ' 手番の初め。収入・補充をして、部隊を動けるようにする
+    Sub StartTurn()
+        Dim u As Long
+        money[turnSide] = money[turnSide] + CountBases(turnSide) * HEX_INCOME
+        For u = 0 To HEX_UMAX
+            If hp[u] > 0 And side[u] = turnSide Then
+                state[u] = HX_READY
+                If owner[cell[u]] = turnSide Then hp[u] = HexMin(hp[u] + HEX_HEAL, HEX_HP)
+            End If
+        Next
+    End Sub
+End Class

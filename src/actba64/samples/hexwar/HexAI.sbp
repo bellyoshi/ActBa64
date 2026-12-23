@@ -1,0 +1,181 @@
+' ============================================================
+' HexAI.sbp - コンピューターの手（手番の軍を 1 部隊ずつ動かす）
+'
+' 行けるマスと攻められる相手の組み合わせすべてに点を付けて、一番よいものを選ぶ。
+'   点 = 与える損害の値打ち - 受ける反撃の値打ち - 目標までの遠さ + 地形・占領
+' ============================================================
+
+Dim g_aiBest As Long            ' 今まで見た一番よい点
+Dim g_aiCell As Long            ' そのとき止まるマス
+Dim g_aiTarget As Long          ' そのとき攻める部隊（-1 = 攻めない）
+
+' 1 部隊動かすか、1 つ生産する。することが無ければ 0（呼んだ側が EndTurn する）
+Function HexAiStep(ByRef g As HexGame) As Long
+    Dim u As Long
+    u = HexAiNextUnit(g)
+    HexAiStep = 1
+    If u >= 0 Then HexAiAct(g, u) Else HexAiStep = HexAiBuild(g)
+End Function
+
+' まだ動いていない部隊（先に作った番号から）。無ければ -1
+Function HexAiNextUnit(ByRef g As HexGame) As Long
+    Dim u As Long
+    HexAiNextUnit = -1
+    For u = HEX_UMAX To 0 Step -1
+        If g.hp[u] > 0 And g.side[u] = g.turnSide And g.state[u] <> HX_DONE Then HexAiNextUnit = u
+    Next
+End Function
+
+Sub HexAiAct(ByRef g As HexGame, u As Long)
+    g.CalcReach(u)
+    g.CalcDist(g.kind[u], HexAiGoal(g, u))
+    HexAiSearch(g, u)
+    If g_aiCell <> g.cell[u] Then g.MoveUnit(u, g_aiCell)
+    If g_aiTarget >= 0 Then g.Attack(u, g_aiTarget)
+    g.FinishUnit(u)
+End Sub
+
+' ---- 目標 ----
+
+' 首都の近くに敵の歩兵がいればそこ、歩兵は近い拠点、ほかは近い敵
+Function HexAiGoal(ByRef g As HexGame, u As Long) As Long
+    Dim c As Long
+    c = HexAiThreat(g)
+    If c < 0 And g.kind[u] = HU_INF Then c = HexAiNearBase(g, u)
+    If c < 0 Then c = HexAiNearEnemy(g, u)
+    If c < 0 Then c = g.cell[u]
+    HexAiGoal = c
+End Function
+
+' 自分の首都から 3 マス以内の敵の歩兵のマス。いなければ -1
+Function HexAiThreat(ByRef g As HexGame) As Long
+    Dim v As Long, h As Long
+    HexAiThreat = -1
+    h = HexAiHq(g, g.turnSide)
+    For v = 0 To HEX_UMAX
+        If g.hp[v] > 0 And g.side[v] <> g.turnSide And g.kind[v] = HU_INF Then
+            If HexDist(g.cell[v], h) <= 3 Then HexAiThreat = g.cell[v]
+        End If
+    Next
+End Function
+
+Function HexAiHq(ByRef g As HexGame, s As Long) As Long
+    Dim c As Long
+    HexAiHq = 0
+    For c = 0 To HEX_LAST
+        If g.terr[c] = HT_HQ And g.owner[c] = s Then HexAiHq = c
+    Next
+End Function
+
+' 近い、自分のでない拠点。ほかの味方がいる所は後回し
+Function HexAiNearBase(ByRef g As HexGame, u As Long) As Long
+    Dim c As Long, v As Long, best As Long
+    best = HEX_FAR
+    HexAiNearBase = -1
+    For c = 0 To HEX_LAST
+        v = HexDist(g.cell[u], c)
+        If g.SideAt(c) = g.side[u] And v > 0 Then v = v + 20
+        If g.IsBase(c) And g.owner[c] <> g.side[u] And v < best Then best = v : HexAiNearBase = c
+    Next
+End Function
+
+Function HexAiNearEnemy(ByRef g As HexGame, u As Long) As Long
+    Dim w As Long, v As Long, best As Long
+    best = HEX_FAR
+    HexAiNearEnemy = -1
+    For w = 0 To HEX_UMAX
+        v = HexDist(g.cell[u], g.cell[w])
+        If g.hp[w] > 0 And g.side[w] <> g.side[u] And v < best Then best = v : HexAiNearEnemy = g.cell[w]
+    Next
+End Function
+
+' ---- 点を付ける ----
+
+Sub HexAiSearch(ByRef g As HexGame, u As Long)
+    Dim c As Long
+    g_aiBest = -999999
+    g_aiCell = g.cell[u]
+    g_aiTarget = -1
+    For c = 0 To HEX_LAST
+        If g.CanStop(c) Then HexAiTryCell(g, u, c)
+    Next
+End Sub
+
+' マス c に止まる手を、攻めない場合と、それぞれの敵を攻める場合で比べる
+Sub HexAiTryCell(ByRef g As HexGame, u As Long, c As Long)
+    Dim v As Long, p As Long
+    p = HexAiCellScore(g, u, c)
+    HexAiTake(p, c, -1)
+    If g.kind[u] = HU_GUN And c <> g.cell[u] Then Exit Sub
+    For v = 0 To HEX_UMAX
+        If g.hp[v] > 0 And g.side[v] <> g.side[u] Then HexAiTryHit(g, u, c, v, p)
+    Next
+End Sub
+
+Sub HexAiTryHit(ByRef g As HexGame, u As Long, c As Long, v As Long, p As Long)
+    If HexInRange(g.kind[u], HexDist(c, g.cell[v])) = 0 Then Exit Sub
+    HexAiTake(p + HexAiHitScore(g, u, c, v), c, v)
+End Sub
+
+Sub HexAiTake(p As Long, c As Long, v As Long)
+    If p <= g_aiBest Then Exit Sub
+    g_aiBest = p
+    g_aiCell = c
+    g_aiTarget = v
+End Sub
+
+Function HexAiCellScore(ByRef g As HexGame, u As Long, c As Long) As Long
+    Dim p As Long
+    p = HexTerrDef(g.terr[c]) \ 4 - HexMin(g.dist[c], 200) * 3
+    If g.IsBase(c) And g.owner[c] <> g.side[u] And g.kind[u] = HU_INF Then p = p + 80
+    If g.terr[c] >= HT_FACTORY And g.owner[c] = g.side[u] Then p = p - 15    ' 生産の邪魔をしない
+    HexAiCellScore = p
+End Function
+
+' 兵力 1 の値打ち
+Function HexAiWorth(k As Long) As Long
+    HexAiWorth = 4 + HexUnitCost(k) \ 60
+End Function
+
+' マス c から v を攻める点。反撃はマス c の地形で受ける
+Function HexAiHitScore(ByRef g As HexGame, u As Long, c As Long, v As Long) As Long
+    Dim n As Long, h As Long, p As Long
+    n = g.HitOf(u, g.hp[u], v)
+    h = g.hp[v] - n
+    p = n * HexAiWorth(g.kind[v])
+    If h = 0 Then p = p + 30
+    If g.IsBase(g.cell[v]) And g.kind[v] = HU_INF Then p = p + 20
+    If h > 0 And HexInRange(g.kind[v], HexDist(c, g.cell[v])) Then p = p - HexAiBack(g, u, c, v, h)
+    HexAiHitScore = p
+End Function
+
+Function HexAiBack(ByRef g As HexGame, u As Long, c As Long, v As Long, h As Long) As Long
+    Dim n As Long
+    n = HexMin(HexDamage(g.kind[v], h, g.kind[u], g.terr[c]), g.hp[u])
+    HexAiBack = n * HexAiWorth(g.kind[u])
+End Function
+
+' ---- 生産 ----
+
+' 空いている工場・首都で 1 つ作る。作れなければ 0
+Function HexAiBuild(ByRef g As HexGame) As Long
+    Dim c As Long, k As Long
+    HexAiBuild = 0
+    k = HexAiChoose(g)
+    If k < 0 Then Exit Function
+    For c = 0 To HEX_LAST
+        If g.CanBuildAt(g.turnSide, c) Then HexAiBuild = g.Build(k, c) : Exit Function
+    Next
+End Function
+
+' 歩兵を 3 つそろえてから、戦車 2 に砲兵 1 の割合で作る。-1 = お金をためる
+Function HexAiChoose(ByRef g As HexGame) As Long
+    Dim tanks As Long, guns As Long, k As Long
+    tanks = g.CountUnits(g.turnSide, HU_TANK)
+    guns = g.CountUnits(g.turnSide, HU_GUN)
+    k = HU_TANK
+    If tanks > guns * 2 Then k = HU_GUN
+    If g.CountUnits(g.turnSide, HU_INF) < 3 Then k = HU_INF
+    If g.money[g.turnSide] < HexUnitCost(k) Then k = -1
+    HexAiChoose = k
+End Function
