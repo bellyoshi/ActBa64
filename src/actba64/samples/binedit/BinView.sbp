@@ -1,0 +1,221 @@
+' 表示: 1 行に「番地 / 16 進 16 バイト / 文字」。上に見出し、下に状態の行
+'
+' 桁（文字の幅で数える）: 番地 0-7、16 進 10-58（8 バイトごとに 1 桁あける）、文字 60-75
+
+Const COL_HEX = 10
+Const COL_ASC = 60
+Const COL_ALL = 77
+Const RGB_TEXT = &H00202020         ' COLORREF は &H00BBGGRR
+Const RGB_ADDR = &H00A06030
+Const RGB_BAR = &H00EEE8E4
+Const RGB_CUR = &H00D06000
+Const RGB_SUB = &H00F4D8B8
+
+Dim g_font As HFONT
+Dim g_cw As Long                    ' 1 文字の幅と高さ
+Dim g_ch As Long
+Dim g_top As Long                   ' いちばん上に見えている行
+
+Sub ViewInit(hWnd As HWND)
+    Dim hdc As HDC, sz As SIZE, old As HANDLE
+    g_font = CreateFont(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, SHIFTJIS_CHARSET, 0, 0, 0, FIXED_PITCH Or FF_MODERN, "ＭＳ ゴシック")
+    hdc = GetDC(hWnd)
+    old = SelectObject(hdc, g_font)
+    GetTextExtentPoint32(hdc, "0", 1, sz)
+    g_cw = sz.cx
+    g_ch = sz.cy + 4
+    SelectObject(hdc, old)
+    ReleaseDC(hWnd, hdc)
+End Sub
+
+' 位置の計算
+
+' 見えるデータの行数（見出しと状態の行を除く）
+Function ViewRows() As Long
+    Dim rc As RECT
+    GetClientRect(g_hWnd, rc)
+    ViewRows = rc.bottom \ g_ch - 2
+    If ViewRows < 1 Then ViewRows = 1
+End Function
+
+' 全部の行数。末尾に足す場所があるので size ちょうどの位置も数える
+Function ViewTotal() As Long
+    ViewTotal = g_size \ 16 + 1
+End Function
+
+Function HexCol(i As Long) As Long
+    HexCol = COL_HEX + i * 3
+    If i >= 8 Then HexCol = HexCol + 1
+End Function
+
+' スクロール
+
+Sub ViewScrollTo(top As Long)
+    Dim maxTop As Long
+    maxTop = ViewTotal() - ViewRows()
+    If top > maxTop Then top = maxTop
+    If top < 0 Then top = 0
+    g_top = top
+    ViewUpdate()
+End Sub
+
+' カーソルが見えるところまで動かす
+Sub ViewShowCursor()
+    Dim r As Long, top As Long
+    r = g_cur \ 16
+    top = g_top
+    If r < top Then top = r
+    If r >= top + ViewRows() Then top = r - ViewRows() + 1
+    ViewScrollTo(top)
+End Sub
+
+Sub ViewUpdate()
+    Dim si As SCROLLINFO
+    si.cbSize = SizeOf(SCROLLINFO)
+    si.fMask = SIF_RANGE Or SIF_PAGE Or SIF_POS Or SIF_DISABLENOSCROLL
+    si.nMin = 0
+    si.nMax = ViewTotal() - 1
+    si.nPage = ViewRows()
+    si.nPos = g_top
+    SetScrollInfo(g_hWnd, SB_VERT, si, TRUE)
+    InvalidateRect(g_hWnd, 0, FALSE)
+End Sub
+
+Sub ViewOnScroll(code As Long)
+    Dim si As SCROLLINFO
+    If code = SB_LINEUP Then ViewScrollTo(g_top - 1)
+    If code = SB_LINEDOWN Then ViewScrollTo(g_top + 1)
+    If code = SB_PAGEUP Then ViewScrollTo(g_top - ViewRows())
+    If code = SB_PAGEDOWN Then ViewScrollTo(g_top + ViewRows())
+    If code <> SB_THUMBTRACK Then Exit Sub
+    si.cbSize = SizeOf(SCROLLINFO)      ' wParam の位置は 16 ビットしかないので取り直す
+    si.fMask = SIF_TRACKPOS
+    GetScrollInfo(g_hWnd, SB_VERT, si)
+    ViewScrollTo(si.nTrackPos)
+End Sub
+
+' 押した場所のバイトへカーソルを移す
+Sub ViewClick(x As Long, y As Long)
+    Dim c As Long, r As Long, i As Long, pos As Long
+    r = y \ g_ch - 1
+    c = x \ g_cw
+    If r < 0 Or r >= ViewRows() Then Exit Sub
+    If c < COL_HEX Or c >= COL_ASC + 16 Then Exit Sub
+    g_side = 0
+    If c >= COL_ASC - 1 Then g_side = 1
+    i = c - COL_ASC
+    If g_side = 0 Then i = ViewHexIndex(c)
+    If i < 0 Then i = 0
+    pos = (g_top + r) * 16 + i
+    BinMoveTo(pos)
+End Sub
+
+Function ViewHexIndex(c As Long) As Long
+    c = c - COL_HEX
+    If c >= 24 Then c = c - 1
+    ViewHexIndex = c \ 3
+    If ViewHexIndex > 15 Then ViewHexIndex = 15
+End Function
+
+' 描く
+
+' 窓全体を裏の絵に描いてから写す（ちらつかないように）
+Sub ViewPaint(hdc As HDC)
+    Dim rc As RECT, mem As HDC, bmp As HBITMAP, old As HANDLE, oldFont As HANDLE
+    GetClientRect(g_hWnd, rc)
+    mem = CreateCompatibleDC(hdc)
+    bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom)
+    old = SelectObject(mem, bmp)
+    oldFont = SelectObject(mem, g_font)
+    SetBkMode(mem, TRANSPARENT)
+    ViewPaintAll(mem, rc.right, rc.bottom)
+    BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY)
+    SelectObject(mem, oldFont)
+    SelectObject(mem, old)
+    DeleteObject(bmp)
+    DeleteDC(mem)
+End Sub
+
+Sub ViewPaintAll(hdc As HDC, w As Long, h As Long)
+    Dim r As Long
+    FillBox(hdc, 0, 0, w, h, RGB(255, 255, 255))
+    FillBox(hdc, 0, 0, w, g_ch, RGB_BAR)
+    ViewHeader(hdc)
+    For r = 0 To ViewRows() - 1
+        If g_top + r < ViewTotal() Then ViewRow(hdc, g_top + r, (r + 1) * g_ch)
+    Next
+    FillBox(hdc, 0, h - g_ch, w, g_ch, RGB_BAR)
+    ViewText(hdc, 1, h - g_ch, StatusText(), RGB_TEXT)
+End Sub
+
+Sub FillBox(hdc As HDC, x As Long, y As Long, w As Long, h As Long, c As Long)
+    Dim rc As RECT, br As HBRUSH
+    rc.left = x : rc.top = y : rc.right = x + w : rc.bottom = y + h
+    br = CreateSolidBrush(c)
+    FillRect(hdc, rc, br)
+    DeleteObject(br)
+End Sub
+
+Sub ViewText(hdc As HDC, col As Long, y As Long, s As String, c As Long)
+    SetTextColor(hdc, c)
+    TextOut(hdc, col * g_cw, y + 2, StrPtr(s), Len(s))
+End Sub
+
+Sub ViewHeader(hdc As HDC)
+    Dim i As Long
+    ViewText(hdc, 0, 0, "番地", RGB_ADDR)
+    For i = 0 To 15
+        ViewText(hdc, HexCol(i), 0, "+" + Hex$(i), RGB_ADDR)
+    Next
+    ViewText(hdc, COL_ASC, 0, "文字", RGB_ADDR)
+End Sub
+
+Sub ViewRow(hdc As HDC, row As Long, y As Long)
+    Dim i As Long, pos As Long
+    ViewText(hdc, 0, y, HexN(row * 16, 8), RGB_ADDR)
+    For i = 0 To 15
+        pos = row * 16 + i
+        If pos = g_cur Then ViewCursor(hdc, i, y)
+        If pos < g_size Then ViewByte(hdc, i, y, pos)
+    Next
+End Sub
+
+Sub ViewByte(hdc As HDC, i As Long, y As Long, pos As Long)
+    Dim v As Long, cHex As Long, cAsc As Long, s As String
+    v = g_buf[pos]
+    cHex = RGB_TEXT
+    If v = 0 Then cHex = RGB(170, 170, 170)
+    cAsc = RGB_TEXT
+    s = "."
+    If v >= &H20 And v <= &H7E Then s = Chr$(v)
+    If v < &H20 Or v > &H7E Then cAsc = RGB(170, 170, 170)
+    If pos = g_cur And g_side = 0 Then cHex = RGB(255, 255, 255)
+    If pos = g_cur And g_side = 1 Then cAsc = RGB(255, 255, 255)
+    ViewText(hdc, HexCol(i), y, HexN(v, 2), cHex)
+    ViewText(hdc, COL_ASC + i, y, s, cAsc)
+End Sub
+
+' 編集している側を濃く、もう片方を薄く塗る。下位の桁を待っているときは下線を引く
+Sub ViewCursor(hdc As HDC, i As Long, y As Long)
+    Dim a As Long, b As Long
+    a = RGB_CUR
+    b = RGB_SUB
+    If g_side = 1 Then a = RGB_SUB : b = RGB_CUR
+    FillBox(hdc, HexCol(i) * g_cw, y, g_cw * 2, g_ch, a)
+    FillBox(hdc, (COL_ASC + i) * g_cw, y, g_cw, g_ch, b)
+    If g_nib = 1 Then FillBox(hdc, (HexCol(i) + 1) * g_cw, y + g_ch - 3, g_cw, 3, RGB(255, 210, 0))
+End Sub
+
+' 状態の行。入力中（移動・検索）は入力の行になる
+Function StatusText() As String
+    Dim s As String
+    If g_ask = ASK_GOTO Then StatusText = "移動先の番地（16 進）: " + g_askText + "_" : Exit Function
+    If g_ask = ASK_FIND Then StatusText = "探すバイト列（例 4D 5A）: " + g_askText + "_" : Exit Function
+    If g_note <> "" Then StatusText = g_note : Exit Function
+    s = "番地 " + HexN(g_cur, 8) + "  大きさ " + HexN(g_size, 8)
+    If g_cur < g_size Then s = s + "  値 " + HexN(g_buf[g_cur], 2)
+    If g_cur >= g_size Then s = s + "  末尾 "
+    If g_ins = 0 Then s = s + "  [上書き]"
+    If g_ins <> 0 Then s = s + "  [挿入]"
+    StatusText = s
+End Function
