@@ -1,0 +1,195 @@
+' 編集中のデータ（画面には触らない）: 上書き・挿入・削除・元に戻す・検索
+
+Const DOC_MAX = &H4000000           ' 開ける大きさの上限（64 MB）
+Const UNDO_N = 4096                 ' 元に戻せる回数
+Const OP_SET = 1
+Const OP_INS = 2
+Const OP_DEL = 3
+
+Dim g_buf As *Byte                  ' データ
+Dim g_size As Long                  ' データのバイト数
+Dim g_cap As Long                   ' 確保したバイト数
+Dim g_undoKind[4095] As Byte        ' 環状に使う
+Dim g_undoOld[4095] As Byte         ' 変える前の値
+Dim g_undoPos[4095] As Long
+Dim g_undoTop As Long               ' 次に書く場所
+Dim g_undoCnt As Long
+Dim g_pat[255] As Byte              ' 探すバイト列
+Dim g_patLen As Long
+
+' 空にする
+Sub DocClear()
+    If g_buf <> 0 Then free(g_buf)
+    g_cap = 256
+    g_buf = calloc(g_cap)
+    g_size = 0
+    g_undoTop = 0
+    g_undoCnt = 0
+End Sub
+
+' buf（malloc したもの）を受け取ってデータにする
+Sub DocAttach(buf As *Byte, size As Long, cap As Long)
+    If g_buf <> 0 Then free(g_buf)
+    g_buf = buf
+    g_size = size
+    g_cap = cap
+    g_undoTop = 0
+    g_undoCnt = 0
+End Sub
+
+' あと 1 バイト入るようにする。入るなら 1
+Function DocGrow() As Long
+    Dim p As *Byte
+    DocGrow = 1
+    If g_size < g_cap Then Exit Function
+    DocGrow = 0
+    If g_size >= DOC_MAX Then Exit Function
+    p = realloc(g_buf, g_cap * 2)
+    If p = 0 Then Exit Function
+    g_buf = p
+    g_cap = g_cap * 2
+    DocGrow = 1
+End Function
+
+' 編集の本体（元に戻すの記録はしない）
+
+Function RawInsert(pos As Long, v As Long) As Long
+    RawInsert = 0
+    If DocGrow() = 0 Then Exit Function
+    If pos < g_size Then memcpy(VarPtr(g_buf[pos + 1]), VarPtr(g_buf[pos]), g_size - pos)
+    g_buf[pos] = v As Byte
+    g_size = g_size + 1
+    RawInsert = 1
+End Function
+
+Sub RawDelete(pos As Long)
+    g_size = g_size - 1
+    If pos < g_size Then memcpy(VarPtr(g_buf[pos]), VarPtr(g_buf[pos + 1]), g_size - pos)
+End Sub
+
+' 元に戻す
+
+Sub UndoPush(kind As Long, pos As Long, old As Long)
+    g_undoKind[g_undoTop] = kind As Byte
+    g_undoPos[g_undoTop] = pos
+    g_undoOld[g_undoTop] = old As Byte
+    g_undoTop = (g_undoTop + 1) Mod UNDO_N
+    If g_undoCnt < UNDO_N Then g_undoCnt = g_undoCnt + 1
+End Sub
+
+' 1 つ戻して、その場所を返す。戻すものがなければ -1
+Function DocUndo() As Long
+    Dim k As Long, pos As Long
+    DocUndo = -1
+    If g_undoCnt = 0 Then Exit Function
+    g_undoCnt = g_undoCnt - 1
+    g_undoTop = (g_undoTop + UNDO_N - 1) Mod UNDO_N
+    k = g_undoKind[g_undoTop]
+    pos = g_undoPos[g_undoTop]
+    If k = OP_SET Then g_buf[pos] = g_undoOld[g_undoTop]
+    If k = OP_INS Then RawDelete(pos)
+    If k = OP_DEL Then RawInsert(pos, g_undoOld[g_undoTop])
+    DocUndo = pos
+End Function
+
+' 編集。できたら 1
+
+Function DocSet(pos As Long, v As Long) As Long
+    DocSet = 0
+    If pos < 0 Or pos >= g_size Then Exit Function
+    UndoPush(OP_SET, pos, g_buf[pos])
+    g_buf[pos] = v As Byte
+    DocSet = 1
+End Function
+
+Function DocInsert(pos As Long, v As Long) As Long
+    DocInsert = 0
+    If pos < 0 Or pos > g_size Then Exit Function
+    If RawInsert(pos, v) = 0 Then Exit Function
+    UndoPush(OP_INS, pos, 0)
+    DocInsert = 1
+End Function
+
+Function DocDelete(pos As Long) As Long
+    DocDelete = 0
+    If pos < 0 Or pos >= g_size Then Exit Function
+    UndoPush(OP_DEL, pos, g_buf[pos])
+    RawDelete(pos)
+    DocDelete = 1
+End Function
+
+' 16 進
+
+' 文字コード c が 16 進の数字なら 0..15、違えば -1
+Function HexVal(c As Long) As Long
+    HexVal = -1
+    If c >= &H30 And c <= &H39 Then HexVal = c - &H30
+    If c >= &H41 And c <= &H46 Then HexVal = c - &H37
+    If c >= &H61 And c <= &H66 Then HexVal = c - &H57
+End Function
+
+' v を n 桁の 16 進にする
+Function HexN(v As Long, n As Long) As String
+    HexN = Right$("00000000" + Hex$(v), n)
+End Function
+
+' "1F00" を数にする。7 桁まで。読めなければ -1
+Function HexParse(s As String) As Long
+    Dim i As Long, d As Long, v As Long, p As *Byte
+    HexParse = -1
+    If Len(s) = 0 Or Len(s) > 7 Then Exit Function
+    p = StrPtr(s)
+    v = 0
+    For i = 0 To Len(s) - 1
+        d = HexVal(p[i])
+        If d < 0 Then Exit Function
+        v = v * 16 + d
+    Next
+    HexParse = v
+End Function
+
+' 検索
+
+' "4D 5A" を g_pat へ。空白は無視する。読めたら 1
+Function PatParse(s As String) As Long
+    Dim i As Long, d As Long, n As Long, p As *Byte
+    PatParse = 0
+    g_patLen = 0
+    n = 0
+    p = StrPtr(s)
+    For i = 0 To Len(s) - 1
+        If p[i] <> &H20 Then
+            d = HexVal(p[i])
+            If d < 0 Or n >= 512 Then Exit Function
+            If n Mod 2 = 0 Then g_pat[n \ 2] = (d * 16) As Byte
+            If n Mod 2 = 1 Then g_pat[n \ 2] = (g_pat[n \ 2] + d) As Byte
+            n = n + 1
+        End If
+    Next
+    If n = 0 Or n Mod 2 = 1 Then Exit Function
+    g_patLen = n \ 2
+    PatParse = 1
+End Function
+
+Function PatMatch(pos As Long) As Long
+    Dim i As Long
+    PatMatch = 0
+    For i = 0 To g_patLen - 1
+        If g_buf[pos + i] <> g_pat[i] Then Exit Function
+    Next
+    PatMatch = 1
+End Function
+
+' start から後ろへ探し、終わりまで来たら先頭に戻る。なければ -1
+Function DocFind(start As Long) As Long
+    Dim i As Long, pos As Long, last As Long
+    DocFind = -1
+    last = g_size - g_patLen
+    If g_patLen = 0 Or last < 0 Then Exit Function
+    pos = start
+    For i = 0 To last
+        If pos > last Or pos < 0 Then pos = 0
+        If PatMatch(pos) <> 0 Then DocFind = pos : Exit Function
+        pos = pos + 1
+    Next
+End Function
