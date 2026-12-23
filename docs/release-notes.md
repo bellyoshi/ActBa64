@@ -27,7 +27,7 @@
 ### コンパイラー
 
 - 組込みの `TRUE` / `FALSE` を、大文字小文字の違う綴り（`True`、`true` など）では読まないようにしました。AB4.24 と同じく `"True" 無効な識別子です` のエラーになります。v0.3.2 では `Print True` も `Print true` も 1 を書いていました。ソースで `Const true = -1` などと定義した名前は、今までどおり使えます。
-- Include の `Forms`（`CheckBox` / `RadioButton` / `Control` / `OpenFileDialog` など）とサンプルの viewer で書いていた `True` / `False` を `TRUE` / `FALSE` にしました（値は同じ 1 / 0）。
+- Include の `Forms`（`CheckBox` / `RadioButton` / `Control` / `OpenFileDialog` など）とサンプルの viewerby2nd で書いていた `True` / `False` を `TRUE` / `FALSE` にしました（値は同じ 1 / 0）。
 - `-notifyansi` を足しました。`_NOTIFY_ANSI` を定義し、Include の `DefWindowProc` / `DefFrameProc` / `DefMDIChildProc` が `WM_NOTIFYFORMAT` に `NFR_ANSI` を返すので、リストビューなどの通知が AB4 と同じ A 版（`LVN_GETDISPINFO` など）で来ます。ActBa64 の窓は Unicode なので、付けなければ今までどおり W 版（`LVN_GETDISPINFOW` など）で来て、`Case LVN_GETDISPINFO` だけを待つ AB4 のソースでは仮想リストビューに何も出ません。A 版では文字列を CP932 として読むので、日本語は化けます。日本語も出す W 版の受け方は [unicode-api.md](./unicode-api.md#api-別の詳細) にあります。
 - `RGB` / `MAKELONG` / `MAKEWORD` / `LOWORD` / `HIWORD` / `LOBYTE` / `HIBYTE` に `Double` / `Single` の式（`Int(x)` など）を渡すと、値が壊れていたのを直しました。`Chr$` と同じく、整数にしてから組みます。
 - `Const` のマクロ（`Const RGB(r, g, b) = ...` など）を展開するとき、`(r) As Long` の型と、`0.5` などの実数の値が落ちていたのを直しました。`Double` を渡した `RGB` が 0 になり、`Const HALF(x) = (x) * 0.5` も 0 になっていました。
@@ -46,7 +46,13 @@
 
 ### サンプル
 
-- `samples/viewer`: 動画（mp4 / avi / mov / wmv）を映せるようにしました。Lazarus 版の libvlc の代わりに Windows に入っている MFPlay（Media Foundation）を使うので、ほかの DLL は要りません。プレビューとスクリーンで同じ動画を開き、再生・一時停止・停止と、つまみでの位置の移動をそろえて行います。同じ動画をスクリーンにも出しているあいだ、プレビューは音を消します。動画には拡大・回転・ページはありません。
+- `samples/viewer` を `samples/viewerby2nd` に名前を変えました（元の Lazarus 版 ViewerBy2nd に合わせました）。
+- `samples/viewerby2nd`: 動画（mp4 / avi / mov / wmv）を映せるようにしました。Lazarus 版の libvlc の代わりに Windows に入っている MFPlay（Media Foundation）を使うので、ほかの DLL は要りません。プレビューとスクリーンで同じ動画を開き、再生・一時停止・停止と、つまみでの位置の移動をそろえて行います。同じ動画をスクリーンにも出しているあいだ、プレビューは音を消します。動画には拡大・回転・ページはありません。
+- `samples/viewerby2nd`: 設定を保存するようにしました。スクリーンのモニター・全画面かどうか・ウインドウのときの場所と大きさ・背景色・ファイルの一覧を、操作画面を閉じるときに exe と同じフォルダの `settings.ini`（Lazarus 版と同じ節とキー）に書き、次に起動したときに戻します。日本語のパスも残ります。無くなったファイルは、開けなかったファイルとして知らせます。
+- `samples/viewerby2nd`: WebP の画像を開けるようにしました。GDI+ で読めない画像は WIC（Windows に入っているデコーダー）で読み、GDI+ の Bitmap に写すので、回転や拡大もほかの画像と同じにできます。透明なところは背景の色になります。WebP は Windows 11 なら初めから読めます（Windows 10 は「WebP 画像拡張機能」が要ります）。
+- `samples/viewerby2nd`: SVG の画像を開けるようにしました。Direct2D（Windows 10 1703 以降）で一度だけ絵にします。`viewBox` があれば長い辺を 2048 画素に、無ければ `width` / `height` の大きさで描くので、大きく拡大するとぼやけます。Direct2D の SVG は `<text>` を描かないので、文字は出ません。
+- `samples/viewerby2nd`: 「半ページずつ表示」を足しました（操作画面のチェックと、表示 > ページのメニュー）。A4 縦などの PDF を、ページの上半分 → 下半分 → 次のページの上半分の順に、「次へ」で半ページずつ映します。「前へ」は逆に戻り、「最後」は最後のページの下半分へ行きます。ページの表示は「3 / 10 ページ（上半分）」のようになり、最後のページの下半分では「次へ」を押せません。画像と動画には効きません。
+- `samples/viewerby2nd`: 版を v2.0.1 にし、「ヘルプ > このアプリについて」に「Viewer By 2nd Monitor v2.0.1（ActBa64 版）」と出すようにしました。版の番号は `Version.sbp` の `APP_VERSION` だけにあります。
 - `samples/iconedit`: 32x32 のアイコンを 1 ドットずつ描くアイコンエディタです（Win32）。16 色のパレットと色の選択ダイアログ、透明、左右・上下の反転、等倍と 2 倍の見本があります。32 ビット（アルファ付き）の .ico で保存し、32x32 の 24 / 32 ビットの .ico を開きます。
 - `samples/Kame64Ico`: iconedit を MDI にし、「作業用」の子ウインドウを足したものです。WebP などの画像を開いて正方形の範囲を選び、32x32 に縮めてアイコンへ写します。.ico と画像は、ドラッグアンドドロップでもコマンドラインからも開けます。画像から写したアイコンは、縁を半透明のまま残します。日本語を含むパスの画像も開けます。
 - `samples/browser`: 作って学ぶブラウザーのサンプルです（v0.0.8）。URL を分け、HTTP / https でページを取ってきて、HTML・CSS から DOM とスタイルを作り、レイアウトして窓に描きます。リンク・戻る・`<img>`・フォーム（GET / POST）・ダウンロードした exe の保存と実行に対応します。JavaScript のエンジンはバイトコードの VM と x64 機械語の JIT を持ち、ページの中で `-js` で出した ActBa64 自身をビルドできます。

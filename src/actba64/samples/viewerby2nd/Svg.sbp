@@ -1,0 +1,237 @@
+' ============================================================
+' Svg.sbp - SVG を Direct2D で絵にして、GDI+ の Bitmap にする
+'
+' Direct2D の ID2D1DeviceContext5::CreateSvgDocument（Windows 10 1703 以降）で読み、
+' （Direct2D の SVG は <text> を描かない。図形・パス・塗り・線は描く）
+' 32 ビットの DIB に描く（DC レンダーターゲット）。描いた絵はアルファを掛けた BGRA なので、
+' GDI+ の PixelFormat32bppPARGB の Bitmap に写す。透明なところは背景の色になる。
+'
+' SVG には画素の大きさが無いので、一度だけ次の大きさで描く（拡大すると、その分ぼやける）:
+'   viewBox があれば、長い辺を SVG_LONG_SIDE 画素にする（中身は viewBox に合わせて伸びる）
+'   viewBox が無く width / height があれば、その大きさ（Direct2D は viewBox が無いと伸ばさない）
+'   どちらも無ければ SVG_DEFAULT_SIDE の正方形
+' ============================================================
+
+Const SVG_LONG_SIDE = 2048
+Const SVG_DEFAULT_SIDE = 1024
+Const SVG_MAX_SIDE = 4096
+Const SVG_HEAD_MAX = 65536              ' 大きさを探すのに読む、ファイルの頭のバイト数
+
+' D2D1_RENDER_TARGET_PROPERTIES（28 バイト）
+Type D2D_RTPROPS
+    typ As Long
+    format As Long                      ' DXGI_FORMAT_B8G8R8A8_UNORM = 87
+    alphaMode As Long                   ' D2D1_ALPHA_MODE_PREMULTIPLIED = 1
+    dpiX As Single
+    dpiY As Single
+    usage As Long
+    minLevel As Long
+End Type
+
+Type D2D_SIZEF
+    w As Single
+    h As Single
+End Type
+
+Declare Function D2D1CreateFactory Lib "d2d1.dll" (ByVal factoryType As Long, ByVal riid As VoidPtr, ByVal pFactoryOptions As VoidPtr, ByVal ppIFactory As VoidPtr) As DWord
+Declare Function SvgCreateFileW Lib "kernel32.dll" Alias "CreateFileW" (ByVal lpFileName As VoidPtr, ByVal dwDesiredAccess As DWord, ByVal dwShareMode As DWord, ByVal lpSecurityAttributes As VoidPtr, ByVal dwCreationDisposition As DWord, ByVal dwFlagsAndAttributes As DWord, ByVal hTemplateFile As VoidPtr) As HANDLE
+Declare Function SvgStreamOnFile Lib "shlwapi.dll" Alias "SHCreateStreamOnFileEx" (ByVal pszFile As VoidPtr, ByVal grfMode As DWord, ByVal dwAttributes As DWord, ByVal fCreate As Long, ByVal pstmTemplate As VoidPtr, ByVal ppstm As VoidPtr) As DWord
+
+Dim g_svgGuid[31] As Byte               ' 0: IID_ID2D1Factory 16: IID_ID2D1DeviceContext5
+Dim g_svgGuidReady As Long
+
+' path の SVG を描いた GDI+ の Bitmap。読めなければ 0
+Function SvgLoadImage(path As String) As VoidPtr
+    Dim w As Long, h As Long, bits As VoidPtr, hb As HBITMAP
+    SvgLoadImage = 0
+    SvgInitGuids()
+    SvgSize(path, w, h)
+    hb = ViewerCreateDib(w, h, bits)
+    If hb = 0 Then Exit Function
+    If SvgDrawOnDib(path, hb, w, h) Then SvgLoadImage = GdipFromBgra(bits, w, h, GDIP_PIXFMT_32PARGB)
+    DeleteObject(hb)
+End Function
+
+' DIB hb（w x h）に SVG を描く。描けたら True
+Function SvgDrawOnDib(path As String, hb As HBITMAP, w As Long, h As Long) As Long
+    Dim dc As HDC, prevObj As HANDLE, fac As *D2DFactory
+    SvgDrawOnDib = FALSE
+    fac = 0
+    If D2D1CreateFactory(0, VarPtr(g_svgGuid[0]), 0, VarPtr(fac)) <> 0 Or fac = 0 Then Exit Function
+    dc = CreateCompatibleDC(0) : prevObj = SelectObject(dc, hb)
+    SvgDrawOnDib = SvgWithTarget(fac, dc, path, w, h)
+    SelectObject(dc, prevObj) : DeleteDC(dc) : GdiFlush()
+    fac->Release()
+End Function
+
+' dc に結んだ DC レンダーターゲットを作って描く
+Function SvgWithTarget(fac As *D2DFactory, dc As HDC, path As String, w As Long, h As Long) As Long
+    Dim props As D2D_RTPROPS, rt As *D2DDcTarget, rc As RECT
+    SvgWithTarget = FALSE
+    SvgProps(props)
+    rt = 0
+    If fac->CreateDCRenderTarget(VarPtr(props), VarPtr(rt)) <> 0 Or rt = 0 Then Exit Function
+    rc.left = 0 : rc.top = 0 : rc.right = w : rc.bottom = h
+    If rt->BindDC(dc, VarPtr(rc)) = 0 Then SvgWithTarget = SvgWithContext(rt, path, w, h)
+    rt->Release()
+End Function
+
+' BGRA（アルファを掛ける）、96 dpi（1 DIP = 1 画素）
+Sub SvgProps(ByRef props As D2D_RTPROPS)
+    RtlFillMemory(VarPtr(props), SizeOf(D2D_RTPROPS), 0)
+    props.format = 87 : props.alphaMode = 1
+    props.dpiX = 96 : props.dpiY = 96
+End Sub
+
+' DeviceContext5 を取り（古い Windows には無い）、ファイルのストリームを開いて描く
+Function SvgWithContext(rt As *D2DDcTarget, path As String, w As Long, h As Long) As Long
+    Dim ctx As *D2DContext5, stm As *D2DUnknown, wp As *Word
+    SvgWithContext = FALSE
+    ctx = 0 : stm = 0
+    If rt->QueryInterface(VarPtr(g_svgGuid[16]), VarPtr(ctx)) <> 0 Or ctx = 0 Then Exit Function
+    wp = calloc(VIEWER_WPATH * 2) : ViewerToWide(path, wp, VIEWER_WPATH)
+    If SvgStreamOnFile(wp, 0, 0, 0, 0, VarPtr(stm)) = 0 And stm <> 0 Then SvgWithContext = SvgDraw(ctx, stm, w, h) : stm->Release()
+    free(wp)
+    ctx->Release()
+End Function
+
+' stm の SVG を読んで描く
+Function SvgDraw(ctx As *D2DContext5, stm As *D2DUnknown, w As Long, h As Long) As Long
+    Dim doc As *D2DUnknown
+    SvgDraw = FALSE
+    doc = 0
+    If ctx->CreateSvgDocument(stm, SvgSizeArg(w, h), VarPtr(doc)) <> 0 Or doc = 0 Then Exit Function
+    SvgDraw = SvgPaint(ctx, doc)
+    doc->Release()
+End Function
+
+' 透明で消してから doc を描く。描けたら True
+Function SvgPaint(ctx As *D2DContext5, doc As *D2DUnknown) As Long
+    Dim clr[3] As Single
+    clr[0] = 0 : clr[1] = 0 : clr[2] = 0 : clr[3] = 0
+    ctx->BeginDraw()
+    ctx->Clear(VarPtr(clr[0]))
+    ctx->DrawSvgDocument(doc)
+    SvgPaint = (ctx->EndDraw(0, 0) = 0)
+End Function
+
+' D2D1_SIZE_F（float 2 つ）を、値で渡す 8 バイトに詰める（QWord の引数は 32 ビットに切られるので VoidPtr で）
+Function SvgSizeArg(w As Long, h As Long) As VoidPtr
+    Dim sz As D2D_SIZEF, q As VoidPtr
+    sz.w = w : sz.h = h
+    memcpy(VarPtr(q), VarPtr(sz), 8)
+    SvgSizeArg = q
+End Function
+
+' --- 描く大きさ ---
+
+' 描く大きさ（画素）を、ルートの <svg> の viewBox / width / height から決める
+Sub SvgSize(path As String, ByRef w As Long, ByRef h As Long)
+    Dim tag As String, vw As Double, vh As Double
+    w = SVG_DEFAULT_SIDE : h = SVG_DEFAULT_SIDE
+    tag = SvgRootTag(SvgReadHead(path))
+    If SvgViewBox(tag, vw, vh) Then SvgFitLong(vw, vh, w, h) : Exit Sub
+    vw = Val(SvgAttr(tag, "width")) : vh = Val(SvgAttr(tag, "height"))
+    If vw >= 1 And vh >= 1 Then w = DMin(vw, SVG_MAX_SIDE) : h = DMin(vh, SVG_MAX_SIDE)
+End Sub
+
+' 縦横の比 vw : vh のまま、長い辺を SVG_LONG_SIDE にする
+Sub SvgFitLong(vw As Double, vh As Double, ByRef w As Long, ByRef h As Long)
+    If vw >= vh Then
+        w = SVG_LONG_SIDE : h = DMax(1, DRound(SVG_LONG_SIDE * vh / vw))
+    Else
+        h = SVG_LONG_SIDE : w = DMax(1, DRound(SVG_LONG_SIDE * vw / vh))
+    End If
+End Sub
+
+' viewBox="x y 幅 高さ"（, でもよい）の幅と高さ。あって正なら True
+Function SvgViewBox(tag As String, ByRef vw As Double, ByRef vh As Double) As Long
+    Dim v As String
+    v = SvgAttr(tag, "viewBox")
+    vw = SvgNumber(v, 2) : vh = SvgNumber(v, 3)
+    SvgViewBox = (vw > 0 And vh > 0)
+End Function
+
+' 最初の <svg ...> のタグ（無ければ ""）
+Function SvgRootTag(s As String) As String
+    Dim i As Long, j As Long
+    SvgRootTag = ""
+    i = InStr(1, s, "<svg")
+    If i = 0 Then Exit Function
+    j = InStr(i, s, ">")
+    If j > i Then SvgRootTag = Mid$(s, i, j - i + 1)
+End Function
+
+' タグの中の name="値"（' でもよい）の値。無ければ ""（stroke-width などと混ざらないよう、前は空白か改行）
+Function SvgAttr(tag As String, name As String) As String
+    Dim i As Long, q As String, j As Long
+    SvgAttr = ""
+    i = SvgFindAttr(tag, name)
+    If i = 0 Then Exit Function
+    q = Mid$(tag, i, 1)
+    j = InStr(i + 1, tag, q)
+    If j > i Then SvgAttr = Mid$(tag, i + 1, j - i - 1)
+End Function
+
+' name= のあとの引用符の位置（無ければ 0）
+Function SvgFindAttr(tag As String, name As String) As Long
+    Dim i As Long, c As String
+    SvgFindAttr = 0
+    i = InStr(1, tag, name + "=")
+    While i > 0
+        c = Mid$(tag, i - 1, 1)
+        If (c = " " Or c = Chr$(10) Or c = Chr$(13) Or c = Chr$(9)) And SvgIsQuote(Mid$(tag, i + Len(name) + 1, 1)) Then SvgFindAttr = i + Len(name) + 1 : Exit Function
+        i = InStr(i + 1, tag, name + "=")
+    Wend
+End Function
+
+Function SvgIsQuote(c As String) As Long
+    SvgIsQuote = (c = Chr$(34) Or c = "'")
+End Function
+
+' 空白か , で区切った k 番目（0 から）の数。無ければ 0
+Function SvgNumber(s As String, k As Long) As Double
+    Dim t As String, i As Long, j As Long, n As Long
+    t = SvgSpaces(s) + " " : i = 1
+    For n = 1 To k
+        i = InStr(i, t, " ") + 1
+        If i = 1 Or i > Len(t) Then SvgNumber = 0 : Exit Function
+    Next
+    j = InStr(i, t, " ")
+    SvgNumber = Val(Mid$(t, i, j - i))
+End Function
+
+' 区切り（空白・タブ・改行・,）を 1 つの空白にまとめ、頭の区切りを除いた写し
+Function SvgSpaces(s As String) As String
+    Dim i As Long, c As String, t As String
+    t = ""
+    For i = 1 To Len(s)
+        c = Mid$(s, i, 1)
+        If SvgIsSep(c) Then c = " "
+        If c <> " " Or (t <> "" And Right$(t, 1) <> " ") Then t = t + c
+    Next
+    SvgSpaces = t
+End Function
+
+Function SvgIsSep(c As String) As Long
+    SvgIsSep = (c = " " Or c = "," Or c = Chr$(9) Or c = Chr$(10) Or c = Chr$(13))
+End Function
+
+' ファイルの頭（SVG_HEAD_MAX バイトまで）を文字列で
+Function SvgReadHead(path As String) As String
+    Dim wp As *Word, h As HANDLE, buf As *Byte, n As DWord
+    SvgReadHead = ""
+    wp = calloc(VIEWER_WPATH * 2) : ViewerToWide(path, wp, VIEWER_WPATH)
+    h = SvgCreateFileW(wp, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0) : free(wp)
+    If h = INVALID_HANDLE_VALUE Then Exit Function
+    buf = calloc(SVG_HEAD_MAX + 1) : n = 0
+    ReadFile(h, buf, SVG_HEAD_MAX, VarPtr(n), 0) : CloseHandle(h)
+    SvgReadHead = MakeStr(buf) : free(buf)
+End Function
+
+Sub SvgInitGuids()
+    If g_svgGuidReady Then Exit Sub
+    GuidFromText(VarPtr(g_svgGuid[0]), "06152247-6f50-465a-9245-118bfd3b6007")
+    GuidFromText(VarPtr(g_svgGuid[16]), "7836d248-68cc-4df6-b9e8-de991bf62eb7")
+    g_svgGuidReady = TRUE
+End Sub

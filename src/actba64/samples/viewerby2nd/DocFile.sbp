@@ -1,12 +1,18 @@
 ' ============================================================
 ' DocFile.sbp - 一覧の 1 ファイル（FilesParam + ImageCreator 相当）
 '
-' 画像は GDI+、PDF は pdfium で描く。ページ・回転・拡大はファイルごとに持つ。
+' 画像は GDI+（WebP など GDI+ で読めないものは WIC で読んで GDI+ の Bitmap にする）、PDF は pdfium で描く。ページ・回転・拡大はファイルごとに持つ。
 ' 動画はここでは描かない（Movie.sbp のプレーヤーが子窓に映す）。
+'
+' 半ページずつ表示（g_halfPage）のとき、PDF はページの上半分・下半分を 1 枚の絵として出す。
+' 位置は「ステップ」（ページ × 2 + 上なら 0・下なら 1）で数え、次へ・前へは 1 ステップずつ動く。
 ' ============================================================
+
+Dim g_halfPage As Long              ' 半ページずつ表示（PDF だけに効く）
 
 Class DocFile
 Private
+    half As Long                ' 半ページずつ表示で、0 なら上半分・1 なら下半分
     img As VoidPtr              ' GDI+ の Image
     doc As VoidPtr              ' FPDF_DOCUMENT
     pgIndex As Long
@@ -28,7 +34,7 @@ Public
     ' path を開く。開けなければ False
     Function OpenFile(p As String) As Long
         SetPath(p)
-        If Kind = DOC_IMAGE Then img = GdipLoad(p)
+        If Kind = DOC_IMAGE Then img = ImageLoad(p)
         If Kind = DOC_PDF Then doc = PdfOpen(p)
         If Kind = DOC_MOVIE Then movieOk = MovieFileExists(p)
         OpenFile = (img <> 0 Or doc <> 0 Or movieOk)
@@ -58,10 +64,46 @@ Public
         PageCount = pgCount
     End Function
 
-    ' ページを変える（範囲の外は端に寄せる）
+    ' 半ページずつ表示で出しているか
+    Function IsHalf() As Long
+        IsHalf = (g_halfPage <> 0 And Kind = DOC_PDF)
+    End Function
+
+    ' 下半分を出しているか（半ページずつ表示のときだけ）
+    Function IsLowerHalf() As Long
+        IsLowerHalf = (IsHalf() And half = 1)
+    End Function
+
+    ' 次へ・前へで動く位置（半ページずつ表示なら ページ × 2 + 上下）
+    Function StepIndex() As Long
+        StepIndex = pgIndex
+        If IsHalf() Then StepIndex = pgIndex * 2 + half
+    End Function
+
+    Function StepCount() As Long
+        StepCount = pgCount
+        If IsHalf() Then StepCount = pgCount * 2
+    End Function
+
+    ' 位置を i にする（範囲の外は端に寄せる）
+    Sub SetStep(i As Long)
+        If i > StepCount() - 1 Then i = StepCount() - 1
+        If i < 0 Then i = 0
+        If IsHalf() = 0 Then SetPage(i) : Exit Sub
+        SetPage(i \ 2)
+        half = i Mod 2
+    End Sub
+
+    ' 上半分に戻す（半ページずつ表示を切り替えたとき）
+    Sub ResetHalf()
+        half = 0
+    End Sub
+
+    ' ページを変える（範囲の外は端に寄せる）。半ページずつ表示なら上半分から
     Sub SetPage(i As Long)
         If i > pgCount - 1 Then i = pgCount - 1
         If i < 0 Then i = 0
+        half = 0
         If i = pgIndex Then Exit Sub
         pgIndex = i
         LoadRatio()
@@ -73,16 +115,18 @@ Public
         Zoom.CenterClear()
     End Sub
 
-    ' 回したあとの 幅 / 高さ
+    ' 窓に出す絵の 幅 / 高さ（回したあと。半ページずつ表示なら半分の高さ）
     Function Ratio() As Double
         Ratio = baseRatio
         If rot Mod 2 = 1 Then Ratio = 1 / baseRatio
+        If IsHalf() Then Ratio = Ratio * 2
     End Function
 
     ' 32bit の画素 bits（hdc に選んだ DIB、w x h）に描く
     Sub Draw(hdc As HDC, bits As VoidPtr, w As Long, h As Long)
         Dim lay As ViewLayout
         Zoom.Layout(Ratio(), w, h, lay)
+        If IsHalf() And doc <> 0 Then DrawHalf(bits, w, h, lay) : Exit Sub
         If doc <> 0 Then PdfDraw(doc, pgIndex, bits, w, h, lay.x, lay.y, lay.w, lay.h, rot)
         If img <> 0 Then DrawImage(hdc, lay)
     End Sub
@@ -99,6 +143,11 @@ Private
         baseRatio = 1
         If doc <> 0 Then baseRatio = PdfPageRatio(doc, pgIndex)
         If img <> 0 And imgRot = 0 Then baseRatio = GdipWidth(img) / GdipHeight(img)
+    End Sub
+
+    ' lay は半ページの場所。ページ全体を 2 倍の高さで、上半分なら lay から、下半分なら lay の 1 つ上から描き、lay の行だけを残す
+    Sub DrawHalf(bits As VoidPtr, w As Long, h As Long, ByRef lay As ViewLayout)
+        PdfDrawRows(doc, pgIndex, bits, w, h, lay.x, lay.y - half * lay.h, lay.w, lay.h * 2, rot, lay.y, lay.y + lay.h)
     End Sub
 
     ' GDI+ の絵は回した絵そのものを描く（RotateFlip は差の分だけかける）
