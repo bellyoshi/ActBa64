@@ -1,0 +1,71 @@
+name: Release draft
+
+# 手で動かす。Windows 版の配布 zip を作り、リリースの下書きに付ける。
+# 公開（タグが付く）は、下書きを確かめてから GitHub の画面で行う。
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版の番号（例 0.3.3。v は付けない）"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency: release-draft
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      # ブートストラップ（stage0）に使うリリース。ci.yml と同じ
+      BOOTSTRAP_TAG: v0.1.9
+      VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check version and extract release notes
+        shell: bash
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad version: $VERSION"; exit 1; }
+          grep -qF "Const PE_VERSION = \"$VERSION\"" src/projecteditor/MainWnd.sbp || { echo "PE_VERSION is not $VERSION"; exit 1; }
+          if gh release view "v$VERSION" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release v$VERSION already exists (delete the draft to make it again)"; exit 1
+          fi
+          tr -d '\r' < docs/release-notes.md |
+            awk -v h="## v$VERSION（" '/^## /{p = (index($0, h) == 1)} p' > "$RUNNER_TEMP/notes.md"
+          [ -s "$RUNNER_TEMP/notes.md" ] || { echo "no section for v$VERSION in docs/release-notes.md"; exit 1; }
+
+      - name: Download bootstrap compiler
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "bootstrap"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          gh release download $env:BOOTSTRAP_TAG -R $env:GITHUB_REPOSITORY -p "*.zip" -D $dir
+          Get-ChildItem -LiteralPath $dir -Filter *.zip | ForEach-Object {
+            Expand-Archive -LiteralPath $_.FullName -DestinationPath (Join-Path $dir "x") -Force
+          }
+          $exe = Get-ChildItem -LiteralPath (Join-Path $dir "x") -Recurse -Filter actba64.exe | Select-Object -First 1
+          if ($null -eq $exe) { throw "actba64.exe not found in $env:BOOTSTRAP_TAG" }
+          "BOOTSTRAP_EXE=$($exe.FullName)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Build and test
+        shell: pwsh
+        run: .\ci.ps1 -Bootstrap $env:BOOTSTRAP_EXE
+
+      # テストが release\ の中のファイルを書きかえていることがあるので、揃え直してから固める
+      - name: Make zip
+        shell: pwsh
+        run: |
+          .\release_build.ps1 -SkipSelfHost
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Compress-Archive -Path release\* -DestinationPath "actba$env:VERSION.zip"
+
+      - name: Create draft release
+        shell: bash
+        run: |
+          gh release create "v$VERSION" "actba$VERSION.zip" -R "$GITHUB_REPOSITORY" --draft \
+            --target "$GITHUB_SHA" --title "v$VERSION" --notes-file "$RUNNER_TEMP/notes.md"
