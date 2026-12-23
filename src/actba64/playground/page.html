@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ActBa64 プレイグラウンド</title>
+<style>
+:root { color-scheme: light dark; --line: light-dark(#ccc, #444); }
+* { box-sizing: border-box; }
+body { margin: 0; padding: 12px; font-family: system-ui, sans-serif; display: flex; flex-direction: column; gap: 8px; height: 100dvh; }
+header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+h1 { font-size: 1.1rem; margin: 0 8px 0 0; }
+#status { font-size: .85rem; opacity: .75; }
+main { flex: 1; display: grid; grid-template-columns: 1fr 1fr; gap: 8px; min-height: 0; }
+.col { display: flex; flex-direction: column; gap: 8px; min-height: 0; min-width: 0; }
+textarea, pre, input { font: 14px/1.5 ui-monospace, Consolas, "MS Gothic", monospace; }
+textarea, pre { width: 100%; margin: 0; padding: 8px; border: 1px solid var(--line); border-radius: 4px; }
+#src { flex: 1; resize: none; tab-size: 4; }
+#out { flex: 1; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: #111; color: #eee; }
+#out .err { color: #ff9a8a; }
+#stdin { height: 5em; }
+#line { width: 100%; padding: 8px; }
+button, select { font: inherit; padding: 4px 12px; }
+label { font-size: .85rem; }
+@media (max-width: 700px) { main { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>ActBa64 プレイグラウンド</h1>
+  <select id="sample" aria-label="サンプル"></select>
+  <button id="run" disabled>実行 (Ctrl+Enter)</button>
+  <button id="stop" disabled>停止</button>
+  <span id="status" role="status">コンパイラーを読み込み中…</span>
+</header>
+<main>
+  <div class="col"><textarea id="src" spellcheck="false" aria-label="ソース"></textarea></div>
+  <div class="col">
+    <pre id="out" aria-label="出力"></pre>
+    <label id="stdinBox">Input に渡す入力（1 行ずつ、実行の前に書く）<textarea id="stdin" spellcheck="false"></textarea></label>
+    <form id="lineBox" hidden><input id="line" autocomplete="off" aria-label="入力" placeholder="ここに入力して Enter"></form>
+  </div>
+</main>
+<script id="data" type="application/json">/*DATA*/</script>
+<script>
+'use strict';
+var $ = function (id) { return document.getElementById(id); };
+var DATA = JSON.parse($('data').textContent);
+var LIVE = self.crossOriginIsolated && typeof SharedArrayBuffer !== 'undefined';   // 実行中に Input できるか
+var runner = null, sab = null, decoder = null, t0 = 0;
+
+// メモリーは MB
+function makeWorker(js, mem, stack) {
+  var head = 'var JSRT_MEM=' + mem * 1048576 + ',JSRT_STACK=' + stack * 1048576 + ';\n';
+  var url = URL.createObjectURL(new Blob([head, DATA.worker, js], { type: 'text/javascript' }));
+  var w = new Worker(url);
+  setTimeout(function () { URL.revokeObjectURL(url); }, 10000);
+  return w;
+}
+
+$('stdinBox').hidden = LIVE;
+DATA.samples.forEach(function (s, i) { $('sample').add(new Option(s.name, i)); });
+function pick() { var s = DATA.samples[$('sample').value]; $('src').value = s.source; $('stdin').value = s.stdin; }
+$('sample').onchange = pick; pick();
+
+function print(text, cls) {
+  var o = $('out'), s = document.createElement('span');
+  s.textContent = text.replace(/\r\n/g, '\n'); if (cls) s.className = cls;
+  o.append(s);
+  while (o.childNodes.length > 2000) o.firstChild.remove();
+  o.scrollTop = o.scrollHeight;
+}
+function onOut(m) { print(m.chunks.map(function (c) { return decoder.decode(c, { stream: true }); }).join('')); }
+function idle(msg) {
+  $('run').disabled = false; $('stop').disabled = true; $('lineBox').hidden = true; $('status').textContent = msg;
+  if (runner) { runner.terminate(); runner = null; }
+}
+
+var compiler = makeWorker(DATA.compiler, 512, 64);
+compiler.onerror = function (e) { $('status').textContent = '読み込みに失敗: ' + e.message; };
+compiler.onmessage = function (ev) {
+  var m = ev.data;
+  if (m.type === 'ready') idle('準備できました');
+  else if (m.type === 'out') onOut(m);
+  else if (m.type === 'compiled') {
+    if (!m.js) { if (m.error) print('コンパイラーのエラー: ' + m.error + '\n', 'err'); idle('コンパイルエラー'); return; }
+    startProgram(m.js, Math.round(performance.now() - t0));
+  }
+};
+compiler.postMessage({ type: 'initCompiler', files: DATA.files });
+
+function startProgram(js, ms) {
+  $('status').textContent = 'コンパイル ' + ms + ' ms / 実行中…'; $('stop').disabled = false;
+  decoder = new TextDecoder();
+  runner = makeWorker(js, 128, 16);
+  runner.onerror = function (e) { print('\n' + e.message + '\n', 'err'); idle('実行エラー'); };
+  runner.onmessage = function (ev) {
+    var m = ev.data;
+    if (m.type === 'out') onOut(m);
+    else if (m.type === 'input') { $('lineBox').hidden = false; $('line').focus(); }
+    else if (m.type === 'done') {
+      if (m.error) print('\n' + m.error + '\n', 'err');
+      idle('コンパイル ' + ms + ' ms / 終了コード ' + m.code);
+    }
+  };
+  sab = LIVE ? new SharedArrayBuffer(16 + 65536) : null;
+  var v = $('stdin').value.replace(/\n$/, '');
+  runner.postMessage({ type: 'run', sab: sab, lines: v === '' ? [] : v.split('\n') });
+}
+$('run').onclick = function () {
+  if ($('run').disabled) return;
+  $('run').disabled = true; $('out').textContent = ''; $('status').textContent = 'コンパイル中…';
+  decoder = new TextDecoder(); t0 = performance.now();
+  compiler.postMessage({ type: 'compile', source: $('src').value });
+};
+$('stop').onclick = function () { idle('停止しました'); };
+$('lineBox').onsubmit = function (e) {
+  e.preventDefault();
+  var b = new TextEncoder().encode($('line').value).subarray(0, 65536), i32 = new Int32Array(sab, 0, 4);
+  new Uint8Array(sab, 16).set(b);
+  Atomics.store(i32, 1, b.length); Atomics.store(i32, 0, 1); Atomics.notify(i32, 0);
+  $('line').value = ''; $('lineBox').hidden = true;
+};
+$('src').onkeydown = function (e) {
+  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); $('run').click(); }
+  else if (e.key === 'Tab' && !e.shiftKey) { e.preventDefault(); document.execCommand('insertText', false, '    '); }
+};
+</script>
+</body>
+</html>
