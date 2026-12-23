@@ -1,0 +1,140 @@
+' IrAlign - 64bit: 値を積んだまま関数を呼ぶと、呼ぶ時点の rsp が 16 の倍数からずれる
+'   （Win64 も SysV も呼ぶ時点で 16 の倍数が決まり。CreateFileA などはそろった前提の SSE 命令で落ちる）
+'   例: "w " + Str$(CloseHandle(CreateFileA(...))) は左辺を積んだまま右辺の API を呼ぶ
+' 関数ごとに OP_ENTER から OP_LEAVE までを順に見て、積んだ値と sub rsp の区画を数える。
+' 呼び出しの区画（sub rsp, 32 以上）を開く時点でずれていれば、区画を上へ 8 大きくする（対の add rsp も同じだけ）。
+' 区画より上の値を [rsp+n] で読み書きする命令は、間に足した分だけ n をずらす。
+' 積み下ろしが対にならない関数（GoSub の Return など）は手を付けない。-actba32 は何もしない。
+
+Const IRAL_MAX = 512
+Const IRAL_CALL_MIN = 32
+Const IRAL_PUSH = 0
+Const IRAL_SUB = 1
+
+Dim g_iralKind(IRAL_MAX - 1) As Long
+Dim g_iralSize(IRAL_MAX - 1) As Long
+Dim g_iralPad(IRAL_MAX - 1) As Long
+Dim g_iralN As Long
+Dim g_iralDepth As Long
+
+Sub IrAlignCalls(list As *IrList)
+    Dim i As Long
+    Dim last As Long
+    If TyIs32() <> 0 Then Exit Sub
+    i = 0
+    While i < list->count
+        If list->ops[i].op = OP_ENTER Then
+            last = IrAlFuncEnd(list, i)
+            If IrAlRun(list, i, last, 0) Then IrAlRun(list, i, last, 1)
+            i = last
+        Else
+            i = i + 1
+        End If
+    Wend
+End Sub
+
+' OP_ENTER の次の OP_LEAVE（無ければ次の OP_ENTER か終わり）
+Function IrAlFuncEnd(list As *IrList, first As Long) As Long
+    Dim v As Long
+    IrAlFuncEnd = first + 1
+    While IrAlFuncEnd < list->count
+        v = list->ops[IrAlFuncEnd].op
+        If v = OP_LEAVE Or v = OP_ENTER Then Exit Function
+        IrAlFuncEnd = IrAlFuncEnd + 1
+    Wend
+End Function
+
+' apply = 0 は数えるだけ（対にならなければ false）、1 は書き換える
+Function IrAlRun(list As *IrList, first As Long, last As Long, apply As Long) As boolean
+    Dim i As Long
+    Dim ops As *IrOp
+    IrAlRun = false
+    ops = list->ops
+    g_iralN = 0
+    g_iralDepth = 0
+    For i = first + 1 To last - 1
+        If Not IrAlStep(VarPtr(ops[i]), apply) Then Exit Function
+    Next
+    IrAlRun = true
+End Function
+
+Function IrAlStep(op As *IrOp, apply As Long) As boolean
+    Dim v As Long
+    IrAlStep = true
+    v = op->op
+    If v = OP_PUSH_RAX Then
+        IrAlStep = IrAlPush(IRAL_PUSH, 8, 0)
+    ElseIf v = OP_POP_RAX Or v = OP_POP_RCX Or v = OP_POP_RDX Or v = OP_POP_R8 Then
+        IrAlStep = IrAlPop(IRAL_PUSH, 8)
+    ElseIf v = OP_SUB_RSP Then
+        IrAlStep = IrAlSub(op, apply)
+    ElseIf v = OP_ADD_RSP Then
+        IrAlStep = IrAlAdd(op, apply)
+    ElseIf v = OP_LOAD_RSP_RAX Or v = OP_STORE_RSP_RAX Or v = OP_STORE_RSP_DBL Or v = OP_ARG_RSP Then
+        IrAlOff(op, apply)
+    ElseIf v = OP_PUSH_DBL Or v = OP_POP_DBL Or v = OP_RET Or v = OP_SYSV_TO_WIN64 Then
+        IrAlStep = false
+    End If
+End Function
+
+Function IrAlPush(kind As Long, size As Long, pad As Long) As boolean
+    IrAlPush = false
+    If g_iralN >= IRAL_MAX Then Exit Function
+    g_iralKind(g_iralN) = kind
+    g_iralSize(g_iralN) = size
+    g_iralPad(g_iralN) = pad
+    g_iralN = g_iralN + 1
+    g_iralDepth = g_iralDepth + size + pad
+    IrAlPush = true
+End Function
+
+' 一番上が kind / size の区画なら下ろす
+Function IrAlPop(kind As Long, size As Long) As boolean
+    Dim k As Long
+    IrAlPop = false
+    If g_iralN <= 0 Then Exit Function
+    k = g_iralN - 1
+    If g_iralKind(k) <> kind Or g_iralSize(k) <> size Then Exit Function
+    g_iralDepth = g_iralDepth - size - g_iralPad(k)
+    g_iralN = k
+    IrAlPop = true
+End Function
+
+Function IrAlSub(op As *IrOp, apply As Long) As boolean
+    Dim n As Long
+    Dim pad As Long
+    n = op->arg1
+    pad = 0
+    If n >= IRAL_CALL_MIN Then pad = (16 - ((g_iralDepth + n) And 15)) And 15
+    IrAlSub = IrAlPush(IRAL_SUB, n, pad)
+    If apply <> 0 Then op->arg1 = n + pad
+End Function
+
+Function IrAlAdd(op As *IrOp, apply As Long) As boolean
+    Dim n As Long
+    Dim pad As Long
+    IrAlAdd = false
+    n = op->arg1
+    If g_iralN <= 0 Then Exit Function
+    pad = g_iralPad(g_iralN - 1)
+    If Not IrAlPop(IRAL_SUB, n) Then Exit Function
+    If apply <> 0 Then op->arg1 = n + pad
+    IrAlAdd = true
+End Function
+
+' [rsp+n]: n より下にある区画のうち、上へ足した分を n に足す
+Sub IrAlOff(op As *IrOp, apply As Long)
+    Dim off As Long
+    Dim adj As Long
+    Dim k As Long
+    off = op->arg1
+    adj = 0
+    k = g_iralN - 1
+    While k >= 0
+        If off < g_iralSize(k) Then Exit While
+        off = off - g_iralSize(k)
+        adj = adj + g_iralPad(k)
+        k = k - 1
+    Wend
+    If apply <> 0 Then op->arg1 = op->arg1 + adj
+End Sub
