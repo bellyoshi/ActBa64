@@ -170,6 +170,8 @@ mv "$TMP/ProjectCmd" "$RELEASE_DIR/ProjectCmd"
 rm -rf "$TMP"
 # actba64 の隣にあればメッセージを日本語で出す（消せば英語）
 cp "$CC_DIR/actba_lang_ja.csv" "$RELEASE_DIR/"
+# -js が出力に埋め込む実行時ライブラリー（actba64 の隣から読む）
+cp "$CC_DIR/actba64_jsrt.js" "$RELEASE_DIR/"
 cp -R "$INCLUDE_SRC" "$RELEASE_DIR/Include"
 cp -R "$HELP_SRC" "$RELEASE_DIR/help"
 cp -R "$EDITOR_DIR/templates" "$RELEASE_DIR/templates"

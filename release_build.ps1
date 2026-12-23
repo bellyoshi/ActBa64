@@ -183,6 +183,8 @@ Copy-Item -LiteralPath $tmpRc -Destination (Join-Path $ReleaseDir "rc.exe") -For
 Remove-Item -LiteralPath $tmpRc -Force
 # actba64.exe の隣にあればメッセージを日本語で出す（消せば英語）
 Copy-Item -LiteralPath (Join-Path $Actba64Dir "actba_lang_ja.csv") -Destination (Join-Path $ReleaseDir "actba_lang_ja.csv") -Force
+# -js が出力に埋め込む実行時ライブラリー（actba64.exe の隣から読む）
+Copy-Item -LiteralPath (Join-Path $Actba64Dir "actba64_jsrt.js") -Destination (Join-Path $ReleaseDir "actba64_jsrt.js") -Force
 Copy-Item -LiteralPath $IncludeSrc -Destination (Join-Path $ReleaseDir "Include") -Recurse -Force
 Copy-Item -LiteralPath $HelpSrc -Destination (Join-Path $ReleaseDir "help") -Recurse -Force
 Copy-Item -LiteralPath (Join-Path $EditorDir "templates") -Destination (Join-Path $ReleaseDir "templates") -Recurse -Force

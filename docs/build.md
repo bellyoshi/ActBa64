@@ -266,6 +266,7 @@ Linux の上で `release_build.sh` を動かすと、`release-linux/` に `actba
 | `release\Include\` | `src\Include` のコピー |
 | `release\help\` | エディタ向け HTML ヘルプ |
 | `release\actba_lang_ja.csv` | コンパイラのメッセージの日本語訳（消せば英語。[§メッセージの言語](#メッセージの言語)） |
+| `release\actba64_jsrt.js` | `-js` が出力に埋め込む実行時ライブラリー（`actba64.exe` の隣に置く） |
 | `release\ProjectEditor_lang_*.csv` | UI 言語パック（既定は英語組み込み） |
 | `release\keywords.txt` | エディタのハイライト予約語（1 行 1 語） |
 | `release\setting.ini` | `Language=ja` 等（ファイル無し / `en` なら英語） |
