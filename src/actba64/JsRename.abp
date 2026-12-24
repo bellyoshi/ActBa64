@@ -1,0 +1,204 @@
+' ===================================================
+'  JsRename - -js: 関数の文のレジスターの名前を、関数の中の変数（q を付ける）にする
+'   "@名前" は大域の名前、"%名前" は関数の中の変数。
+'   "@" か "%" で始まる文（; まで）は、そのレジスターを関数がほかで使わなければ消す。
+'   "#名前;" は、使うなら "var q名前;"（宣言）にし、使わなければ消す。
+'   文字列（' と "）の中は変えない
+' ===================================================
+
+Dim g_jsRnSrc As *Byte         ' 書きかえる前の文の写し
+Dim g_jsRnN As Long            ' その長さ
+Dim g_jsRnPass As Long         ' 1 = 使うレジスターを数える / 2 = 書き出す
+Dim g_jsRnUsed(14) As Long     ' レジスターの番号 → 印の付かない名前で使うなら 1
+
+' --- レジスターの名前の番号 ---
+
+Function JsIdStart(c As Long) As Long
+    JsIdStart = 0
+    If (c >= &H61 And c <= &H7A) Or (c >= &H41 And c <= &H5A) Or c = &H5F Or c = &H24 Then JsIdStart = 1
+End Function
+
+Function JsIdChar(c As Long) As Long
+    JsIdChar = JsIdStart(c)
+    If c >= &H30 And c <= &H39 Then JsIdChar = 1
+End Function
+
+' ax cx dx（hi = 0）と ah ch dh（hi = 1）
+Function JsRegGp(c0 As Long, hi As Long) As Long
+    JsRegGp = -1
+    If c0 = &H61 Then JsRegGp = hi
+    If c0 = &H63 Then JsRegGp = 2 + hi
+    If c0 = &H64 Then JsRegGp = 4 + hi
+End Function
+
+' r8 r9 sp bp zf lt
+Function JsRegMisc(c0 As Long, c1 As Long) As Long
+    JsRegMisc = -1
+    If c0 = &H72 And c1 = &H38 Then JsRegMisc = 6
+    If c0 = &H72 And c1 = &H39 Then JsRegMisc = 8
+    If c0 = &H73 And c1 = &H70 Then JsRegMisc = 10
+    If c0 = &H62 And c1 = &H70 Then JsRegMisc = 11
+    If c0 = &H7A And c1 = &H66 Then JsRegMisc = 12
+    If c0 = &H6C And c1 = &H74 Then JsRegMisc = 13
+End Function
+
+Function JsRegIndex2(c0 As Long, c1 As Long) As Long
+    JsRegIndex2 = JsRegMisc(c0, c1)
+    If c1 = &H78 Then JsRegIndex2 = JsRegGp(c0, 0)
+    If c1 = &H68 Then JsRegIndex2 = JsRegGp(c0, 1)
+End Function
+
+' r8h r9h ltu
+Function JsRegIndex3(c0 As Long, c1 As Long, c2 As Long) As Long
+    JsRegIndex3 = -1
+    If c0 = &H72 And c1 = &H38 And c2 = &H68 Then JsRegIndex3 = 7
+    If c0 = &H72 And c1 = &H39 And c2 = &H68 Then JsRegIndex3 = 9
+    If c0 = &H6C And c1 = &H74 And c2 = &H75 Then JsRegIndex3 = 14
+End Function
+
+' s[a..b) のレジスターの番号（0..14）。レジスターの名前でなければ -1
+Function JsRegIndex(s As *Byte, a As Long, b As Long) As Long
+    JsRegIndex = -1
+    If b - a = 2 Then JsRegIndex = JsRegIndex2(s[a], s[a + 1])
+    If b - a = 3 Then JsRegIndex = JsRegIndex3(s[a], s[a + 1], s[a + 2])
+End Function
+
+' --- 書きかえ（どれも i から読み、次に読む位置を返す） ---
+
+' 1 文字をそのまま
+Function JsRnChar(i As Long) As Long
+    If g_jsRnPass = 2 Then JoC(g_jsRnSrc[i])
+    JsRnChar = i + 1
+End Function
+
+' 文字列の中の 1 文字（\ なら次の文字も）
+Function JsRnStrChar(i As Long) As Long
+    JsRnStrChar = JsRnChar(i)
+    If g_jsRnSrc[i] = &H5C And i + 1 < g_jsRnN Then JsRnStrChar = JsRnChar(i + 1)
+End Function
+
+' 文字列はそのまま（q = 引用符）
+Function JsRnStr(i As Long, q As Long) As Long
+    Dim j As Long
+    j = JsRnChar(i)
+    While j < g_jsRnN
+        If g_jsRnSrc[j] = q Then Exit While
+        j = JsRnStrChar(j)
+    Wend
+    If j < g_jsRnN Then j = JsRnChar(j)
+    JsRnStr = j
+End Function
+
+' 名前に使える字の並びの終わり
+Function JsRnIdEnd(i As Long) As Long
+    Dim j As Long
+    j = i
+    While j < g_jsRnN
+        If JsIdChar(g_jsRnSrc[j]) = 0 Then Exit While
+        j = j + 1
+    Wend
+    JsRnIdEnd = j
+End Function
+
+' 数（1e5 などの字も続けてそのまま）
+Function JsRnNum(i As Long) As Long
+    Dim j As Long
+    j = JsRnIdEnd(i)
+    If g_jsRnPass = 2 Then JoBytes(VarPtr(g_jsRnSrc[i]), j - i)
+    JsRnNum = j
+End Function
+
+' @ % # ならその文字、ほかは 0
+Function JsRnMark(c As Long) As Long
+    JsRnMark = 0
+    If c = &H40 Or c = &H25 Or c = &H23 Then JsRnMark = c
+End Function
+
+' 関数がほかで使わないレジスターか
+Function JsRnUnused(k As Long) As Long
+    JsRnUnused = 0
+    If k < 0 Then Exit Function
+    If g_jsRnUsed[k] = 0 Then JsRnUnused = 1
+End Function
+
+' 文の終わり（;）の次
+Function JsRnSkip(i As Long) As Long
+    Dim j As Long
+    j = i
+    While j < g_jsRnN
+        If g_jsRnSrc[j] = &H3B Then Exit While
+        j = j + 1
+    Wend
+    JsRnSkip = j + 1
+End Function
+
+' 名前 [i, j) を書く。mark = 前の印、k = レジスターの番号
+Function JsRnPut(i As Long, j As Long, mark As Long, k As Long) As Long
+    JsRnPut = j
+    If mark <> 0 And JsRnUnused(k) <> 0 Then
+        ' 使わないレジスターを写す文は消す
+        JsRnPut = JsRnSkip(j) : Exit Function
+    End If
+    If mark = &H23 Then JoS("var q")
+    If mark <> &H23 And mark <> &H40 And k >= 0 Then JoC(&H71)
+    JoBytes(VarPtr(g_jsRnSrc[i]), j - i)
+End Function
+
+' 印と名前。1 回目は使うレジスターを覚えるだけ
+Function JsRnName(i As Long, mark As Long) As Long
+    Dim a As Long, b As Long, k As Long
+    a = i
+    If mark <> 0 Then a = i + 1
+    b = JsRnIdEnd(a)
+    k = JsRegIndex(g_jsRnSrc, a, b)
+    JsRnName = b
+    If g_jsRnPass = 1 And mark = 0 And k >= 0 Then g_jsRnUsed[k] = 1
+    If g_jsRnPass = 2 Then JsRnName = JsRnPut(a, b, mark, k)
+End Function
+
+Function JsRnStep(i As Long, c As Long) As Long
+    If c = &H27 Or c = &H22 Then JsRnStep = JsRnStr(i, c) : Exit Function
+    If c >= &H30 And c <= &H39 Then JsRnStep = JsRnNum(i) : Exit Function
+    If JsIdStart(c) <> 0 Or JsRnMark(c) <> 0 Then JsRnStep = JsRnName(i, JsRnMark(c)) : Exit Function
+    JsRnStep = JsRnChar(i)
+End Function
+
+Sub JsRnRun(pass As Long)
+    Dim i As Long
+    g_jsRnPass = pass
+    i = 0
+    While i < g_jsRnN
+        i = JsRnStep(i, g_jsRnSrc[i])
+    Wend
+End Sub
+
+Sub JsRnClearUsed()
+    Dim k As Long
+    For k = 0 To 14
+        g_jsRnUsed[k] = 0
+    Next
+End Sub
+
+' g_joBuf[start..) を写す
+Function JsRnCopy(start As Long) As Long
+    Dim i As Long
+    JsRnCopy = 0
+    g_jsRnSrc = malloc(g_jsRnN + 1)
+    If g_jsRnSrc = NULL Then g_joFail = 1 : Exit Function
+    For i = 0 To g_jsRnN - 1
+        g_jsRnSrc[i] = g_joBuf[start + i]
+    Next
+    JsRnCopy = 1
+End Function
+
+' g_joBuf[start..g_joLen) を書きかえる
+Sub JsRenameRegs(start As Long)
+    g_jsRnN = g_joLen - start
+    If g_jsRnN <= 0 Then Exit Sub
+    If JsRnCopy(start) = 0 Then Exit Sub
+    JsRnClearUsed()
+    g_joLen = start
+    JsRnRun(1)
+    JsRnRun(2)
+    free(g_jsRnSrc)
+End Sub

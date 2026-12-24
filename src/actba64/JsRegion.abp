@@ -1,0 +1,271 @@
+' ===================================================
+'  JsRegion - -js: 領域（JS の関数）の切り分けと、
+'   ローカル変数を JS の変数に置く計画（JsWriter.abp の説明を参照）
+' ===================================================
+
+' --- 領域の切り分け ---
+
+Function JsIsMark(opv As Long) As Long
+    JsIsMark = 0
+    If opv = OP_LABEL Or opv = OP_NOP Or opv = OP_DBG_LINE Or opv = OP_DBG_FUNC Or opv = OP_DBG_FEND Then JsIsMark = 1
+End Function
+
+' ラベルの番号の上限（g_jsNLab）
+Sub JsCountLabels(ops As *IrOp, n As Long)
+    Dim i As Long
+    g_jsNLab = 0
+    For i = 0 To n - 1
+        If ops[i].op = OP_LABEL Then
+            If ops[i].arg1 + 1 > g_jsNLab Then g_jsNLab = ops[i].arg1 + 1
+        End If
+    Next
+End Sub
+
+' 命令 j のすぐ前に並ぶ印（ラベルなど）の先頭
+Function JsBackMarks(ops As *IrOp, j As Long) As Long
+    Dim k As Long
+    k = j
+    While k > 0 And JsIsMark(ops[k - 1].op) <> 0
+        k = k - 1
+    Wend
+    JsBackMarks = k
+End Function
+
+Sub JsMarkStarts(ops As *IrOp, n As Long, isStart As *Long)
+    Dim i As Long
+    isStart[0] = 1
+    For i = 0 To n - 1
+        If ops[i].op = OP_ENTER Then isStart[JsBackMarks(ops, i)] = 1
+    Next
+End Sub
+
+Function JsCountStarts(isStart As *Long, n As Long) As Long
+    Dim i As Long, c As Long
+    c = 0
+    For i = 0 To n - 1
+        If isStart[i] <> 0 Then c = c + 1
+    Next
+    JsCountStarts = c
+End Function
+
+' 領域の先頭（g_jsRegStart）と、ラベルのある領域（g_jsRegOf）
+Sub JsFillRegions(ops As *IrOp, n As Long, isStart As *Long)
+    Dim i As Long, r As Long
+    r = -1
+    For i = 0 To n - 1
+        If isStart[i] <> 0 Then r = r + 1 : g_jsRegStart[r] = i
+        If ops[i].op = OP_LABEL Then g_jsRegOf[ops[i].arg1] = r
+    Next
+    g_jsRegStart[g_jsNReg] = n
+End Sub
+
+Function JsSplitInto(list As *IrList, isStart As *Long) As Long
+    JsSplitInto = 0
+    JsMarkStarts(list->ops, list->count, isStart)
+    g_jsNReg = JsCountStarts(isStart, list->count)
+    g_jsRegStart = calloc(BytesN(g_jsNReg + 1, SizeOf(Long)))
+    If g_jsRegStart = NULL Then Exit Function
+    JsFillRegions(list->ops, list->count, isStart)
+    JsSplitInto = JsScanRegions(list)
+End Function
+
+' 戻り値 1 : 正常
+Function JsSplitRegions(list As *IrList) As Long
+    Dim isStart As *Long
+    JsSplitRegions = 0
+    JsCountLabels(list->ops, list->count)
+    isStart = calloc(BytesN(list->count + 1, SizeOf(Long)))
+    g_jsRegOf = calloc(BytesN(g_jsNLab + 1, SizeOf(Long)))
+    If isStart = NULL Or g_jsRegOf = NULL Then Exit Function
+    JsSplitRegions = JsSplitInto(list, isStart)
+    free(isStart)
+End Function
+
+' ラベルのある領域（ないなら -1）
+Function JsLabReg(lab As Long) As Long
+    JsLabReg = -1
+    If lab >= 0 And lab < g_jsNLab Then JsLabReg = g_jsRegOf[lab]
+End Function
+
+' --- ローカル変数を JS の変数に置けない領域を調べる（g_jsRegBad） ---
+'   ・ほかの領域へ飛ぶ・ほかの領域から飛び込まれる・次の領域へ落ちる
+'   ・OP_ENTER より後ろのラベルを、呼ばれたりアドレスを取られたりする
+
+Function JsIsJump(opv As Long) As Long
+    JsIsJump = 0
+    ' Case の , 区切りは CI のブートストラップ（v0.1.9）が読めない
+    If opv = OP_JMP Or opv = OP_JZ Or opv = OP_JE Or opv = OP_JNZ Or opv = OP_JNE Then JsIsJump = 1
+    If opv = OP_JL Or opv = OP_JLE Or opv = OP_JG Or opv = OP_JGE Then JsIsJump = 1
+    If opv = OP_JB Or opv = OP_JAE Or opv = OP_JBE Or opv = OP_JA Then JsIsJump = 1
+End Function
+
+' 次の命令へ落ちない命令か
+Function JsIsRegEnd(opv As Long) As Long
+    JsIsRegEnd = 0
+    If opv = OP_JMP Or opv = OP_LEAVE Or opv = OP_RET Then JsIsRegEnd = 1
+End Function
+
+Function JsScanAlloc() As Long
+    JsScanAlloc = 0
+    g_jsLabIdx = calloc(BytesN(g_jsNLab + 1, SizeOf(Long)))
+    g_jsRegEnter = calloc(BytesN(g_jsNReg + 1, SizeOf(Long)))
+    g_jsRegBad = calloc(BytesN(g_jsNReg + 1, SizeOf(Long)))
+    If g_jsLabIdx = NULL Or g_jsRegEnter = NULL Or g_jsRegBad = NULL Then Exit Function
+    JsScanAlloc = 1
+End Function
+
+' 領域 r の i 番目の命令がラベルか OP_ENTER なら覚える（2 つ目の OP_ENTER があれば置けない）
+Sub JsScanNote(op As *IrOp, r As Long, i As Long)
+    If op->op = OP_LABEL Then g_jsLabIdx[op->arg1] = i
+    If op->op <> OP_ENTER Then Exit Sub
+    If g_jsRegEnter[r] < 0 Then
+        g_jsRegEnter[r] = i
+    Else
+        g_jsRegBad[r] = 1
+    End If
+End Sub
+
+' 領域 r の最後から次の領域へ落ちる
+Sub JsBadFall(r As Long)
+    g_jsRegBad[r] = 1
+    If r + 1 < g_jsNReg Then g_jsRegBad[r + 1] = 1
+End Sub
+
+Sub JsScanEnds(ops As *IrOp, r As Long)
+    Dim i As Long, last As Long
+    g_jsRegEnter[r] = -1
+    last = OP_NOP
+    For i = g_jsRegStart[r] To g_jsRegStart[r + 1] - 1
+        JsScanNote(VarPtr(ops[i]), r, i)
+        If JsIsMark(ops[i].op) = 0 Then last = ops[i].op
+    Next
+    If JsIsRegEnd(last) = 0 Then JsBadFall(r)
+End Sub
+
+' 領域 r の命令 opv が、領域 tr にあるラベル lab を使う
+Sub JsScanRef(opv As Long, lab As Long, r As Long, tr As Long)
+    If tr < 0 Then
+        g_jsRegBad[r] = 1
+    ElseIf JsIsJump(opv) Then
+        If tr <> r Then g_jsRegBad[r] = 1 : g_jsRegBad[tr] = 1
+    ElseIf g_jsRegEnter[tr] < 0 Or g_jsLabIdx[lab] > g_jsRegEnter[tr] Then
+        g_jsRegBad[tr] = 1
+    End If
+End Sub
+
+Sub JsScanRefs(ops As *IrOp, r As Long)
+    Dim i As Long, opv As Long
+    For i = g_jsRegStart[r] To g_jsRegStart[r + 1] - 1
+        opv = ops[i].op
+        If JsIsJump(opv) Or opv = OP_CALL_LAB Or opv = OP_LEA_RAX_LAB Then
+            JsScanRef(opv, ops[i].arg1, r, JsLabReg(ops[i].arg1))
+        End If
+    Next
+End Sub
+
+Sub JsScanAll(ops As *IrOp)
+    Dim r As Long
+    For r = 0 To g_jsNReg - 1
+        JsScanEnds(ops, r)
+    Next
+    For r = 0 To g_jsNReg - 1
+        JsScanRefs(ops, r)
+    Next
+End Sub
+
+' 戻り値 1 : 正常
+Function JsScanRegions(list As *IrList) As Long
+    JsScanRegions = 0
+    If JsScanAlloc() = 0 Then Exit Function
+    JsScanAll(list->ops)
+    JsScanRegions = 1
+End Function
+
+' --- ローカル変数を JS の変数に置く計画 ---
+
+' 計画を空にして、領域 r の変数の番号の上限を返す（0 = 置けない）
+Function JsPlanStart(ops As *IrOp, r As Long) As Long
+    Dim n As Long
+    g_jsPromo = 0
+    g_jsMinLea = 0
+    g_jsUsedN = 0
+    JsPlanStart = 0
+    If g_jsRegBad[r] <> 0 Or g_jsRegEnter[r] < 0 Then Exit Function
+    n = ops[g_jsRegEnter[r]].arg1 \ 4 + 4
+    If n >= 4 And n <= 1000000 Then JsPlanStart = n
+End Function
+
+' ローカル変数を読み書きする命令か
+Function JsIsLocOp(opv As Long) As Long
+    JsIsLocOp = 0
+    If opv = OP_LOAD_LOCAL Or opv = OP_STORE_LOCAL Or opv = OP_INC_LOCAL Then JsIsLocOp = 1
+    If opv = OP_STORE_LOCAL_ECX Or opv = OP_STORE_LOCAL_EDX Then JsIsLocOp = 1
+    If opv = OP_STORE_LOCAL_R8 Or opv = OP_STORE_LOCAL_R9 Then JsIsLocOp = 1
+End Function
+
+' [rbp + d] の 32 ビットを使う印（引数なら何もしない）
+Sub JsPlanSlot(d As Long, used As *Byte, n As Long)
+    If d >= 0 Then Exit Sub
+    If (0 - d) \ 4 <= n Then
+        used[(0 - d) \ 4] = 1
+    Else
+        g_jsPromo = 0
+    End If
+End Sub
+
+Sub JsPlanUse(d As Long, used As *Byte, n As Long)
+    If (d And 3) <> 0 Then
+        g_jsPromo = 0
+    Else
+        JsPlanSlot(d, used, n)
+        JsPlanSlot(d + 4, used, n)
+    End If
+End Sub
+
+Sub JsPlanOp(op As *IrOp, used As *Byte, n As Long)
+    If op->op = OP_LEA_LOCAL And op->arg1 < g_jsMinLea Then g_jsMinLea = op->arg1
+    If JsIsLocOp(op->op) <> 0 Then JsPlanUse(op->arg1, used, n)
+End Sub
+
+Sub JsPlanScan(ops As *IrOp, r As Long, used As *Byte, n As Long)
+    Dim i As Long
+    g_jsPromo = 1
+    For i = g_jsRegStart[r] To g_jsRegStart[r + 1] - 1
+        JsPlanOp(VarPtr(ops[i]), used, n)
+    Next
+End Sub
+
+Sub JsDeclLocals(used As *Byte, n As Long)
+    Dim i As Long
+    g_jsUsedN = n
+    For i = 1 To n
+        If used[i] <> 0 And 0 - i * 4 < g_jsMinLea Then JoSN(",l", i, "=0")
+    Next
+End Sub
+
+' 領域 r のローカル変数を JS の変数に置けるか決め、置く変数を宣言する（",l2=0,l3=0" を出す）
+Sub JsPlanLocals(ops As *IrOp, r As Long)
+    Dim n As Long, used As *Byte
+    n = JsPlanStart(ops, r)
+    If n = 0 Then Exit Sub
+    used = calloc(n + 1)
+    If used = NULL Then Exit Sub
+    JsPlanScan(ops, r, used, n)
+    If g_jsPromo <> 0 Then JsDeclLocals(used, n)
+    free(used)
+End Sub
+
+' [rbp + d] の 32 ビットを JS の変数に置いているか
+Function JsLocOk(d As Long) As Long
+    JsLocOk = 0
+    If g_jsPromo = 0 Then Exit Function
+    If d >= 0 Or (d And 3) <> 0 Then Exit Function
+    If d >= g_jsMinLea Then Exit Function
+    If (0 - d) \ 4 > g_jsUsedN Then Exit Function
+    JsLocOk = 1
+End Function
+
+' その JS の変数の名前
+Sub JoLoc(d As Long)
+    JoSN("l", (0 - d) \ 4, "")
+End Sub

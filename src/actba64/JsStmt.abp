@@ -1,0 +1,196 @@
+' ===================================================
+'  JsStmt - -js: 文の部品と、制御の命令（分岐・呼び出し・手続きの出入り）
+' ===================================================
+
+' --- メモリーの式 ---
+
+' [rbp + d] のアドレスの式
+Sub JoBp(d As Long)
+    JoS("bp")
+    If d >= 0 Then JoC(43)
+    JoN(d)
+End Sub
+
+Sub JoWrapBp(a As String, d As Long, b As String)
+    JoS(a)
+    JoBp(d)
+    JoS(b)
+End Sub
+
+' [rsp + d] のアドレスの式を a と b で挟む
+Sub JoWrapSp(a As String, d As Long, b As String)
+    JoS(a)
+    JoS("sp")
+    If d >= 0 Then JoC(43)
+    JoNS(d, b)
+End Sub
+
+' [rbp + d] の 32 ビット（下位 / 上位）を読む式
+Sub JoLd32Bp(d As Long)
+    If JsLocOk(d) Then
+        JoLoc(d)
+    ElseIf (d And 3) = 0 Then
+        JoWrapBp("I32[(", d, ")>>2]")
+    Else
+        JoWrapBp("ld32(", d, ")")
+    End If
+End Sub
+
+' [rbp + d] へ 32 ビットの値（式 v）を書く文
+Sub JoSt32Bp(d As Long, v As String)
+    If JsLocOk(d) Then
+        JoLoc(d) : JoS3("=", v, "|0;")
+    ElseIf (d And 3) = 0 Then
+        JoWrapBp("I32[(", d, ")>>2]=") : JoS(v) : JoS(";")
+    Else
+        JoWrapBp("st32(", d, ",") : JoS(v) : JoS(");")
+    End If
+End Sub
+
+' [rbp + d] へ 64 ビットのレジスター（lo, hi の名前）を書く
+Sub JoSt64Bp(d As Long, lo As String, hi As String)
+    JoSt32Bp(d, lo)
+    JoSt32Bp(d + 4, hi)
+End Sub
+
+' --- 大域のレジスターとの写し合い ---
+
+Sub JoSaveRegs()
+    JoS("@ax=%ax;@ah=%ah;@cx=%cx;@ch=%ch;@dx=%dx;@dh=%dh;@r8=%r8;@r8h=%r8h;@r9=%r9;@r9h=%r9h;@sp=%sp;@bp=%bp;")
+End Sub
+
+' フラグも
+Sub JoSaveAll()
+    JoSaveRegs()
+    JoS("@zf=%zf;@lt=%lt;@ltu=%ltu;")
+End Sub
+
+' 呼び出しから戻ったあと
+Sub JoLoadRet()
+    JoS("%ax=@ax;%ah=@ah;%sp=@sp;%bp=@bp;")
+End Sub
+
+' --- 分岐と呼び出し ---
+
+Sub JoJumpTo(lab As Long)
+    If JsLabReg(lab) = g_jsCur Then
+        JoSN("{L=", lab, ";continue;}")
+    Else
+        JoS("{")
+        JoSaveAll()
+        JoSN("return F", JsLabReg(lab), "(")
+        JoNS(lab, ");}")
+    End If
+End Sub
+
+Sub JoCallLab(lab As Long)
+    JoS("sp-=8;")
+    JoSaveRegs()
+    JoSN("F", JsLabReg(lab), "(")
+    JoNS(lab, ");")
+    JoLoadRet()
+End Sub
+
+Sub JoCallRax()
+    JoS("sp-=8;")
+    JoSaveRegs()
+    JoS("callp(ax);")
+    JoLoadRet()
+End Sub
+
+Sub JoQuoteZ(s As *Byte)
+    JoC(34)
+    JoZ(s)
+    JoC(34)
+End Sub
+
+Sub JoApiCall(iat As DWord, dll As *Byte, api As *Byte)
+    JoSaveRegs()
+    JoSN("(A[", iat, "]||(A[")
+    JoNS(iat, "]=api(")
+    JoQuoteZ(dll)
+    JoC(44)
+    JoQuoteZ(api)
+    JoS(")))();")
+    JoLoadRet()
+End Sub
+
+Sub JoCallApi(list As *IrList, i As Long, builder As *ImportBuilder)
+    Dim dll(SYM_NAME_LEN - 1) As Byte
+    Dim api(SYM_NAME_LEN - 1) As Byte
+    Dim iat As DWord
+    If Not IrResolveApiNames(list, i, VarPtr(dll), VarPtr(api)) Then JoS("bad('api');") : Exit Sub
+    ' IAT の 8 バイトの欄の番号（.idata の先頭から）。JS の配列を詰めて使うため
+    iat = (IbGetIatRva(builder, VarPtr(dll), VarPtr(api)) - g_jsStrBase) \ 8
+    JoApiCall(iat, VarPtr(dll), VarPtr(api))
+End Sub
+
+' 符号なしの比較の分岐の条件（JMP は条件なし）
+Function JoCondU(opv As Long) As Long
+    JoCondU = 1
+    If opv = OP_JB Then JoS("if(ltu)") : Exit Function
+    If opv = OP_JAE Then JoS("if(!ltu)") : Exit Function
+    If opv = OP_JBE Then JoS("if(ltu||zf)") : Exit Function
+    If opv = OP_JA Then JoS("if(!ltu&&!zf)") : Exit Function
+    If opv = OP_JMP Then Exit Function
+    JoCondU = 0
+End Function
+
+' 分岐の条件。戻り値 0 : 分岐でない
+Function JoCond(opv As Long) As Long
+    JoCond = 1
+    If opv = OP_JZ Or opv = OP_JE Then JoS("if(zf)") : Exit Function
+    If opv = OP_JNZ Or opv = OP_JNE Then JoS("if(!zf)") : Exit Function
+    If opv = OP_JL Then JoS("if(lt)") : Exit Function
+    If opv = OP_JLE Then JoS("if(zf||lt)") : Exit Function
+    If opv = OP_JG Then JoS("if(!zf&&!lt)") : Exit Function
+    If opv = OP_JGE Then JoS("if(!lt)") : Exit Function
+    JoCond = JoCondU(opv)
+End Function
+
+Function JsTryJcc(op As *IrOp) As Long
+    JsTryJcc = 0
+    If JoCond(op->op) = 0 Then Exit Function
+    JoJumpTo(op->arg1)
+    JsTryJcc = 1
+End Function
+
+' --- 制御の命令（書いたら 1、ほかの命令なら 0 を返す） ---
+
+' 手続きの出入りと印
+Function JsTryFrame(op As *IrOp) As Long
+    JsTryFrame = 1
+    If op->op = OP_ENTER Then JoSN("sp-=8;I32[sp>>2]=bp;I32[(sp>>2)+1]=0;bp=sp;sp-=", op->arg1, ";if(sp<SPLIM)stkovf();") : Exit Function
+    If op->op = OP_LEAVE Then JoS("sp=bp;bp=I32[sp>>2];sp+=16;@ax=%ax;@ah=%ah;@sp=%sp;@bp=%bp;return;") : Exit Function
+    If op->op = OP_RET Then JoS("sp+=8;@ax=%ax;@ah=%ah;@sp=%sp;@bp=%bp;return;") : Exit Function
+    If op->op = OP_LABEL Then JoSN("case ", op->arg1, ":") : Exit Function
+    JsTryFrame = JsIsMark(op->op)
+End Function
+
+' 呼び出し（API のほか）
+Function JsTryCall(op As *IrOp) As Long
+    JsTryCall = 1
+    If op->op = OP_CALL_LAB Then JoCallLab(op->arg1) : Exit Function
+    If op->op = OP_CALL_RAX Then JoCallRax() : Exit Function
+    If op->op = OP_LEA_RAX_LAB Then JoSN("ax=", JS_CODE_BASE + op->arg1 * 16, ";ah=0;") : Exit Function
+    If op->op = OP_API_XMM_ARGS Then Exit Function
+    JsTryCall = 0
+End Function
+
+' gs:[8] と、呼び出しの浮動小数点の戻り値
+Function JsTryXmmRet(opv As Long) As Long
+    JsTryXmmRet = 1
+    If opv = OP_MOV_RAX_GS8 Then JoS("ax=STKTOP;ah=0;") : Exit Function
+    If opv = OP_MOVQ_RAX_XMM0 Then JoS("setd(x0);%ax=@ax;%ah=@ah;") : Exit Function
+    If opv = OP_MOVD_EAX_XMM0 Then JoS("ax=f32b(x0);ah=0;") : Exit Function
+    JsTryXmmRet = 0
+End Function
+
+Function JsTryCtrl(op As *IrOp, list As *IrList, i As Long, builder As *ImportBuilder) As Long
+    JsTryCtrl = 1
+    If op->op = OP_CALL_API Then JoCallApi(list, i, builder) : Exit Function
+    If JsTryFrame(op) <> 0 Then Exit Function
+    If JsTryCall(op) <> 0 Then Exit Function
+    If JsTryXmmRet(op->op) <> 0 Then Exit Function
+    JsTryCtrl = JsTryJcc(op)
+End Function
