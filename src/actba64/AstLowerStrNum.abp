@@ -1,0 +1,144 @@
+' AstLowerStrNum - 文字列と数の取り違え（s = 64、n = s、If s = 5、s * 2 など）をエラーにする（AB 4.24 と同じ）
+' 文字列リテラル "text" と文字列の Const は AB 4.24 と同じくアドレスとして扱い、数へ入れても比べてもよい。
+' VoidPtr / *Byte / HANDLE / LPARAM などポインタ幅の値は C 文字列を指せるので、数としない（AB 4.24 より緩い）。
+' Declare の戻り値のように型の分からない式も調べない
+
+' 長さ付きの String になる式（変数・メンバ・要素・連結・関数の戻り値）なら 1。リテラルと文字列の Const は 0
+Function LowIsStrObj(ctx As *LowerCtx, idx As Long) As Long
+    Dim name(SYM_NAME_LEN - 1) As Byte
+    LowIsStrObj = 0
+    If LowIsStringExpr(ctx, idx) = 0 Then Exit Function
+    If LowNodeKind(ctx, idx) = AST_STRING Then Exit Function
+    LowIsStrObj = 1
+    If LowNodeKind(ctx, idx) <> AST_VAR Then Exit Function
+    AstCopyName(ctx->ast, idx, VarPtr(name))
+    If LowFindStrConst(ctx, VarPtr(name)) >= 0 Then LowIsStrObj = 0
+End Function
+
+' 要素が数の配列の型なら 1（ポインタの配列は 0）
+Function LowArrTyIsNum(ty As Long) As Long
+    LowArrTyIsNum = LowIsWideArr(ty)
+    If ty = TY_LONG_ARR Or ty = TY_WORD_ARR Or ty = TY_INT16_ARR Or ty = TY_BYTE_ARR Then LowArrTyIsNum = 1
+    If ty = TY_DOUBLE_ARR Or ty = TY_SINGLE_ARR Then LowArrTyIsNum = 1
+End Function
+
+' a[i] の要素が数なら 1（*Long / *Byte などの添字も）
+Function LowIndexIsNum(ctx As *LowerCtx, idx As Long) As Long
+    Dim base As Long, ty As Long
+    LowIndexIsNum = 0
+    base = LowNodeLeft(ctx, idx)
+    If LowNodeKind(ctx, base) <> AST_VAR Then Exit Function
+    ty = LowNameElemTy(ctx, base)
+    LowIndexIsNum = LowArrTyIsNum(ty)
+    If ty = TY_PTR_LONG Or ty = TY_PTR_BYTE Then LowIndexIsNum = 1
+End Function
+
+' 数のメンバなら 1。型の印の無いメンバは、4 バイト以下でポインタの印も無いものだけ
+Function LowMemberIsNum(ctx As *LowerCtx, idx As Long) As Long
+    Dim ft As Long
+    LowMemberIsNum = 0
+    If LowMemberFieldSize(ctx, idx) <= 0 Then Exit Function
+    If LowMemberIsArr(ctx, idx) <> 0 Or LowPtrMemberIs(ctx, idx) <> 0 Then Exit Function
+    ft = LowMemberFieldTy(ctx, idx)
+    If ft = FIELDTY_DOUBLE Or ft = FIELDTY_SINGLE Or ft = FIELDTY_DWORD Or ft = FIELDTY_INT16 Then LowMemberIsNum = 1
+    If ft = FIELDTY_INT64 Or ft = FIELDTY_QWORD Then LowMemberIsNum = 1
+    If ft = -1 And LowMemberFieldSize(ctx, idx) <= 4 Then LowMemberIsNum = 1
+End Function
+
+' 自作の Function（番号 i）の戻り値が数なら 1。ポインタ幅の型（VoidPtr / HANDLE など）と String は 0
+Function LowFuncRetIsNum(i As Long) As Long
+    Dim ty As Long
+    LowFuncRetIsNum = 0
+    If i < 0 Then Exit Function
+    If LowFuncRetPtrAt(i) <> 0 Then Exit Function
+    ty = LowStrictFnRaw(i)
+    If ty = TY_LONG Or ty = TY_BYTE Or ty = TY_DOUBLE Or ty = TY_SINGLE Then LowFuncRetIsNum = 1
+End Function
+
+' F(...) / obj.M(...) / a(i) の値が数なら 1
+Function LowCallIsNum(ctx As *LowerCtx, idx As Long) As Long
+    Dim sig(MANGLED_LEN - 1) As Byte
+    Dim ti As Long
+    LowCallIsNum = 0
+    If LowIsStringExpr(ctx, idx) <> 0 Then Exit Function
+    ti = LowCallMethodTi(ctx, idx)
+    If ti >= 0 Then LowMethodSigTo(ctx, idx, ti, VarPtr(sig)) Else AstCopyName(ctx->ast, idx, VarPtr(sig))
+    LowCallIsNum = LowFuncRetIsNum(LowFuncIndex(ctx, VarPtr(sig)))
+    If ti < 0 And LowIsArrTy(LowNameTy(ctx, idx)) Then LowCallIsNum = LowArrTyIsNum(LowNameTy(ctx, idx))
+End Function
+
+' 数を返す組み込み関数（番地を返す VarPtr / StrPtr / malloc などは 0）
+Function LowBuiltinIsNum(bi As Long) As Long
+    LowBuiltinIsNum = 0
+    If bi = BIK_LEN Or bi = BIK_ASC Or bi = BIK_SIZEOF Or bi = BIK_RGB Then LowBuiltinIsNum = 1
+    If bi = BIK_LOWORD Or bi = BIK_HIWORD Or bi = BIK_LOBYTE Or bi = BIK_HIBYTE Then LowBuiltinIsNum = 1
+End Function
+
+' ポインタ幅の変数（HANDLE / LPARAM など）でない、数と分かる式なら 1
+Function LowIsPlainNum(ctx As *LowerCtx, idx As Long) As Long
+    LowIsPlainNum = 0
+    If idx < 0 Then Exit Function
+    If LowNodeKind(ctx, idx) = AST_VAR And LowPtrVarIs(ctx, idx) <> 0 Then Exit Function
+    LowIsPlainNum = LowCatIsNum(ctx, idx)
+End Function
+
+' 片方が String、もう片方が数なら 1
+Function LowIsStrNumPair(ctx As *LowerCtx, a As Long, b As Long) As Long
+    LowIsStrNumPair = 0
+    If LowIsStrObj(ctx, a) <> 0 Then LowIsStrNumPair = LowIsPlainNum(ctx, b)
+    If LowIsStrObj(ctx, b) <> 0 Then LowIsStrNumPair = LowIsPlainNum(ctx, a)
+End Function
+
+Sub LowTypeMismatch(ctx As *LowerCtx, idx As Long)
+    LowerDiagError(ctx, idx, Tr$(1188, "type mismatch"))
+End Sub
+
+' "text" + n（番地の足し算。連結ではない）が文字列として使われていれば警告する。AB 4.24 は黙って通す。
+' p = " A" + n や GetByte(" A" + n) のように *Byte・Declare へ渡す式は、番地として使うので呼び出し側で調べない
+Sub LowWarnLitPtr(ctx As *LowerCtx, e As Long)
+    If LowCatIsLitPtr(ctx, e) = 0 Then Exit Sub
+    LowerDiagWarn(ctx, e, Tr$(1192, "string literal + number moves the address and does not join them; use Str$ to convert the number"))
+End Sub
+
+' 代入の文 idx の左右が String と数ならエラーにして false
+Function LowAssignTyOk(ctx As *LowerCtx, idx As Long) As boolean
+    LowAssignTyOk = true
+    If LowIsStrObj(ctx, LowNodeLeft(ctx, idx)) <> 0 Then LowWarnLitPtr(ctx, LowNodeRight(ctx, idx))
+    If LowIsStrNumPair(ctx, LowNodeLeft(ctx, idx), LowNodeRight(ctx, idx)) = 0 Then Exit Function
+    LowTypeMismatch(ctx, idx)
+    LowAssignTyOk = false
+End Function
+
+' Dim v = 値 As 型（型 vTy・印 ti）で、型と値が String と数ならエラーにして false
+Function LowDimTyOk(ctx As *LowerCtx, idx As Long, vTy As Long, ti As Long) As boolean
+    Dim r As Long, bad As Long
+    LowDimTyOk = true
+    r = LowNodeRight(ctx, idx)
+    If vTy = TY_STRING Then LowWarnLitPtr(ctx, r) : bad = LowIsPlainNum(ctx, r)
+    If vTy = TY_BYTE Or vTy = TY_DOUBLE Or vTy = TY_SINGLE Then bad = LowIsStrObj(ctx, r)
+    If vTy = TY_LONG And LowTiPtrW(ti) = 0 Then bad = LowIsStrObj(ctx, r)
+    If bad = 0 Then Exit Function
+    LowTypeMismatch(ctx, idx)
+    LowDimTyOk = false
+End Function
+
+' 二項演算 idx。比較は String と数の組、+ と & 以外の計算は String そのものをエラーにして false
+' （+ と & は LowExprBinopCat が調べる）
+Function LowBinopTyOk(ctx As *LowerCtx, idx As Long, op As Long) As boolean
+    Dim a As Long, b As Long, bad As Long
+    LowBinopTyOk = true
+    If op = BOP_ADD Or op = BOP_CAT Then Exit Function
+    a = LowNodeLeft(ctx, idx) : b = LowNodeRight(ctx, idx)
+    If LowIsCmpOp(op) Then bad = LowIsStrNumPair(ctx, a, b) Else bad = LowIsStrObj(ctx, a) Or LowIsStrObj(ctx, b)
+    If bad = 0 Then Exit Function
+    LowTypeMismatch(ctx, idx)
+    LowBinopTyOk = false
+End Function
+
+' -s / Not s（s は String）をエラーにして false
+Function LowUnaryTyOk(ctx As *LowerCtx, idx As Long) As boolean
+    LowUnaryTyOk = true
+    If LowIsStrObj(ctx, LowNodeLeft(ctx, idx)) = 0 Then Exit Function
+    LowTypeMismatch(ctx, idx)
+    LowUnaryTyOk = false
+End Function

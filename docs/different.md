@@ -31,6 +31,7 @@
 |---|---|---|
 | 省略できる引数 | `Function F(a)(ByRef e As Long)` の 2 つ目の括弧 | 対応。省いた引数は 0、`ByRef` は `VarPtr` が 0。2 つ目の括弧がない `Sub` / `Function` も、省いた残りは 0（AB 4.24 は、省略できない引数が足りないとエラー） |
 | 多すぎる引数 | 「パラメータ指定が間違っています」のエラー | 同じ。本体の無い `Virtual` と、`Type` のメンバ・仮引数・仮引数の無い関数ポインタの呼び出しは調べない（[language.md §3.2](./language.md#32-手続き)） |
+| 文字列と数の取り違え | `String` と数の代入・`+`・比較・計算は「型が違います」のエラー | 同じ。ただし `HANDLE` / `LPARAM` などポインタ幅の値と `String` の代入・比較（`lp = s`、`s = lp`）と、`Declare` した関数の戻り値は通す。`Dim s = 64 As String` は、AB 4.24 では通るが ActBa64 ではエラー（[language.md §5](./language.md#5-式)） |
 | 名前の `&` | （BasicHelp に記載なし）AB 4.24 は `Const`・`Type`・`Type` のメンバの名前に `&` を書ける。`Const` の名前はほかの `Const` の式の中だけで使える | 同じ（[language.md §3.1](./language.md#31-const--dim)、[§2.2](./language.md#22-ユーザ定義型)）。`Type` とメンバの名前は `As T&X` / `SizeOf(T&X)` などで使える |
 | 関数ポインタの引数型 | 引数型の一致検査 | `Dim` した変数の関数ポインタは実引数を仮引数の型へ変換する。型が合わないときのエラーは未。`Type` のメンバと仮引数の関数ポインタは変換しない（[language.md §5.2.1](./language.md#521-関数ポインタ型)） |
 
