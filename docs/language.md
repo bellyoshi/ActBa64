@@ -262,7 +262,7 @@ actba64 old.bas -pAB2 -o old.exe
 | `Word` | 2 | 2 | 0〜65535。スカラーの変数・仮引数は Long の枠で、入れるときと読むときに下位 2 バイトへ切り詰める（`65535 + 1` は 0、70000 は 4464）。式の途中は Long と同じ 32bit |
 | `Integer` | 2 | 2 | AB4 と同じ 2 バイトの符号つき整数（-32768〜32767）。変数・仮引数（ByVal / ByRef）・`Type` / `Class` のメンバ・配列・`*Integer`・戻り値（Function / メソッド / Declare / 関数ポインタ）・`x As Integer` で、読むときは符号で広げ、書くときは下位 2 バイトに切り詰める（40000 は -25536）。演算は Long と同じ 32bit |
 | `Single` | 4 | 4 | 四則演算は Double で計算して Single に戻す。`Print` は有効 6 桁（`StrS$`） |
-| `Long` / `DWord` | 4 | 4 | 別名あり。スカラー変数・仮引数・`Type` メンバの `DWord` は、Double へ変換するとき符号なし（0〜4294967295）。整数の演算は Long と同じ 32bit。`Print` / `Str$` は AB 4.24 と同じく符号なし（`DWord` の式、2147483648 以上の 32bit のリテラル、それらと 0 以上のリテラル・`Const` の `+` `-` `*` `And` `Or` `Xor`。4000000000 は 4000000000。`Function As DWord` の戻り値はまだ符号つき）。比較は AB 4.24 と同じく、両辺とも符号なし（`DWord` の式か 0 以上の整数のリテラル・`Const`）で片方が `DWord` なら符号なし（`d > 1056`、`d1 < d2`）、`Long` の変数や負の数と比べるときは符号つき。`Type` メンバの `*DWord` / `DWordPtr` の指す先（`m.p[i]`、`m.f[i][j]`）も `DWord`（`Dim p As DWordPtr` の変数の `p[i]` はまだ符号つき） |
+| `Long` / `DWord` | 4 | 4 | 別名あり。スカラー変数・仮引数・`Type` メンバの `DWord` は、Double へ変換するとき符号なし（0〜4294967295）。整数の演算は Long と同じ 32bit。`Print` / `Str$` は AB 4.24 と同じく符号なし（`DWord` の式、2147483648 以上の 32bit のリテラル、それらと 0 以上のリテラル・`Const` の `+` `-` `*` `And` `Or` `Xor`。4000000000 は 4000000000。自作の `Function As DWord` の戻り値も符号なし。`DWord \ 数` はまだ符号つき）。比較は AB 4.24 と同じく、両辺とも符号なし（`DWord` の式か 0 以上の整数のリテラル・`Const`）で片方が `DWord` なら符号なし（`d > 1056`、`d1 < d2`）、`Long` の変数や負の数と比べるときは符号つき。`Type` メンバの `*DWord` / `DWordPtr` の指す先（`m.p[i]`、`m.f[i][j]`）・`DWord` の配列の要素・`*DWord` の変数の `p[i]` も `DWord`（配列の仮引数 `a[n] As DWord` の要素はまだ符号つき） |
 | `Double` | 8 | **8** | IEEE 倍精度。加減乗除・比較・`Function As Double` / Double 仮引数、配列要素、UDT フィールドは 64bit と `-actba32` の両方。32bit の値は `edx:eax` |
 | `Enum` 名 | 4 | 4 | 列挙。メンバは整数定数（[§3.4](#34-enum)） |
 | `HANDLE` / `HWND` 等 | 4 | **8** | 64bit は `VoidPtr` / `*T`（`HFILE` は 4 のまま） |
@@ -786,7 +786,7 @@ Print Log(MathE())    ' ≒ 1
 主な関数: `MathDiv` / `MathMod`（整数ヘルパ） / `Abs` / `Sgn` / `Min` / `Max` / `Sqr` /
 `Sin` / `Cos` / `Tan` / `SinDeg` / `CosDeg` / `Atn` / `Exp` / `Log` / `Log10` /
 `Fix` / `Int` / `Rnd` / `Randomize` / `DegToRad` / `RadToDeg`。
-`CDbl` / `CSng` / `CInt` / `CDWord` は `CvtNum.abp`（`CDbl` は Double、`CSng` は Single、`CInt` は四捨五入した Long。0.5 は 0 から遠い側。`CDWord` は切捨て）。
+`CDbl` / `CSng` / `CInt` / `CDWord` は `CvtNum.abp`（`CDbl` は Double、`CSng` は Single、`CInt` と `CDWord` は小数点以下の切捨て。AB 4.24 の `CInt` も四捨五入しない）。
 `ldexp` / `frexp` / `ipow` / `pow` / `rand` / `srand` は `Pow.abp`。種の初期値は 1。`rand` は `next = next * 1103515245 + 12345` のあと `(next >> 16) And 32767`（0..32767）。`Rnd` はこの種を 2 回進める。
 `Val` は `Val.abp` で Double（空白、符号、小数、`&H` / `&O`）。`String$(n, s)` は `s` を `n` 回繰り返す。`GetBasicColor(0..7)` は N88 の 8 色。
 `Print Using "fmt"; 式 [;/, 式 ...] [;/,]` は N88-BASIC と同じ。書式は値ごとに前から当てはめ、終わりまで来たら先頭へ戻る。最後の値のあとは次の欄の手前まで出す。文末の `;` / `,` で改行しない。数値欄は `#`、`.`、`,`（3 桁区切り）、先頭の `+` と末尾の `+` / `-`（符号）、先頭の `**`（`*` 埋め）・`\\`（`\` を付ける）・`**\`、末尾の `^^^^`（指数形式）。入らない数は前に `%` を付ける。文字列欄は `!`（1 文字）、`& &`（幅つき）、`@`（全体）。`_` の次の 1 文字と、欄でない文字（全角も）はそのまま出す。値は Long / Double / String を型で見分ける（`PuUseVal$` の呼び分け）。値 1 つの同じ処理は `Using$` / `UsingStr$`。

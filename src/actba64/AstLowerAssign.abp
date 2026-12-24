@@ -27,7 +27,8 @@ Function LowNameTy(ctx As *LowerCtx, idx As Long) As Long
 End Function
 
 Function LowBaseWide(ctx As *LowerCtx, base As Long) As Long
-    LowBaseWide = LowTyIsDblArr(LowNameElemTy(ctx, base))
+    LowBaseWide = 0
+    If LowNodeKind(ctx, base) = AST_VAR Then LowBaseWide = LowTyIsDblArr(LowNameElemTy(ctx, base))
     If LowNodeKind(ctx, base) = AST_MEMBER Then
         LowBaseWide = LowSizeIs8(LowMemberFieldSize(ctx, base))
         If LowMemberFieldTy(ctx, base) = FIELDTY_PTR_DOUBLE Then LowBaseWide = 1
@@ -40,6 +41,11 @@ Function LowIndexAssignWide(ctx As *LowerCtx, leftIdx As Long, leftK As Long) As
     If TyIs32() = 0 Then Exit Function
     If leftK = AST_CALL Then
         LowIndexAssignWide = LowTyIsDblArr(LowNameTy(ctx, leftIdx))
+        Exit Function
+    End If
+    ' a[i][j]（*Double / *Int64 の配列）
+    If LowNodeKind(ctx, LowNodeLeft(ctx, leftIdx)) = AST_INDEX Then
+        LowIndexAssignWide = LowSizeIs8(LowNestPtrSize(ctx, leftIdx))
         Exit Function
     End If
     LowIndexAssignWide = LowBaseWide(ctx, LowNodeLeft(ctx, leftIdx))
@@ -166,6 +172,45 @@ Sub LowCallLhsDiag(ctx As *LowerCtx, leftIdx As Long)
     End If
 End Sub
 
+' 名前の配列・ポインタの整数の要素 leftIdx へ入れる値を整数へ（DWord は符号なし）
+Sub LowCvtNameElem(ctx As *LowerCtx, leftIdx As Long, rhs As Long)
+    If LowExprIsU32(ctx, leftIdx) <> 0 Then LowEmitCvtToU32IfNeeded(ctx, rhs) Else LowEmitCvtToLongIfNeeded(ctx, rhs, TY_LONG)
+End Sub
+
+' t.a[i] = 実数・t.p[i] = 実数・a[i][j] = 実数（整数の配列のメンバ、*Long などのメンバ、ポインタの配列の指す先）は整数へ
+Sub LowCvtFieldElem(ctx As *LowerCtx, leftIdx As Long, rhs As Long)
+    Dim ft As Long
+    ft = LowFieldElemTag(ctx, leftIdx)
+    If ft = 0 Then Exit Sub
+    If ft = FIELDTY_DWORD Or ft = FIELDTY_PTR_DWORD Then LowEmitCvtToU32IfNeeded(ctx, rhs) Else LowEmitCvtToLongIfNeeded(ctx, rhs, TY_LONG)
+End Sub
+
+' leftIdx の要素が 4 バイト以下の整数なら、その印（FIELDTY_*。印の無い整数は -1）。違えば 0
+Function LowFieldElemTag(ctx As *LowerCtx, leftIdx As Long) As Long
+    Dim base As Long, ft As Long, arr As Long
+    LowFieldElemTag = 0
+    base = LowNodeLeft(ctx, leftIdx)
+    If LowNodeKind(ctx, base) = AST_INDEX Then
+        ft = LowNestPtrFieldTy(ctx, leftIdx)
+        If LowIdxOfBytePtrElem(ctx, leftIdx) <> 0 Then ft = FIELDTY_PTR_BYTE
+        If LowPtrTagIsInt(ft) <> 0 Then LowFieldElemTag = ft
+        Exit Function
+    End If
+    If LowNodeKind(ctx, base) <> AST_MEMBER Then Exit Function
+    ft = LowMemberFieldTy(ctx, base)
+    arr = LowMemberIsArr(ctx, base)
+    If arr <> 0 And (ft = FIELDTY_DWORD Or ft = FIELDTY_INT16) Then LowFieldElemTag = ft
+    If arr <> 0 And ft = -1 And LowMemberFieldSize(ctx, base) <= 4 Then LowFieldElemTag = ft
+    If arr = 0 And LowPtrTagIsInt(ft) <> 0 Then LowFieldElemTag = ft
+End Function
+
+' 指す先が 4 バイト以下の整数のポインタの印なら 1
+Function LowPtrTagIsInt(ft As Long) As Long
+    LowPtrTagIsInt = 0
+    If ft = FIELDTY_PTR_BYTE Or ft = FIELDTY_PTR_LONG Or ft = FIELDTY_PTR_DWORD Then LowPtrTagIsInt = 1
+    If ft = FIELDTY_PTR_WORD Or ft = FIELDTY_PTR_INT16 Then LowPtrTagIsInt = 1
+End Function
+
 Function LowStmtAssignIndex(ctx As *LowerCtx, idx As Long) As Long
     Dim stackPad(LOW_STACK_PAD - 1) As Byte
     Dim vOff As Long
@@ -203,7 +248,7 @@ Function LowStmtAssignIndex(ctx As *LowerCtx, idx As Long) As Long
             ElseIf vTy = TY_PTR_BYTE_ARR Then
                 LowEmitCvtToPtrW(ctx, nodes[idx].right)
             ElseIf LowElemTyIsInt(vTy) <> 0 Then
-                LowEmitCvtToLongIfNeeded(ctx, nodes[idx].right, TY_LONG)
+                LowCvtNameElem(ctx, leftIdx, nodes[idx].right)
             End If
         End If
     Else
@@ -213,6 +258,7 @@ Function LowStmtAssignIndex(ctx As *LowerCtx, idx As Long) As Long
         If LowNodeKind(ctx, LowNodeLeft(ctx, leftIdx)) = AST_VAR Then
             If LowIsWideArr(LowNameElemTy(ctx, LowNodeLeft(ctx, leftIdx))) <> 0 Then LowEmitCvtToWideT(ctx, nodes[idx].right, LowWideArrMark(LowNameElemTy(ctx, LowNodeLeft(ctx, leftIdx))))
         End If
+        If LowNodeKind(ctx, LowNodeLeft(ctx, leftIdx)) = AST_INDEX And LowIndexWide(ctx, leftIdx) <> 0 Then LowEmitCvtToWideT(ctx, nodes[idx].right, LowIndexWide(ctx, leftIdx))
         If leftK = AST_INDEX Then
             If LowPtrIndexIs(ctx, leftIdx) <> 0 Then LowEmitCvtToPtrW(ctx, nodes[idx].right)
         End If
@@ -221,8 +267,9 @@ Function LowStmtAssignIndex(ctx As *LowerCtx, idx As Long) As Long
         If LowIndexFloatTy(ctx, leftIdx) = TY_DOUBLE Then LowEmitCvtToDoubleIfNeeded(ctx, nodes[idx].right)
         ' a[i] = 実数（Long / Word / Byte の配列、*Long / *DWord / *Byte の添字）は整数へ切り捨てる
         If LowNodeKind(ctx, LowNodeLeft(ctx, leftIdx)) = AST_VAR Then
-            If LowElemTyIsInt(LowNameElemTy(ctx, LowNodeLeft(ctx, leftIdx))) <> 0 Then LowEmitCvtToLongIfNeeded(ctx, nodes[idx].right, TY_LONG)
+            If LowElemTyIsInt(LowNameElemTy(ctx, LowNodeLeft(ctx, leftIdx))) <> 0 Then LowCvtNameElem(ctx, leftIdx, nodes[idx].right)
         End If
+        LowCvtFieldElem(ctx, leftIdx, nodes[idx].right)
     End If
     wide = LowIndexAssignWide(ctx, leftIdx, leftK)
     LowPushWide(ctx->list, wide)
@@ -292,7 +339,8 @@ Sub LowCvtMem(ctx As *LowerCtx, asg As Long, leftIdx As Long, sz As Long)
     rhs = LowNodeRight(ctx, asg)
     If ft = FIELDTY_DOUBLE Then LowEmitCvtToDoubleIfNeeded(ctx, rhs)
     If ft = FIELDTY_SINGLE Then LowEmitCvtToSingleIfNeeded(ctx, rhs)
-    If ft = -1 And sz <= 4 Then LowEmitCvtToLongIfNeeded(ctx, rhs, TY_LONG)
+    If (ft = -1 And sz <= 4) Or ft = FIELDTY_INT16 Then LowEmitCvtToLongIfNeeded(ctx, rhs, TY_LONG)
+    If ft = FIELDTY_DWORD Then LowEmitCvtToU32IfNeeded(ctx, rhs)
     If ft = FIELDTY_INT64 Then LowEmitCvtToWide(ctx, rhs)
     If ft = FIELDTY_QWORD Then LowEmitCvtToWideT(ctx, rhs, LOW_PTI_U64)
     If LowPtrMemberIs(ctx, leftIdx) <> 0 Then LowEmitCvtToPtrW(ctx, rhs)
@@ -395,7 +443,7 @@ Function LowStmtAssignVar(ctx As *LowerCtx, idx As Long) As Long
         ElseIf vTy = TY_LONG And LowTiPtrW(vTypeIdx) <> 0 Then
             LowEmitCvtToPtrW(ctx, nodes[idx].right)
         Else
-            LowEmitCvtToLongIfNeeded(ctx, nodes[idx].right, vTy)
+            If vTy = TY_LONG And vTypeIdx = LOW_PTI_U32 Then LowEmitCvtToU32IfNeeded(ctx, nodes[idx].right) Else LowEmitCvtToLongIfNeeded(ctx, nodes[idx].right, vTy)
             LowEmitAssignNarrow(ctx, idx, vTy, vTypeIdx, nodes[idx].left, nodes[idx].right)
         End If
     End If
