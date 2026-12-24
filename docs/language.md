@@ -517,9 +517,9 @@ Next
 
 制御変数が `Long` などの整数のとき、初期値・終値・`Step` が `Double` / `Single` でも代入と同じく `Long` へ切り捨ててから加算・比較する（`For i = 0 To Len(s) / 2 - 1` は終値 4）。
 
-Do [While 式 | Until 式]
+Do
     ...
-Loop [While 式 | Until 式]
+Loop [While 式 | Until 式]      ' 条件は Loop の後ろだけ。Do While / Do Until はエラー（AB 4.24 と同じ）
 
 Continue For | Continue While | Continue Do
 

@@ -6,6 +6,10 @@
 
 - `If` / `ElseIf` / `While` / `Loop While` / `Loop Until` の条件が `Double` の式のとき、真偽を間違えていたのを直しました。下位 32 ビットだけを見ていたので、1 / -1 / 65 / 0.5 などが偽になっていました。いまは AB4.24 と同じく 0.0 と比べます（-0.0 は偽）。`Single` の -0.0 も偽になります。
 - `Not` に `Double` / `Single` を渡すと、`And` / `Or` と同じく、整数に切り捨ててから計算するようにしました。前はビット列をそのまま使っていました（AB4.24 では、実数の `Not` / `And` / `Or` はコンパイルエラーです）。
+- `Do` の後ろの条件（`Do While 式` / `Do Until 式`）を、AB4.24 と同じく `"Do" のパラメータ指定が間違っています` のエラーにしました。条件を書けるのは `Loop` の後ろだけです（`Loop While 式` / `Loop Until 式`）。今まで通っていたソースは、次のように書き換えてください。
+  - `Do While x … Loop` は `While x … Wend` にします。
+  - `Do Until x … Loop` は、`x` が比較式なら `While Not (x) … Wend` にします（`x` が数そのものなら `While x = 0 … Wend`）。
+  - 中の `Exit Do` / `Continue Do` は `Exit While` / `Continue While` にします。
 
 ## v0.3.3（v0.3.2 からの変更点）
 
