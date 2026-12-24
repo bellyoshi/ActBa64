@@ -375,6 +375,7 @@ End Sub
 - `ByRef` 対応。呼び出し側の `ByVal` は無視してよい。構造体引数は `ByRef` 必須（`ByVal` と指定なしはエラー）。フィールド代入は呼び出し元に残る
 - 戻り値は `Function名 = 式`
 - `Function F(a As Long)(ByRef e As Long) As Long` のように、同じ行で続く 2 つ目の括弧は省略できる引数。呼び出しで省いた引数は 0、`ByRef` なら `VarPtr(e)` が 0。2 つ目の括弧がなくても、`Sub` / `Function` を引数を省いて呼ぶと残りは 0（Declare の API は対象外）
+- 仮引数より多い実引数を渡すと、AB 4.24 と同じく `"F" のパラメータ指定が間違っています` のエラー。`Sub` / `Function`・`Declare`・メソッド・コンストラクタ・`Dim` した変数の関数ポインタを調べる。後ろに `...` のある宣言と、仮引数の数が分からない呼び出し（本体の無い `Virtual`、`Type` のメンバと仮引数の関数ポインタ、仮引数の無い関数ポインタ）は調べない
 - 同じ名前の `Sub` / `Function` はコンパイルエラー（大小は区別しない）
 - `Exit Sub` / `Exit Function`。空白なしの `ExitSub` / `ExitFunction` も同じ
 - ネストした `Sub`/`Function` は不可
