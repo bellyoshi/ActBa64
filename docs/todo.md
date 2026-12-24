@@ -59,7 +59,7 @@ AB4 プロジェクト作成の「DirectX11対応アプリケーション」（`
 
 ### P2 — デバッガー
 
-- `-debug` の `.abdbg` は済み。デバッガー本体は [debugger.md](./debugger.md) の D1 から
+- `abdbg.exe` と ProjectEditor のデバッグ実行は済み（ブレークポイント・条件付き・ステップ・呼び出し履歴・変数のツリー・ウォッチ式。64bit と `-actba32`。段階は [debugger.md](./debugger.md#段階)）。次は Linux 版（ptrace）
 
 ### P3 — 保留
 
