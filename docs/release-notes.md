@@ -14,6 +14,17 @@
   - `Do While x … Loop` は `While x … Wend` にします。
   - `Do Until x … Loop` は、`x` が比較式なら `While Not (x) … Wend` にします（`x` が数そのものなら `While x = 0 … Wend`）。
   - 中の `Exit Do` / `Continue Do` は `Exit While` / `Continue While` にします。
+- sPlayer と HongKongArduinoClone（AB4.24 のプログラム）を AB4.24 と比べて見つかった違いを直しました。
+  - クラスの中でオブジェクトなしに書いた `AddressOf(Method)` を、`AddressOf(obj->Method)` と同じく -actba32 では This を ECX で受ける入口にしました。`func(ThisCall(this), ...)` で呼ぶと引数が 1 つずれていました。
+  - 関数ポインタの型の `ByRef` の仮引数に、値ではなくアドレスを渡すようにしました（変数・Type / Class のメンバ・`p->f(...)` のどの呼び方でも）。
+  - `x As Char` を符号つき 1 バイトの変換にしました（`&HFF As Char` は -1）。`Dim c As Char` の変数は今までどおり 0〜255 です。
+  - DWord の式（DWord の変数・メンバ、`&H80000000` のようなリテラル）の `>>` を符号なしのシフトにしました（`&H80000000 >> 4` は `&H8000000`）。
+  - Type / Class のメンバの `*Word` / `WordPtr` の添字を 2 バイトずつにしました。`*WordPtr` / `*DWordPtr` のメンバと `Dim t[n] As WordPtr` の配列は要素をポインタ幅にしました（RGBALib の `CommandLineW` / `FilePathW` が動きます）。
+  - `*BytePtr` の変数の `pp[i][j]`（`pp[i]` の指す先の j バイト目）を読み書きできるようにしました。
+  - `' ---- 名前 ----` の形のコメントの後のエラーが、ファイル名と行ではなくコメントの文字で出ていたのを直しました。
+  - 中身の無い `Virtual` だけの Class を継承した Class に、AB4.24 と同じく中身が 0 の書き換えられる vtable を持たせました。フィールドだけを足した Class も `New` できます。
+  - 配列の要素の数より多い初期値（`Dim a[2] = [1, 2, 3, 4] As Long`）を、AB4.24 と同じく `初期データが不正です` のエラーにしました。前は配列の後ろのメモリへ書いていました。
+- `Len(Byte の配列)` を、AB4.24 と同じく配列のバイト数にしました（`Dim b[16] As Byte` なら 17）。前は中の C 文字列の長さでした。中の文字列の長さが要るときは `lstrlen(b)` を使ってください（FT-GBADumper と比べて見つかった違い）。
 
 ### ProjectEditor
 
