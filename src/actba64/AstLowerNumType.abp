@@ -1,0 +1,118 @@
+' AstLowerNumType - 数と分かる式かの判定（AstLowerStrNum の検査と、"text" + n の見分けに使う）
+' VoidPtr / *Byte / Byte 配列などの C 文字列と、Declare の戻り値のように型の分からない式は数としない
+
+' 数と分かる式なら 1
+Function LowIsNum(ctx As *LowerCtx, idx As Long) As Long
+    LowIsNum = 0
+    If idx < 0 Then Exit Function
+    LowIsNum = LowRefIsNum(ctx, idx)
+    If LowNodeKind(ctx, idx) = AST_NUM Then LowIsNum = 1
+    If LowNodeKind(ctx, idx) = AST_UNARY Then LowIsNum = LowIsNum(ctx, LowNodeLeft(ctx, idx))
+    If LowNodeKind(ctx, idx) = AST_BINOP Then LowIsNum = LowBinopIsNum(ctx, idx)
+    If LowNodeKind(ctx, idx) = AST_BUILTIN Then LowIsNum = LowBuiltinIsNum(LowNodeNum(ctx, idx))
+End Function
+
+' ポインタ幅の変数（HANDLE / LPARAM など）でない、数と分かる式なら 1
+Function LowIsPlainNum(ctx As *LowerCtx, idx As Long) As Long
+    LowIsPlainNum = 0
+    If idx < 0 Then Exit Function
+    If LowNodeKind(ctx, idx) = AST_VAR And LowPtrVarIs(ctx, idx) <> 0 Then Exit Function
+    LowIsPlainNum = LowIsNum(ctx, idx)
+End Function
+
+' 名前・a[i]・t.m・F(...) の値が数なら 1
+Function LowRefIsNum(ctx As *LowerCtx, idx As Long) As Long
+    LowRefIsNum = 0
+    If LowNodeKind(ctx, idx) = AST_VAR Then LowRefIsNum = LowVarIsNum(ctx, idx)
+    If LowNodeKind(ctx, idx) = AST_INDEX Then LowRefIsNum = LowIndexIsNum(ctx, idx)
+    If LowNodeKind(ctx, idx) = AST_MEMBER Then LowRefIsNum = LowMemberIsNum(ctx, idx)
+    If LowNodeKind(ctx, idx) = AST_CALL Then LowRefIsNum = LowCallIsNum(ctx, idx)
+End Function
+
+' 比較の値は数。ほかの演算は両辺が数なら数
+Function LowBinopIsNum(ctx As *LowerCtx, idx As Long) As Long
+    LowBinopIsNum = 0
+    If LowIsStringExpr(ctx, idx) <> 0 Then Exit Function
+    LowBinopIsNum = 1
+    If LowIsCmpOp(LowNodeNum(ctx, idx)) Then Exit Function
+    LowBinopIsNum = LowIsNum(ctx, LowNodeLeft(ctx, idx))
+    If LowBinopIsNum <> 0 Then LowBinopIsNum = LowIsNum(ctx, LowNodeRight(ctx, idx))
+End Function
+
+' 数の定数か、数のスカラー変数なら 1
+Function LowVarIsNum(ctx As *LowerCtx, idx As Long) As Long
+    Dim name(SYM_NAME_LEN - 1) As Byte, v As LowVarInfo
+    LowVarIsNum = 1
+    AstCopyName(ctx->ast, idx, VarPtr(name))
+    If LowConstType(ctx, VarPtr(name)) >= 0 Then Exit Function
+    LowVarIsNum = 0
+    If LowLookupVarV(ctx, VarPtr(name), VarPtr(v)) Then LowVarIsNum = LowVarTyIsNum(v.ty, v.ti)
+End Function
+
+' 変数の型 ty・印 ti が Byte / Integer / Long / DWord / Int64 / QWord / Single / Double なら 1
+Function LowVarTyIsNum(ty As Long, ti As Long) As Long
+    LowVarTyIsNum = 0
+    If ty = TY_BYTE Or ty = TY_DOUBLE Or ty = TY_SINGLE Then LowVarTyIsNum = 1
+    If ty = TY_LONG And ti < 0 And ti <> LOW_PTI_VOID Then LowVarTyIsNum = 1
+End Function
+
+' 要素が数の配列の型なら 1（ポインタの配列は 0）
+Function LowArrTyIsNum(ty As Long) As Long
+    LowArrTyIsNum = LowIsWideArr(ty)
+    If ty = TY_LONG_ARR Or ty = TY_WORD_ARR Or ty = TY_INT16_ARR Or ty = TY_BYTE_ARR Then LowArrTyIsNum = 1
+    If ty = TY_DOUBLE_ARR Or ty = TY_SINGLE_ARR Then LowArrTyIsNum = 1
+End Function
+
+' a[i] の要素が数なら 1（*Long / *Byte などの添字も）
+Function LowIndexIsNum(ctx As *LowerCtx, idx As Long) As Long
+    Dim ty As Long
+    LowIndexIsNum = 0
+    If LowNodeKind(ctx, LowNodeLeft(ctx, idx)) <> AST_VAR Then Exit Function
+    ty = LowNameElemTy(ctx, LowNodeLeft(ctx, idx))
+    LowIndexIsNum = LowArrTyIsNum(ty)
+    If ty = TY_PTR_LONG Or ty = TY_PTR_BYTE Then LowIndexIsNum = 1
+End Function
+
+' 数のメンバなら 1（配列とポインタのメンバは 0）
+Function LowMemberIsNum(ctx As *LowerCtx, idx As Long) As Long
+    LowMemberIsNum = 0
+    If LowMemberFieldSize(ctx, idx) <= 0 Then Exit Function
+    If LowMemberIsArr(ctx, idx) <> 0 Or LowPtrMemberIs(ctx, idx) <> 0 Then Exit Function
+    LowMemberIsNum = LowFieldTyIsNum(LowMemberFieldTy(ctx, idx), LowMemberFieldSize(ctx, idx))
+End Function
+
+' メンバの型の印 ft・大きさ sz が数なら 1。印の無い（-1）メンバは 4 バイト以下だけ
+Function LowFieldTyIsNum(ft As Long, sz As Long) As Long
+    LowFieldTyIsNum = 0
+    If ft = FIELDTY_DOUBLE Or ft = FIELDTY_SINGLE Or ft = FIELDTY_DWORD Or ft = FIELDTY_INT16 Then LowFieldTyIsNum = 1
+    If ft = FIELDTY_INT64 Or ft = FIELDTY_QWORD Then LowFieldTyIsNum = 1
+    If ft = -1 And sz <= 4 Then LowFieldTyIsNum = 1
+End Function
+
+' F(...) / obj.M(...) / a(i) の値が数なら 1
+Function LowCallIsNum(ctx As *LowerCtx, idx As Long) As Long
+    Dim sig(MANGLED_LEN - 1) As Byte, ti As Long
+    LowCallIsNum = 0
+    If LowIsStringExpr(ctx, idx) <> 0 Then Exit Function
+    ti = LowCallMethodTi(ctx, idx)
+    If ti < 0 And LowIsArrTy(LowNameTy(ctx, idx)) Then LowCallIsNum = LowArrTyIsNum(LowNameTy(ctx, idx)) : Exit Function
+    If ti >= 0 Then LowMethodSigTo(ctx, idx, ti, VarPtr(sig)) Else AstCopyName(ctx->ast, idx, VarPtr(sig))
+    LowCallIsNum = LowFuncRetIsNum(LowFuncIndex(ctx, VarPtr(sig)))
+End Function
+
+' 自作の Function（番号 i）の戻り値が数なら 1。ポインタ幅の型（VoidPtr / HANDLE など）と String は 0
+Function LowFuncRetIsNum(i As Long) As Long
+    Dim ty As Long
+    LowFuncRetIsNum = 0
+    If i < 0 Then Exit Function
+    If LowFuncRetPtrAt(i) <> 0 Then Exit Function
+    ty = LowStrictFnRaw(i)
+    If ty = TY_LONG Or ty = TY_BYTE Or ty = TY_DOUBLE Or ty = TY_SINGLE Then LowFuncRetIsNum = 1
+End Function
+
+' 数を返す組み込み関数（番地を返す VarPtr / StrPtr / malloc などは 0）
+Function LowBuiltinIsNum(bi As Long) As Long
+    LowBuiltinIsNum = 0
+    If bi = BIK_LEN Or bi = BIK_ASC Or bi = BIK_SIZEOF Or bi = BIK_RGB Then LowBuiltinIsNum = 1
+    If bi = BIK_LOWORD Or bi = BIK_HIWORD Or bi = BIK_LOBYTE Or bi = BIK_HIBYTE Then LowBuiltinIsNum = 1
+End Function
