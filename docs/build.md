@@ -70,7 +70,7 @@ cd src\actba64
 
 ### コンパイラソースの分割
 
-長大だった Parser / AstLower / Preproc は関数境界で分割している。行数の目標・上限は [coding.md](./coding.md)（ファイル **目標 400 / 上限 1000**、関数 **10 行以内**）。
+長大だった Parser / AstLower / Preproc / JsWriter は関数境界で分割している。行数の目標・上限は [coding.md](./coding.md)（ファイル **目標 400 / 上限 1000**、関数 **10 行以内**）。
 
 `actba64.pj` の `#SOURCE`（および単体ホスト用 `actba64.idx`）で複数 `.abp` を結合する。
 
@@ -79,6 +79,7 @@ cd src\actba64
 | `Parser*` | トークン → AST | `Parser` / `ParserExpr` / `ParserFactor` / `ParserNew` / `ParserCmd` / `ParserStmtIO` / `ParserFileStmt` / `ParserN88*`（`-pN88` は `LexerN88` + `ParserN88Prog*`） / `ParserDim` / `ParserClass*` / `ParserCtrl` / `ParserSelect` / `ParserProc` / `ParserDriver` ほか |
 | `AstLower*` | AST → IR（`AstToIr`） | `AstLower` / `AstLowerApi` / `AstLowerRt*` / `AstLowerAddr` / `AstLowerExpr*` / `AstLowerPrint` / `AstLowerStmt*` / `AstLowerCond` / `AstLowerNew` / `AstLowerFileStmt` / `AstLowerDriver` ほか |
 | `Preproc*` | `#include` / `.pj` 結合 | `Preproc` / `PreprocInc` / `PreprocStrict` / `PreprocCond` / `PreprocPj` / `PreprocPjSrc` / `PreprocRes` ほか |
+| `Js*` | IR → JavaScript（`-js`） | `JsWriter`（共有の変数・出力バッファー） / `JsRegion` / `JsRename` / `JsStmt` / `JsOpMov` / `JsOpAlu` / `JsEmit`（`CompileIrToJs`） |
 
 `#SOURCE` の順序どおりに連結されるため、分割ファイル間で共有の `Type` / `Dim` / 手続きを参照できる。
 使い方:
