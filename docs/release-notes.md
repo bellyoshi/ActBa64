@@ -2,7 +2,7 @@
 
 ## v0.3.4（v0.3.3 からの変更点）
 
-引数の多すぎる呼び出しと `Do While` / `Do Until` を AB4.24 と同じくエラーにし、`Double` の条件の真偽を直し、コード補完がキャレットの場所に合う候補だけを出すようにし、フォームデザイナで部品の削除と名前・`Caption` の変更をできるようにする更新です。
+引数の多すぎる呼び出しと `Do While` / `Do Until` を AB4.24 と同じくエラーにし、`Double` の条件の真偽を直し、AB4.24 のプログラム（sPlayer・HongKongArduinoClone・FT-GBADumper）と比べて見つかった違いを直し、コード補完がキャレットの場所に合う候補だけを出すようにし、フォームデザイナで部品の削除と名前・`Caption` の変更をできるようにする更新です。
 
 ### コンパイラー
 
@@ -14,7 +14,7 @@
   - `Do While x … Loop` は `While x … Wend` にします。
   - `Do Until x … Loop` は、`x` が比較式なら `While Not (x) … Wend` にします（`x` が数そのものなら `While x = 0 … Wend`）。
   - 中の `Exit Do` / `Continue Do` は `Exit While` / `Continue While` にします。
-- sPlayer と HongKongArduinoClone（AB4.24 のプログラム）を AB4.24 と比べて見つかった違いを直しました。
+- sPlayer・HongKongArduinoClone・FT-GBADumper（AB4.24 のプログラム）を AB4.24 と比べて見つかった違いを直しました。
   - クラスの中でオブジェクトなしに書いた `AddressOf(Method)` を、`AddressOf(obj->Method)` と同じく -actba32 では This を ECX で受ける入口にしました。`func(ThisCall(this), ...)` で呼ぶと引数が 1 つずれていました。
   - 関数ポインタの型の `ByRef` の仮引数に、値ではなくアドレスを渡すようにしました（変数・Type / Class のメンバ・`p->f(...)` のどの呼び方でも）。
   - `x As Char` を符号つき 1 バイトの変換にしました（`&HFF As Char` は -1）。`Dim c As Char` の変数は今までどおり 0〜255 です。
