@@ -266,6 +266,7 @@ Linux の上で `release_build.sh` を動かすと、`release-linux/` に `actba
 | `release\Include\` | `src\Include` のコピー |
 | `release\help\` | エディタ向け HTML ヘルプ |
 | `release\actba_lang_ja.csv` | コンパイラのメッセージの日本語訳（消せば英語。[§メッセージの言語](#メッセージの言語)） |
+| `release\actba64_jsrt.js` | `-js` が出力に埋め込む実行時ライブラリー（`actba64.exe` の隣に置く） |
 | `release\ProjectEditor_lang_*.csv` | UI 言語パック（既定は英語組み込み） |
 | `release\keywords.txt` | エディタのハイライト予約語（1 行 1 語） |
 | `release\setting.ini` | `Language=ja` 等（ファイル無し / `en` なら英語） |
@@ -279,6 +280,10 @@ Linux の上で `release_build.sh` を動かすと、`release-linux/` に `actba
 - `release\ProjectEditor.exe` を起動したままだと上書きに失敗することがある
 
 `release\` は `.gitignore` 対象（`bin\` と同様）。
+
+### 配布 zip とリリースの下書き
+
+GitHub の Actions で「Release draft」（`.github/workflows/release.yml`）を main で動かし、版の番号（`0.3.3` など）を入れる。CI と同じ手順でビルドとテストをし、`release\` を固めた `actba<版>.zip` を付けたリリースの下書きを作る。本文は [release-notes.md](./release-notes.md) のその版の節。先に `src/projecteditor/MainWnd.sbp` の `PE_VERSION` とその節を用意しておく。下書きを確かめて公開すると、タグが付く。
 
 ---
 
