@@ -1,0 +1,117 @@
+' AstLowerEnumTy - Enum の変数への代入を AB 4.24 と同じく調べる
+' 入れてよいのは、同じ Enum のメンバ・同じ Enum の変数（Type のメンバも）・同じ Enum を返す Function。
+' ほかの型の変数は「型が違います」、数・式・別の Enum のメンバ・Long を返す Function などは
+' 「列挙リストに登録されていません」。i = st（Enum を数へ）と、Enum の仮引数へ数を渡すのは AB 4.24 と同じく通す
+
+' 型番号 ti の Enum の節。Enum でなければ -1
+Function LowEnumNode(ctx As *LowerCtx, ti As Long) As Long
+    Dim ast As *Ast, nodes As *AstNode, i As Long
+    LowEnumNode = -1
+    If ti < 0 Then Exit Function
+    ast = ctx->ast
+    nodes = ast->nodes
+    For i = 0 To ast->count - 1
+        If nodes[i].kind = AST_ENUM And nodes[i].num = ti Then LowEnumNode = i : Exit Function
+    Next
+End Function
+
+' 名前 name が Enum の節 en のメンバなら 1
+Function LowEnumHasMem(ctx As *LowerCtx, en As Long, name As *Byte) As Long
+    Dim ast As *Ast, nodes As *AstNode, mem As Long
+    Dim mname(SYM_NAME_LEN - 1) As Byte
+    LowEnumHasMem = 0
+    ast = ctx->ast
+    nodes = ast->nodes
+    mem = nodes[en].left
+    While mem >= 0
+        AstCopyName(ast, mem, VarPtr(mname))
+        If TyNameEq(VarPtr(mname), name) <> 0 Then LowEnumHasMem = 1 : Exit Function
+        mem = nodes[mem].nxt
+    Wend
+End Function
+
+' 名前 name の Function の節（AST_FUNC）。無ければ -1
+Function LowFuncNodeOf(ctx As *LowerCtx, name As *Byte) As Long
+    Dim ast As *Ast, nodes As *AstNode, i As Long
+    Dim fname(SYM_NAME_LEN - 1) As Byte
+    LowFuncNodeOf = -1
+    ast = ctx->ast
+    nodes = ast->nodes
+    For i = 0 To ast->count - 1
+        If nodes[i].kind = AST_FUNC Then
+            AstCopyName(ast, i, VarPtr(fname))
+            If TyNameEq(VarPtr(fname), name) <> 0 Then LowFuncNodeOf = i : Exit Function
+        End If
+    Next
+End Function
+
+' 変数・Type のメンバ idx の型が Enum ならその型番号、ほかは -1
+Function LowRefEnumTi(ctx As *LowerCtx, idx As Long) As Long
+    Dim name(SYM_NAME_LEN - 1) As Byte, v As LowVarInfo, ti As Long
+    LowRefEnumTi = -1
+    ti = -1
+    If LowNodeKind(ctx, idx) = AST_VAR Then
+        AstCopyName(ctx->ast, idx, VarPtr(name))
+        If LowLookupVarV(ctx, VarPtr(name), VarPtr(v)) Then
+            If v.ty = TY_UDT Then ti = v.ti
+        End If
+    End If
+    If LowNodeKind(ctx, idx) = AST_MEMBER Then
+        If LowMemberIsArr(ctx, idx) = 0 Then ti = LowMemberFieldTy(ctx, idx)
+    End If
+    If LowEnumNode(ctx, ti) >= 0 Then LowRefEnumTi = ti
+End Function
+
+' 右辺 r が Enum の節 en（型番号 ti）の値として入れてよいなら 0、
+' ほかの型の変数なら 1188（型が違います）、それ以外は 1193（列挙リストに無い）
+Function LowEnumValueErr(ctx As *LowerCtx, en As Long, ti As Long, r As Long) As Long
+    Dim name(SYM_NAME_LEN - 1) As Byte, v As LowVarInfo, fn As Long
+    Dim nodes As *AstNode
+    LowEnumValueErr = 0
+    If LowRefEnumTi(ctx, r) = ti Then Exit Function
+    LowEnumValueErr = 1193
+    If LowNodeKind(ctx, r) = AST_VAR Then
+        AstCopyName(ctx->ast, r, VarPtr(name))
+        If LowEnumHasMem(ctx, en, VarPtr(name)) <> 0 Then LowEnumValueErr = 0 : Exit Function
+        If LowConstType(ctx, VarPtr(name)) >= 0 Then Exit Function
+        If LowLookupVarV(ctx, VarPtr(name), VarPtr(v)) Then LowEnumValueErr = 1188
+        Exit Function
+    End If
+    If LowNodeKind(ctx, r) = AST_MEMBER Then LowEnumValueErr = 1188 : Exit Function
+    If LowNodeKind(ctx, r) = AST_INDEX Then LowEnumValueErr = 1188 : Exit Function
+    If LowNodeKind(ctx, r) <> AST_CALL Then Exit Function
+    ' 自作の Function だけ調べる（Declare・メソッドなど戻り値の型が分からない呼び出しは通す）
+    AstCopyName(ctx->ast, r, VarPtr(name))
+    fn = LowFuncNodeOf(ctx, VarPtr(name))
+    If fn < 0 Then LowEnumValueErr = 0 : Exit Function
+    nodes = LowAstNodes(ctx)
+    If nodes[fn].strId = ti Then LowEnumValueErr = 0
+End Function
+
+' Enum の変数（メンバ）l へ r を入れてよければ true。だめならエラーにして false
+Function LowEnumAssignOk(ctx As *LowerCtx, idx As Long, l As Long, r As Long) As boolean
+    Dim ti As Long, en As Long, e As Long
+    LowEnumAssignOk = true
+    ti = LowRefEnumTi(ctx, l)
+    If ti < 0 Then Exit Function
+    en = LowEnumNode(ctx, ti)
+    e = LowEnumValueErr(ctx, en, ti, r)
+    If e = 0 Then Exit Function
+    If e = 1188 Then LowerDiagError(ctx, idx, Tr$(1188, "type mismatch"))
+    If e = 1193 Then LowerDiagError(ctx, idx, Tr$(1193, "the value is not in the enum list"))
+    LowEnumAssignOk = false
+End Function
+
+' Dim v = r As E（型 vTy・型番号 ti）
+Function LowEnumDimOk(ctx As *LowerCtx, idx As Long, vTy As Long, ti As Long, r As Long) As boolean
+    Dim en As Long, e As Long
+    LowEnumDimOk = true
+    If vTy <> TY_UDT Or r < 0 Then Exit Function
+    en = LowEnumNode(ctx, ti)
+    If en < 0 Then Exit Function
+    e = LowEnumValueErr(ctx, en, ti, r)
+    If e = 0 Then Exit Function
+    ' Dim の初期値は、変数でも AB 4.24 と同じく「列挙リストに登録されていません」
+    LowerDiagError(ctx, idx, Tr$(1193, "the value is not in the enum list"))
+    LowEnumDimOk = false
+End Function

@@ -1,0 +1,215 @@
+' AstLowerNarrow - Byte / Word / Integer で始まる式を整数の変数へ入れるときの幅（AB 4.24 と同じ）
+' AB 4.24 は代入の右辺を、いちばん左の項の型で切り詰める（+ - * と符号の反転はその型を引き継ぐ）。
+'   b = 200 : d = b + 100 は 44、d = b * 2 + 1000 は 120（1400 の下位 1 バイト）、d = 1000 + b * 2 は 1400
+'   w = 60000 : d = w * 2 は 54464、i = 30000（Integer）: d = i * 2 は -5536
+'   d += x（+= -= *=）は、x の値を x の型で切り詰めてから足す（d = 5 : d += b * 2 は 5 + 144 = 149。
+'   sum += t.NLogo[i] は切り詰めない）
+' Double / Single / Int64 / ポインタへの代入、引数・比較・Str$ は切り詰めない。<< や Or などは Long
+' 自動で読む Include\default\ の中は 32 ビットの計算を前提に書いてあるので切り詰めない
+
+Const LOW_NARROW_NONE = 0
+Const LOW_NARROW_U8 = 1
+Const LOW_NARROW_U16 = 2
+Const LOW_NARROW_S16 = 3
+
+' 式 e の切り詰めの幅（LOW_NARROW_*）
+Function LowExprNarrow(ctx As *LowerCtx, e As Long) As Long
+    Dim k As Long, op As Long, ety As Long
+    LowExprNarrow = LOW_NARROW_NONE
+    If e < 0 Then Exit Function
+    ety = LowExprType(ctx, e)
+    If ety = TY_DOUBLE Or ety = TY_SINGLE Then Exit Function
+    If LowExprWide(ctx, e) <> 0 Or LowIsStringExpr(ctx, e) <> 0 Then Exit Function
+    k = LowNodeKind(ctx, e)
+    op = LowNodeNum(ctx, e)
+    If k = AST_BINOP Then
+        If op = BOP_ADD Or op = BOP_SUB Or op = BOP_MUL Then LowExprNarrow = LowExprNarrow(ctx, LowNodeLeft(ctx, e))
+        Exit Function
+    End If
+    If k = AST_UNARY Then
+        If op = UOP_NEG Then LowExprNarrow = LowExprNarrow(ctx, LowNodeLeft(ctx, e))
+        Exit Function
+    End If
+    LowExprNarrow = LowLeafNarrow(ctx, e, k)
+End Function
+
+' 変数・a[i]・t.m・F() の値の幅
+Function LowLeafNarrow(ctx As *LowerCtx, e As Long, k As Long) As Long
+    Dim name(SYM_NAME_LEN - 1) As Byte, v As LowVarInfo
+    LowLeafNarrow = LOW_NARROW_NONE
+    If k = AST_VAR Then
+        AstCopyName(ctx->ast, e, VarPtr(name))
+        If LowConstType(ctx, VarPtr(name)) >= 0 Then Exit Function
+        If LowLookupVarV(ctx, VarPtr(name), VarPtr(v)) Then LowLeafNarrow = LowVarNarrow(v.ty, v.ti)
+    End If
+    If k = AST_INDEX Then LowLeafNarrow = LowIndexNarrow(ctx, e)
+    If k = AST_MEMBER Then
+        If LowMemberIsArr(ctx, e) = 0 And LowPtrMemberIs(ctx, e) = 0 Then LowLeafNarrow = LowFieldNarrow(LowMemberFieldTy(ctx, e), LowMemberFieldSize(ctx, e))
+    End If
+    If k = AST_CALL Then LowLeafNarrow = LowCallNarrow(ctx, e)
+End Function
+
+Function LowVarNarrow(ty As Long, ti As Long) As Long
+    LowVarNarrow = LOW_NARROW_NONE
+    If ty = TY_BYTE Then LowVarNarrow = LOW_NARROW_U8
+    If ty <> TY_LONG Then Exit Function
+    ' Byte の仮引数は Long の枠に印 LOW_PTI_I8
+    If ti = LOW_PTI_I8 Then LowVarNarrow = LOW_NARROW_U8
+    If ti = LOW_PTI_I16 Then LowVarNarrow = LOW_NARROW_U16
+    If ti = LOW_PTI_S16 Then LowVarNarrow = LOW_NARROW_S16
+End Function
+
+' メンバの型の印 ft・大きさ sz（Byte・Word・Integer）
+Function LowFieldNarrow(ft As Long, sz As Long) As Long
+    LowFieldNarrow = LOW_NARROW_NONE
+    If ft = FIELDTY_INT16 Then LowFieldNarrow = LOW_NARROW_S16 : Exit Function
+    If ft <> -1 Then Exit Function
+    If sz = 1 Then LowFieldNarrow = LOW_NARROW_U8
+    If sz = 2 Then LowFieldNarrow = LOW_NARROW_U16
+End Function
+
+' a[i] / p[i] / t.m[i]
+Function LowIndexNarrow(ctx As *LowerCtx, e As Long) As Long
+    Dim l As Long, ty As Long, m As Long
+    LowIndexNarrow = LOW_NARROW_NONE
+    l = LowNodeLeft(ctx, e)
+    If LowNodeKind(ctx, l) = AST_VAR Then
+        ty = LowNameElemTy(ctx, l)
+        If ty = TY_BYTE_ARR Or ty = TY_PTR_BYTE Then LowIndexNarrow = LOW_NARROW_U8
+        If ty = TY_WORD_ARR Then LowIndexNarrow = LOW_NARROW_U16
+        If ty = TY_INT16_ARR Then LowIndexNarrow = LOW_NARROW_S16
+        Exit Function
+    End If
+    If LowNodeKind(ctx, l) <> AST_MEMBER Then Exit Function
+    If LowMemberElemIsNum(ctx, e) = 0 Then Exit Function
+    LowIndexNarrow = LowFieldNarrow(LowMemberFieldTy(ctx, l), LowMemberFieldSize(ctx, l))
+End Function
+
+' 自作の Function の As Byte の戻り値（GetByte も）
+Function LowCallNarrow(ctx As *LowerCtx, e As Long) As Long
+    Dim name(SYM_NAME_LEN - 1) As Byte, i As Long
+    LowCallNarrow = LOW_NARROW_NONE
+    If LowCallMethodTi(ctx, e) >= 0 Then Exit Function
+    If LowIsArrTy(LowNameTy(ctx, e)) Then
+        LowCallNarrow = LowIndexNarrow(ctx, e)
+        Exit Function
+    End If
+    AstCopyName(ctx->ast, e, VarPtr(name))
+    ' Include の GetByte / GetWord は As Long で書いてあるが、AB 4.24 では Byte / Word を返す
+    If TyNameEq(VarPtr(name), "GetByte") <> 0 Then LowCallNarrow = LOW_NARROW_U8 : Exit Function
+    If TyNameEq(VarPtr(name), "GetWord") <> 0 Then LowCallNarrow = LOW_NARROW_U16 : Exit Function
+    i = LowFuncIndex(ctx, VarPtr(name))
+    If i < 0 Then Exit Function
+    If LowStrictFnRaw(i) = TY_BYTE Then LowCallNarrow = LOW_NARROW_U8
+End Function
+
+' 右辺 r が d += x の形（l と x の + - *）なら x の幅、ほかは LOW_NARROW_NONE
+Function LowCompoundNarrow(ctx As *LowerCtx, l As Long, r As Long) As Long
+    Dim op As Long
+    LowCompoundNarrow = LOW_NARROW_NONE
+    If l < 0 Or LowNodeKind(ctx, r) <> AST_BINOP Or LowNodeLeft(ctx, r) <> l Then Exit Function
+    op = LowNodeNum(ctx, r)
+    If op <> BOP_ADD And op <> BOP_SUB And op <> BOP_MUL Then Exit Function
+    LowCompoundNarrow = LowExprNarrow(ctx, LowNodeRight(ctx, r))
+End Function
+
+' 代入（左辺 l・右辺 r）の結果の切り詰めの幅。d += x の形は結果を切り詰めない（x を切り詰める）
+Function LowAssignNarrow(ctx As *LowerCtx, l As Long, r As Long) As Long
+    LowAssignNarrow = LOW_NARROW_NONE
+    If l >= 0 And LowNodeKind(ctx, r) = AST_BINOP And LowNodeLeft(ctx, r) = l Then Exit Function
+    LowAssignNarrow = LowExprNarrow(ctx, r)
+End Function
+
+' 整数の変数（型 ty・印 ti）へ入れる右辺 r を eax に計算する。d += x で x が Byte などなら、
+' AB 4.24 と同じく x を切り詰めてから計算する。戻り値 1 : 正常終了  0 : エラーあり
+Function LowExprAssignRhs(ctx As *LowerCtx, idx As Long, ty As Long, ti As Long, l As Long, r As Long) As Long
+    Dim w As Long, op As Long, list As *IrList
+    LowExprAssignRhs = 0
+    w = LOW_NARROW_NONE
+    If LowNarrowTarget(ty, ti) Then w = LowCompoundNarrow(ctx, l, r)
+    If w <> LOW_NARROW_NONE Then
+        If LowNarrowSkipSrc(ctx, idx) Then w = LOW_NARROW_NONE
+    End If
+    If w = LOW_NARROW_NONE Then LowExprAssignRhs = LowExpr(ctx, r) : Exit Function
+    list = ctx->list
+    op = LowNodeNum(ctx, r)
+    If LowExpr(ctx, l) = 0 Then Exit Function
+    LowEmitCvtToLongIfNeeded(ctx, l, TY_LONG)
+    LowEmitBinHold(list)
+    If LowExpr(ctx, LowNodeRight(ctx, r)) = 0 Then Exit Function
+    LowEmitCvtToLongIfNeeded(ctx, LowNodeRight(ctx, r), TY_LONG)
+    LowEmitNarrowTo(list, w)
+    LowEmitBinTake(list)
+    If op = BOP_ADD Then IrEmit(list, OP_ADD_EAX_ECX, 0, 0)
+    If op = BOP_SUB Then
+        IrEmit(list, OP_XCHG_RAX_RCX, 0, 0)
+        IrEmit(list, OP_SUB_EAX_ECX, 0, 0)
+    End If
+    If op = BOP_MUL Then IrEmit(list, OP_IMUL_EAX_ECX, 0, 0)
+    LowExprAssignRhs = 1
+End Function
+
+' 整数の変数（Long / DWord / Integer / Word。ポインタ幅と Int64 は除く）なら true
+Function LowNarrowTarget(ty As Long, ti As Long) As boolean
+    LowNarrowTarget = false
+    If ty <> TY_LONG Then Exit Function
+    If LowTiWide(ti) <> 0 Or LowTiPtrW(ti) <> 0 Or ti = LOW_PTI_VOID Then Exit Function
+    If ti >= 0 Then Exit Function
+    LowNarrowTarget = true
+End Function
+
+' eax の値を幅 w に切り詰める
+Sub LowEmitNarrowTo(list As *IrList, w As Long)
+    If w = LOW_NARROW_U8 Then IrEmit(list, OP_AND_EAX_IMM, &HFF, 0)
+    If w = LOW_NARROW_U16 Then IrEmit(list, OP_AND_EAX_IMM, &HFFFF, 0)
+    If w = LOW_NARROW_S16 Then IrEmit(list, OP_MOVSX_EAX_AX, 0, 0)
+End Sub
+
+' 整数の変数（型 ty・印 ti）へ入れる右辺の値（eax）を、AB 4.24 と同じく右辺の型で切り詰める
+Sub LowEmitAssignNarrow(ctx As *LowerCtx, idx As Long, ty As Long, ti As Long, l As Long, r As Long)
+    Dim w As Long
+    If Not LowNarrowTarget(ty, ti) Then Exit Sub
+    w = LowAssignNarrow(ctx, l, r)
+    If w = LOW_NARROW_NONE Then Exit Sub
+    If LowNarrowSkipSrc(ctx, idx) Then Exit Sub
+    LowEmitNarrowTo(ctx->list, w)
+End Sub
+
+' 文 idx が Include\default\ のファイルにあれば true
+Function LowNarrowSkipSrc(ctx As *LowerCtx, idx As Long) As boolean
+    Dim nodes As *AstNode, srcLine As Long, localLine As Long, file As String
+    LowNarrowSkipSrc = false
+    nodes = LowAstNodes(ctx)
+    srcLine = 1
+    If idx >= 0 Then
+        If nodes[idx].srcLine > 0 Then srcLine = nodes[idx].srcLine
+    End If
+    file = PpMapSrcName$(g_diagSrc, srcLine, localLine)
+    LowNarrowSkipSrc = LowPathHasDefaultInc(StrPtr(file))
+End Function
+
+' パスに include\default\（/ も、大文字小文字は問わない）があれば true
+Function LowPathHasDefaultInc(p As *Byte) As boolean
+    Dim i As Long, j As Long, ok As Long
+    Dim pat(17) As Byte
+    LowPathHasDefaultInc = false
+    If p = NULL Then Exit Function
+    lstrcpy(VarPtr(pat), "include\default\")
+    i = 0
+    While p[i] <> 0
+        ok = 1
+        j = 0
+        While pat[j] <> 0 And ok <> 0
+            If p[i + j] = 0 Then
+                ok = 0
+            ElseIf pat[j] = &H5C Then
+                If p[i + j] <> &H5C And p[i + j] <> &H2F Then ok = 0
+            ElseIf ToLowerChar(p[i + j]) <> pat[j] Then
+                ok = 0
+            End If
+            j = j + 1
+        Wend
+        If ok <> 0 Then LowPathHasDefaultInc = true : Exit Function
+        i = i + 1
+    Wend
+End Function
