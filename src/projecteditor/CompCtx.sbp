@@ -1,0 +1,172 @@
+' コード補完: キャレットの前の文を見て、出す名前の種類を決める。
+' As の後なら型だけ、文の先頭なら呼べる手続きと命令、式の中なら値を持つ名前、' の後と文字列の中なら何も出さない。
+' 種類は CX_ の和で、表の名前がどこに出せるか（g_cpUse）と比べる
+
+Dim g_cpCtx As Long             ' いまの場所に出す種類。0 なら出さない
+
+' p[i] から始まる ' か、閉じていない " か
+Function CpCtxDead(p As *Byte, ByVal i As Long, ByVal n As Long) As Long
+    Dim e As Long
+    CpCtxDead = 0
+    If (p[i] And &HFF) = 39 Then CpCtxDead = 1
+    If (p[i] And &HFF) <> 34 Then Exit Function
+    e = CpTokStrEnd(p, i, n)
+    If e = i + 1 Or (p[e - 1] And &HFF) <> 34 Then CpCtxDead = 1
+End Function
+
+' 長い文で字句の表がいっぱいなら、先頭と最後の 8 つだけを残す（見るのはそこだけ）
+Sub CpCtxRoom()
+    Dim i As Long
+    If g_cpTn <= 63 Then Exit Sub
+    For i = 1 To 8
+        g_cpTs(i) = g_cpTs(55 + i)
+        g_cpTl(i) = g_cpTl(55 + i)
+    Next
+    g_cpTn = 9
+End Sub
+
+' 最後の字句が ':' なら、そこから新しい文
+Sub CpCtxColon()
+    If g_cpTn = 0 Then Exit Sub
+    If (g_cpBuf[g_cpTs(g_cpTn - 1)] And &HFF) = 58 Then g_cpTn = 0
+End Sub
+
+' p[0..n) の最後の文を字句に分ける。終わりがコメントか文字列の中なら 0
+Function CpCtxToks(p As *Byte, ByVal n As Long) As Long
+    Dim i As Long
+    g_cpBuf = p
+    g_cpTn = 0
+    i = 0
+    CpCtxToks = 0
+    While i < n
+        If CpCtxDead(p, i, n) <> 0 Then Exit Function
+        CpCtxRoom()
+        i = CpTokOne(p, i, n)
+        CpCtxColon()
+    Wend
+    g_cpTe = g_cpTn
+    CpCtxToks = 1
+End Function
+
+' 字句 k の次が文の先頭か（何も無い・行番号の後・Then / Else の後）
+Function CpCtxAtHead(ByVal k As Long) As Long
+    CpCtxAtHead = 1
+    If k < 0 Then Exit Function
+    If CpTkIs(k, "then") <> 0 Or CpTkIs(k, "else") <> 0 Then Exit Function
+    If k = 0 And CpTkC(0) >= 48 And CpTkC(0) <= 57 Then Exit Function
+    CpCtxAtHead = 0
+End Function
+
+' 字句 k の次が型名か: As / New / Inherits / TypeDef x = の後（間の * は飛ばす）。Open 文の As は除く
+Function CpCtxAtType(ByVal k As Long) As Long
+    While CpTkC(k) = 42
+        k = k - 1
+    Wend
+    CpCtxAtType = 0
+    If CpTkIs(k, "as") <> 0 And CpTkIs(0, "open") = 0 Then CpCtxAtType = 1
+    If CpTkIs(k, "new") <> 0 Or CpTkIs(k, "inherits") <> 0 Then CpCtxAtType = 1
+    If CpTkC(k) = 61 And CpTkIs(0, "typedef") <> 0 Then CpCtxAtType = 1
+End Function
+
+' 決まった語だけが続く字句の後。ほかは 0
+Function CpCtxAfterKw(ByVal k As Long) As Long
+    CpCtxAfterKw = 0
+    If CpTkIs(k, "end") <> 0 Then CpCtxAfterKw = CX_END
+    If CpTkIs(k, "exit") <> 0 Then CpCtxAfterKw = CX_EXIT
+    If CpTkIs(k, "declare") <> 0 Then CpCtxAfterKw = CX_DECL
+    If CpIsMod(k) <> 0 Then CpCtxAfterKw = CX_MOD
+End Function
+
+' AddressOf( と SizeOf( の中。ほかは普通の式
+Function CpCtxExpr(ByVal k As Long) As Long
+    CpCtxExpr = CX_EXPR
+    If CpTkC(k) <> 40 Then Exit Function
+    If CpTkIs(k - 1, "addressof") <> 0 Then CpCtxExpr = CX_ADDR
+    If CpTkIs(k - 1, "sizeof") <> 0 Then CpCtxExpr = CX_TYPE Or CX_EXPR
+End Function
+
+' s（補う語より前の文字）の後に出す種類。コメントと文字列の中なら 0
+Function CpCtxOf(s As String) As Long
+    Dim k As Long
+    CpCtxOf = 0
+    If CpCtxToks(StrPtr(s), Len(s)) = 0 Then Exit Function
+    k = g_cpTn - 1
+    CpCtxOf = CX_STMT Or CX_VAR
+    If CpCtxAtHead(k) <> 0 Then Exit Function
+    CpCtxOf = CX_TYPE
+    If CpCtxAtType(k) <> 0 Then Exit Function
+    CpCtxOf = CpCtxAfterKw(k)
+    If CpCtxOf = 0 Then CpCtxOf = CpCtxExpr(k)
+End Function
+
+' 行の終わりが " _"（次の行へ続く）なら _ の位置。続かなければ -1
+Function CpCtxContAt(s As String) As Long
+    Dim p As *Byte
+    Dim n As Long
+    p = StrPtr(s)
+    n = Len(s)
+    CpCtxContAt = -1
+    While n > 0 And CpIsBlankAt(p, n - 1) <> 0
+        n = n - 1
+    Wend
+    If n < 1 Then Exit Function
+    If (p[n - 1] And &HFF) <> 95 Then Exit Function
+    If n = 1 Or CpIsBlankAt(p, n - 2) <> 0 Then CpCtxContAt = n - 1
+End Function
+
+Function CpIsBlankAt(p As *Byte, ByVal i As Long) As Long
+    Dim c As Long
+    CpIsBlankAt = 0
+    If i < 0 Then Exit Function
+    c = p[i] And &HFF
+    If c = 32 Or c = 9 Or c = 13 Then CpIsBlankAt = 1
+End Function
+
+' s の前に、" _" で続いている上の行を足す
+Function CpCtxJoin$(s As String, ByVal lineNo As Long) As String
+    Dim up As String, res As String
+    Dim k As Long, i As Long
+    res = s
+    For i = 1 To 32
+        If lineNo - i < 0 Then Exit For
+        up = TextBuf_GetLineText$(lineNo - i)
+        k = CpCtxContAt(up)
+        If k < 0 Then Exit For
+        res = Left$(up, k) + " " + res
+    Next
+    CpCtxJoin$ = res
+End Function
+
+' 表の行 r をいまの場所に出すか。文の先頭で何も打っていなければ、変数は出さない
+Function CpUseHit(ByVal r As Long) As Long
+    Dim m As Long
+    CpUseHit = 1
+    If g_cpMode <> 0 Then Exit Function
+    m = g_cpCtx
+    If Len(g_cpPrefix) = 0 And (m And CX_STMT) <> 0 Then m = CX_STMT
+    If (g_cpUse(r) And m) = 0 Then CpUseHit = 0
+End Function
+
+' 0 = 組み込みの語と、文書・プロジェクトの名前 / 1 = Include\default の名前
+Function CpRank(ByVal r As Long) As Long
+    CpRank = 0
+    If r < g_cpLibN And g_cpKind(r) <> CK_KW Then CpRank = 1
+End Function
+
+Function CpRankCopy(ByVal rank As Long, ByVal n As Long) As Long
+    Dim i As Long
+    For i = 0 To g_cpCandN - 1
+        If CpRank(g_cpCand(i)) = rank Then g_cpVis(n) = g_cpCand(i) : n = n + 1
+    Next
+    CpRankCopy = n
+End Function
+
+' 名前の順の候補を、CpRank の順に並べ直す（同じ順位の中は名前の順のまま）
+Sub CpRankCand()
+    Dim i As Long, n As Long
+    n = CpRankCopy(0, 0)
+    n = CpRankCopy(1, n)
+    For i = 0 To n - 1
+        g_cpCand(i) = g_cpVis(i)
+    Next
+End Sub
