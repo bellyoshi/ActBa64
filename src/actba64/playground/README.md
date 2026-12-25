@@ -8,20 +8,20 @@ Node が要ります。`src/actba64` で、このツリーからビルドした 
 
 ```
 actba64 actba64.pj -js -X -o actba64.js
-node playground/build.mjs actba64.js playground.html
+node playground/build.mjs actba64.js playground/out
 ```
 
-できた `playground.html`（約 13 MB）はそのままブラウザーで開けます。
+`playground/out` に `index.html`（見た目）・`page.js`（動き）・`data.js`（コンパイラーと `Include`・サンプル。約 17 MB）ができます。`index.html` はそのままブラウザーで開けます。
 
 ## Input
 
 - ファイルとして開いたとき: 入力は実行の前に「Input に渡す入力」へ書いておきます。
-- `node playground/build.mjs --serve playground.html` で開いたとき: 実行中に打ち込めます。止まって待つのに `SharedArrayBuffer` を使うので、COOP / COEP ヘッダーが要ります。ほかのサーバーに置くときも、この 2 つが無ければ上の動きになります。
+- `node playground/build.mjs --serve playground/out` で開いたとき: 実行中に打ち込めます。止まって待つのに `SharedArrayBuffer` を使うので、COOP / COEP ヘッダーが要ります。ほかのサーバーに置くときも、この 2 つが無ければ上の動きになります。
 
 ## 画面
 
 - 出力欄は 120 桁 × 30 行の画面として動きます。`Cls` と `Locate` が使えます。全角の字は 2 桁分で、半分に重ねて書くと残りの半分は消えます（Windows のコンソールと同じ）。
-- `playground.html#5-race` のように `#` のあとへサンプルの名前（`.abp` なし）を付けると、そのサンプルを選んで開きます。
+- `index.html#5-race` のように `#` のあとへサンプルの名前（`.abp` なし）を付けると、そのサンプルを選んで開きます。
 
 ## 制限
 
