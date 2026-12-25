@@ -22,10 +22,13 @@ node playground/build.mjs actba64.js playground/out
 
 - 出力欄は 120 桁 × 30 行の画面として動きます。`Cls` と `Locate` が使えます。全角の字は 2 桁分で、半分に重ねて書くと残りの半分は消えます（Windows のコンソールと同じ）。
 - `index.html#5-race` のように `#` のあとへサンプルの名前（`.abp` なし）を付けると、そのサンプルを選んで開きます。
-- `index.html#code=` のあとへ `encodeURIComponent` したソースを付けると、そのソースが入った状態で開きます。「実行」を押すまで動きません。
+- 文字の色（`SetConsoleTextAttribute`）が使えます。
+- `_getch` は、実行中に打ち込めるときは押したキーを、そうでないときは「Input に渡す入力」の文字を 1 つずつ返します。
+- `Exec "notepad.exe", "a.txt"` は、窓のかわりに、ファイルの中身を出力欄に出します。ほかの `Exec` は何もしません。
+- `index.html#code=` のあとへ `encodeURIComponent` したソースを付けると、そのソースが入った状態で開きます。「実行」を押すまで動きません。`#src=/path/a.abp` は同じサイトのソースを読みます。どちらも `&file=/path/a.txt` を足すと、そのファイルを `Open` できます。
 
 ## 制限
 
 - コンソールだけです。窓・`#prompt`・グラフィックなどは `API not implemented` で止まります。
-- ファイルは実行ごとの仮想のもので、終わると消えます。
+- ファイルは仮想のもので、ページを閉じるまで残ります（次の実行でも読めます）。
 - コンパイルには数秒かかります。

@@ -9,6 +9,7 @@ var argv = [];
 var input = null;    // { lines: [...] } か { sab: Int32Array, bytes: Uint8Array }
 var pending = [], pendingSize = 0, lastPost = 0;
 var stdinRest = new Uint8Array(0);
+var keys = '';
 var exitCode = 0;
 var SCREEN = { cols: 120, rows: 30 };   // Cls / Locate の画面。page.js の ROWS と合わせる
 
@@ -47,10 +48,13 @@ function makeHost() {
     cwd: function () { return 'C:\\work'; },
     write: function (fd, bytes) { emit(bytes); },
     screen: function () { return SCREEN; },
-    open: function (name, write) {
-      var k = norm(name);
-      if (write) vfs[k] = new Uint8Array(0); else if (!vfs[k]) return -1;
-      fds[next] = { key: k, pos: 0, chunks: [] };
+    open: function (name, write, keep) {
+      var k = norm(name), old = vfs[k];
+      if (!write && !old) return -1;
+      if (!write || !keep || !old) old = write ? new Uint8Array(0) : old;
+      // buf は len より長いことがある（書き足すたびに作り直さないため）。閉じるときに vfs へ入れる
+      fds[next] = { key: k, pos: 0, write: write, buf: old, len: old.length };
+      if (write && !vfs[k]) vfs[k] = old;
       return next++;
     },
     read: function (fd, buf, n) {
@@ -66,25 +70,67 @@ function makeHost() {
         stdinRest = stdinRest.subarray(m);
         return m;
       }
-      var f = fds[fd], d = vfs[f.key], k = Math.min(n, d.length - f.pos);
-      buf.set(d.subarray(f.pos, f.pos + k)); f.pos += k;
+      var f = fds[fd], k = Math.max(0, Math.min(n, f.len - f.pos));
+      buf.set(f.buf.subarray(f.pos, f.pos + k)); f.pos += k;
       return k;
     },
-    writeFd: function (fd, bytes) { fds[fd].chunks.push(bytes); return bytes.length; },
+    writeFd: function (fd, bytes) {
+      var f = fds[fd], end = f.pos + bytes.length;
+      if (!f.write) return 0;
+      if (!f.own || end > f.buf.length) {
+        var b = new Uint8Array(Math.max(end, f.len * 2, 256));
+        b.set(f.buf.subarray(0, f.len)); f.buf = b; f.own = true;
+      }
+      f.buf.set(bytes, f.pos); f.pos = end; f.len = Math.max(f.len, end);
+      return bytes.length;
+    },
+    seek: function (fd, off, from) {
+      var f = fds[fd], p = off + (from === 1 ? f.pos : from === 2 ? f.len : 0);
+      return p < 0 ? -1 : (f.pos = p);
+    },
     close: function (fd) {
       var f = fds[fd]; delete fds[fd];
-      if (!f || f.chunks.length === 0) return;
-      var size = f.chunks.reduce(function (a, c) { return a + c.length; }, 0), all = new Uint8Array(size), p = 0;
-      f.chunks.forEach(function (c) { all.set(c, p); p += c.length; });
-      vfs[f.key] = all;
+      if (!f || !f.write) return;
+      vfs[f.key] = f.buf.slice(0, f.len);
+      if (input) postMessage({ type: 'file', key: f.key, data: vfs[f.key] });   // ページが覚えて、次の実行に渡す
     },
-    size: function (fd) { return vfs[fds[fd].key].length; },
+    closeAll: function () { Object.keys(fds).forEach(function (fd) { HOST_OVERRIDE.close(fd); }); },
+    size: function (fd) { return fds[fd].len; },
     attr: function (name) {
       var k = norm(name);
       if (vfs[k]) return 128;
       return Object.keys(vfs).some(function (p) { return p.indexOf(k + '/') === 0; }) ? 16 : -1;
     },
-    remove: function (name) { return delete vfs[norm(name)]; },
+    remove: function (name) {
+      var k = norm(name);
+      if (!vfs[k]) return false;
+      delete vfs[k];
+      if (input) postMessage({ type: 'file', key: k, data: null });
+      return true;
+    },
+    getch: function () {
+      if (input.lines) {   // 先に書いてある入力を、1 文字ずつ押したことにする
+        while (keys === '' && input.lines.length) keys = input.lines.shift();
+        if (keys === '') throw new Error('キーの入力が足りません。「Input に渡す入力」に、押すキーを続けて書いてください。');
+        var c = keys.charCodeAt(0); keys = keys.slice(1);
+        return c;
+      }
+      flush();
+      postMessage({ type: 'key' });
+      Atomics.wait(input.sab, 0, 0);
+      var code = Atomics.load(input.sab, 1);
+      Atomics.store(input.sab, 0, 0);
+      return code;
+    },
+    // メモ帳だけ。窓は出せないので、開くファイルの中身を画面に出す
+    shell: function (file, params) {
+      var name = params.replace(/^\s*"?|"?\s*$/g, ''), d = vfs[norm(name)];
+      if (!/(^|[\\/])notepad(\.exe)?$/i.test(file) || !d) return 2;
+      emit(new TextEncoder().encode('\r\n―― メモ帳: ' + name + ' ――\r\n'));
+      emit(d);
+      emit(new TextEncoder().encode('\r\n――――――――\r\n'));
+      return 42;
+    },
     sleep: function (ms) {
       flush();
       if (input && input.sab) { Atomics.wait(input.sab, 2, 0, ms); return; }
@@ -96,7 +142,8 @@ function makeHost() {
 
 function runMain() {
   exitCode = 0;
-  try { run(JSRT_MAIN); } catch (e) { flush(); return { code: -1, error: String(e && e.message || e) }; }
+  try { run(JSRT_MAIN); } catch (e) { HOST_OVERRIDE.closeAll(); flush(); return { code: -1, error: String(e && e.message || e) }; }
+  HOST_OVERRIDE.closeAll();
   flush();
   return { code: exitCode, error: null };
 }
@@ -114,6 +161,7 @@ onmessage = function (ev) {
     postMessage({ type: 'compiled', js: vfs[norm('main.js')] || null, code: r.code, error: r.error });
   } else if (m.type === 'run') {
     input = m.sab ? { sab: new Int32Array(m.sab, 0, 4), bytes: new Uint8Array(m.sab, 16) } : { lines: m.lines };
+    Object.keys(m.files || {}).forEach(function (k) { vfs[k] = m.files[k]; });
     r = runMain();
     postMessage({ type: 'done', code: r.code, error: r.error });
   }
