@@ -458,6 +458,46 @@ Function LexPushStrTok(lx As *Lexer, buf As *Byte, n As Long, lid As Long) As Lo
     LexPushStrTok = 1
 End Function
 
+' 今の位置の 1 文字を文字列リテラルへ足して進む。ソースは UTF-8 なので、-sjis のときは CP932 にして足す
+' （字句の段で直すので、Len や Asc の計算も Const も CP932 のバイト列で揃う）
+' 戻り値 true : 正常終了  false : エラーあり
+Function LexPutSrc(lx As *Lexer, buf As *Byte, ByRef i As Long, ByRef lid As Long) As boolean
+    Dim src As *Byte
+    src = lx->src
+    If TyIsSjis() <> 0 And src[lx->pos] >= &H80 Then
+        LexPutSrc = LexPutSjis(lx, buf, i, lid)
+        Exit Function
+    End If
+    LexPutSrc = LongStrLexPut(buf, i, lid, src[lx->pos])
+    lx->pos = lx->pos + 1
+End Function
+
+' UTF-8 の 1 文字のバイト数（続きのバイトを数える）
+Function LexU8Len(p As *Byte) As Long
+    LexU8Len = 1
+    While LexU8Len < 4 And (p[LexU8Len] And &HC0) = &H80
+        LexU8Len = LexU8Len + 1
+    Wend
+End Function
+
+Function LexPutSjis(lx As *Lexer, buf As *Byte, ByRef i As Long, ByRef lid As Long) As boolean
+    Dim src As *Byte, sj As *Byte
+    Dim n As Long, sz As Long, k As Long
+    LexPutSjis = false
+    src = lx->src + lx->pos
+    n = LexU8Len(src)
+    lx->pos = lx->pos + n
+    sj = Enc_Utf8AsCp932(src, n, sz)
+    If sj = NULL Then Exit Function
+    ' CP932 に無い文字は ? か形の似た ASCII になる
+    If sz <= 0 Or sj[0] < &H80 Then DiagWarn(lx->srcLine, Tr$(1195, "this string has a character that is not in Shift_JIS (CP932); -sjis replaces it with ? or a similar character"))
+    LexPutSjis = true
+    For k = 0 To sz - 1
+        If Not LongStrLexPut(buf, i, lid, sj[k]) Then LexPutSjis = false
+    Next
+    free(sj)
+End Function
+
 Function LexString(lx As *Lexer) As Long
     Dim src As *Byte
     Dim i As Long
@@ -483,8 +523,7 @@ Function LexString(lx As *Lexer) As Long
                 Exit Do
             End If
         Else
-            If Not LongStrLexPut(VarPtr(buf), i, lid, src[lx->pos]) Then lx->err = 1
-            lx->pos = lx->pos + 1
+            If Not LexPutSrc(lx, VarPtr(buf), i, lid) Then lx->err = 1
         End If
     Loop
     lx->pos = lx->pos + 1
@@ -563,12 +602,12 @@ Function LexExString(lx As *Lexer) As Long
                 lx->err = 1
                 Exit Function
             End If
+            ' \xhh は書いたとおりのバイト
             c = LexExEscape(lx)
+            If Not LongStrLexPut(VarPtr(buf), i, lid, c) Then lx->err = 1
         Else
-            c = src[lx->pos]
-            lx->pos = lx->pos + 1
+            If Not LexPutSrc(lx, VarPtr(buf), i, lid) Then lx->err = 1
         End If
-        If Not LongStrLexPut(VarPtr(buf), i, lid, c) Then lx->err = 1
     Loop
     lx->pos = lx->pos + 1
     LexExString = LexPushStrTok(lx, VarPtr(buf), i, lid)

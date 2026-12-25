@@ -4,7 +4,40 @@ ActBa64 の文字列は UTF-8 です（[ActiveBasic との相違 §文字列の�
 
 実体は `Include\default` の `BasicUtf8.abp` / `BasicUtf8Msg.abp` / `BasicCmd.abp` / `BasicPath.abp` / `BasicFileW.abp` / `BasicFindW.abp` / `BasicSysW.abp` / `BasicShellW.abp` / `BasicShFolderW.abp` / `BasicRegW.abp` / `BasicOfnW.abp` / `BasicFontW.abp` / `BasicMiscW.abp` / `BasicCaseW.abp` / `BasicMciW.abp` / `BasicPrintW.abp` / `BasicPrintDlgW.abp` / `BasicFindTextW.abp` / `BasicInetW.abp` / `BasicSpiW.abp` / `BasicSbW.abp` / `BasicPropW.abp` と、各 `.sbp` の Declare です。`-linux` では A 版の代わり（`Include\linux`）へ UTF-8 のまま渡します。
 
+<a id="sjis"></a>
+
+## Shift_JIS で動かす（-sjis）
+
+コンパイラーに `-sjis` を付けると、出力するプログラムの文字列の扱いが AB4.24 と同じになります。AB4 のソースを、文字コードの違いを気にせず動かすためのものです。
+
+```text
+actba64 prog.abp -sjis -o prog.exe
+```
+
+| | 既定 | `-sjis` |
+|---|---|---|
+| 内部の文字列（リテラル・`Const`） | UTF-8（「あ」は 3 バイト） | CP932（「あ」は 2 バイト、半角カナは 1 バイト） |
+| 無印の API（`SetWindowText` / `SendMessage` / `CreateFile` など） | UTF-8 をワイド文字にして W 版 | そのまま A 版 |
+| `RegisterClassEx` の窓 | Unicode の窓 | ANSI の窓。`WM_CHAR` は CP932 の 1 バイトずつ |
+| コモンコントロールの通知 | W 版（`LVN_GETDISPINFOW` など） | A 版（`LVN_GETDISPINFO` など） |
+| コンソールへの `Print` / `Input` | CP932 との間で変換 | 変換しない |
+| パイプやファイルへの `Print` | UTF-8 | CP932 |
+| 定義される名前 | | `_SJIS` |
+
+- 末尾が `A` / `W` の API は、どちらでも書いたとおりのものを呼びます。
+- ソースの文字コードは関係ありません。UTF-8 でも Shift_JIS でも読み、リテラルを CP932 にします。`Ex"\x82\xA0"` の `\xhh` は書いたとおりのバイトです。
+- CP932 に無い文字（絵文字など）がリテラルにあると警告を出し、`?` か形の似た文字になります。
+- CP932 に重複して入っている文字（NEC 選定 IBM 拡張文字など）は、Windows の決まりの 1 つのコードにそろうので、Shift_JIS のソースと違うバイトになることがあります。
+- A 版の API はシステムの ANSI コードページで文字列を読みます。日本語の Windows（CP932）で使ってください。
+- `-pN88` / `-pAB2` / `-actba32` / `-debug` と一緒に使えます。`-linux` / `-js` とは使えません。
+- `#n88basic` の窓だけは Unicode の窓のままで、入力した文字を CP932 にして渡します。
+
+無印の API と A 版の対応は `Include\default\SjisApi.sbp` にあります。`default.idx` が `_SJIS` を見て、下のラッパーの代わりにこれを読みます。無印の API のラッパーを足すときは、この表にも A 版の行を足してください。
+
 ## API 別の詳細
+
+ここからは `-sjis` を付けないときの説明です。
+
 
 - `#n88basic` の窓文字は UTF-8 をワイド文字にして描きます。
 - `SetWindowText` / `GetWindowText` / `GetWindowTextLength` / `CreateWindowEx` / `CreateFont` / `SetDlgItemText` / `GetDlgItemText` は UTF-8 をワイド文字 API に渡す。`GetWindowText` は UTF-8 を書き、戻り値は NUL を含まないバイト数。末尾 `A` の Declare は変換しない。
@@ -14,19 +47,23 @@ ActBa64 の文字列は UTF-8 です（[ActiveBasic との相違 §文字列の�
 - `CreateStatusWindow` の見出し、`RegisterClassEx` のクラス名とメニュー名、`UnregisterClass` は UTF-8 をワイド文字 API に渡す。65535 以下はアトムなので変換しない。`RegisterClassEx` は呼び出し側の `WNDCLASSEX` を変えない。登録はワイドなので窓は Unicode になり、無印の `DefWindowProc` / `DefFrameProc` / `DefMDIChildProc` は W 版。`GetClassName` は UTF-8 を書く。`GetClassInfoEx` が返すクラス名とメニュー名のポインタは、次に `GetClassInfoEx` を呼ぶまで有効な UTF-8。クラス名がアトム、NULL、または問い合わせに使った変換バッファのときは、引いた名前の UTF-8 を複製して返す。
 - コモンコントロール（リストビュー、ツリービュー、ツールチップなど）の通知（`WM_NOTIFY`）が A 版で来るか W 版で来るかは、コントロールが親の窓に `WM_NOTIFYFORMAT`（`&H55`、`lParam` が `NF_QUERY` = 3）で尋ねて決める。親が `NFR_ANSI`（1）と答えれば A 版（`LVN_GETDISPINFO` = `LVN_FIRST-50` = -150 など）、`NFR_UNICODE`（2）なら W 版（`LVN_GETDISPINFOW` = -177、`TVN_SELCHANGEDW` = -451、`TTN_NEEDTEXTW` = -530 など）。答えはコントロールを作ったときに一度だけ聞いて覚えておく。`CreateWindowExA` で作ったか `W` で作ったかは関係なく、親の答えで決まる。
   - ActBa64 の窓は Unicode なので、`DefWindowProc` に任せると `NFR_UNICODE` と答え、通知は W 版で来る。AB4 のソースが `Case LVN_GETDISPINFO` などで待っていると、一度も当たらない（仮想リストビューに何も出ない、など）。
-  - コンパイラに **`-notifyansi`** を付けると `_NOTIFY_ANSI` を定義し、無印の `DefWindowProc` / `DefFrameProc` / `DefMDIChildProc` が `WM_NOTIFYFORMAT` の `NF_QUERY` に `NFR_ANSI` を返す（ほかのメッセージは W 版へそのまま渡す）。親の窓手続きが `WM_NOTIFYFORMAT` を自分で扱えば、その答えが使われる。付けなければこれまでどおり W 版。
-  - `-notifyansi` の A 版の通知では、コントロールは `pszText` などを CP932 として読み書きする。ActBa64 の文字列は UTF-8 なので、ASCII の文字は正しく出るが、日本語は文字化けする（`lstrcpy(pszText, "データ")` が化ける）。日本語を出すには、`NFR_ANSI` に頼らず W 版の通知を受け、UTF-8 をワイド文字にして書く。
+  - コンパイラに [`-sjis`](#sjis) を付けると、AB4 と同じ ANSI の窓になり、通知は A 版で来る。文字列も Shift_JIS なので、日本語も化けず、AB4 のソースを直さずに済む。
+  - UTF-8 のまま日本語を出すには、W 版の通知を受け、UTF-8 をワイド文字にして書く。
   - 例（仮想リストビュー。AB4 の「data0:%d」を出すサンプルを、日本語も出るように直したもの）。W 版の通知では `pszText` が WCHAR のバッファで `cchTextMax` は文字数なので、`lstrcpy` ではなく `MultiByteToWideChar` で書く。AB4 では A 版しか来ないので、同じソースが AB4 でもそのまま動く:
 
     ```
     'Unicode 版の通知。ActBa64 の窓は Unicode なので、リストビューはこちらを送ってくる
     Const LVN_GETDISPINFOW = LVN_FIRST-77
 
-    'Data0[] の文字コード。ActBa64 の文字列は UTF-8、AB4 は Shift-JIS（CP_ACP）
+    'Data0[] の文字コード。ActBa64 の文字列は UTF-8、AB4 と -sjis は Shift-JIS（CP_ACP）
+    #ifdef _SJIS
+    Const DATA_CODEPAGE = CP_ACP
+    #else
     #ifdef _ACTBA64
     Const DATA_CODEPAGE = CP_UTF8
     #else
     Const DATA_CODEPAGE = CP_ACP
+    #endif
     #endif
 
     Select Case pDispInfo->hdr.code
@@ -38,7 +75,7 @@ ActBa64 の文字列は UTF-8 です（[ActiveBasic との相違 §文字列の�
                         MultiByteToWideChar(DATA_CODEPAGE, 0, "バッファ不足", -1, pDispInfo->item.pszText As WordPtr, pDispInfo->item.cchTextMax)
                     End If
                 Else
-                    'A 版（AB4、または -notifyansi）
+                    'A 版（AB4、または -sjis）
                     If lstrlen(Data0[pDispInfo->item.iItem]) < pDispInfo->item.cchTextMax Then
                         lstrcpy(pDispInfo->item.pszText, Data0[pDispInfo->item.iItem])
                     Else
