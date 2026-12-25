@@ -425,7 +425,7 @@ Delete p                        ' dtor を逆順に呼び、塊を解放。Delet
 - フィールドの無い Class も `Dim` / `New` できる（大きさは 1 バイト。中身の無い `Virtual` だけの COM インターフェースは除く）
 - メソッドはマングル名（例: `Counter_Add`）の通常 `Sub`/`Function` として生成（64bit は `RCX=This`、32bit は stdcall の第1引数）
 - `Inherits Parent` は親のフィールドを先頭に置き、`Virtual` スロットをコピーする。`Virtual` 呼び出しは vtable。`Class Child : Inherits Parent` と 1 行にも書ける
-- 中身の無い `Virtual Sub M(...)` / `Virtual Function M(...) As T`（宣言だけ）の Class は COM インターフェース。空の ctor/dtor を付けず、それを `Inherits` した Class も同じ
+- 中身の無い `Virtual Sub M(...)` / `Virtual Function M(...) As T`（宣言だけ）の Class は COM インターフェース。空の ctor/dtor を付けず、それを `Inherits` した Class も同じ。呼び出しは宣言のとおりに渡し（`ByRef` は変数のアドレス、ほかは仮引数の型へ変換。`-actba32` の `Double`・`Int64`・`QWord` は 8 バイト）、戻り値も宣言の型で読む。`ByRef` の仮引数へ番地の値を渡すときは `VarPtr(x)` と書く
   - ただし COM インターフェースを `Inherits` して、本体のある `Sub` / `Function`（ctor / dtor を含む）を書いた Class は実体の Class になる。先頭（オフセット 0）に隠しフィールド `__vptr` を持ち、空の ctor/dtor も付く。vtable はコンパイラが作らないので、プログラムが `AddressOf(obj->Method)` を並べた表を作り、先頭へ入れる（`test/t_class_iface_impl.abp`）。表の関数は、64bit では `This` を第1引数で受ける。`-actba32` では AB4 と同じく、`This` の後ろの最初の引数（捨て引数）にも `This` が入る（[相違点](./different.md#動作が異なるもの)）
 - 中身のある `Virtual` / `Override`（ユーザーの vtable）:
 
@@ -667,9 +667,9 @@ s(r)
 ```
 
 - `AddressOf` で手続きアドレスを取得し、`*Function` / `*Sub`（またはその `TypeDef`）へ代入
-- 呼び出しは通常の関数呼び出しと同じ構文。`Dim` した変数（グローバル・ローカル。`TypeDef` の型も）の関数ポインタは、実引数を仮引数の型へ変換して渡す（整数を `Double` へ、`Long` を `Int64` へなど。`-actba32` は `Double`・`Int64`・`QWord` の引数を 8 バイトで積む）。型が合わないときのエラーはまだ無い。`Type` のメンバと仮引数の関数ポインタは変換しない（個数・ABI は通常の call と同じ）
+- 呼び出しは通常の関数呼び出しと同じ構文。`Dim` した変数（グローバル・ローカル。`TypeDef` の型も）と `Type` / `Class` のメンバの関数ポインタは、実引数を仮引数の型へ変換して渡す（整数を `Double` へ、`Long` を `Int64` へなど。`-actba32` は `Double`・`Int64`・`QWord` の引数を 8 バイトで積む）。型が合わないときのエラーはまだ無い。仮引数の関数ポインタは変換しない（個数・ABI は通常の call と同じ）
 - 戻り型はシグネチャの `As`（`Sub` は戻り値なし）。`*Function(...)` の `As` を省くと `Function` と同じく `Double`
-- `Type` / `Class` のフィールドの関数ポインタも呼べる: `p->rom.init_cb(h)`、`obj->fp(x)`（同じ名前のメソッドがあればメソッド）。戻り値は `Long` 幅として読む
+- `Type` / `Class` のフィールドの関数ポインタも呼べる: `p->rom.init_cb(h)`、`obj->fp(x)`（同じ名前のメソッドがあればメソッド）。引数も戻り値（`Double` / `Single` / `Int64` / `QWord` も）も、メンバの型のとおりに渡して読む
 - `TypeDef F = *Function(...)` を後ろに書いても、前の手続きの仮引数 `f As F` を `f(...)` と呼べる
 - `*Function cdecl(...)` / `*Sub cdecl(...)`（`stdcall` も可）と書ける。`-actba32` の関数ポインタの呼び出し（変数・フィールド・メソッドの中のフィールド）は、引数を積む前の `esp` を `ebx` に取っておき、呼んだ後にそこへ戻す。そのため呼ぶ先は stdcall（`ret n`）でも cdecl（`ret`）でもよく、引数の数が型と違ってもスタックはずれない（余分な仮引数の中身はごみ）。64bit は今までどおり
 
