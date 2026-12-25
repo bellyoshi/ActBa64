@@ -1,0 +1,205 @@
+' AstLowerIntTy - 32bit までの整数の式の型（AB 4.24 と同じ）
+' AB 4.24 は式にも変数と同じ細かい型を持たせる。値は 32bit で計算し、型は次の所で効く。
+'   Print / Str$ / Double への代入と引数 / As Double: 符号なしの型は符号なしで読む。Integer は下位 2 バイトを符号で広げる
+'   比較: 両辺とも符号なし（0 以上のリテラルも）なら符号なし
+'   整数の変数への代入・広い型への As: その型の幅に切り詰める（AstLowerNarrow）
+' 式の型:
+'   + - * \ >>    左の項の型（左がリテラルなら Long）。w - 10（w = 7 の Word）は 4294967293、l + d（Long + DWord）は符号つき
+'   <<            左の項の符号のまま 32bit（リテラルどうしは DWord）
+'   And Or Xor    広いほうの幅。両辺とも符号なし（0 以上のリテラルも）のときだけ符号なし
+'   Mod・比較     Long
+'   -x            x の幅の符号つき
+'   Not x         x の型
+' ^ の入った + - * は Long（AB 4.24 では Double）
+' HANDLE などのハンドルと VoidPtr は、-actba32 の変数だけ LOW_IT_PTR（符号なし）。\ と / と >> は符号つきで計算する
+
+' LOW_NARROW_*（AstLowerNarrow）の続き。0 は Long（と、整数でない式）
+Const LOW_IT_LONG = 0
+Const LOW_IT_U32 = 5
+Const LOW_IT_PTR = 6
+
+' いま下ろしている文と、それが Include\default\ の中かどうか（1 / 0、まだ調べていなければ -1）
+Dim g_itStmt As Long
+Dim g_itSkip As Long
+
+Sub LowIntTySetStmt(idx As Long)
+    g_itStmt = idx
+    g_itSkip = -1
+End Sub
+
+' 自動で読む Include の中は 32 ビットの符号つきの計算を前提に書いてあるので、Byte / Word / Integer の型を付けない
+Function LowIntTySkip(ctx As *LowerCtx) As boolean
+    If g_itSkip < 0 Then
+        g_itSkip = 0
+        If LowNarrowSkipSrc(ctx, g_itStmt) Then g_itSkip = 1
+    End If
+    LowIntTySkip = (g_itSkip <> 0)
+End Function
+
+' 式 e の型（LOW_NARROW_* / LOW_IT_*）
+Function LowExprIntTy(ctx As *LowerCtx, e As Long) As Long
+    Dim k As Long, ety As Long
+    LowExprIntTy = LOW_IT_LONG
+    If e < 0 Then Exit Function
+    k = LowNodeKind(ctx, e)
+    If k = AST_NUM Then
+        If LowNumIsU32(ctx, e) <> 0 Then LowExprIntTy = LOW_IT_U32
+        Exit Function
+    End If
+    ety = LowExprType(ctx, e)
+    If ety = TY_DOUBLE Or ety = TY_SINGLE Then Exit Function
+    If LowExprWide(ctx, e) <> 0 Or LowIsStringExpr(ctx, e) <> 0 Then Exit Function
+    If k = AST_BINOP Then
+        LowExprIntTy = LowBinopIntTy(ctx, e, LowNodeNum(ctx, e))
+    ElseIf k = AST_UNARY Then
+        LowExprIntTy = LowUnaryIntTy(ctx, e, LowNodeNum(ctx, e))
+    Else
+        LowExprIntTy = LowLeafIntTy(ctx, e, k)
+    End If
+End Function
+
+' 変数・要素・メンバ・関数・As の値
+Function LowLeafIntTy(ctx As *LowerCtx, e As Long, k As Long) As Long
+    LowLeafIntTy = LowLeafNarrow(ctx, e, k)
+    If LowLeafIntTy <> LOW_NARROW_NONE Then
+        If LowIntTySkip(ctx) Then LowLeafIntTy = LOW_IT_LONG
+        Exit Function
+    End If
+    If LowLeafIsU32(ctx, e, k) <> 0 Then LowLeafIntTy = LOW_IT_U32 : Exit Function
+    If k = AST_VAR And TyIs32() <> 0 Then
+        If LowVarIsHandle(ctx, e) <> 0 Then LowLeafIntTy = LOW_IT_PTR
+    End If
+End Function
+
+Function LowBinopIntTy(ctx As *LowerCtx, e As Long, op As Long) As Long
+    Dim l As Long, r As Long
+    LowBinopIntTy = LOW_IT_LONG
+    l = LowNodeLeft(ctx, e)
+    r = LowNodeRight(ctx, e)
+    If LowHasPow(ctx, l) Or LowHasPow(ctx, r) Then Exit Function
+    If op = BOP_ADD Or op = BOP_SUB Or op = BOP_MUL Or op = BOP_IDIV Or op = BOP_SHR Then LowBinopIntTy = LowExprIntTy(ctx, l)
+    If op = BOP_SHL Then LowBinopIntTy = LowShlIntTy(ctx, l, r)
+    If op = BOP_AND Or op = BOP_OR Or op = BOP_XOR Then LowBinopIntTy = LowBitIntTy(LowBitSideTy(ctx, l), LowBitSideTy(ctx, r))
+End Function
+
+' 式の + - * と符号の反転の中に ^ があれば true。AB 4.24 の ^ は Double なので、b * 2 ^ 21 は Byte の式にしない
+' （ここでは整数どうしの ^ を 32bit の整数で計算する）
+Function LowHasPow(ctx As *LowerCtx, e As Long) As boolean
+    Dim k As Long, op As Long
+    LowHasPow = false
+    If e < 0 Then Exit Function
+    k = LowNodeKind(ctx, e)
+    op = LowNodeNum(ctx, e)
+    If k = AST_UNARY And op = UOP_NEG Then LowHasPow = LowHasPow(ctx, LowNodeLeft(ctx, e)) : Exit Function
+    If k <> AST_BINOP Then Exit Function
+    If op = BOP_POW Then LowHasPow = true : Exit Function
+    If op <> BOP_ADD And op <> BOP_SUB And op <> BOP_MUL Then Exit Function
+    LowHasPow = LowHasPow(ctx, LowNodeLeft(ctx, e))
+    If Not LowHasPow Then LowHasPow = LowHasPow(ctx, LowNodeRight(ctx, e))
+End Function
+
+Function LowShlIntTy(ctx As *LowerCtx, l As Long, r As Long) As Long
+    LowShlIntTy = LOW_IT_LONG
+    If LowIntTyIsUns(LowExprIntTy(ctx, l)) Then LowShlIntTy = LOW_IT_U32
+    If LowCmpSideNonNeg(ctx, l) <> 0 And LowCmpSideNonNeg(ctx, r) <> 0 Then LowShlIntTy = LOW_IT_U32
+End Function
+
+' And / Or / Xor の片方の型。0 以上のリテラル・Const は値の入るいちばん狭い符号なしの型
+Function LowBitSideTy(ctx As *LowerCtx, e As Long) As Long
+    Dim n As Long
+    LowBitSideTy = LowExprIntTy(ctx, e)
+    If LowBitSideTy <> LOW_IT_LONG Or LowCmpSideNonNeg(ctx, e) = 0 Then Exit Function
+    LowBitSideTy = LOW_IT_U32
+    If LowNodeKind(ctx, e) <> AST_NUM Or LowIntTySkip(ctx) Then Exit Function
+    n = LowNodeNum(ctx, e)
+    If n < 65536 Then LowBitSideTy = LOW_NARROW_U16
+    If n < 256 Then LowBitSideTy = LOW_NARROW_U8
+End Function
+
+Function LowBitIntTy(a As Long, b As Long) As Long
+    Dim n As Long, uns As boolean
+    LowBitIntTy = LOW_IT_PTR
+    If a = LOW_IT_PTR Or b = LOW_IT_PTR Then Exit Function
+    n = LowIntTyBytes(a)
+    If LowIntTyBytes(b) > n Then n = LowIntTyBytes(b)
+    uns = false
+    If LowIntTyIsUns(a) Then uns = LowIntTyIsUns(b)
+    LowBitIntTy = LowIntTyMake(n, uns)
+End Function
+
+Function LowUnaryIntTy(ctx As *LowerCtx, e As Long, op As Long) As Long
+    LowUnaryIntTy = LOW_IT_LONG
+    If op <> UOP_NEG And op <> UOP_NOT Then Exit Function
+    LowUnaryIntTy = LowExprIntTy(ctx, LowNodeLeft(ctx, e))
+    If op = UOP_NEG Then LowUnaryIntTy = LowIntTyMake(LowIntTyBytes(LowUnaryIntTy), false)
+End Function
+
+Function LowIntTyBytes(t As Long) As Long
+    LowIntTyBytes = 4
+    If t = LOW_NARROW_U8 Or t = LOW_NARROW_S8 Then LowIntTyBytes = 1
+    If t = LOW_NARROW_U16 Or t = LOW_NARROW_S16 Then LowIntTyBytes = 2
+End Function
+
+Function LowIntTyIsUns(t As Long) As boolean
+    LowIntTyIsUns = (t = LOW_NARROW_U8 Or t = LOW_NARROW_U16 Or t = LOW_IT_U32 Or t = LOW_IT_PTR)
+End Function
+
+Function LowIntTyMake(n As Long, uns As boolean) As Long
+    LowIntTyMake = LOW_IT_LONG
+    If uns Then
+        LowIntTyMake = LOW_IT_U32
+        If n = 1 Then LowIntTyMake = LOW_NARROW_U8
+        If n = 2 Then LowIntTyMake = LOW_NARROW_U16
+    Else
+        If n = 1 Then LowIntTyMake = LOW_NARROW_S8
+        If n = 2 Then LowIntTyMake = LOW_NARROW_S16
+    End If
+End Function
+
+' HANDLE / HWND / VoidPtr などの変数・仮引数なら 1（LPARAM / LRESULT / LONG_PTR は符号つき）
+Function LowVarIsHandle(ctx As *LowerCtx, e As Long) As Long
+    Dim name(SYM_NAME_LEN - 1) As Byte, v As LowVarInfo
+    LowVarIsHandle = 0
+    AstCopyName(ctx->ast, e, VarPtr(name))
+    If Not LowLookupVarV(ctx, VarPtr(name), VarPtr(v)) Then Exit Function
+    If v.ty = TY_LONG And (v.ti = LOW_PTI_PWH Or v.ti = LOW_PTI_VOID) Then LowVarIsHandle = 1
+End Function
+
+' 値がそのままの節（変数・関数など）は Byte / Word なら負にならない。計算と As だけ符号に気を付ける
+Function LowNodeIsCalc(ctx As *LowerCtx, e As Long) As boolean
+    Dim k As Long
+    k = LowNodeKind(ctx, e)
+    LowNodeIsCalc = (k = AST_BINOP Or k = AST_UNARY Or k = AST_CAST)
+End Function
+
+' 式 e（eax）を Print / Str$ / Double へ渡す前に、Integer（と Char）の型なら下位を符号で広げる
+Sub LowEmitIntTySx(ctx As *LowerCtx, e As Long)
+    Dim t As Long
+    If Not LowNodeIsCalc(ctx, e) Then Exit Sub
+    t = LowExprIntTy(ctx, e)
+    If t = LOW_NARROW_S16 Or t = LOW_NARROW_S8 Then LowEmitNarrowTo(ctx->list, t)
+End Sub
+
+' 整数の式 e（eax）を Double の変数・仮引数・As Double へ。/ や実数との計算（LowEmitCvtExprToDouble）では
+' DWord だけが符号なしで、Byte / Word の式（w - 10）は符号つきのまま
+Sub LowEmitCvtIntTyToDouble(ctx As *LowerCtx, e As Long)
+    LowEmitIntTySx(ctx, e)
+    LowEmitCvtRaxToDoubleU(ctx, TY_LONG, LowPrintIsU32(ctx, e))
+End Sub
+
+' As で広い型へ変えるとき（nBytes は変えた後の大きさ）、元の型で切り詰める: (w - 10) As Long は 65533
+Sub LowEmitCastNarrow(ctx As *LowerCtx, e As Long, nBytes As Long)
+    Dim t As Long
+    If Not LowNodeIsCalc(ctx, e) Then Exit Sub
+    t = LowExprIntTy(ctx, e)
+    If LowIntTyBytes(t) < nBytes Then LowEmitNarrowTo(ctx->list, t)
+End Sub
+
+' As の後の型の大きさ（マスク mask・型の印 extra）。実数・ポインタへの As は 0（切り詰めない）
+Function LowCastBytes(mask As Long, extra As Long) As Long
+    LowCastBytes = 0
+    If extra = TY_LONG Or extra = LOW_PTI_U32 Then LowCastBytes = 4
+    If LowTiWide(extra) <> 0 Then LowCastBytes = 8
+    If extra = LOW_PTI_S16 Or mask = &HFFFF Then LowCastBytes = 2
+    If extra = LOW_PTI_S8 Or mask = &HFF Then LowCastBytes = 1
+End Function
