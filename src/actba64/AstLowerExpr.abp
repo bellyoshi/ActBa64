@@ -241,9 +241,10 @@ Function LowRecvIsPtr(ctx As *LowerCtx, recvIdx As Long) As Long
     If vTy = TY_PTR_UDT Then LowRecvIsPtr = 1
 End Function
 
+' メソッドの内部名「クラス名.メソッド名」。名前に使えない . でつなぐので、ユーザーの名前（クラス Foo のメンバ Foo_Init など）とぶつからない
 Sub LowMangleClass(className As *Byte, member As *Byte, dst As *Byte)
     lstrcpy(dst, className)
-    lstrcat(dst, "_")
+    lstrcat(dst, ".")
     lstrcat(dst, member)
 End Sub
 
@@ -316,14 +317,62 @@ End Sub
 
 
 
+' ---- x As Byte / As Word の切り詰め（AB 4.24 と同じ） ----
+' 式の途中では切り詰めず、32bit の値のまま使う（n = 70000 で (n As Word) / 2 は 35000、F(n As Byte) や比較・添字も 70000）。
+' 切り詰めるのは、整数の変数・要素・メンバへの代入の右辺のいちばん左にあるとき（g_castKeep）、定数のとき、
+' すぐ外にもう 1 つ As があるとき（(n As Word) As Long）。
+Dim g_castKeep As Long
+
+' 代入の右辺 e のいちばん左の項が As Byte / As Word なら、その節を切り詰める印を付ける
+Sub LowCastKeepLeft(ctx As *LowerCtx, e As Long)
+    Dim k As Long, op As Long
+    While e >= 0
+        k = LowNodeKind(ctx, e)
+        op = LowNodeNum(ctx, e)
+        If k = AST_CAST Then g_castKeep = e : Exit Sub
+        If k = AST_BINOP And op <> BOP_ADD And op <> BOP_SUB And op <> BOP_MUL And op <> BOP_OR And op <> BOP_XOR Then Exit Sub
+        If k <> AST_BINOP And k <> AST_UNARY Then Exit Sub
+        e = LowNodeLeft(ctx, e)
+    Wend
+End Sub
+
+' 代入 l = r の r に印を付ける。Double / Single / Int64 / QWord へは切り詰めない。l += x の形は x に付ける
+Sub LowCastKeepAssign(ctx As *LowerCtx, lty As Long, l As Long, r As Long)
+    If lty = TY_DOUBLE Or lty = TY_SINGLE Or LowExprWide(ctx, l) <> 0 Then Exit Sub
+    If l >= 0 And LowNodeKind(ctx, r) = AST_BINOP And LowNodeLeft(ctx, r) = l Then r = LowNodeRight(ctx, r)
+    LowCastKeepLeft(ctx, r)
+End Sub
+
+' 節 idx の As Byte / As Word を切り詰めるなら 1
+Function LowCastKeeps(ctx As *LowerCtx, idx As Long) As Long
+    LowCastKeeps = 1
+    If g_castKeep = idx Or LowNodeKind(ctx, LowNodeLeft(ctx, idx)) = AST_NUM Then Exit Function
+    LowCFoldTakeBad()
+    LowCFold(ctx, idx)
+    If LowCFoldTakeBad() <> 0 Then LowCastKeeps = 0
+End Function
+
 Function LowExprCast(ctx As *LowerCtx, idx As Long) As Long
     Dim stackPad(LOW_STACK_PAD - 1) As Byte
     Dim nodes As *AstNode
+    Dim keep As Long
     LowExprCast = 0
     nodes = LowAstNodes(ctx)
+    keep = LowCastKeeps(ctx, idx)
+    If LowCastFloatTy(ctx, idx) < 0 Then LowCastKeepLeft(ctx, nodes[idx].left)
     If LowCastOperand(ctx, nodes[idx].left) = 0 Then Exit Function
-    If LowIsArrVar(ctx, nodes[idx].left) = 0 Then LowCastConvert(ctx, nodes[idx].left, LowCastTgt(nodes[idx].extra))
-    LowCastMask(ctx->list, nodes[idx].extra, nodes[idx].num)
+    If LowIsArrVar(ctx, nodes[idx].left) = 0 Then
+        If nodes[idx].extra = LOW_PTI_U32 And LowExprType(ctx, nodes[idx].left) <> TY_LONG Then
+            LowEmitCvtToU32IfNeeded(ctx, nodes[idx].left)
+        Else
+            LowCastConvert(ctx, nodes[idx].left, LowCastTgt(nodes[idx].extra))
+        End If
+    End If
+    If nodes[idx].num <> 0 And keep = 0 Then
+        LowEmitZxEax(ctx->list)
+    Else
+        LowCastMask(ctx->list, nodes[idx].extra, nodes[idx].num)
+    End If
     LowExprCast = 1
 End Function
 
@@ -364,7 +413,7 @@ End Function
 ' As Integer（LOW_PTI_S16）は Long へ変換してから下位 2 バイトを符号で広げる
 Function LowCastTgt(tgt As Long) As Long
     LowCastTgt = tgt
-    If tgt = LOW_PTI_S16 Or tgt = LOW_PTI_S8 Then LowCastTgt = TY_LONG
+    If tgt = LOW_PTI_S16 Or tgt = LOW_PTI_S8 Or tgt = LOW_PTI_U32 Then LowCastTgt = TY_LONG
 End Function
 
 ' キャストの中身。配列名は値でなく先頭アドレス（sbSize As LPARAM。ActiveBasic と同じ）

@@ -418,7 +418,7 @@ Delete p                        ' dtor を逆順に呼び、塊を解放。Delet
 
 - `Class` / `End Class`。メンバ変数は `Type` と同様のオフセット配置
 - `Private` / `Public` / `Protected`（未指定は Private）。`Private` は宣言した Class のメソッドだけ。`Protected` はその Class と、それを `Inherits` した Class。`Public` はどこからでも
-- メソッドは暗黙の第1引数 `This`（オブジェクトポインタ）。呼び出しは `obj.Method(args)`。メソッド内は `This.Method(args)`
+- メソッドは暗黙の第1引数 `This`（オブジェクトポインタ）。呼び出しは `obj.Method(args)`。メソッド内は `This.Method(args)`。`This.` を省いた `Method(args)` と `AddressOf(Method)` は、同じ名前の関数や `Declare` よりメソッドを先に選ぶ
 - コンストラクタ `Sub ClassName(...)` → `Dim obj As ClassName(args)` で自動呼出
 - デストラクタ `Sub ~ClassName()` → 局所は手続き末尾、モジュール大域は終了前に呼出
 - ctor/dtor 省略時は空の無引数版を暗黙生成
@@ -615,14 +615,14 @@ ExitProcess(式)
 | `And` / `Or` / `Xor` | ○（ビット。`If` / `While` などの条件でも同じビット演算で、`If 2 And 1 Then` は偽。両辺が比較（とその `Not` / `And` / `Or`）だけのときは結果が同じなので短絡する） |
 | `\` `/`（整数除算） | ○（Long では同義） |
 | `Mod` | ○ |
-| `<<` / `>>`（`>>` は符号付き） | ○ |
+| `<<` / `>>`（`>>` は符号付き。左が `DWord`・`x As DWord`・`-actba32` の `WPARAM` なら符号なし） | ○ |
 | `^`（累乗。`Double` は `pow`、それ以外は非負の整数累乗） | ○ |
-| `expr As Type`（切捨てキャスト） | ○（String へ/からは不可） |
+| `expr As Type`（キャスト） | ○（String へ/からは不可。`As Byte` / `As Word` を切り詰める所は表の下） |
 | `+= -= *= /= \= <<= >>=` / `Mod=` `And=` `Or=` `Xor=` | ○ |
 | `++` / `--` | ○ |
 
 文字列の関係演算は辞書順（`lstrcmpA`）。長さが違い途中まで一致したら短い方が小さい。  
-`As` は例: `&H12345678 As Word` → `&H5678`。`#strict` 時は異なる型の変数代入、`Long` から `Byte` への代入（呼び出し結果を含む）、引数の `String`→`VoidPtr` と `VoidPtr`→`Long` が warning（`As` キャストで抑制）。
+`As` は例: `&H12345678 As Word` → `&H5678`。変数や式の `As Byte` / `As Word` は、AB 4.24 と同じく式の途中では切り詰めない（`n = 70000` で `(n As Word) / 2` は 35000、`Print n As Word` は 70000）。切り詰めるのは、整数の変数・配列の要素・メンバへの代入で右辺のいちばん左にあるとき（`a = (n As Word) * 2` は 8928）、定数のとき、すぐ外にもう 1 つ `As` があるとき（`(n As Word) As Long` は 4464）。`x As DWord` は符号なし。`#strict` 時は異なる型の変数代入、`Long` から `Byte` への代入（呼び出し結果を含む）、引数の `String`→`VoidPtr` と `VoidPtr`→`Long` が warning（`As` キャストで抑制）。
 
 `Double` / `Single` を `Long` または `Byte` へ代入するとき、およびその型の仮引数へ渡すときは、0 方向へ切り捨てる。`Circle (x + 100, y + 100)` の中心は、`x` と `y` が `Double` でもその整数座標になる。
 
