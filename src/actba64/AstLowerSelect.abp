@@ -1,0 +1,91 @@
+'
+'  AstLowerSelect - Select Case の式を 1 回だけ求める
+'
+' パーサ（ParserSelect）は Select Case 式 を、If 式 = 値1 Then … ElseIf 式 = 値2 … に開き、式の節 sel をどの Case とも共有する。
+' そのまま下ろすと Case のたびに式を求め直し、式の中の関数を何度も呼んでしまう（AB 4.24 は 1 回だけ）。
+' 初めの If の num に sel + 1 を入れておき、ここで式を先に 1 回求めて隠れた変数へ入れる。
+' If の列を下ろす間、節 sel の値はその変数から読む（LowExpr）。型は元の節 sel で調べるので変わらない。
+'
+' 隠れた変数は手続き（と手続きの外）に 1 組で足りる。Case の中の文に入ったあとは、外側の Select の式をもう使わない。
+'   $selstr: String（GC の根になる）   $selval: ほかの値（8 バイト）
+
+' 値を隠れた変数に入れてある節 + 1。無ければ 0
+Dim g_selNode As Long
+
+' 手続きの記号を集めるとき: If の num の印があれば隠れた変数を足す
+' 戻り値 true : 正常終了  false : エラーあり
+Function LowSelCollect(ctx As *LowerCtx, ifIdx As Long, asGlob As Long) As boolean
+    Dim k(SYM_NAME_LEN - 1) As Byte
+    LowSelCollect = true
+    If LowNodeNum(ctx, ifIdx) <= 0 Then Exit Function
+    LowSelCollect = false
+    lstrcpy(VarPtr(k), "$selstr")
+    If LowDimAddSym(ctx, VarPtr(k), TY_STRING, 8, -1, asGlob) < 0 Then Exit Function
+    lstrcpy(VarPtr(k), "$selval")
+    If LowDimAddSym(ctx, VarPtr(k), TY_LONG, 8, LOW_PTI_I64, asGlob) < 0 Then Exit Function
+    LowSelCollect = true
+End Function
+
+' 式 sel の値を入れる変数
+Function LowSelVar(ctx As *LowerCtx, sel As Long, v As *LowVarInfo) As boolean
+    Dim k(SYM_NAME_LEN - 1) As Byte
+    lstrcpy(VarPtr(k), "$selval")
+    If LowExprType(ctx, sel) = TY_STRING Or LowIsStringExpr(ctx, sel) <> 0 Then lstrcpy(VarPtr(k), "$selstr")
+    LowSelVar = LowLookupVarV(ctx, VarPtr(k), v)
+End Function
+
+' 式の値を運ぶ形。-actba32 の Double / Int64 / QWord は edx:eax の 8 バイト
+Function LowSelMoveTy(ctx As *LowerCtx, sel As Long) As Long
+    LowSelMoveTy = LowExprType(ctx, sel)
+    If LowExprWide(ctx, sel) <> 0 Then LowSelMoveTy = TY_DOUBLE
+End Function
+
+' 変数とリテラルは何度読んでも同じなので、変数に入れない
+Function LowSelIsPlain(ctx As *LowerCtx, sel As Long) As boolean
+    Dim k As Long, v As LowVarInfo
+    k = LowNodeKind(ctx, sel)
+    LowSelIsPlain = (k = AST_NUM Or k = AST_STRING)
+    If k = AST_VAR Then LowSelIsPlain = LowNodeVarV(ctx, sel, VarPtr(v))
+End Function
+
+' Select Case の初めの If。式を求めて変数へ入れてから、If の列を下ろす
+Function LowStmtSelect(ctx As *LowerCtx, idx As Long, sel As Long) As Long
+    Dim save As Long, v As LowVarInfo
+    LowStmtSelect = 0
+    save = g_selNode
+    g_selNode = 0
+    If Not LowSelIsPlain(ctx, sel) Then
+        If LowExpr(ctx, sel) = 0 Then g_selNode = save : Exit Function
+        If Not LowSelVar(ctx, sel, VarPtr(v)) Then ctx->err = 1 : g_selNode = save : Exit Function
+        If LowEmitStoreIfDbl(ctx->list, v.off, LowSelMoveTy(ctx, sel), 0, v.gl) = 0 Then LowEmitStoreOff(ctx->list, v.off, v.gl)
+        g_selNode = sel + 1
+    End If
+    LowStmtSelect = LowStmtIfGo(ctx, idx)
+    g_selNode = save
+End Function
+
+' 値の Case が無い Select Case（num が負）。式を 1 回求めて値は捨て、Case Else の文を下ろす
+Function LowStmtSelectElse(ctx As *LowerCtx, idx As Long, sel As Long) As Long
+    Dim ast As *Ast, nodes As *AstNode, save As Long
+    LowStmtSelectElse = 0
+    ast = ctx->ast
+    nodes = ast->nodes
+    save = g_selNode
+    g_selNode = 0
+    If LowExpr(ctx, sel) <> 0 Then LowStmtSelectElse = LowStmtList(ctx, nodes[idx].right)
+    g_selNode = save
+End Function
+
+' 節 idx が Select Case の式で、値を変数に入れてあれば、それを rax へ読んで true
+Function LowSelLoad(ctx As *LowerCtx, idx As Long) As boolean
+    Dim v As LowVarInfo
+    LowSelLoad = false
+    If g_selNode <> idx + 1 Then Exit Function
+    If Not LowSelVar(ctx, idx, VarPtr(v)) Then Exit Function
+    If TyIs32() <> 0 And LowSelMoveTy(ctx, idx) = TY_DOUBLE Then
+        LowEmitLoadDbl(ctx->list, v.off, 0, v.gl)
+    Else
+        LowEmitLoadOff(ctx->list, v.off, v.gl)
+    End If
+    LowSelLoad = true
+End Function
