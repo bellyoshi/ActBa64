@@ -1,5 +1,16 @@
 # リリースノート
 
+## 未リリース（v0.3.5 からの変更点）
+
+### コンパイラー
+
+- `-sjis` を足しました。内部の文字列を Shift_JIS（CP932）にし、無印の API（`SetWindowText`・`SendMessage`・`RegisterClassEx` など）を AB4.24 と同じく A 版にします。窓は ANSI の窓になり、リストビューなどの通知も A 版（`LVN_GETDISPINFO` など）で来るので、日本語も化けません。`_SJIS` を定義します。付けなければ今までどおり UTF-8 と W 版です。Windows の出力だけで、`-linux` / `-js` とは使えません。くわしくは [unicode-api.md](./unicode-api.md#sjis)。
+- `-notifyansi` と `_NOTIFY_ANSI` をやめました。通知だけを A 版にするもので、文字列が UTF-8 のままなので日本語が化けていました。代わりに `-sjis` を使ってください。
+
+### ProjectEditor
+
+- Basic メニューに「文字列を Shift_JIS にする・AB4 互換(-sjis)」を足しました。入れると `-sjis` を付けて訳し、題名に `-sjis` が付きます。次に開いたときも覚えています。
+
 ## v0.3.5（v0.3.4 からの変更点）
 
 文字列と数の取り違えと `Enum` への代入を AB4.24 と同じく調べ、`Byte` などで始まる式の幅・ループの中の `Dim`・`CInt` の切り捨てを AB4.24 に合わせ、AB4.24 のプログラム（LSPK-Extractor・FT-GBDumper など）と比べて見つかった違いを直す更新です。今まで通っていたソースがエラーになったり、結果が変わったりすることがあります。

@@ -710,7 +710,7 @@ SetByte(p, n) / SetWord(p, n) / SetDWord(p, n) / SetSingle(p, sng) / SetDouble(p
 - コンソール画面への `Print` は、出力コードページが 932 のときだけ CP932 で出す。パイプとファイルへは UTF-8 のまま。`#n88basic` の窓文字は UTF-8 をワイド文字にして描く
 - 無印の `SetWindowText` / `GetWindowText` / `GetWindowTextLength` / `CreateWindowEx` / `CreateFont` / `CreateFontIndirect` / `SetDlgItemText` / `GetDlgItemText` / `TextOut` / `GetTextExtentPoint32` / `DrawText` / `DrawTextEx` / `CreateStatusWindow` / `RegisterClassEx` / `UnregisterClass` / `InsertMenu` / `AppendMenu` / `ModifyMenu` / `InsertMenuItem` / `SetMenuItemInfo` は UTF-8 をワイド文字 API に渡す。末尾 `A` は変換しない
 - `GetWindowText` / `GetClassName` / `GetMenuString` のバッファと、`GetMenuItemInfo` の文字列は UTF-8。戻り値や `cch` は NUL を含まないバイト数
-- `RegisterClassEx` で作った窓は Unicode。無印の `DefWindowProc` / `DefFrameProc` / `DefMDIChildProc` は W 版。コモンコントロールの通知も W 版で来る。`-notifyansi` を付けると、この 3 つが `WM_NOTIFYFORMAT` に `NFR_ANSI` を返し、通知が AB4 と同じ A 版になる（日本語は化ける。[unicode-api.md](./unicode-api.md#api-別の詳細)）
+- `RegisterClassEx` で作った窓は Unicode。無印の `DefWindowProc` / `DefFrameProc` / `DefMDIChildProc` は W 版。コモンコントロールの通知も W 版で来る。`-sjis` を付けると、AB4 と同じく登録も窓も A 版になり、通知も A 版で来る（[unicode-api.md](./unicode-api.md#sjis)）
 - `GetClassInfoEx` のクラス名とメニュー名は、次に呼ぶまで有効な UTF-8。クラス名がアトム、NULL、または問い合わせ用の変換バッファのときは、引いた名前の UTF-8 を返す
 - `ChooseFont` / `FindText` / `PrintDlg` / `PageSetupDlg` は A 版のまま。ダイアログが呼び出し側の ANSI バッファへ書き戻す
 - `Len(s)` はその長さを返す（`lstrlen` ではない）。`Chr$(0)` は長さ 1
@@ -988,7 +988,7 @@ pMouse->GetState(VarPtr(ms))                  ' DIMOUSESTATE の lX / lY（カ�
 - `#define 名前` はその名前を定義する（置換テキストは持たない）。無効な分岐の中では定義しない
 - `#ifdef` / `#ifndef` / `#else` / `#endif`。ネストできる（深さ 32）。`.abp` 単体、`.pj` の各ソース、`#include` のどれでも有効。指令行と無効な行は空行として残り、行番号はソースと一致する
 - 名前の比較は大小文字を無視する
-- 自動定義は **`_AB_VER4`** と **`_ACTBA64`**。64bit のときだけ **`_WIN64`**。**`_INT64`**（Int64 / QWord を 64bit として読むコンパイラ）は `-actba32` でも定義する。**`_DEBUG` は自動定義しない**。`-debug` を付けたときだけ定義する（AB4 のデバッグ実行で `#IFDEF _DEBUG` の部分が入るのに合わせるため。`-debug` はデバッグ情報 `.abdbg` も書く。[debugger.md](./debugger.md)）。**`_NOTIFY_ANSI`** は `-notifyansi` を付けたときだけ定義する（コモンコントロールの通知を A 版にする。[unicode-api.md](./unicode-api.md#api-別の詳細)）
+- 自動定義は **`_AB_VER4`** と **`_ACTBA64`**。64bit のときだけ **`_WIN64`**。**`_INT64`**（Int64 / QWord を 64bit として読むコンパイラ）は `-actba32` でも定義する。**`_DEBUG` は自動定義しない**。`-debug` を付けたときだけ定義する（AB4 のデバッグ実行で `#IFDEF _DEBUG` の部分が入るのに合わせるため。`-debug` はデバッグ情報 `.abdbg` も書く。[debugger.md](./debugger.md)）。**`_SJIS`** は `-sjis` を付けたときだけ定義する（内部の文字列が Shift_JIS、無印の API が A 版。[unicode-api.md](./unicode-api.md#sjis)）
 
 ---
 

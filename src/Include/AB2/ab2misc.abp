@@ -1,6 +1,6 @@
 ' ab2misc - -pAB2 の ClipStr$ / SetClipStr、CmdLine$ / CurDir$、KLen / KMid$
 '   Data / Read は Include\Data（data.abp）。
-'   KLen / KMid$ は文字単位（文字列は UTF-8 なので、日本語の 1 文字は 3 バイト）。
+'   KLen / KMid$ は文字単位（日本語の 1 文字は、UTF-8 では 3 バイト、-sjis では 2 バイト）。
 
 Declare Function GetCommandLineW Lib "kernel32.dll" () As *Byte
 Declare Function GetCurrentDirectoryW Lib "kernel32.dll" (ByVal nBufferLength As DWord, ByVal lpBuffer As *Byte) As DWord
@@ -16,6 +16,16 @@ End Sub
 
 ' == クリップボード ==
 
+#ifdef _SJIS
+' -sjis: AB と同じく CF_TEXT（CP932）
+Const AB2_CF = CF_TEXT
+
+Function AB2_ClipGlobal(s As String) As HGLOBAL
+    AB2_ClipGlobal = AB2_GlobalCopy(StrPtr(s), Len(s) + 1)
+End Function
+#else
+Const AB2_CF = CF_UNICODETEXT
+
 Function AB2_WideOf(s As String) As *Byte
     Dim w As *Byte
     AB2_WideOf = BasicWideEmpty()
@@ -28,14 +38,15 @@ Function AB2_WideOf(s As String) As *Byte
 End Function
 
 ' s をワイド文字列の GlobalAlloc メモリにする
-Function AB2_WideGlobal(s As String) As HGLOBAL
+Function AB2_ClipGlobal(s As String) As HGLOBAL
     Dim w As *Byte
-    AB2_WideGlobal = 0
+    AB2_ClipGlobal = 0
     w = AB2_WideOf(s)
     If w = 0 Then Exit Function
-    AB2_WideGlobal = AB2_GlobalCopy(w, (BasicWideChars(w) + 1) * 2)
+    AB2_ClipGlobal = AB2_GlobalCopy(w, (BasicWideChars(w) + 1) * 2)
     free(w)
 End Function
+#endif
 
 ' src の n バイトを写した GlobalAlloc メモリ
 Function AB2_GlobalCopy(src As *Byte, n As Long) As HGLOBAL
@@ -50,11 +61,11 @@ End Function
 ' SetClipStr 文字列
 Sub SetClipStr(s As String)
     Dim hMem As HGLOBAL
-    hMem = AB2_WideGlobal(s)
+    hMem = AB2_ClipGlobal(s)
     If hMem = 0 Then Exit Sub
     If OpenClipboard(0) = 0 Then Exit Sub
     EmptyClipboard()
-    SetClipboardData(CF_UNICODETEXT, hMem)
+    SetClipboardData(AB2_CF, hMem)
     CloseClipboard()
 End Sub
 
@@ -63,7 +74,7 @@ Function AB2_ClipText$(hMem As HANDLE) As String
     AB2_ClipText$ = ""
     w = GlobalLock(hMem)
     If w = 0 Then Exit Function
-    AB2_ClipText$ = AB2_WideStr$(w)
+    AB2_ClipText$ = AB2_SysStr$(w)
     GlobalUnlock(hMem)
 End Function
 
@@ -72,22 +83,30 @@ Function ClipStr$() As String
     Dim hMem As HANDLE
     ClipStr$ = ""
     If OpenClipboard(0) = 0 Then Exit Function
-    hMem = GetClipboardData(CF_UNICODETEXT)
+    hMem = GetClipboardData(AB2_CF)
     If hMem <> 0 Then ClipStr$ = AB2_ClipText$(hMem)
     CloseClipboard()
 End Function
 
 ' == CmdLine$ / CurDir$ ==
 
-Function AB2_WideStr$(w As *Byte) As String
+' システムから受けた文字列（クリップボード・コマンドライン・フォルダー）を内部の文字列に
+#ifdef _SJIS
+Function AB2_SysStr$(p As *Byte) As String
+    AB2_SysStr$ = ""
+    If p <> 0 Then AB2_SysStr$ = MakeStr(p)
+End Function
+#else
+Function AB2_SysStr$(w As *Byte) As String
     Dim u As *Byte
-    AB2_WideStr$ = ""
+    AB2_SysStr$ = ""
     If w = 0 Then Exit Function
     u = BasicUtf8OfWide(w)
     If u = 0 Then Exit Function
-    AB2_WideStr$ = MakeStr(u)
+    AB2_SysStr$ = MakeStr(u)
     free(u)
 End Function
+#endif
 
 ' 実行ファイル名の次の位置（1 始まり）
 Function AB2_ArgStart(s As String) As Long
@@ -104,7 +123,11 @@ End Function
 ' CmdLine$ … 実行ファイル名を除いたコマンドライン（末尾の空白も除く）
 Function CmdLine$() As String
     Dim s As String
-    s = AB2_WideStr$(GetCommandLineW())
+#ifdef _SJIS
+    s = AB2_SysStr$(GetCommandLineA())
+#else
+    s = AB2_SysStr$(GetCommandLineW())
+#endif
     s = Mid$(s, AB2_ArgStart(s))
     While Right$(s, 1) = " "
         s = Left$(s, Len(s) - 1)
@@ -118,9 +141,14 @@ Function CurDir$() As String
     Dim s As String
     buf[0] = 0
     buf[1] = 0
+#ifdef _SJIS
+    GetCurrentDirectoryA(MAX_PATH, VarPtr(buf))
+#else
     GetCurrentDirectoryW(MAX_PATH, VarPtr(buf))
-    s = AB2_WideStr$(VarPtr(buf))
-    If Right$(s, 1) <> "\" Then s = s + "\"
+#endif
+    s = AB2_SysStr$(VarPtr(buf))
+    ' 末尾が \ なのはドライブのルート（X:\）だけ。ほかは CP932 の 2 バイト目の &H5C のことがある
+    If Len(s) > 3 Or Right$(s, 1) <> "\" Then s = s + "\"
     CurDir$ = s
 End Function
 
@@ -128,7 +156,7 @@ End Function
 
 ' s の i バイト目（0 始まり）から始まる 1 文字のバイト数
 Function AB2_CharBytes(s As String, i As Long) As Long
-    AB2_CharBytes = GwLeadLen(s[i])
+    AB2_CharBytes = StrU_CharLen(s[i])
 End Function
 
 ' k 文字目（1 始まり）のバイト位置（1 始まり）
