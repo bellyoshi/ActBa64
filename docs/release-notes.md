@@ -17,10 +17,14 @@
   - `WPARAM`・`DWORD_PTR`・`ULONG_PTR`・`UINT_PTR`・`SIZE_T` の変数と仮引数を、`-actba32` で符号なしにしました（`wParam / 65536`、`wParam >> 16`、`wParam < 0` は偽）。64bit では今までどおり 64 ビット幅の符号つきです。`LPARAM`・`LRESULT`・`HANDLE`・`LONG_PTR` は符号つきのままです。
   - `DWord` どうしと、`DWord` と 0 以上の定数の `\` を符号なしで割ります。
 - `a = Not w`（`w` は `Byte` / `Word`）を、AB4.24 と同じく左の項の型で切り詰めるようにしました（`w = 5` で 65530）。
+- 手続きの中で `Dim` した `Class` の変数のメンバを、AB4.24 と同じくコンストラクタの前に 0 にするようにしました（ループの中の `Dim` も通るたびに）。前はスタックに残っていた値のままで、コンストラクタが代入しないメンバがでたらめな値になっていました。
 - 文字列リテラル + キャスト（`"ABC" + (n As Byte)`）を、`"ABC" + n` と同じく番地の足し算にしました。前は連結しようとして、実行すると止まっていました。
+- `-sjis` を足しました。内部の文字列を Shift_JIS（CP932）にし、無印の API（`SetWindowText`・`SendMessage`・`RegisterClassEx` など）を AB4.24 と同じく A 版にします。窓は ANSI の窓になり、リストビューなどの通知も A 版（`LVN_GETDISPINFO` など）で来るので、日本語も化けません。`_SJIS` を定義します。付けなければ今までどおり UTF-8 と W 版です。Windows の出力だけで、`-linux` / `-js` とは使えません。くわしくは [unicode-api.md](./unicode-api.md#sjis)。
+- `-notifyansi` と `_NOTIFY_ANSI` をやめました。通知だけを A 版にするもので、文字列が UTF-8 のままなので日本語が化けていました。代わりに `-sjis` を使ってください。
 
 ### ProjectEditor / ProjectCmd
 
+- Basic メニューに「文字列を Shift_JIS にする・AB4 互換(-sjis)」を足しました。入れると `-sjis` を付けて訳し、題名に `-sjis` が付きます。次に開いたときも覚えています。
 - `ProjectCmd -regen` が `.wnd` の `TYPE = 3`（非表示のモードレス ダイアログ。AB4.24）を `CreateDialog` に書くようにしました。前は何も書かず、`CreateDialog` が 0 を返していました。
 - `-regen` のイベント プロシージャの名前は、AB4.24 と同じく大文字小文字まで合うものだけをイベントにします。前は `MainWnd_RbuttonDown` のような、イベントではない `Sub` まで呼ぶ文を書いて、引数が合わずコンパイル エラーになることがありました。
 - エディタは、`#USEWINDOW` が 2 以上のプロジェクトでも、コンパイルの前に `-regen` をします（AB4.24 は窓の数を書きます）。
