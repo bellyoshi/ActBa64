@@ -22,6 +22,7 @@ node playground/build.mjs actba64.js playground/out
 
 - 出力欄は 120 桁 × 30 行の画面として動きます。`Cls` と `Locate` が使えます。全角の字は 2 桁分で、半分に重ねて書くと残りの半分は消えます（Windows のコンソールと同じ）。
 - `index.html#5-race` のように `#` のあとへサンプルの名前（`.abp` なし）を付けると、そのサンプルを選んで開きます。
+- `index.html#code=` のあとへ `encodeURIComponent` したソースを付けると、そのソースが入った状態で開きます。「実行」を押すまで動きません。
 
 ## 制限
 
