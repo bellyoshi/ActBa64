@@ -557,7 +557,7 @@ ExitProcess(式)
 |---|---|
 | `Let` | ○（省略可。`=` 代入と同じ） |
 | `If` / `ElseIf` / 単行 If | ○ |
-| `Select Case` | ○ |
+| `Select Case` | ○（式を求めるのは 1 回だけ。`Case` は上から順に比べる） |
 | `While` / `Wend` | ○ |
 | `For ... To ... [Step] Next` | ○（負の Step 可。`Next` の後ろは変数名・式・文字列リテラルも含め行末まで読み飛ばす。AB 4.20 と同じ） |
 | `Do ... Loop` | ○（`While` / `Until` を先頭または末尾に可） |
