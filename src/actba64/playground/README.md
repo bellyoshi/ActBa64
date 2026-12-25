@@ -18,6 +18,11 @@ node playground/build.mjs actba64.js playground.html
 - ファイルとして開いたとき: 入力は実行の前に「Input に渡す入力」へ書いておきます。
 - `node playground/build.mjs --serve playground.html` で開いたとき: 実行中に打ち込めます。止まって待つのに `SharedArrayBuffer` を使うので、COOP / COEP ヘッダーが要ります。ほかのサーバーに置くときも、この 2 つが無ければ上の動きになります。
 
+## 画面
+
+- 出力欄は 120 桁 × 30 行の画面として動きます。`Cls` と `Locate` が使えます。全角の字は 2 桁分で、半分に重ねて書くと残りの半分は消えます（Windows のコンソールと同じ）。
+- `playground.html#5-race` のように `#` のあとへサンプルの名前（`.abp` なし）を付けると、そのサンプルを選んで開きます。
+
 ## 制限
 
 - コンソールだけです。窓・`#prompt`・グラフィックなどは `API not implemented` で止まります。

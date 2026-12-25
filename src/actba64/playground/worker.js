@@ -10,6 +10,7 @@ var input = null;    // { lines: [...] } か { sab: Int32Array, bytes: Uint8Arra
 var pending = [], pendingSize = 0, lastPost = 0;
 var stdinRest = new Uint8Array(0);
 var exitCode = 0;
+var SCREEN = { cols: 120, rows: 30 };   // Cls / Locate の画面。page.html の ROWS と合わせる
 
 function flush() {
   if (pending.length === 0) return;
@@ -45,6 +46,7 @@ function makeHost() {
     exePath: function () { return 'C:\\actba64\\actba64.exe'; },
     cwd: function () { return 'C:\\work'; },
     write: function (fd, bytes) { emit(bytes); },
+    screen: function () { return SCREEN; },
     open: function (name, write) {
       var k = norm(name);
       if (write) vfs[k] = new Uint8Array(0); else if (!vfs[k]) return -1;

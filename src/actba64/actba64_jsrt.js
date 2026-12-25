@@ -319,6 +319,7 @@ var HOST = typeof HOST_OVERRIDE !== 'undefined' ? HOST_OVERRIDE : typeof require
       try { return fs.statSync(name).isDirectory() ? 16 : 128; } catch (e) { return -1; }
     },
     remove: function (name) { try { fs.unlinkSync(name); return true; } catch (e) { return false; } },
+    screen: function () { var o = process.stdout; return o.isTTY ? { cols: o.columns, rows: o.rows } : null; },
     exit: function (code) { process.exitCode = code; }
   };
 })();
@@ -439,6 +440,45 @@ W.GetCurrentDirectoryA = function () {
 
 W.GetFileType = function () { var h = cx; ret32(h >= 0x10 && h <= 0x12 ? 2 : files[h] ? 1 : 0); };
 W.GetConsoleMode = function () { ret32(0); };
+
+// 画面（Cls / Locate）。HOST.screen が返す大きさの画面へ、エスケープシーケンスで書く。
+// 画面が無い（HOST.screen が無いか null を返す）ときは、出力をファイルへ向けたときの Windows と同じく失敗（0）を返す
+function screenOf(h) { return h === 0x11 && HOST.screen ? HOST.screen() : null; }
+function screenWrite(s) { HOST.write(1, new Uint8Array(utf8Encode(s))); }
+function screenGoto(coord) { return '\x1b[' + ((coord >>> 16) + 1) + ';' + ((coord & 0xffff) + 1) + 'H'; }
+// 大きさ（dwSize と srWindow、dwMaximumWindowSize）だけ入れる。今のカーソル位置は分からないので 0
+W.GetConsoleScreenBufferInfo = function () {
+  var s = screenOf(cx), p = dx;
+  if (!s) { ret32(0); return; }
+  [s.cols, s.rows, 0, 0, 7, 0, 0, s.cols - 1, s.rows - 1, s.cols, s.rows]
+    .forEach(function (v, i) { U8[p + 2 * i] = v; U8[p + 2 * i + 1] = v >> 8; });
+  ret32(1);
+};
+W.SetConsoleCursorPosition = function () {
+  var s = screenOf(cx), c = dx;
+  if (!s || (c & 0xffff) >= s.cols || (c >>> 16) >= s.rows) { ret32(0); return; }
+  screenWrite(screenGoto(c));
+  ret32(1);
+};
+W.FillConsoleOutputCharacterA = function () {
+  var s = screenOf(cx), ch = dx & 255, c = r9, outP = argL(4);
+  if (!s) { ret32(0); return; }
+  var n = Math.min(r8 >>> 0, s.cols * s.rows - (c >>> 16) * s.cols - (c & 0xffff));
+  if (n < 0) n = 0;
+  if (ch === 32 && c === 0 && n === s.cols * s.rows) screenWrite('\x1b[2J');
+  else {
+    // カーソルは動かさない（ESC 7 で覚えて ESC 8 で戻す）
+    var t = '\x1b7', x = c & 0xffff, y = c >>> 16, left = n;
+    while (left > 0) {
+      var m = Math.min(left, s.cols - x);
+      t += screenGoto((y << 16) | x) + new Array(m + 1).join(String.fromCharCode(ch));
+      left -= m; x = 0; y++;
+    }
+    screenWrite(t + '\x1b8');
+  }
+  if (outP) st32(outP, n);
+  ret32(1);
+};
 
 // UTF-16 の文字列
 function wstr(p) {
