@@ -1,6 +1,9 @@
 ' AstLowerFnSig - 関数ポインタの変数の仮引数（Dim fp As *Function(a As Long, v As Int64) の仮引数の鎖）
 ' fp(...) を呼ぶとき、実引数を仮引数の型へ変換し、-actba32 では Double・Int64・QWord の枠を 8 バイトにする。
-' 鎖は AST_PARAM の並び（extra = 型、right = 幅の印）。Type のメンバと仮引数の関数ポインタは鎖を持たない（-1）
+' 鎖は仮引数の節の並び（num = ByRef、extra = 型、right = 幅の印）。仮引数の関数ポインタは鎖を持たない（-1）
+'
+' Type / Class のメンバの関数ポインタと中身の無い Virtual は、変数でも関数でもない。呼び出しの名前に
+' 「名前@鎖の番号」を渡し（LowSigWithChain）、名前から仮引数を引く関数はどれも @ の後ろの鎖を使う
 
 ' ローカル変数・グローバル変数の鎖の先頭（記号表と同じ添字。無ければ -1）
 Dim g_symFp As *Long
@@ -30,10 +33,41 @@ Sub LowNoteFp(asGlob As Long, i As Long, chain As Long)
     If i < g_symFpCap Then g_symFp[i] = chain
 End Sub
 
-' 変数 name の鎖。ローカルが先（LowVarArrBytes と同じ）。無ければ -1
+' dst = name@chain（name と dst は別の領域。chain が -1 なら仮引数は分からない）
+Sub LowSigWithChain(dst As *Byte, name As *Byte, chain As Long)
+    lstrcpy(dst, name)
+    lstrcat(dst, "@")
+    lstrcat(dst, Str$(chain))
+End Sub
+
+' 名前の中の @ の位置。無ければ -1
+Function LowSigAt(name As *Byte) As Long
+    LowSigAt = 0
+    While name[LowSigAt] <> 0 And name[LowSigAt] <> 64
+        LowSigAt = LowSigAt + 1
+    Wend
+    If name[LowSigAt] = 0 Then LowSigAt = -1
+End Function
+
+' 「名前@鎖の番号」の鎖。@ が無ければ -1
+Function LowSigChain(name As *Byte) As Long
+    Dim at As Long
+    LowSigChain = -1
+    at = LowSigAt(name)
+    If at >= 0 Then LowSigChain = Val(MakeStr(VarPtr(name[at + 1])))
+End Function
+
+' エラーに出す名前（@ より前）
+Function LowSigShown(name As *Byte) As String
+    LowSigShown = MakeStr(name)
+    If LowSigAt(name) >= 0 Then LowSigShown = Left$(LowSigShown, LowSigAt(name))
+End Function
+
+' 変数 name の鎖。ローカルが先（LowVarArrBytes と同じ）。「名前@鎖の番号」ならその鎖。無ければ -1
 Function LowVarFpChain(ctx As *LowerCtx, name As *Byte) As Long
     Dim si As Long
-    LowVarFpChain = -1
+    LowVarFpChain = LowSigChain(name)
+    If LowSigAt(name) >= 0 Then Exit Function
     si = LowFindSym(ctx, name)
     If si >= 0 And si < g_symFpCap Then LowVarFpChain = g_symFp[si]
     If si >= 0 Then Exit Function
@@ -101,4 +135,72 @@ Function LowCallParamTy(ctx As *LowerCtx, name As *Byte, argIdx As Long, ByRef p
         Exit Function
     End If
     LowCallParamTy = LowFpParamAt(ctx, LowVarFpChain(ctx, name), argIdx, pti)
+End Function
+
+' メンバの関数ポインタの呼び出しで、実引数を置く大きさ。-actba32 は Double・Int64・QWord が 8 バイト
+Function LowFieldCallBytes(ctx As *LowerCtx, idx As Long, nArgs As Long, sig As *Byte) As Long
+    LowFieldCallBytes = LowCallBytes(nArgs)
+    If TyIs32() <> 0 Then LowFieldCallBytes = LowStackHomes(ctx, idx, nArgs, LowFindFuncByRefs(ctx, sig), sig, 0)
+End Function
+
+' クラス ti の中身の無い Virtual name の仮引数の鎖。無ければ -1
+Function LowVirtChain(ctx As *LowerCtx, ti As Long, name As *Byte) As Long
+    Dim t As *TypeTable
+    t = AccCtxTypes(ctx)
+    LowVirtChain = TyVirtParams(t, ti, TyFindVirt(t, ti, name))
+End Function
+
+' 節 idx が、メンバの関数ポインタか中身の無い Virtual の呼び出しなら true にし、戻り値の型を retTy へ
+'（Int64 / QWord は LOW_PTI_I64 / LOW_PTI_U64、Sub や分からないときは -1）
+Function LowSlotCallRet(ctx As *LowerCtx, idx As Long, ByRef retTy As Long) As boolean
+    Dim name(SYM_NAME_LEN - 1) As Byte, nodes As *AstNode, ti As Long
+    LowSlotCallRet = false
+    retTy = -1
+    nodes = LowAstNodes(ctx)
+    If nodes[idx].kind <> AST_CALL Or nodes[idx].extra = -4 Then Exit Function
+    AstCopyName(ctx->ast, idx, VarPtr(name))
+    If nodes[idx].extra = -3 Then
+        ti = LowFnFieldRecvTi(ctx, nodes[idx].right)
+        If LowFieldFnRet(ctx, ti, VarPtr(name), retTy) Then LowSlotCallRet = true : Exit Function
+    Else
+        If LowNameIsCallee(ctx, VarPtr(name)) Then Exit Function
+        ti = LowSelfTi(ctx)
+        If LowSelfMethodTi(ctx, VarPtr(name)) < 0 Then LowSlotCallRet = LowFieldFnRet(ctx, ti, VarPtr(name), retTy) : Exit Function
+    End If
+    LowSlotCallRet = LowVirtRet(ctx, idx, LowCallMethodTi(ctx, idx), VarPtr(name), retTy)
+End Function
+
+' 変数・関数・Declare の名前なら true（メソッドの中の This. の省略より先に選ばれる）
+Function LowNameIsCallee(ctx As *LowerCtx, name As *Byte) As boolean
+    Dim v As LowVarInfo
+    LowNameIsCallee = true
+    If LowFuncIndex(ctx, name) >= 0 Or LowFindDecl(ctx, name) >= 0 Then Exit Function
+    LowNameIsCallee = LowLookupVarV(ctx, name, VarPtr(v))
+End Function
+
+' Type / Class ti の関数ポインタのメンバ name の戻り値の型。関数ポインタのメンバでなければ false
+Function LowFieldFnRet(ctx As *LowerCtx, ti As Long, name As *Byte, ByRef retTy As Long) As boolean
+    Dim types As *TypeTable
+    Dim off As Long, sz As Long, cnt As Long, fty As Long
+    LowFieldFnRet = false
+    If ti < 0 Then Exit Function
+    types = AccCtxTypes(ctx)
+    If TyFindFieldEx(types, ti, name, off, sz, cnt, fty) = 0 Then Exit Function
+    If TyIsFnPtr(types, fty) = 0 Or cnt > 1 Then Exit Function
+    If LowFnFieldIsMethod(ctx, ti, name) <> 0 Then Exit Function
+    retTy = types->typeVirtCount[fty]
+    LowFieldFnRet = true
+End Function
+
+' クラス ti の中身の無い Virtual name の戻り値の型。本体のあるメソッドなら false
+Function LowVirtRet(ctx As *LowerCtx, idx As Long, ti As Long, name As *Byte, ByRef retTy As Long) As boolean
+    Dim sig(MANGLED_LEN - 1) As Byte, t As *TypeTable
+    LowVirtRet = false
+    If ti < 0 Then Exit Function
+    If LowVirtChain(ctx, ti, name) < 0 Then Exit Function
+    LowMethodSigTo(ctx, idx, ti, VarPtr(sig))
+    If LowFuncIndex(ctx, VarPtr(sig)) >= 0 Then Exit Function
+    t = AccCtxTypes(ctx)
+    retTy = TyVirtRet(t, ti, TyFindVirt(t, ti, name))
+    LowVirtRet = true
 End Function
