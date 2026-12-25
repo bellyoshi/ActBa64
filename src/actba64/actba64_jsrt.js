@@ -303,22 +303,36 @@ function hrealloc(p, n, zero) {
 // ---- ホスト（ファイルと出力）。node 用。ブラウザーでは HOST を差し替える ----
 var HOST = typeof HOST_OVERRIDE !== 'undefined' ? HOST_OVERRIDE : typeof require !== 'function' ? null : (function () {
   var fs = require('fs'), path = require('path');
+  var pos = {};   // 開いたファイルの、次に読み書きする位置
   return {
     args: function () { return process.argv.slice(2); },
     exePath: function () { return path.resolve(process.argv[1]).replace(/\.js$/i, '.exe'); },
     cwd: function () { return process.cwd(); },
     write: function (fd, bytes) { fs.writeSync(fd, bytes); },
-    open: function (name, write) {
-      try { return fs.openSync(name, write ? 'w' : 'r'); } catch (e) { return -1; }
+    // keep: 書くために開くとき、今の中身を残す
+    open: function (name, write, keep) {
+      try {
+        var fd = fs.openSync(name, !write ? 'r' : keep && fs.existsSync(name) ? 'r+' : 'w+');
+        pos[fd] = 0; return fd;
+      } catch (e) { return -1; }
     },
-    read: function (fd, buf, n) { return fs.readSync(fd, buf, 0, n, null); },
-    writeFd: function (fd, buf) { return fs.writeSync(fd, buf); },
+    read: function (fd, buf, n) {
+      if (fd === 0) return fs.readSync(fd, buf, 0, n, null);
+      var m = fs.readSync(fd, buf, 0, n, pos[fd]); pos[fd] += m; return m;
+    },
+    writeFd: function (fd, buf) { var m = fs.writeSync(fd, buf, 0, buf.length, pos[fd]); pos[fd] += m; return m; },
+    // from: 0 = 先頭から、1 = 今の位置から、2 = 終わりから
+    seek: function (fd, off, from) {
+      var p = off + (from === 1 ? pos[fd] : from === 2 ? fs.fstatSync(fd).size : 0);
+      return p < 0 ? -1 : (pos[fd] = p);
+    },
     close: function (fd) { fs.closeSync(fd); },
     size: function (fd) { return fs.fstatSync(fd).size; },
     attr: function (name) {
       try { return fs.statSync(name).isDirectory() ? 16 : 128; } catch (e) { return -1; }
     },
     remove: function (name) { try { fs.unlinkSync(name); return true; } catch (e) { return false; } },
+    screen: function () { var o = process.stdout; return o.isTTY ? { cols: o.columns, rows: o.rows } : null; },
     exit: function (code) { process.exitCode = code; }
   };
 })();
@@ -411,6 +425,10 @@ W.GetFileSize = function () {
   if (hiP) st32(hiP, 0);
   ret32(HOST.size(f.fd));
 };
+W.SetFilePointer = function () {
+  var f = files[cx];
+  ret32(f && HOST.seek ? HOST.seek(f.fd, dx | 0, r9) : -1);
+};
 W.ReadFile = function () {
   var h = cx, buf = dx, n = r8, outP = r9;
   var f = files[h];
@@ -440,6 +458,66 @@ W.GetCurrentDirectoryA = function () {
 W.GetFileType = function () { var h = cx; ret32(h >= 0x10 && h <= 0x12 ? 2 : files[h] ? 1 : 0); };
 W.GetConsoleMode = function () { ret32(0); };
 
+// 画面（Cls / Locate）。HOST.screen が返す大きさの画面へ、エスケープシーケンスで書く。
+// 画面が無い（HOST.screen が無いか null を返す）ときは、出力をファイルへ向けたときの Windows と同じく失敗（0）を返す
+function screenOf(h) { return h === 0x11 && HOST.screen ? HOST.screen() : null; }
+function screenWrite(s) { HOST.write(1, new Uint8Array(utf8Encode(s))); }
+// 文字の色。下の 4 ビットが文字、次の 4 ビットが背景（それぞれ 1 = 青、2 = 緑、4 = 赤、8 = 明るい）
+var textAttr = 7;
+var ANSI_COLOR = [0, 4, 2, 6, 1, 5, 3, 7];
+W.SetConsoleTextAttribute = function () {
+  var a = dx & 255, f = a & 15, b = a >> 4;
+  if (!screenOf(cx)) { ret32(0); return; }
+  textAttr = a;
+  screenWrite(a === 7 ? '\x1b[0m' : '\x1b[' + ((f & 8 ? 90 : 30) + ANSI_COLOR[f & 7]) + ';' + ((b & 8 ? 100 : 40) + ANSI_COLOR[b & 7]) + 'm');
+  ret32(1);
+};
+// キーを 1 つ待つ（msvcrt）。HOST.getch が無ければ標準入力から 1 バイト読む
+W._getch = function () {
+  if (HOST.getch) { ret32(HOST.getch()); return; }
+  var b = new Uint8Array(1), n = 0;
+  try { n = HOST.read(0, b, 1); } catch (e) { n = 0; }
+  ret32(n ? b[0] : -1);
+};
+// 32 以下は失敗。何を開けるかは HOST.shell が決める
+function shellExec(file, params) { ret32(HOST.shell ? HOST.shell(file, params) : 2); }
+W.ShellExecuteA = function () { shellExec(latin1ToStr(cstr(r8)), latin1ToStr(cstr(r9))); };
+W.ShellExecuteW = function () { shellExec(wstr(r8), wstr(r9)); };
+function screenGoto(coord) { return '\x1b[' + ((coord >>> 16) + 1) + ';' + ((coord & 0xffff) + 1) + 'H'; }
+// 大きさ（dwSize と srWindow、dwMaximumWindowSize）だけ入れる。今のカーソル位置は分からないので 0
+W.GetConsoleScreenBufferInfo = function () {
+  var s = screenOf(cx), p = dx;
+  if (!s) { ret32(0); return; }
+  [s.cols, s.rows, 0, 0, textAttr, 0, 0, s.cols - 1, s.rows - 1, s.cols, s.rows]
+    .forEach(function (v, i) { U8[p + 2 * i] = v; U8[p + 2 * i + 1] = v >> 8; });
+  ret32(1);
+};
+W.SetConsoleCursorPosition = function () {
+  var s = screenOf(cx), c = dx;
+  if (!s || (c & 0xffff) >= s.cols || (c >>> 16) >= s.rows) { ret32(0); return; }
+  screenWrite(screenGoto(c));
+  ret32(1);
+};
+W.FillConsoleOutputCharacterA = function () {
+  var s = screenOf(cx), ch = dx & 255, c = r9, outP = argL(4);
+  if (!s) { ret32(0); return; }
+  var n = Math.min(r8 >>> 0, s.cols * s.rows - (c >>> 16) * s.cols - (c & 0xffff));
+  if (n < 0) n = 0;
+  if (ch === 32 && c === 0 && n === s.cols * s.rows) screenWrite('\x1b[2J');
+  else {
+    // カーソルは動かさない（ESC 7 で覚えて ESC 8 で戻す）
+    var t = '\x1b7', x = c & 0xffff, y = c >>> 16, left = n;
+    while (left > 0) {
+      var m = Math.min(left, s.cols - x);
+      t += screenGoto((y << 16) | x) + new Array(m + 1).join(String.fromCharCode(ch));
+      left -= m; x = 0; y++;
+    }
+    screenWrite(t + '\x1b8');
+  }
+  if (outP) st32(outP, n);
+  ret32(1);
+};
+
 // UTF-16 の文字列
 function wstr(p) {
   var s = '';
@@ -468,8 +546,9 @@ W.GetModuleFileNameW = function () {
 };
 function openFile(name) {
   var access = dx >>> 0;
-  var write = (access & 0x40000000) !== 0;
-  var fd = HOST.open(name, write);
+  var write = (access & 0x40000000) !== 0, disp = argL(4);
+  if (disp === 3 && HOST.attr(name) === -1) { lastError = 2; ax = -1; ah = -1; return; }   // OPEN_EXISTING
+  var fd = HOST.open(name, write, disp === 3 || disp === 4);   // 4 = OPEN_ALWAYS
   if (fd < 0) { lastError = 2; ax = -1; ah = -1; return; }
   var h = nextHandle; nextHandle += 4;
   files[h] = { fd: fd };
@@ -559,7 +638,7 @@ function run(main) {
     U8.fill(0, 0, heapTop > HEAPB ? heapTop : HEAPB);
     U8.fill(0, SPLIM, MEMSIZE);
     smallFree = []; bigFree = []; liveBytes = 0; allocCalls = 0;
-    files = {}; nextHandle = 0x100; lastError = 0; cmdLinePtr = 0; cmdLineWPtr = 0;
+    files = {}; nextHandle = 0x100; lastError = 0; cmdLinePtr = 0; cmdLineWPtr = 0; textAttr = 7;
     ax = ah = cx = ch = dx = dh = r8 = r8h = r9 = r9h = 0; x0 = 0; HI = 0;
     zf = lt = ltu = false;
   }

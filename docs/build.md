@@ -85,14 +85,14 @@ cd src\actba64
 使い方:
 
 ```text
-actba64 <src.abp|.pj> [-actba32] [-X] [-debug] [-notifyansi] [-pN88] [-pAB2] [-o <out>]
+actba64 <src.abp|.pj> [-actba32] [-X] [-debug] [-sjis] [-pN88] [-pAB2] [-o <out>]
 ```
 
 `-pN88` は N88-BASIC のソースを読む（行番号は省略可）（[language.md §1.7](./language.md#pn88)）。`-pAB2` は ActiveBasic 2.62 のソースを読む（`ParserAB2*` と `Include\AB2`）（[language.md §1.8](./language.md#pab2)）。`-X` は呼ばれない関数を消して exe を小さくする（下の「呼ばれない関数を消す」と同じ解析を Windows の出力にも使う。Hello World は 144KB → 9KB）。PE の `.data`（大域変数）は中身が全部 0 なので、ファイルには持たない（BSS。`IMAGE_SCN_CNT_UNINITIALIZED_DATA`、ローダーが 0 で埋める）。
 
 `-debug` は `_DEBUG` を定義する（`#IFDEF _DEBUG` の部分を入れる。AB4 でデバッグ実行したときと同じ。[language.md §7.7](./language.md#77-条件付きコンパイル)）。あわせて exe の隣に**デバッグ情報 `.abdbg`**（行の表・手続き・変数）を書く（`-linux` では書かない）。exe の中身は `_DEBUG` の分と `Debug` 文のほかはリリースと同じ。これを読むデバッガー本体が `abdbg.exe`（`src\abdbg`。`release_build.ps1` が `release\` に入れる）で、ProjectEditor の F5 から使う。作りと `.abdbg` の形式は [debugger.md](./debugger.md)。
 
-`-notifyansi` は `_NOTIFY_ANSI` を定義する。Include の `DefWindowProc` / `DefFrameProc` / `DefMDIChildProc` が `WM_NOTIFYFORMAT` に `NFR_ANSI` を返すので、リストビューなどの通知が AB4 と同じ A 版（`LVN_GETDISPINFO` など）で来る。付けなければ W 版（`LVN_GETDISPINFOW` など）。A 版では文字列を CP932 として読むので、日本語は化ける（[unicode-api.md](./unicode-api.md#api-別の詳細)）。
+`-sjis` は、出力するプログラムの内部の文字列を Shift_JIS（CP932）にし、無印の API を AB4.24 と同じく A 版にする。`_SJIS` を定義する。付けなければ文字列は UTF-8 で、無印の API は W 版（今までどおり）。Windows の出力だけで、`-linux` / `-js` と一緒に使うとエラー。くわしくは [unicode-api.md](./unicode-api.md#sjis)。
 
 `.pj` の `#OUTPUT_RELEASE` は `-o` が無いときに使う（パスは `.pj` ディレクトリ基準）。`-debug` のときは `#OUTPUT_DEBUG` を使い、無ければ `#OUTPUT_RELEASE` を使う。DLL は `#MODULETYPE=1` で、再配置は `PeReloc.abp` が `.reloc` に書く（[language.md §8.4](./language.md#84-dll-を出力する)）。
 

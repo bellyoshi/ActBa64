@@ -54,6 +54,7 @@ line <RVA> <file の番号> <行> <文の始まりなら 1>
 | 行 | 意味 |
 |---|---|
 | `arch` | `x64` か `x86`（`-actba32`） |
+| `sjis` | `-sjis` で作ったプログラムのときだけある。`String` の中身が CP932 なので、`abdbg` は出すときに UTF-8 に直す |
 | `text` / `data` | `.text`（機械語）と `.data`（グローバル変数）の RVA。実際のアドレスは、読み込まれた先頭（ASLR で変わる）＋ RVA |
 | `func` | 手続きの範囲（先頭の `push rbp` から `leave; ret` まで）。モジュールの本体は `(module)`。Include の手続きも出る |
 | `var` | 手続きの番号が `-1` ならグローバル変数で、`off` は `.data` の先頭から。ほかはその手続きのローカル変数・仮引数で、`off` は `[rbp+off]`（`-actba32` は `[ebp+off]`）。`ByRef` が 1 なら、その場所にあるのは値へのポインタ。`kind` / `typeIdx` はコンパイラの型の番号（`TY_*`・`LOW_PTI_*`、Type / Class は型表の番号）で、`型` はそれを読みやすくした名前（`Long`、`DWord`、`String`、`Double`、`*Byte`、`Pt`、`*Pt`、`Long()` など）。`Dim a[n] As *Pt` のようなポインタの配列は `kind` が `TY_PTR_BYTE_ARR`（16）で、`typeIdx` が指す先の Type / Class の番号、`型` は `*Pt()`（指す先が Type / Class でなければ `typeIdx` は `-1`、`型` は `*Byte()`）。`バイト数` は変数全体の大きさ（配列なら全部の要素。要素の数はこれを要素の大きさで割る）。`file` / `宣言した行` は `Dim` のある所（仮引数などは `-1 0`） |

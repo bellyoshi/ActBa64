@@ -9,6 +9,13 @@
   - 実引数を仮引数の型へ変換します。`-actba32` では `Double`・`Int64`・`QWord` を 8 バイトで積みます。前は 4 バイトしか積まず、後ろの引数もずれていました。
   - `Double`・`Single`・`Int64`・`QWord` の戻り値を、その型で読みます。
 - `Type` / `Class` のメンバの関数ポインタの呼び出しも、`Dim` した変数の関数ポインタと同じく、実引数を仮引数の型へ変換し、戻り値をその型で読むようにしました。前は `-actba32` で `Double`・`Single`・`QWord` の引数がごみになり、64bit でも `Single` が 0 になっていました。
+=======
+- `-sjis` を足しました。内部の文字列を Shift_JIS（CP932）にし、無印の API（`SetWindowText`・`SendMessage`・`RegisterClassEx` など）を AB4.24 と同じく A 版にします。窓は ANSI の窓になり、リストビューなどの通知も A 版（`LVN_GETDISPINFO` など）で来るので、日本語も化けません。`_SJIS` を定義します。付けなければ今までどおり UTF-8 と W 版です。Windows の出力だけで、`-linux` / `-js` とは使えません。くわしくは [unicode-api.md](./unicode-api.md#sjis)。
+- `-notifyansi` と `_NOTIFY_ANSI` をやめました。通知だけを A 版にするもので、文字列が UTF-8 のままなので日本語が化けていました。代わりに `-sjis` を使ってください。
+
+### ProjectEditor
+
+- Basic メニューに「文字列を Shift_JIS にする・AB4 互換(-sjis)」を足しました。入れると `-sjis` を付けて訳し、題名に `-sjis` が付きます。次に開いたときも覚えています。
 
 ## v0.3.5（v0.3.4 からの変更点）
 
