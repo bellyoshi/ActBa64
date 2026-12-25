@@ -1,7 +1,7 @@
-// ActBa64 プレイグラウンドを 1 つの HTML にまとめる
+// ActBa64 プレイグラウンドのページ（index.html・page.js・data.js）を作る
 //
-//   node build.mjs <actba64 -js の出力（コンパイラー自身）> [出力.html]
-//   node build.mjs --serve <作った.html> [ポート]
+//   node build.mjs <actba64 -js の出力（コンパイラー自身）> [出力フォルダー]
+//   node build.mjs --serve <作ったフォルダー> [ポート]
 //
 // --serve は、実行中に Input へ打ち込めるようにするヘッダー（COOP / COEP）を付けて配る。
 import fs from 'node:fs';
@@ -32,23 +32,29 @@ function build(compiler, out) {
     return { name: f, source: text(path.join(dir, f)), stdin: fs.existsSync(stdin) ? text(stdin) : '' };
   });
   const data = { worker: text(path.join(here, 'worker.js')), compiler: text(compiler), files, samples };
-  const json = JSON.stringify(data).replace(/</g, '\\u003c');
-  fs.writeFileSync(out, text(path.join(here, 'page.html')).replace('/*DATA*/', () => json));
-  console.log(`${out}: ${(fs.statSync(out).size / 1048576).toFixed(1)} MB`);
+  fs.mkdirSync(out, { recursive: true });
+  fs.writeFileSync(path.join(out, 'index.html'), text(path.join(here, 'page.html')));
+  fs.writeFileSync(path.join(out, 'page.js'), text(path.join(here, 'page.js')));
+  // file:// でも読めるよう、JSON ではなくスクリプトにする
+  const js = path.join(out, 'data.js');
+  fs.writeFileSync(js, '// build.mjs が作ったファイル。手で直さない\nvar DATA = ' + JSON.stringify(data) + ';\n');
+  console.log(`${js}: ${(fs.statSync(js).size / 1048576).toFixed(1)} MB`);
 }
 
-function serve(file, port) {
+function serve(dir, port) {
   http.createServer((req, res) => {
+    const name = req.url.replace(/[?#].*$/, '').slice(1) || 'index.html';
+    if (!['index.html', 'page.js', 'data.js'].includes(name)) { res.writeHead(404).end(); return; }
     res.writeHead(200, {
-      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Type': (name.endsWith('.js') ? 'text/javascript' : 'text/html') + '; charset=utf-8',
       'Cross-Origin-Opener-Policy': 'same-origin',
       'Cross-Origin-Embedder-Policy': 'require-corp',
     });
-    fs.createReadStream(file).pipe(res);
+    fs.createReadStream(path.join(dir, name)).pipe(res);
   }).listen(port, '127.0.0.1', () => console.log(`http://localhost:${port}/`));
 }
 
 const a = process.argv.slice(2);
 if (a[0] === '--serve' && a[1]) serve(a[1], Number(a[2] || 8064));
-else if (a[0]) build(a[0], a[1] || path.join(here, 'playground.html'));
-else { console.error('usage: node build.mjs <actba64.js> [out.html] | --serve <out.html> [port]'); process.exit(2); }
+else if (a[0]) build(a[0], a[1] || path.join(here, 'out'));
+else { console.error('usage: node build.mjs <actba64.js> [outdir] | --serve <outdir> [port]'); process.exit(2); }
