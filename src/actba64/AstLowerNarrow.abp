@@ -1,36 +1,22 @@
 ' AstLowerNarrow - Byte / Word / Integer で始まる式を整数の変数へ入れるときの幅（AB 4.24 と同じ）
-' AB 4.24 は代入の右辺を、いちばん左の項の型で切り詰める（+ - * と符号の反転・Not はその型を引き継ぐ）。
+' AB 4.24 は代入の右辺を、右辺の式の型で切り詰める（+ - * \ >> はいちばん左の項の型。AstLowerIntTy）。
 '   b = 200 : d = b + 100 は 44、d = b * 2 + 1000 は 120（1400 の下位 1 バイト）、d = 1000 + b * 2 は 1400
 '   w = 60000 : d = w * 2 は 54464、i = 30000（Integer）: d = i * 2 は -5536
 '   d += x（+= -= *=）は、x の値を x の型で切り詰めてから足す（d = 5 : d += b * 2 は 5 + 144 = 149。
 '   sum += t.NLogo[i] は切り詰めない）
-' Double / Single / Int64 / ポインタへの代入、引数・比較・Str$ は切り詰めない。<< や Or などは Long
+' Double / Single / Int64 / ポインタへの代入、引数・比較は切り詰めない
 ' 自動で読む Include\default\ の中は 32 ビットの計算を前提に書いてあるので切り詰めない
 
 Const LOW_NARROW_NONE = 0
 Const LOW_NARROW_U8 = 1
 Const LOW_NARROW_U16 = 2
 Const LOW_NARROW_S16 = 3
+Const LOW_NARROW_S8 = 4
 
-' 式 e の切り詰めの幅（LOW_NARROW_*）
+' 式 e の切り詰めの幅（LOW_NARROW_*）。式の型（AstLowerIntTy）が 1 / 2 バイトのときだけ
 Function LowExprNarrow(ctx As *LowerCtx, e As Long) As Long
-    Dim k As Long, op As Long, ety As Long
-    LowExprNarrow = LOW_NARROW_NONE
-    If e < 0 Then Exit Function
-    ety = LowExprType(ctx, e)
-    If ety = TY_DOUBLE Or ety = TY_SINGLE Then Exit Function
-    If LowExprWide(ctx, e) <> 0 Or LowIsStringExpr(ctx, e) <> 0 Then Exit Function
-    k = LowNodeKind(ctx, e)
-    op = LowNodeNum(ctx, e)
-    If k = AST_BINOP Then
-        If op = BOP_ADD Or op = BOP_SUB Or op = BOP_MUL Then LowExprNarrow = LowExprNarrow(ctx, LowNodeLeft(ctx, e))
-        Exit Function
-    End If
-    If k = AST_UNARY Then
-        If op = UOP_NEG Or op = UOP_NOT Then LowExprNarrow = LowExprNarrow(ctx, LowNodeLeft(ctx, e))
-        Exit Function
-    End If
-    LowExprNarrow = LowLeafNarrow(ctx, e, k)
+    LowExprNarrow = LowExprIntTy(ctx, e)
+    If LowIntTyBytes(LowExprNarrow) = 4 Then LowExprNarrow = LOW_NARROW_NONE
 End Function
 
 ' 変数・a[i]・t.m・F() の値の幅
@@ -47,6 +33,7 @@ Function LowLeafNarrow(ctx As *LowerCtx, e As Long, k As Long) As Long
         If LowMemberIsArr(ctx, e) = 0 And LowPtrMemberIs(ctx, e) = 0 Then LowLeafNarrow = LowFieldNarrow(LowMemberFieldTy(ctx, e), LowMemberFieldSize(ctx, e))
     End If
     If k = AST_CALL Then LowLeafNarrow = LowCallNarrow(ctx, e)
+    If k = AST_BUILTIN And LowNodeNum(ctx, e) = BIK_ASC Then LowLeafNarrow = LOW_NARROW_U8
     If k = AST_CAST Then LowLeafNarrow = LowCastNarrow(LowNodeNum(ctx, e), LowNodeExtra(ctx, e))
 End Function
 
@@ -56,6 +43,7 @@ Function LowCastNarrow(mask As Long, extra As Long) As Long
     If mask = &HFF Then LowCastNarrow = LOW_NARROW_U8
     If mask = &HFFFF Then LowCastNarrow = LOW_NARROW_U16
     If extra = LOW_PTI_S16 Then LowCastNarrow = LOW_NARROW_S16
+    If extra = LOW_PTI_S8 Then LowCastNarrow = LOW_NARROW_S8
 End Function
 
 Function LowVarNarrow(ty As Long, ti As Long) As Long
@@ -94,11 +82,16 @@ Function LowIndexNarrow(ctx As *LowerCtx, e As Long) As Long
     LowIndexNarrow = LowFieldNarrow(LowMemberFieldTy(ctx, l), LowMemberFieldSize(ctx, l))
 End Function
 
-' 自作の Function の As Byte の戻り値（GetByte も）
+' 自作の Function / メソッドの As Byte / As Word / As Integer の戻り値（GetByte も）
 Function LowCallNarrow(ctx As *LowerCtx, e As Long) As Long
-    Dim name(SYM_NAME_LEN - 1) As Byte, i As Long
+    Dim name(MANGLED_LEN - 1) As Byte, ti As Long
     LowCallNarrow = LOW_NARROW_NONE
-    If LowCallMethodTi(ctx, e) >= 0 Then Exit Function
+    ti = LowCallMethodTi(ctx, e)
+    If ti >= 0 Then
+        LowMethodSigTo(ctx, e, ti, VarPtr(name))
+        LowCallNarrow = LowFuncRetNarrowAt(LowFuncIndex(ctx, VarPtr(name)))
+        Exit Function
+    End If
     If LowIsArrTy(LowNameTy(ctx, e)) Then
         LowCallNarrow = LowIndexNarrow(ctx, e)
         Exit Function
@@ -107,9 +100,17 @@ Function LowCallNarrow(ctx As *LowerCtx, e As Long) As Long
     ' Include の GetByte / GetWord は As Long で書いてあるが、AB 4.24 では Byte / Word を返す
     If TyNameEq(VarPtr(name), "GetByte") <> 0 Then LowCallNarrow = LOW_NARROW_U8 : Exit Function
     If TyNameEq(VarPtr(name), "GetWord") <> 0 Then LowCallNarrow = LOW_NARROW_U16 : Exit Function
-    i = LowFuncIndex(ctx, VarPtr(name))
+    LowCallNarrow = LowFuncRetNarrowAt(LowFuncIndex(ctx, VarPtr(name)))
+End Function
+
+Function LowFuncRetNarrowAt(i As Long) As Long
+    Dim isFn As *Long
+    LowFuncRetNarrowAt = LOW_NARROW_NONE
     If i < 0 Then Exit Function
-    If LowStrictFnRaw(i) = TY_BYTE Then LowCallNarrow = LOW_NARROW_U8
+    isFn = g_freeFuncIsFn As *Long
+    If LowStrictFnRaw(i) = TY_BYTE Then LowFuncRetNarrowAt = LOW_NARROW_U8
+    If isFn[i] = LOW_PTI_I16 Then LowFuncRetNarrowAt = LOW_NARROW_U16
+    If isFn[i] = LOW_PTI_S16 Then LowFuncRetNarrowAt = LOW_NARROW_S16
 End Function
 
 ' 右辺 r が d += x の形（l と x の + - *）なら x の幅、ほかは LOW_NARROW_NONE
@@ -172,6 +173,7 @@ Sub LowEmitNarrowTo(list As *IrList, w As Long)
     If w = LOW_NARROW_U8 Then IrEmit(list, OP_AND_EAX_IMM, &HFF, 0)
     If w = LOW_NARROW_U16 Then IrEmit(list, OP_AND_EAX_IMM, &HFFFF, 0)
     If w = LOW_NARROW_S16 Then IrEmit(list, OP_MOVSX_EAX_AX, 0, 0)
+    If w = LOW_NARROW_S8 Then LowEmitSignExt8(list)
 End Sub
 
 ' 整数の変数（型 ty・印 ti）へ入れる右辺の値（eax）を、AB 4.24 と同じく右辺の型で切り詰める
