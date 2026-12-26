@@ -245,7 +245,9 @@ AB 4.20 の ProjectEditor で作ったウィンドウのプロジェクトを、
 | UpDown | `Deltapos` と上の NM_ のもの |
 | TrackBar | `OutOfMemory` `ReleasedCapture` `CustomDraw`（`NM_*`） |
 
-まだ扱わないもの: `BGCOLOR` は 15（3D FACE）のときと同じ背景になります（白・黒・色・ビットマップの背景は作りません）。ImageBox の画像は読み込みません。新しいプロジェクトの `.idx` と `MainWnd.sbp` は [§7.2](#72-ab4-プロジェクト作成と-projectcmd) で作れます。
+ImageBox の画像は、様式の下 4 ビットが 3（アイコン）か 14（ビットマップ）のとき `LoadImage` で読んで付け、窓を閉じるときに片付けます。画像の種類が 1 ならリソース、0 ならファイルで、相対パスは exe のフォルダから探します。
+
+まだ扱わないもの: `BGCOLOR` は 15（3D FACE）のときと同じ背景になります（白・黒・色・ビットマップの背景は作りません）。新しいプロジェクトの `.idx` と `MainWnd.sbp` は [§7.2](#72-ab4-プロジェクト作成と-projectcmd) で作れます。
 
 ### 7.2 AB4 プロジェクト作成と ProjectCmd
 

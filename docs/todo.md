@@ -54,7 +54,7 @@ AB4 プロジェクト作成の「DirectX11対応アプリケーション」（`
 ### P2 — ProjectEditor の RAD
 
 - **フォームデザイナ**（`Forms.sbp`、F12）: 窓と部品の位置・大きさ、ツールボックスでの部品の追加、Button のダブルクリックで `Click` を足す、部品の削除、名前と `Caption` の変更は済み。次は Button 以外のイベントの行の生成、窓の位置（`Left` / `Top`）、`Panel1.AddControl` のような部品に載せる部品（[projecteditor.md §12](./projecteditor.md#12-フォームデザイナ)）
-- **AB4デザイナー**（`.wnd`）: 編集画面、イベント コード、`Callback.wbp` / `MakeWindow.wbp` の生成（`#USEWINDOW=1`）、`.idx` / `MainWnd.sbp` の作成は済み。次は `BGCOLOR` の 3D FACE 以外の背景（白・黒・色・ビットマップ）と ImageBox の画像（[projecteditor.md §7.1](./projecteditor.md#71-ab4-互換の-radusewindow1)）
+- **AB4デザイナー**（`.wnd`）: 編集画面、イベント コード、`Callback.wbp` / `MakeWindow.wbp` の生成（`#USEWINDOW=1`）、`.idx` / `MainWnd.sbp` の作成、ImageBox の画像は済み。次は `BGCOLOR` の 3D FACE 以外の背景（白・黒・色・ビットマップ）（[projecteditor.md §7.1](./projecteditor.md#71-ab4-互換の-radusewindow1)）
 - **Linux 版**: フォームデザイナと AB4デザイナーは無い（[projecteditor.md §14](./projecteditor.md#14-linux-版)）
 
 ### P2 — デバッガー
