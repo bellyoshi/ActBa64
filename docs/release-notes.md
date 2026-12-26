@@ -1,5 +1,24 @@
 # リリースノート
 
+## v0.3.7（v0.3.6 からの変更点）
+
+Win32 の定数を Windows SDK のヘッダーから作り直し、DirectX 11 のヘッダーの一部を書き直し、ActiveBasic 4 でコンパイラーをビルドすると出ていたエラーを直す更新です。値を直した定数を使うプログラムは、動きが変わることがあります。
+
+### コンパイラー
+
+- ActiveBasic 4 で `actba64.pj` をビルドすると、`"TyPtrFieldTag" オーバーロードを解決できません` のエラーになっていたのを直しました。`Double` から `Long` への変換の警告も消しました。`actba64.idx` に抜けていた `AstLowerSelect.abp` も足しました。ActBa64 の動きは変わりません。
+
+### 標準ヘッダー（Include）
+
+- Win32 の定数を Windows SDK のヘッダーから作り直しました（`tools/gen_win32_consts.py`）。名前は変えていません。SDK と違っていた次の値を SDK に合わせました。
+  - `LOCALE_SYSTEM_DEFAULT` と `LOCALE_USER_DEFAULT`（入れ替わっていました）、`FF_ROMAN` などの `FF_*`、`CLIP_LH_ANGLES`・`CLIP_TT_ALWAYS`・`CLIP_EMBEDDED`、`FILE_ATTRIBUTE_ENCRYPTED`、`PFM_TABLE`、`PROCESS_ALL_ACCESS`、`MCN_FIRST`、`SBN_SIMPLEMODECHANGE`、`SHADEBLENDCAPS`
+  - 範囲の終わりを表す `AF_MAX`・`PF_MAX`・`CF_MAX`・`CB_MSGMAX`・`WM_KEYLAST`・`WM_MOUSELAST`
+- DirectX 11 の `CImage2D`・`CRectPolygon`・`dx_DrawText`・`dx_SetDefaultLight` の中を書き直しました。使い方と描画の結果は同じです。
+
+### ProjectEditor
+
+- バージョンを 0.3.7 にしました。
+
 ## v0.3.6（v0.3.5 からの変更点）
 
 内部の文字列を Shift_JIS にして無印の API を A 版にする `-sjis` を足し、中身の無い `Virtual`（COM のインターフェースなど）とメンバの関数ポインタを宣言の型のとおりに呼ぶようにし、整数の式の符号と幅・キャストの切り詰め・メソッドの選び方・`Select Case` の式を AB4.24 に合わせ、`-js` とプレイグラウンドで画面・色・ファイルを使えるようにする更新です。`-notifyansi` はやめました。今まで通っていたソースの結果が変わることがあります。
