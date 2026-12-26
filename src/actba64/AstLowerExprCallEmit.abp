@@ -39,19 +39,14 @@ Sub LowEmitArgCvtInt(ctx As *LowerCtx, expr As Long, ty As Long, pti As Long)
 End Sub
 
 ' 関数（isApi = 0）か Declare の仮引数 argIdx の幅の印。無ければ -1
+' Declare の型の欄は As を書かない Long が -1（範囲外も -1 で、そのとき pti は -1 のまま）
 Function LowArgParamTi(ctx As *LowerCtx, name As *Byte, argIdx As Long, isApi As Long) As Long
-    Dim pti As Long
-    Dim r As Long
-    If isApi = 0 Then
-        LowArgParamTi = LowFuncParamTi(ctx, name, argIdx)
-        Exit Function
-    End If
+    Dim pti As Long, r As Long
+    If isApi = 0 Then LowArgParamTi = LowFuncParamTi(ctx, name, argIdx) : Exit Function
     pti = -1
     LowArgParamTi = -1
-    ' 型の欄は As を書かない Long が -1（範囲外も -1 で、そのとき pti は -1 のまま）
     r = LowStrictDeclScan(ctx, name, argIdx, pti)
-    If r >= 0 And r <> TY_LONG Then Exit Function
-    LowArgParamTi = pti
+    If r < 0 Or r = TY_LONG Then LowArgParamTi = pti
 End Function
 
 ' ByRef の Int64 / QWord の仮引数には 64bit の変数・メンバ・要素だけを渡せる（4 バイトの所へ 8 バイト書かれないように）
@@ -66,17 +61,12 @@ End Function
 
 ' 仮引数の幅の印（LOW_PTI_I64 など）。無ければ -1
 Function LowFuncParamTi(ctx As *LowerCtx, name As *Byte, argIdx As Long) As Long
-    Dim fi As Long
-    Dim pti As Long
+    Dim fi As Long, pti As Long, r As Long
     LowFuncParamTi = -1
     pti = -1
     fi = LowFuncIndex(ctx, name)
-    If fi >= 0 Then
-        If LowStrictFuncAt(fi, argIdx, pti) < 0 Then Exit Function
-    Else
-        If LowFpParamAt(ctx, LowSigChain(name), argIdx, pti) < 0 Then Exit Function
-    End If
-    LowFuncParamTi = pti
+    If fi >= 0 Then r = LowStrictFuncAt(fi, argIdx, pti) Else r = LowFpParamAt(ctx, LowSigChain(name), argIdx, pti)
+    If r >= 0 Then LowFuncParamTi = pti
 End Function
 
 ' Declare の整数の仮引数へ浮動小数を渡すときは切り捨てて整数にする。
@@ -85,16 +75,7 @@ Sub LowEmitApiArgCvt(ctx As *LowerCtx, expr As Long, name As *Byte, argIdx As Lo
     Dim pti As Long, ty As Long
     ty = LowStrictDeclScan(ctx, name, argIdx, pti)
     If ty = TY_DOUBLE Or ty = TY_SINGLE Then LowEmitArgCvtFlt(ctx, expr, ty)
-    If ty <> TY_LONG Then Exit Sub
-    If LowTiWide(pti) <> 0 Then
-        LowEmitCvtToWideT(ctx, expr, pti)
-        Exit Sub
-    End If
-    If LowTiPtrW(pti) <> 0 Then
-        LowEmitCvtToPtrW(ctx, expr)
-        Exit Sub
-    End If
-    LowEmitCvtToLongIfNeeded(ctx, expr, TY_LONG)
+    If ty = TY_LONG Then LowEmitArgCvtInt(ctx, expr, ty, pti)
 End Sub
 
 ' 戻り値 true : 正常終了  false : エラーあり
@@ -212,109 +193,89 @@ End Sub
 ' 戻り値 true : 正常終了  false : エラーあり
 Function LowPackApiCall(dllName As *Byte, apiName As *Byte, packed As *Byte) As boolean
     Dim i As Long
-    Dim j As Long
     LowPackApiCall = false
-    i = 0
-    While dllName[i] <> 0 And i < 120
-        packed[i] = dllName[i]
-        i = i + 1
-    Wend
-    If dllName[i] <> 0 Then Exit Function
+    i = LowPackPart(dllName, packed, 0, 120)
+    If i < 0 Then Exit Function
     packed[i] = 124
-    i = i + 1
-    j = 0
-    While apiName[j] <> 0 And i < 250
-        packed[i] = apiName[j]
-        i = i + 1
-        j = j + 1
-    Wend
-    If apiName[j] <> 0 Then Exit Function
-    packed[i] = 0
-    LowPackApiCall = true
+    i = LowPackPart(apiName, packed, i + 1, 250)
+    LowPackApiCall = (i >= 0)
+    If i >= 0 Then packed[i] = 0
 End Function
 
-Function LowExprCallNormal(ctx As *LowerCtx, idx As Long) As Long
-    Dim stackPad(LOW_STACK_PAD - 1) As Byte
-    Dim ast As *Ast
-    Dim name(SYM_NAME_LEN - 1) As Byte
-    Dim lab As Long
-    Dim byBits As Long
-    Dim apiName(SYM_NAME_LEN - 1) As Byte
-    Dim dllName(SYM_NAME_LEN - 1) As Byte
-    Dim packed(TEXT_LEN - 1) As Byte
-    Dim isApi As Long
-    Dim di As Long
-    Dim bys As *Long
+' src を packed の at から写し、次の位置を返す。lim までに入りきらなければ -1
+Function LowPackPart(src As *Byte, packed As *Byte, at As Long, lim As Long) As Long
+    Dim j As Long
+    j = 0
+    While src[j] <> 0 And at < lim
+        packed[at] = src[j]
+        at = at + 1
+        j = j + 1
+    Wend
+    If src[j] = 0 Then LowPackPart = at Else LowPackPart = -1
+End Function
 
-    LowExprCallNormal = 0
-    ast = ctx->ast
-    AstCopyName(ast, idx, VarPtr(name))
-    If LowExprCallArr(ctx, idx) <> 0 Then
-        LowExprCallNormal = 1
-        Exit Function
-    End If
-    If ctx->err <> 0 Then Exit Function
-    ' メソッドの中なら、同じクラスのメソッド（This. の省略）を同名の関数・Declare より先に選ぶ（AB 4.24 と同じ）
-    LowExprCallNormal = LowTrySelfCall(ctx, idx, VarPtr(name))
-    If LowExprCallNormal >= 0 Then Exit Function
-    LowExprCallNormal = 0
-    lab = LowFindFunc(ctx, VarPtr(name))
-    isApi = 0
-    byBits = 0
-    If lab >= 0 Then
-        byBits = LowFindFuncByRefs(ctx, VarPtr(name))
-        If Not LowExprCallEmit(ctx, idx, lab, 0, 0, byBits, VarPtr(apiName)) Then Exit Function
-    Else
-        di = LowFindDecl(ctx, VarPtr(name))
-        If di < 0 Then
-            ' 関数ポインタのフィールド（errorproc(...) のような呼び出し）
-            LowExprCallNormal = LowTryFieldCall(ctx, idx, VarPtr(name))
-            If LowExprCallNormal >= 0 Then Exit Function
-            LowExprCallNormal = 0
-            LowerDiagError(ctx, idx, Tr1$(1043, "unknown API/call '{0}'", MakeStr(VarPtr(name))))
-            Exit Function
-        End If
-        LowDeclApiName(ctx, di, VarPtr(apiName))
-        LowDeclDllName(ctx, di, VarPtr(dllName))
-        LxSoCallName(ctx, di, VarPtr(dllName), VarPtr(apiName))
-        bys = ctx->declByRefs
-        byBits = bys[di]
-        If Not LowPackApiCall(VarPtr(dllName), VarPtr(apiName), VarPtr(packed)) Then
-            LowPrintErr("error: " + Tr1$(1044, "Declare name too long '{0}'", MakeStr(VarPtr(name))))
-            ctx->err = 1
-            Exit Function
-        End If
-        isApi = 1
-        If Not LowExprCallEmit(ctx, idx, lab, isApi, 0, byBits, VarPtr(packed)) Then Exit Function
-    End If
+' メソッドの中なら、同じクラスのメソッド（This. の省略）を同名の関数・Declare より先に選ぶ（AB 4.24 と同じ）
+Function LowExprCallNormal(ctx As *LowerCtx, idx As Long) As Long
+    Dim stackPad(LOW_STACK_PAD - 1) As Byte, name(SYM_NAME_LEN - 1) As Byte
     LowExprCallNormal = 1
+    If LowExprCallArr(ctx, idx) <> 0 Then Exit Function
+    LowExprCallNormal = 0
+    If ctx->err <> 0 Then Exit Function
+    AstCopyName(ctx->ast, idx, VarPtr(name))
+    LowExprCallNormal = LowTrySelfCall(ctx, idx, VarPtr(name))
+    If LowExprCallNormal < 0 Then LowExprCallNormal = LowExprCallGlob(ctx, idx, VarPtr(name))
+End Function
+
+' 関数、Declare、関数ポインタのフィールド（errorproc(...) のような呼び出し）の順に探して呼ぶ
+Function LowExprCallGlob(ctx As *LowerCtx, idx As Long, name As *Byte) As Long
+    Dim lab As Long, di As Long
+    lab = LowFindFunc(ctx, name)
+    If lab >= 0 Then LowExprCallGlob = LowExprCallFunc(ctx, idx, lab, name) : Exit Function
+    di = LowFindDecl(ctx, name)
+    If di >= 0 Then LowExprCallGlob = LowExprCallDecl(ctx, idx, di, name) : Exit Function
+    LowExprCallGlob = LowTryFieldCall(ctx, idx, name)
+    If LowExprCallGlob < 0 Then LowExprCallGlob = LowExprCallUnknown(ctx, idx, name)
+End Function
+
+Function LowExprCallUnknown(ctx As *LowerCtx, idx As Long, name As *Byte) As Long
+    LowerDiagError(ctx, idx, Tr1$(1043, "unknown API/call '{0}'", MakeStr(name)))
+    LowExprCallUnknown = 0
+End Function
+
+Function LowExprCallFunc(ctx As *LowerCtx, idx As Long, lab As Long, name As *Byte) As Long
+    LowExprCallFunc = 0
+    If LowExprCallEmit(ctx, idx, lab, 0, 0, LowFindFuncByRefs(ctx, name), name) Then LowExprCallFunc = 1
+End Function
+
+Function LowExprCallDecl(ctx As *LowerCtx, idx As Long, di As Long, name As *Byte) As Long
+    Dim packed(TEXT_LEN - 1) As Byte
+    Dim bys As *Long
+    LowExprCallDecl = 0
+    If Not LowDeclPacked(ctx, di, name, VarPtr(packed)) Then Exit Function
+    bys = ctx->declByRefs
+    If LowExprCallEmit(ctx, idx, -1, 1, 0, bys[di], VarPtr(packed)) Then LowExprCallDecl = 1
+End Function
+
+' Declare の di 番の "dll|api" を packed へ。長すぎればエラーで false
+Function LowDeclPacked(ctx As *LowerCtx, di As Long, name As *Byte, packed As *Byte) As boolean
+    Dim apiName(SYM_NAME_LEN - 1) As Byte, dllName(SYM_NAME_LEN - 1) As Byte
+    LowDeclApiName(ctx, di, VarPtr(apiName))
+    LowDeclDllName(ctx, di, VarPtr(dllName))
+    LxSoCallName(ctx, di, VarPtr(dllName), VarPtr(apiName))
+    LowDeclPacked = LowPackApiCall(VarPtr(dllName), VarPtr(apiName), packed)
+    If LowDeclPacked Then Exit Function
+    LowPrintErr("error: " + Tr1$(1044, "Declare name too long '{0}'", MakeStr(name)))
+    ctx->err = 1
 End Function
 
 Function LowExprCall(ctx As *LowerCtx, idx As Long) As Long
-    Dim nodes As *AstNode
-    Dim ast As *Ast
-    Dim r As Long
-
-    LowExprCall = 0
     OvlFixCall(ctx, idx)
-    ast = ctx->ast
-    nodes = ast->nodes
-    If nodes[idx].extra = -4 Then
-        LowExprCall = LowExprCallSuper(ctx, idx)
-        Exit Function
-    End If
+    If LowNodeExtra(ctx, idx) = -4 Then LowExprCall = LowExprCallSuper(ctx, idx) : Exit Function
     LowStrictCheckArgs(ctx, idx)
-    If nodes[idx].extra = -3 Then
-        LowExprCall = LowExprCallMethod(ctx, idx)
-        Exit Function
-    End If
-    r = LowExprCallIntrin(ctx, idx)
-    If ctx->err <> 0 Then Exit Function
-    If r > 0 Then
-        LowExprCall = r
-        Exit Function
-    End If
-    LowExprCall = LowExprCallNormal(ctx, idx)
+    If LowNodeExtra(ctx, idx) = -3 Then LowExprCall = LowExprCallMethod(ctx, idx) : Exit Function
+    LowExprCall = LowExprCallIntrin(ctx, idx)
+    If ctx->err <> 0 Then LowExprCall = 0 : Exit Function
+    If LowExprCall <= 0 Then LowExprCall = LowExprCallNormal(ctx, idx)
 End Function
 
 Function LowNextArgBytes(ctx As *LowerCtx, name As *Byte, argIdx As Long, useAddr As Long, isApi As Long) As Long

@@ -37,30 +37,13 @@ Function LowByRefArgOk(ctx As *LowerCtx, idx As Long, callIdx As Long, fn As *By
 End Function
 
 Function LowAddr(ctx As *LowerCtx, idx As Long) As Long
-    Dim nodes As *AstNode
-    Dim ast As *Ast
-    Dim kind As Long
-
+    Dim k As Long
     LowAddr = 0
-    If idx < 0 Then
-        ctx->err = 1
-        Exit Function
-    End If
-    ast = ctx->ast
-    nodes = ast->nodes
-    kind = nodes[idx].kind
-    If kind = AST_VAR Then
-        LowAddr = LowAddrVar(ctx, idx)
-        Exit Function
-    End If
-    If kind = AST_MEMBER Then
-        LowAddr = LowAddrMember(ctx, idx)
-        Exit Function
-    End If
-    If kind = AST_INDEX Or kind = AST_CALL Then
-        LowAddr = LowAddrIndex(ctx, idx)
-        Exit Function
-    End If
+    If idx < 0 Then ctx->err = 1 : Exit Function
+    k = LowNodeKind(ctx, idx)
+    If k = AST_VAR Then LowAddr = LowAddrVar(ctx, idx) : Exit Function
+    If k = AST_MEMBER Then LowAddr = LowAddrMember(ctx, idx) : Exit Function
+    If k = AST_INDEX Or k = AST_CALL Then LowAddr = LowAddrIndex(ctx, idx) : Exit Function
     ctx->err = 1
 End Function
 
@@ -87,27 +70,15 @@ Function LowArgIsArrName(ctx As *LowerCtx, idx As Long) As boolean
     LowArgIsArrName = LowIsArrTy(v.ty)
 End Function
 
-' WinAPI へ UDT 変数を渡すときはアドレス渡し（LPRECT 等）
+' WinAPI へ UDT 変数を渡すときはアドレス渡し（LPRECT 等）。TypeDef H = Long などフィールドの無い別名は値で渡す
 Function LowArgIsUdtVar(ctx As *LowerCtx, idx As Long) As Long
-    Dim vOff As Long
-    Dim vTy As Long
-    Dim vTypeIdx As Long
-    Dim vByRef As Long
-    Dim vGlob As Long
-    Dim nodes As *AstNode
-    Dim ast As *Ast
-    Dim name(SYM_NAME_LEN - 1) As Byte
-
+    Dim v As LowVarInfo
     LowArgIsUdtVar = 0
     If idx < 0 Then Exit Function
-    ast = ctx->ast
-    nodes = ast->nodes
-    If nodes[idx].kind <> AST_VAR Then Exit Function
-    AstCopyName(ast, idx, VarPtr(name))
-    If Not LowLookupVar(ctx, VarPtr(name), VarPtr(vOff), VarPtr(vTy), VarPtr(vTypeIdx), VarPtr(vByRef), VarPtr(vGlob)) Then Exit Function
-    If vTy <> TY_UDT Then Exit Function
-    ' TypeDef H = Long などフィールドの無い別名は値で渡す
-    If TyIsBareAlias(ast->types, vTypeIdx) = 0 Then LowArgIsUdtVar = 1
+    If LowNodeKind(ctx, idx) <> AST_VAR Then Exit Function
+    If Not LowNodeVarV(ctx, idx, VarPtr(v)) Then Exit Function
+    If v.ty <> TY_UDT Then Exit Function
+    If TyIsBareAlias(AccCtxTypes(ctx), v.ti) = 0 Then LowArgIsUdtVar = 1
 End Function
 
 Function LowCallArgNeedsAddr(ctx As *LowerCtx, argNode As Long, byBits As Long, bit As Long, isApi As Long) As Long
@@ -122,26 +93,18 @@ Function LowCallArgNeedsAddr(ctx As *LowerCtx, argNode As Long, byBits As Long, 
 End Function
 
 Function LowExprNeedsAddr(ctx As *LowerCtx, idx As Long, byBits As Long, bit As Long, isApi As Long) As Long
-    Dim v As Long
-    Dim nodes As *AstNode
-    Dim ast As *Ast
     LowExprNeedsAddr = 0
-    If idx >= 0 Then
-        ast = ctx->ast
-        nodes = ast->nodes
-        If nodes[idx].kind = AST_BUILTIN Then
-            If nodes[idx].num = BIK_VARPTR Or nodes[idx].num = BIK_STRPTR Then
-                Exit Function
-            End If
-        End If
-    End If
-    v = byBits And bit
-    If v <> 0 Then
-        LowExprNeedsAddr = 1
-        Exit Function
-    End If
-    If isApi = 0 Then Exit Function
-    If LowArgIsUdtVar(ctx, idx) <> 0 Then LowExprNeedsAddr = 1
+    If LowIsAddrOfCall(ctx, idx) <> 0 Then Exit Function
+    If (byBits And bit) <> 0 Then LowExprNeedsAddr = 1 : Exit Function
+    If isApi <> 0 Then LowExprNeedsAddr = LowArgIsUdtVar(ctx, idx)
+End Function
+
+' VarPtr(...) / StrPtr(...) なら 1（値がもう番地なので、番地渡しにしない）
+Function LowIsAddrOfCall(ctx As *LowerCtx, idx As Long) As Long
+    LowIsAddrOfCall = 0
+    If idx < 0 Then Exit Function
+    If LowNodeKind(ctx, idx) <> AST_BUILTIN Then Exit Function
+    If LowNodeNum(ctx, idx) = BIK_VARPTR Or LowNodeNum(ctx, idx) = BIK_STRPTR Then LowIsAddrOfCall = 1
 End Function
 
 ' メソッドの受け手のクラス。メンバ（値で持つ Class）、*Class のフィールド（メソッドの中の p->M()）、
@@ -190,23 +153,33 @@ End Function
 
 ' a[i] の a が Dim a[n] As *Class なら、そのクラスの型番号。ほかは -1（a[i]->M() / Delete a[i]）
 Function LowIdxPtrArrClassTi(ctx As *LowerCtx, recvIdx As Long) As Long
-    Dim name(SYM_NAME_LEN - 1) As Byte
-    Dim v As LowVarInfo
-    Dim k As Long, ti As Long
+    Dim v As LowVarInfo, ti As Long
     LowIdxPtrArrClassTi = -1
-    If recvIdx < 0 Then Exit Function
-    k = LowNodeKind(ctx, recvIdx)
-    If k = AST_INDEX Then
-        If LowNodeKind(ctx, LowNodeLeft(ctx, recvIdx)) <> AST_VAR Then Exit Function
-    ElseIf k <> AST_CALL Then
-        Exit Function
-    End If
-    LowIdxBaseName(ctx->ast, recvIdx, VarPtr(name))
-    If Not LowLookupVarV(ctx, VarPtr(name), VarPtr(v)) Then Exit Function
+    If Not LowIdxBaseVarV(ctx, recvIdx, VarPtr(v)) Then Exit Function
     If v.ty <> TY_PTR_BYTE_ARR Then Exit Function
     ti = ArrPtrTi(v.gl, v.off)
     If ti < 0 Then Exit Function
     If TyIsClass(AccCtxTypes(ctx), ti) <> 0 Then LowIdxPtrArrClassTi = ti
+End Function
+
+' a[i] / a(i) の変数 a を引く。節がその形でないか、変数が無ければ false
+Function LowIdxBaseVarV(ctx As *LowerCtx, idx As Long, v As *LowVarInfo) As boolean
+    Dim name(SYM_NAME_LEN - 1) As Byte
+    LowIdxBaseVarV = false
+    If Not LowIdxOnVar(ctx, idx) Then Exit Function
+    LowIdxBaseName(ctx->ast, idx, VarPtr(name))
+    LowIdxBaseVarV = LowLookupVarV(ctx, VarPtr(name), v)
+End Function
+
+' 節が、名前に添字を付けた形（a[i] / a(i)）なら true
+Function LowIdxOnVar(ctx As *LowerCtx, idx As Long) As boolean
+    LowIdxOnVar = false
+    If idx < 0 Then Exit Function
+    If LowNodeKind(ctx, idx) = AST_INDEX Then
+        LowIdxOnVar = (LowNodeKind(ctx, LowNodeLeft(ctx, idx)) = AST_VAR)
+    Else
+        LowIdxOnVar = (LowNodeKind(ctx, idx) = AST_CALL)
+    End If
 End Function
 
 ' obj.field.M() / メソッドの中の field.M()（This.field）: 値で持つ Class のフィールドの型
@@ -220,25 +193,14 @@ Function LowRecvMemberTi(ctx As *LowerCtx, recvIdx As Long) As Long
 End Function
 
 Function LowRecvIsPtr(ctx As *LowerCtx, recvIdx As Long) As Long
-    Dim nodes As *AstNode
-    Dim name(SYM_NAME_LEN - 1) As Byte
-    Dim vOff As Long
-    Dim vTy As Long
-    Dim vTypeIdx As Long
-    Dim vByRef As Long
-    Dim vGlob As Long
-    Dim ast As *Ast
-
+    Dim v As LowVarInfo
     LowRecvIsPtr = 0
     If recvIdx < 0 Then Exit Function
-    ast = ctx->ast
-    nodes = ast->nodes
     If LowFieldPtrClassTi(ctx, recvIdx) >= 0 Then LowRecvIsPtr = 1
     If LowIdxPtrArrClassTi(ctx, recvIdx) >= 0 Then LowRecvIsPtr = 1 : Exit Function
-    If nodes[recvIdx].kind <> AST_VAR Then Exit Function
-    AstCopyName(ast, recvIdx, VarPtr(name))
-    If Not LowLookupVar(ctx, VarPtr(name), VarPtr(vOff), VarPtr(vTy), VarPtr(vTypeIdx), VarPtr(vByRef), VarPtr(vGlob)) Then Exit Function
-    If vTy = TY_PTR_UDT Then LowRecvIsPtr = 1
+    If LowNodeKind(ctx, recvIdx) <> AST_VAR Then Exit Function
+    If Not LowNodeVarV(ctx, recvIdx, VarPtr(v)) Then Exit Function
+    If v.ty = TY_PTR_UDT Then LowRecvIsPtr = 1
 End Function
 
 ' メソッドの内部名「クラス名.メソッド名」。名前に使えない . でつなぐので、ユーザーの名前（クラス Foo のメンバ Foo_Init など）とぶつからない
@@ -248,69 +210,51 @@ Sub LowMangleClass(className As *Byte, member As *Byte, dst As *Byte)
     lstrcat(dst, member)
 End Sub
 
-Sub LowEmitOneClassDtor(ctx As *LowerCtx, typeIdx As Long, vOff As Long, vGlob As Long)
+' クラス typeIdx のデストラクタのラベル。クラスでないか、デストラクタが無ければ -1
+Function LowClassDtorLab(ctx As *LowerCtx, typeIdx As Long) As Long
     Dim mangled(MANGLED_LEN - 1) As Byte
-    Dim kDtor(KW_SHORT_LEN - 1) As Byte
-    Dim lab As Long
-    Dim typeTable As *TypeTable
-    Dim j As Long
-    Dim callBytes As Long
-    Dim names As *Byte
-    Dim ast As *Ast
-
-    If typeIdx < 0 Then Exit Sub
-    ast = ctx->ast
-    typeTable = ast->types
-    If TyIsClass(typeTable, typeIdx) = 0 Then Exit Sub
-    lstrcpy(VarPtr(kDtor), "Dtor")
-    j = typeIdx * TYNAME_LEN
+    Dim typeTable As *TypeTable, names As *Byte
+    LowClassDtorLab = -1
+    typeTable = AccCtxTypes(ctx)
+    If TyIsClass(typeTable, typeIdx) = 0 Then Exit Function
     names = typeTable->typeNames
-    LowMangleClass(VarPtr(names[j]), VarPtr(kDtor), VarPtr(mangled))
-    lab = LowFindFunc(ctx, VarPtr(mangled))
+    LowMangleClass(VarPtr(names[typeIdx * TYNAME_LEN]), "Dtor", VarPtr(mangled))
+    LowClassDtorLab = LowFindFunc(ctx, VarPtr(mangled))
+End Function
+
+Sub LowEmitOneClassDtor(ctx As *LowerCtx, typeIdx As Long, vOff As Long, vGlob As Long)
+    Dim lab As Long, callBytes As Long
+    If typeIdx < 0 Then Exit Sub
+    lab = LowClassDtorLab(ctx, typeIdx)
     If lab < 0 Then Exit Sub
     callBytes = LowCallBytes(1)
-    If callBytes > 0 Then
-        IrEmit(ctx->list, OP_SUB_RSP, callBytes, 0)
-    End If
+    If callBytes > 0 Then IrEmit(ctx->list, OP_SUB_RSP, callBytes, 0)
     LowEmitLeaOff(ctx->list, vOff, vGlob)
-    IrEmit(ctx->list, OP_STORE_RSP_RAX, 0, 0)
-    LowEmitLoadRegArgs(ctx->list, 1)
-    IrEmit(ctx->list, OP_CALL_LAB, lab, 0)
-    LowEmitCallFinish(ctx->list, callBytes)
+    LowEmitCallLab1(ctx->list, lab, callBytes)
+End Sub
+
+' rax をただ 1 つの引数にして lab を呼び、取っておいた callBytes を戻す
+Sub LowEmitCallLab1(list As *IrList, lab As Long, callBytes As Long)
+    IrEmit(list, OP_STORE_RSP_RAX, 0, 0)
+    LowEmitLoadRegArgs(list, 1)
+    IrEmit(list, OP_CALL_LAB, lab, 0)
+    LowEmitCallFinish(list, callBytes)
 End Sub
 
 Sub LowEmitLocalClassDtors(ctx As *LowerCtx)
-    Dim i As Long
-    Dim types As *Long
-    Dim typeIdxs As *Long
-    Dim offs As *Long
-
-    types = ctx->types
-    typeIdxs = ctx->typeIdxs
-    offs = ctx->offs
-    i = ctx->symCount - 1
-    While i >= 0
-        If types[i] = TY_UDT Then
-            LowEmitOneClassDtor(ctx, typeIdxs[i], offs[i], 0)
-        End If
-        i = i - 1
-    Wend
+    LowEmitClassDtorsRev(ctx, ctx->types, ctx->typeIdxs, ctx->offs, ctx->symCount, 0)
 End Sub
 
 Sub LowEmitGlobalClassDtors(ctx As *LowerCtx)
-    Dim i As Long
-    Dim types As *Long
-    Dim typeIdxs As *Long
-    Dim offs As *Long
+    LowEmitClassDtorsRev(ctx, g_globTypes As *Long, g_globTypeIdxs As *Long, g_globOffs As *Long, g_globCount, 1)
+End Sub
 
-    types = g_globTypes As *Long
-    typeIdxs = g_globTypeIdxs As *Long
-    offs = g_globOffs As *Long
-    i = g_globCount - 1
+' n 個の変数のうち Class のものを、宣言と逆の順に後始末する
+Sub LowEmitClassDtorsRev(ctx As *LowerCtx, types As *Long, typeIdxs As *Long, offs As *Long, n As Long, isGlob As Long)
+    Dim i As Long
+    i = n - 1
     While i >= 0
-        If types[i] = TY_UDT Then
-            LowEmitOneClassDtor(ctx, typeIdxs[i], offs[i], 1)
-        End If
+        If types[i] = TY_UDT Then LowEmitOneClassDtor(ctx, typeIdxs[i], offs[i], isGlob)
         i = i - 1
     Wend
 End Sub
@@ -325,16 +269,21 @@ Dim g_castKeep As Long
 
 ' 代入の右辺 e のいちばん左の項が As Byte / As Word なら、その節を切り詰める印を付ける
 Sub LowCastKeepLeft(ctx As *LowerCtx, e As Long)
-    Dim k As Long, op As Long
     While e >= 0
-        k = LowNodeKind(ctx, e)
-        op = LowNodeNum(ctx, e)
-        If k = AST_CAST Then g_castKeep = e : Exit Sub
-        If k = AST_BINOP And op <> BOP_ADD And op <> BOP_SUB And op <> BOP_MUL And op <> BOP_OR And op <> BOP_XOR Then Exit Sub
-        If k <> AST_BINOP And k <> AST_UNARY Then Exit Sub
+        If LowNodeKind(ctx, e) = AST_CAST Then g_castKeep = e : Exit Sub
+        If Not LowCastLeftGoes(ctx, e) Then Exit Sub
         e = LowNodeLeft(ctx, e)
     Wend
 End Sub
+
+' 切り詰める印を左の項へ送る演算（単項と + - * Or Xor）なら true
+Function LowCastLeftGoes(ctx As *LowerCtx, e As Long) As boolean
+    Dim k As Long, op As Long
+    k = LowNodeKind(ctx, e)
+    op = LowNodeNum(ctx, e)
+    LowCastLeftGoes = (k = AST_UNARY)
+    If k = AST_BINOP Then LowCastLeftGoes = (op = BOP_ADD Or op = BOP_SUB Or op = BOP_MUL Or op = BOP_OR Or op = BOP_XOR)
+End Function
 
 ' 代入 l = r の r に印を付ける。Double / Single / Int64 / QWord へは切り詰めない。l += x の形は x に付ける
 Sub LowCastKeepAssign(ctx As *LowerCtx, lty As Long, l As Long, r As Long)
@@ -354,28 +303,32 @@ End Function
 
 Function LowExprCast(ctx As *LowerCtx, idx As Long) As Long
     Dim stackPad(LOW_STACK_PAD - 1) As Byte
-    Dim nodes As *AstNode
     Dim keep As Long
     LowExprCast = 0
-    nodes = LowAstNodes(ctx)
     keep = LowCastKeeps(ctx, idx)
-    If LowCastFloatTy(ctx, idx) < 0 Then LowCastKeepLeft(ctx, nodes[idx].left)
-    If LowCastOperand(ctx, nodes[idx].left) = 0 Then Exit Function
-    If LowIsArrVar(ctx, nodes[idx].left) = 0 Then
-        LowEmitCastNarrow(ctx, nodes[idx].left, LowCastBytes(nodes[idx].num, nodes[idx].extra))
-        If nodes[idx].extra = LOW_PTI_U32 And LowExprType(ctx, nodes[idx].left) <> TY_LONG Then
-            LowEmitCvtToU32IfNeeded(ctx, nodes[idx].left)
-        Else
-            LowCastConvert(ctx, nodes[idx].left, LowCastTgt(nodes[idx].extra))
-        End If
-    End If
-    If keep = 0 And LowCastNarrow(nodes[idx].num, nodes[idx].extra) <> LOW_NARROW_NONE Then
-        LowEmitZxEax(ctx->list)
-    Else
-        LowCastMask(ctx->list, nodes[idx].extra, nodes[idx].num)
-    End If
+    If LowCastFloatTy(ctx, idx) < 0 Then LowCastKeepLeft(ctx, LowNodeLeft(ctx, idx))
+    If LowCastOperand(ctx, LowNodeLeft(ctx, idx)) = 0 Then Exit Function
+    LowCastResult(ctx, idx, LowNodeLeft(ctx, idx), keep)
     LowExprCast = 1
 End Function
+
+' rax にある e の値を、キャストの節 idx の型にする。keep = 0 なら切り詰めずに 32bit の値のまま残す
+Sub LowCastResult(ctx As *LowerCtx, idx As Long, e As Long, keep As Long)
+    Dim mask As Long, tgt As Long
+    mask = LowNodeNum(ctx, idx)
+    tgt = LowNodeExtra(ctx, idx)
+    If LowIsArrVar(ctx, e) = 0 Then LowCastValue(ctx, e, mask, tgt)
+    If keep = 0 And LowCastNarrow(mask, tgt) <> LOW_NARROW_NONE Then LowEmitZxEax(ctx->list) Else LowCastMask(ctx->list, tgt, mask)
+End Sub
+
+Sub LowCastValue(ctx As *LowerCtx, e As Long, mask As Long, tgt As Long)
+    LowEmitCastNarrow(ctx, e, LowCastBytes(mask, tgt))
+    If tgt = LOW_PTI_U32 And LowExprType(ctx, e) <> TY_LONG Then
+        LowEmitCvtToU32IfNeeded(ctx, e)
+    Else
+        LowCastConvert(ctx, e, LowCastTgt(tgt))
+    End If
+End Sub
 
 ' x As Integer は下位 2 バイトを符号で広げ、mask があれば and する
 Sub LowCastMask(list As *IrList, extra As Long, mask As Long)
@@ -417,36 +370,40 @@ Function LowCastTgt(tgt As Long) As Long
     If tgt = LOW_PTI_S16 Or tgt = LOW_PTI_S8 Or tgt = LOW_PTI_U32 Then LowCastTgt = TY_LONG
 End Function
 
-' キャストの中身。配列名は値でなく先頭アドレス（sbSize As LPARAM。ActiveBasic と同じ）
 ' x As Long / x As Double: 実数と整数の間は値を変換する（同じ種類どうしは何もしない）
+' As HANDLE / As VoidPtr / As *T は 32bit の Long を符号で広げる（64bit 出力のみ）
+' As Int64 / As QWord は 32bit の値を広げる（Long は符号で、DWord は 0 で）。64bit どうしはそのまま
 Sub LowCastConvert(ctx As *LowerCtx, e As Long, tgt As Long)
-    Dim src As Long
-    ' As HANDLE / As VoidPtr / As *T: 32bit の Long は符号で広げる（64bit 出力のみ）
-    If tgt = LOW_PTI_PTRV Then
-        LowEmitCvtToPtrW(ctx, e)
-        Exit Sub
+    If tgt = LOW_PTI_PTRV Then LowEmitCvtToPtrW(ctx, e) : Exit Sub
+    If LowTiWide(tgt) <> 0 Then LowEmitCvtToWideT(ctx, e, tgt) : Exit Sub
+    If Not LowCastFromWide(ctx, e, tgt) Then LowCastNum(ctx, e, LowCastSrcTy(ctx, e), tgt)
+End Sub
+
+' e が Int64 / QWord なら変換して true。As Double / As Single は 64bit から、As Long は下位 32 ビット
+' ポインタの式も As Double / As Single は 64bit から（As Long は LowCastNum）
+Function LowCastFromWide(ctx As *LowerCtx, e As Long, tgt As Long) As boolean
+    LowCastFromWide = (LowExprWide(ctx, e) <> 0)
+    If tgt = TY_DOUBLE Or tgt = TY_SINGLE Then
+        If LowExprPtrNum(ctx, e) <> 0 Then LowCastFromWide = true
+        If LowCastFromWide Then LowCastWideToFlt(ctx, e, tgt)
+    ElseIf tgt = TY_LONG Then
+        If LowCastFromWide Then LowEmitZxEax(ctx->list)
     End If
-    ' As Int64 / As QWord: 32bit の値は広げる（Long は符号で、DWord は 0 で）。64bit どうしはそのまま
-    If LowTiWide(tgt) <> 0 Then
-        LowEmitCvtToWideT(ctx, e, tgt)
-        Exit Sub
-    End If
-    ' Int64 / QWord: As Double / As Single は 64bit から、As Long は下位 32 ビット
-    ' ポインタの式も As Double / As Single は 64bit から（As Long は今までどおり）
-    If LowExprPtrNum(ctx, e) <> 0 And (tgt = TY_DOUBLE Or tgt = TY_SINGLE) Then
-        LowEmitCvtWideToDouble(ctx, e)
-        If tgt = TY_SINGLE Then IrEmit(ctx->list, OP_CVT_SD_TO_SS, 0, 0)
-        Exit Sub
-    End If
-    If LowExprWide(ctx, e) <> 0 Then
-        If tgt = TY_DOUBLE Or tgt = TY_SINGLE Then LowEmitCvtWideToDouble(ctx, e)
-        If tgt = TY_SINGLE Then IrEmit(ctx->list, OP_CVT_SD_TO_SS, 0, 0)
-        If tgt = TY_LONG Then LowEmitZxEax(ctx->list)
-        Exit Sub
-    End If
-    src = LowExprType(ctx, e)
-    If LowExprIsDoubleBits(ctx, e) <> 0 Then src = TY_DOUBLE
-    If src <> TY_DOUBLE And src <> TY_SINGLE Then src = TY_LONG
+End Function
+
+Sub LowCastWideToFlt(ctx As *LowerCtx, e As Long, tgt As Long)
+    LowEmitCvtWideToDouble(ctx, e)
+    If tgt = TY_SINGLE Then IrEmit(ctx->list, OP_CVT_SD_TO_SS, 0, 0)
+End Sub
+
+' キャストの中身の型。TY_DOUBLE / TY_SINGLE のほかは TY_LONG
+Function LowCastSrcTy(ctx As *LowerCtx, e As Long) As Long
+    LowCastSrcTy = LowExprType(ctx, e)
+    If LowExprIsDoubleBits(ctx, e) <> 0 Then LowCastSrcTy = TY_DOUBLE
+    If LowCastSrcTy <> TY_DOUBLE And LowCastSrcTy <> TY_SINGLE Then LowCastSrcTy = TY_LONG
+End Function
+
+Sub LowCastNum(ctx As *LowerCtx, e As Long, src As Long, tgt As Long)
     If tgt = src Or tgt < 0 Then Exit Sub
     If tgt = TY_LONG And src = TY_SINGLE Then IrEmit(ctx->list, OP_CVT_SS_TO_SD, 0, 0)
     If tgt = TY_LONG Then IrEmit(ctx->list, OP_CVT_SD_TO_I32, 0, 0)
@@ -464,6 +421,7 @@ Function LowCastFloatTy(ctx As *LowerCtx, idx As Long) As Long
     If nodes[idx].extra = TY_DOUBLE Or nodes[idx].extra = TY_SINGLE Then LowCastFloatTy = nodes[idx].extra
 End Function
 
+' キャストの中身。配列名は値でなく先頭アドレス（sbSize As LPARAM。ActiveBasic と同じ）
 Function LowCastOperand(ctx As *LowerCtx, idx As Long) As Long
     If LowIsArrVar(ctx, idx) <> 0 Then
         LowCastOperand = LowAddr(ctx, idx)
@@ -472,77 +430,53 @@ Function LowCastOperand(ctx As *LowerCtx, idx As Long) As Long
     End If
 End Function
 
-' 定数畳み込みできる式なら rax に積んで 1
-' 戻り値 true : 正常終了  false : エラーあり
+' 定数畳み込みできる式なら rax に積んで true
+' 文字列リテラルは LowExprString へ。ここを畳むと最初の NUL で切れる
 Function LowExprConst(ctx As *LowerCtx, idx As Long) As boolean
-    Dim ast As *Ast
-    Dim list As *IrList
-    Dim nodes As *AstNode
     Dim v As Long
-    Dim buf(TEXT_LEN - 1) As Byte
-
     LowExprConst = false
-    ast = ctx->ast
-    list = ctx->list
-    nodes = ast->nodes
-    ' 文字列リテラルは LowExprString へ。ここを畳むと最初の NUL で切れる。
-    If nodes[idx].kind = AST_STRING Then Exit Function
-    If LowConstInt(ast, idx, v) Then
-        IrEmit(list, OP_MOV_EAX_IMM, v, 0)
-        LowExprConst = true
-        Exit Function
-    End If
-    If LowConstStr(ast, idx, VarPtr(buf)) <> 0 Then
-        IrEmitStr(list, OP_LEA_RAX_STR, 0, VarPtr(buf))
-        LowExprConst = true
-    End If
+    If LowNodeKind(ctx, idx) = AST_STRING Then Exit Function
+    LowExprConst = true
+    If LowConstInt(ctx->ast, idx, v) Then IrEmit(ctx->list, OP_MOV_EAX_IMM, v, 0) : Exit Function
+    LowExprConst = LowExprConstStr(ctx, idx)
 End Function
 
+Function LowExprConstStr(ctx As *LowerCtx, idx As Long) As boolean
+    Dim buf(TEXT_LEN - 1) As Byte
+    LowExprConstStr = false
+    If LowConstStr(ctx->ast, idx, VarPtr(buf)) = 0 Then Exit Function
+    IrEmitStr(ctx->list, OP_LEA_RAX_STR, 0, VarPtr(buf))
+    LowExprConstStr = true
+End Function
+
+' 式 idx の値を rax へ。失敗なら 0
 Function LowExpr(ctx As *LowerCtx, idx As Long) As Long
-    Dim nodes As *AstNode
-    Dim ast As *Ast
-    Dim kind As Long
-
     LowExpr = 0
-    If idx < 0 Then
-        ctx->err = 1
-        Exit Function
-    End If
-    ast = ctx->ast
-    nodes = ast->nodes
-    If LowSelLoad(ctx, idx) Then LowExpr = 1 : Exit Function
-    If LowExprConst(ctx, idx) Then
-        LowExpr = 1
-        Exit Function
-    End If
+    If idx < 0 Then ctx->err = 1 : Exit Function
+    LowExpr = 1
+    If LowSelLoad(ctx, idx) Then Exit Function
+    If LowExprConst(ctx, idx) Then Exit Function
+    LowExpr = LowExprKind(ctx, idx, LowNodeKind(ctx, idx))
+End Function
 
-    kind = nodes[idx].kind
-    If kind = AST_NEW Then
-        LowExpr = LowExprNew(ctx, idx)
-        Exit Function
-    End If
-    If kind = AST_NUM Then
-        LowExpr = LowExprNum(ctx, idx)
-    ElseIf kind = AST_STRING Then
-        LowExpr = LowExprString(ctx, idx)
-    ElseIf kind = AST_VAR Then
-        LowExpr = LowExprVar(ctx, idx)
-    ElseIf kind = AST_MEMBER Then
-        LowExpr = LowExprMember(ctx, idx)
-    ElseIf kind = AST_INDEX Then
-        LowExpr = LowExprIndex(ctx, idx)
-    ElseIf kind = AST_BUILTIN Then
-        LowExpr = LowExprBuiltin(ctx, idx)
-    ElseIf kind = AST_CALL Then
-        LowExpr = LowExprCall(ctx, idx)
-    ElseIf kind = AST_UNARY Then
-        LowExpr = LowExprUnary(ctx, idx)
-    ElseIf kind = AST_BINOP Then
-        LowExpr = LowExprBinop(ctx, idx)
-    ElseIf kind = AST_CAST Then
-        LowExpr = LowExprCast(ctx, idx)
-    Else
-        LowPrintErr("error: " + Tr1$(1037, "unsupported expr kind {0}", Str$(kind)))
-        ctx->err = 1
-    End If
+' 節の種類 k ごとに分ける（値を読むもの。演算と呼び出しは LowExprKindOp）
+Function LowExprKind(ctx As *LowerCtx, idx As Long, k As Long) As Long
+    If k = AST_NEW Then LowExprKind = LowExprNew(ctx, idx) : Exit Function
+    If k = AST_NUM Then LowExprKind = LowExprNum(ctx, idx) : Exit Function
+    If k = AST_STRING Then LowExprKind = LowExprString(ctx, idx) : Exit Function
+    If k = AST_VAR Then LowExprKind = LowExprVar(ctx, idx) : Exit Function
+    If k = AST_MEMBER Then LowExprKind = LowExprMember(ctx, idx) : Exit Function
+    If k = AST_INDEX Then LowExprKind = LowExprIndex(ctx, idx) : Exit Function
+    LowExprKind = LowExprKindOp(ctx, idx, k)
+End Function
+
+Function LowExprKindOp(ctx As *LowerCtx, idx As Long, k As Long) As Long
+    If k = AST_BUILTIN Then LowExprKindOp = LowExprBuiltin(ctx, idx) : Exit Function
+    If k = AST_CALL Then LowExprKindOp = LowExprCall(ctx, idx) : Exit Function
+    If k = AST_UNARY Then LowExprKindOp = LowExprUnary(ctx, idx) : Exit Function
+    If k = AST_BINOP Then LowExprKindOp = LowExprBinop(ctx, idx) : Exit Function
+    If k = AST_CAST Then LowExprKindOp = LowExprCast(ctx, idx) : Exit Function
+    LowExprKindOp = 0
+    LowPrintErr("error: " + Tr1$(1037, "unsupported expr kind {0}", Str$(k)))
+    ctx->err = 1
 End Function
