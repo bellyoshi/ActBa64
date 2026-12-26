@@ -19,7 +19,7 @@ ActBa64 is an unofficial project and is not affiliated with Discoversoft, the de
 - **Linux without libc.** `-linux` writes a static ELF that talks to the kernel directly: console, files, heap, time, command line and child processes. A `Declare` whose `Lib` is a `.so` turns the output into a dynamically linked ELF, so you can call libc or libm.
 - **DirectX 11** through COM vtables (DirectX 9 is not supported). See the samples under `src/actba64/samples/dx*`.
 - **ProjectEditor.** A 64-bit MDI editor with project (`.pj`) support, compile / run, jump-to-error, find, syntax highlighting, F1 help, and English / Japanese UI.
-- **Debugger.** `-debug` writes line and variable info to a `.abdbg` file next to the exe. `abdbg.exe` (also written in ActiveBasic) runs it with breakpoints (conditional too), step over / in / out, a call stack and a variable tree; ProjectEditor drives it with F5 / F9 / F10 / F11. Windows 64-bit and 32-bit exes.
+- **Debugger.** `-debug` writes line and variable info to a `.abdbg` file next to the exe. `abdbg.exe` (also written in ActiveBasic) runs it with breakpoints (conditional too), step over / in / out, a call stack, a variable tree and watch expressions; ProjectEditor drives it with F5 / F9 / F10 / F11. Windows 64-bit and 32-bit exes.
 - **Readable diagnostics.** Errors and warnings use the form `error: file(line): message`, and several are reported per run.
 
 ## Download
@@ -32,8 +32,12 @@ Get the latest build from [GitHub Releases](https://github.com/bellyoshi/ActBa64
 | `actba64.exe` | Compiler |
 | `rc.exe` | Resource compiler. Started by `actba64.exe`. |
 | `abdbg.exe` | Debugger. Started by ProjectEditor (F5) |
+| `ProjectCmd.exe` | Command-line tool that creates AB4-style projects, generates RAD code and renames symbols. Also used by ProjectEditor |
 | `Include\` | Standard headers. Must be in the same folder as `actba64.exe` |
 | `help\` | HTML reference opened with F1 |
+| `templates\` | Templates for new DirectX 11 projects |
+| `actba_lang_ja.csv` | Japanese compiler messages (delete it to get English) |
+| `actba64_jsrt.js` | Runtime library that `-js` embeds in its output |
 | `ProjectEditor_lang_*.csv`, `keywords.txt`, `setting.ini` | UI languages, highlight keywords, settings |
 
 ## Quick start
@@ -56,7 +60,7 @@ Or open `ProjectEditor.exe`, type the program and choose Run from the Basic menu
 ### Command line
 
 ```text
-actba64 <src.abp|.pj> [-actba32] [-linux] [-X] [-pN88] [-pAB2] [-o <out>]
+actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-X] [-debug] [-sjis] [-pN88] [-pAB2] [-o <out>]
 ```
 
 | Option | Meaning |
@@ -64,7 +68,10 @@ actba64 <src.abp|.pj> [-actba32] [-linux] [-X] [-pN88] [-pAB2] [-o <out>]
 | `-o <out>` | Output path. Required for a `.abp`; optional for a `.pj` that has `#OUTPUT_RELEASE` (relative to the `.pj`) |
 | `-actba32` | 32-bit PE instead of 64-bit |
 | `-linux` | x86-64 Linux ELF |
-| `-X` | Leave out functions and methods that are never called, and the APIs only they use (Hello World 64-bit: 163 KB → 12 KB). `-linux` always does this |
+| `-js` | JavaScript (console programs only; run it with Node or in the [playground](src/actba64/playground/README.md)) |
+| `-X` | Leave out functions and methods that are never called, and the APIs only they use (Hello World 64-bit: 157 KB → 10 KB). `-linux` always does this |
+| `-debug` | Define `_DEBUG` and write the debug info file `.abdbg` |
+| `-sjis` | Use Shift_JIS strings and call the A version of APIs named without A/W, like AB4 (Windows output only; see [docs/unicode-api.md](docs/unicode-api.md#sjis)) |
 | `-pN88` | Read the source as N88-BASIC |
 | `-pAB2` | Read the source as ActiveBasic 2.62 |
 
@@ -81,7 +88,7 @@ Requirements: Windows with PowerShell, and **ActiveBasic 4.20** for the first bo
 cd src\actba64
 .\build.ps1                     # stage0 -> stage1 -> stage2, then compare
 cd ..\..
-.\release_build.ps1             # bootstrap + rc.exe + ProjectEditor -> release\
+.\release_build.ps1             # bootstrap + rc.exe + ProjectEditor + ProjectCmd + abdbg -> release\
 .\release_build.ps1 -SkipSelfHost   # reuse the existing stage2
 ```
 
@@ -90,7 +97,8 @@ Building ProjectEditor also needs `Callback.wbp` and `MakeWindow.wbp` in `src\pr
 ## Tests
 
 ```powershell
-.\check.ps1 unit           # unit tests in src\unittest (run before every commit)
+.\check.ps1 unit           # unit tests in src\unittest and src\dbgtest (run before every commit)
+.\check.ps1 docs           # relative links and headings in the documentation
 .\check.ps1 integration    # compile-and-run tests in src\actba64\test, plus Linux tests and Linux self-hosting under WSL (run before every push)
 ```
 
@@ -107,7 +115,7 @@ cd src\actba64
 | Path | Contents |
 |---|---|
 | `src/actba64` | Compiler: lexer, parser, AST lowering, IR, x64 / x86 code generators, PE and ELF writers. Also `test/` (integration tests), `samples/` and `example/` |
-| `src/Include` | Standard headers shared by the compiler and the editor (`default`, `console`, `N88BASIC`, `d3d11`, `linux`) |
+| `src/Include` | Standard headers shared by the compiler and the editor (`default`, `console`, `N88BASIC`, `AB2`, `Forms`, `d3d11`, `linux` and others) |
 | `src/rc` | Resource compiler (`rc.exe`) |
 | `src/projecteditor` | ProjectEditor source, help and language files |
 | `src/abdbg` | Debugger (`abdbg.exe`) and its tests |
@@ -128,6 +136,8 @@ The documentation is written in Japanese and is also published at [docs.actba64.
 - [Build and tests](docs/build.md)
 - [ProjectEditor](docs/projecteditor.md)
 - [Debugger](docs/debugger.md)
+- [Character encoding and APIs](docs/unicode-api.md)
+- [Porting AB4 code](docs/migrate-ab4.md)
 - [String GC design](docs/string-gc.md)
 - [Coding conventions](docs/coding.md)
 - [Release notes](docs/release-notes.md)
@@ -135,7 +145,7 @@ The documentation is written in Japanese and is also published at [docs.actba64.
 
 ## Status
 
-ActBa64 is under active development. Notable gaps today: DirectX 9, `On Error` / `Resume`, `MENU` resources, and 64-bit integers (`Int64` / `QWord`) in arrays, Type members and Declare parameters under `-actba32`. Under `-linux`, only APIs that have a Linux implementation in `Include\linux` work; the compiler warns about the others.
+ActBa64 is under active development. Notable gaps today: DirectX 9, `On Error` / `Resume`, and `MENU` / `DIALOG` / `VERSIONINFO` in `.rc` files. Under `-linux`, only APIs that have a Linux implementation in `Include\linux` work; the compiler warns about the others.
 
 ## License
 

@@ -42,12 +42,12 @@ CallBack.wbpとMakeWindow.wbpをProjectEditorが書き換えます。これら�
 | [PE+32.md](./PE+32.md) | PE32+（64bit）と PE32（32bit、`-actba32`）の出力 |
 | [string-gc.md](./string-gc.md) | String GC（ハイブリッドマーク掃き出しの設計・BSS レイアウト・セーフポイント） |
 | [build.md](./build.md) | ビルド手順（AB4.20 stage0 → 自己ホスト → リリース一式）、統合テスト、[コンパイラソース分割](./build.md#コンパイラソースの分割) |
-| [debugger.md](./debugger.md) | デバッガー（`-debug` の `.abdbg` の形式、`Debug` 文、abdbg.exe のコマンドと答え、段階） |
+| [debugger.md](./debugger.md) | デバッガー（`-debug` の `.abdbg` の形式、`Debug` 文、abdbg.exe のコマンドと答え、ウォッチ式） |
 | [projecteditor.md](./projecteditor.md) | ProjectEditor（MDI、プロジェクト、コンパイル / 実行、ヘルプ、表示言語） |
 | [coding.md](./coding.md) | コーディング規約（ファイル **目標 400 / 上限 1000 行**・関数 **10 行以内**） |
 | [activebasic-versions.md](./activebasic-versions.md) | 対応する ActiveBasic のバージョン（3.10 / 3.13 / 4.23 / 4.24。5.0 と 2.62 以前の扱い） |
 | [different.md](./different.md) | ActiveBasic との相違点（非対応・改良点・今後の予定） |
-| [unicode-api.md](./unicode-api.md) | 文字コードと API（UTF-8 とワイド文字のあいだを変換する API と、まだ A 版のままのもの） |
+| [unicode-api.md](./unicode-api.md) | 文字コードと API（Shift_JIS で動かす `-sjis`、UTF-8 とワイド文字のあいだを変換する API と、まだ A 版のままのもの） |
 | [migrate-ab4.md](./migrate-ab4.md) | AB4 のコードを移すときの直し方（vtable を自分で埋めるコード → `Override`、引数の数が合わないコールバック → `cdecl`） |
 | [known.md](./known.md) | 既知の問題（AB 4.20 と同じ挙動。`TRUE` と関係演算、`As` の無い `Dim` の文字列、識別子の大小区別） |
 | [todo.md](./todo.md) | 未実装・今後の作業メモ |
@@ -61,6 +61,7 @@ CallBack.wbpとMakeWindow.wbpをProjectEditorが書き換えます。これら�
 |---|---|
 | [book/ActiveBasic.md](./book/ActiveBasic.md) | ActiveBasic の来歴と入手先 |
 | [book/ActiveBasicで作られたソフト.md](./book/ActiveBasicで作られたソフト.md) | ActiveBasic 製ソフトのリンク集 |
+| [playground](../src/actba64/playground/README.md) | ブラウザーの中でコンパイルして動かすページ（`-js`）の作り方 |
 | [notes/abassembler-const-limit.md](./notes/abassembler-const-limit.md) | abassembler の `too many Const` 失敗と対処の記録 |
 
 ## ソース側の関連文書

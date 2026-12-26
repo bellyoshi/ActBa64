@@ -17,6 +17,7 @@ Win32 の定数を Windows SDK のヘッダーから作り直し、DirectX 11 �
 
 ### ProjectEditor
 
+- F1 のリファレンスを今の動きに合わせました（`Integer` は 2 バイト、`-actba32` の `Int64` / `QWord`、`CInt` の切り捨て、演算子の優先順位、`-debug` / `-sjis` / `-js` など）。
 - バージョンを 0.3.7 にしました。
 
 ## v0.3.6（v0.3.5 からの変更点）
