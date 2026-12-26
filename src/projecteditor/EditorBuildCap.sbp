@@ -1,0 +1,172 @@
+' EditorBuildCap - コンパイラーを動かして出力を受け取る
+
+Function EditorBuild_ReadPipeAll$(hRead As HANDLE) As String
+    Dim cap As Long
+    Dim used As Long
+    Dim nRead As DWord
+    Dim buf As *Byte
+    Dim tmp As *Byte
+    Dim chunk[1023] As Byte
+    Dim i As Long
+
+    EditorBuild_ReadPipeAll$ = ""
+    cap = 4096
+    used = 0
+    buf = malloc(cap)
+    If buf = 0 Then Exit Function
+
+    While ReadFile(hRead, chunk, 1024, VarPtr(nRead), ByVal NULL) <> 0
+        If nRead = 0 Then Exit While
+        If used + nRead + 1 > cap Then
+            While used + nRead + 1 > cap
+                cap = cap * 2
+            Wend
+            tmp = malloc(cap)
+            If tmp = 0 Then
+                free(buf)
+                Exit Function
+            End If
+            If used > 0 Then memcpy(tmp, buf, used)
+            free(buf)
+            buf = tmp
+        End If
+        For i = 0 To nRead - 1
+            buf[used + i] = chunk[i]
+        Next
+        used = used + nRead
+    Wend
+
+    buf[used] = 0
+    ' パスの部分が CP932 の行を UTF-8 に（メッセージウィンドウの文字化け対策）
+    EditorBuild_ReadPipeAll$ = PathEnc_Lines$(Enc_DupCStr$(buf, used))
+    free(buf)
+End Function
+
+Function EditorBuild_RunCapture(cmdLine As String, ByRef outText As String, ByRef exitCode As Long) As Long
+    Dim hRead As HANDLE
+    Dim hProcess As HANDLE
+    EditorBuild_RunCapture = 0
+    outText = ""
+    exitCode = 1
+    If EditorBuild_CaptureChild(cmdLine, hRead, hProcess) = 0 Then Exit Function
+    EditorBuild_RunCapture = EditorBuild_FinishCapture(hRead, hProcess, outText, exitCode)
+End Function
+
+Function EditorBuild_FinishCapture(hRead As HANDLE, hProcess As HANDLE, ByRef outText As String, ByRef exitCode As Long) As Long
+    outText = EditorBuild_ReadPipeAll$(hRead)
+    CloseHandle(hRead)
+    exitCode = EditorBuild_WaitExit(hProcess)
+    CloseHandle(hProcess)
+    EditorBuild_FinishCapture = 1
+End Function
+
+Function EditorBuild_CaptureChild(cmdLine As String, ByRef hRead As HANDLE, ByRef hProcess As HANDLE) As Long
+    Dim hWrite As HANDLE
+    EditorBuild_CaptureChild = 0
+    If EditorBuild_OpenCapturePipe(hRead, hWrite) = 0 Then Exit Function
+    EditorBuild_CaptureChild = EditorBuild_SpawnCapture(cmdLine, hRead, hWrite, hProcess)
+End Function
+
+Function EditorBuild_OpenCapturePipe(ByRef hRead As HANDLE, ByRef hWrite As HANDLE) As Long
+    Dim hr As HANDLE
+    Dim hw As HANDLE
+    EditorBuild_OpenCapturePipe = 0
+    If EditorBuild_CreatePipe(VarPtr(hr), VarPtr(hw), 0, 0) = 0 Then Exit Function
+    EditorBuild_SetHandleInformation(hw, EDITORBUILD_HANDLE_FLAG_INHERIT, EDITORBUILD_HANDLE_FLAG_INHERIT)
+    hRead = hr
+    hWrite = hw
+    EditorBuild_OpenCapturePipe = 1
+End Function
+
+Sub EditorBuild_ClosePair(hA As HANDLE, hB As HANDLE)
+    CloseHandle(hA)
+    CloseHandle(hB)
+End Sub
+
+Function EditorBuild_SpawnCapture(cmdLine As String, ByRef hRead As HANDLE, ByRef hWrite As HANDLE, ByRef hProcess As HANDLE) As Long
+    EditorBuild_SpawnCapture = EditorBuild_StartProcess(cmdLine, hWrite, hProcess)
+    If EditorBuild_SpawnCapture = 0 Then EditorBuild_ClosePair(hRead, hWrite)
+    If EditorBuild_SpawnCapture <> 0 Then CloseHandle(hWrite)
+End Function
+
+Sub EditorBuild_ArmSi(hWrite As HANDLE)
+    FillMemory(VarPtr(g_buildSi), Len(g_buildSi), 0)
+    g_buildSi.cb = Len(g_buildSi)
+    g_buildSi.dwFlags = STARTF_USESHOWWINDOW Or STARTF_USESTDHANDLES
+    g_buildSi.wShowWindow = SW_HIDE
+    g_buildSi.hStdOutput = hWrite
+    g_buildSi.hStdError = hWrite
+#ifdef _LINUX
+    ' 子が Input で待ってもエディタが止まらないよう、標準入力は /dev/null
+    Dim nul As String
+    nul = "/dev/null"
+    If g_buildNullIn = 0 Then g_buildNullIn = CreateFile(StrPtr(nul), GENERIC_READ, 0, 0, OPEN_EXISTING, 0, 0)
+    If g_buildNullIn <> -1 Then g_buildSi.hStdInput = g_buildNullIn
+#endif
+End Sub
+
+' コマンドラインの UTF-8 をワイドにして CreateProcessW へ（子は GetCommandLine を UTF-8 で読む）。
+' 妥当な UTF-8 でないときと -linux は、これまでどおり CP932 にして A 版へ
+Function EditorBuild_CreateProc(cmd As *Byte, inherit As Long, flags As DWord, si As *Byte, pi As *Byte) As Long
+    Dim a As *Byte
+#ifndef _LINUX
+    If EditorBuild_CreateWide(cmd, inherit, flags, si, pi, EditorBuild_CreateProc) <> 0 Then Exit Function
+#endif
+    a = BasicAnsiPtr(cmd)
+    EditorBuild_CreateProc = EditorBuild_CreateProcess(0, a, 0, 0, inherit, flags, 0, 0, si, pi)
+    BasicFreeAnsi(a, cmd)
+End Function
+
+#ifndef _LINUX
+' W 版で起こしたら 1（結果は r）。妥当な UTF-8 でなければ 0
+Function EditorBuild_CreateWide(cmd As *Byte, inherit As Long, flags As DWord, si As *Byte, pi As *Byte, ByRef r As Long) As Long
+    Dim w As *Byte
+    EditorBuild_CreateWide = 0
+    w = BasicPathWide(cmd)
+    If w = 0 Then Exit Function
+    r = CreateProcessW(0, w, 0, 0, inherit, flags, 0, 0, ByVal si, ByVal pi)
+    free(w)
+    EditorBuild_CreateWide = 1
+End Function
+#endif
+
+Function EditorBuild_StartProcess(cmdLine As String, hWrite As HANDLE, ByRef hProcess As HANDLE) As Long
+    EditorBuild_ArmSi(hWrite)
+    FillMemory(VarPtr(g_buildPi), Len(g_buildPi), 0)
+    EditorBuild_StartProcess = EditorBuild_CreateProc(StrPtr(cmdLine), 1, CREATE_NO_WINDOW, VarPtr(g_buildSi), VarPtr(g_buildPi))
+    If EditorBuild_StartProcess = 0 Then Exit Function
+    CloseHandle(g_buildPi.hThread)
+    hProcess = g_buildPi.hProcess
+End Function
+
+Function EditorBuild_WaitExit(hProcess As HANDLE) As Long
+    Dim code As DWord
+    WaitForSingleObject(hProcess, INFINITE)
+    code = 1
+    EditorBuild_GetExitCodeProcess(hProcess, VarPtr(code))
+    EditorBuild_WaitExit = code
+End Function
+
+Function EditorBuild_FormatResult$(outText As String, ByVal exitCode As Long) As String
+    Dim msg As String
+    If Len(outText) = 0 Then
+        If exitCode = 0 Then
+            msg = "Compile succeeded." + Chr$(13) + Chr$(10)
+        Else
+            msg = "Compile failed. (exit=" + Str$(exitCode) + ")" + Chr$(13) + Chr$(10)
+        End If
+    Else
+        msg = outText
+        If Right$(msg, 1) <> Chr$(10) Then msg = msg + Chr$(13) + Chr$(10)
+        If exitCode = 0 Then
+            msg = msg + "Compile succeeded." + Chr$(13) + Chr$(10)
+        Else
+            msg = msg + "Compile failed. (exit=" + Str$(exitCode) + ")" + Chr$(13) + Chr$(10)
+        End If
+    End If
+    EditorBuild_FormatResult$ = msg
+End Function
+
+Sub EditorBuild_Compile(hWnd As HWND)
+    EditorBuild_DoCompile(hWnd)
+End Sub

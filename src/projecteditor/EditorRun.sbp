@@ -1,0 +1,251 @@
+' EditorRun - 作った exe を動かす・止める
+
+Function EditorBuild_TrimDirective$(s As String) As String
+    Dim t As String
+    t = s
+    While Len(t) > 0
+        If Left$(t, 1) <> " " And Left$(t, 1) <> Chr$(9) Then Exit While
+        t = Mid$(t, 2)
+    Wend
+    EditorBuild_TrimDirective$ = t
+End Function
+
+Function EditorBuild_LineIsConsole(s As String) As Long
+    Dim t As String
+    EditorBuild_LineIsConsole = 0
+    t = EditorBuild_TrimDirective$(s)
+    If Len(t) < 8 Then Exit Function
+    If Left$(t, 8) = "#console" Then EditorBuild_LineIsConsole = 1
+End Function
+
+Function EditorBuild_DocHasConsole() As Long
+    Dim i As Long
+    Dim n As Long
+    EditorBuild_DocHasConsole = 0
+    n = TextBuf_LineCount()
+    If n > 120 Then n = 120
+    For i = 1 To n
+        If EditorBuild_LineIsConsole(TextBuf_GetLineText$(i)) <> 0 Then
+            EditorBuild_DocHasConsole = 1
+            Exit Function
+        End If
+    Next
+End Function
+
+' 出来上がった exe の PE ヘッダが GUI サブシステム（2）なら 1。#N88BASIC などは #USEWINDOW=0 でも GUI。
+Function EditorBuild_ExeIsGui(exePath As String) As Long
+    Dim n As Long
+    Dim p As *Byte
+    Dim o As Long
+    EditorBuild_ExeIsGui = 0
+    p = LoadFile(StrPtr(exePath), n)
+    If p = 0 Then Exit Function
+    If n >= &H40 And p[0] = &H4D And p[1] = &H5A Then
+        o = (p[&H3C] As Long) + p[&H3D] * &H100 + p[&H3E] * &H10000
+        If o > 0 And o + 94 <= n Then
+            If p[o + 92] = 2 And p[o + 93] = 0 Then EditorBuild_ExeIsGui = 1
+        End If
+    End If
+    free(p)
+End Function
+
+Function EditorBuild_WantConsole(exePath As String) As Long
+    If g_runKeepConsole <> 0 Then EditorBuild_WantConsole = 1
+    If g_runKeepConsole <> 0 Then Exit Function
+    EditorBuild_WantConsole = 0
+    If EditorBuild_ExeIsGui(exePath) <> 0 Then Exit Function
+    If Len(g_projectPath) > 0 Then
+        If g_projUseWindow = 0 Then EditorBuild_WantConsole = 1
+        Exit Function
+    End If
+    EditorBuild_WantConsole = EditorBuild_DocHasConsole()
+End Function
+
+#ifdef _LINUX
+Function EditorBuild_Shell(hWnd As HWND, target As String, params As String, runDir As String) As Long
+    EditorBuild_Shell = 0
+    If ShellExecute(hWnd, "open", target, params, runDir, SW_SHOWNORMAL) > 32 Then EditorBuild_Shell = 1
+End Function
+
+Function EditorRun_Stop() As Long
+    EditorRun_Stop = 0
+End Function
+#else
+' 実行したプログラムは Job に入れて動かす。停止ボタンで Job ごと（cmd.exe /k の中のプログラムも）落とす
+Declare Function EditorRun_CreateJob Lib "kernel32.dll" Alias "CreateJobObjectW" (ByVal sa As VoidPtr, ByVal name As VoidPtr) As HANDLE
+Declare Function EditorRun_AssignJob Lib "kernel32.dll" Alias "AssignProcessToJobObject" (ByVal job As HANDLE, ByVal proc As HANDLE) As Long
+Declare Function EditorRun_KillJob Lib "kernel32.dll" Alias "TerminateJobObject" (ByVal job As HANDLE, ByVal code As DWord) As Long
+
+Dim g_runJob As HANDLE
+Dim g_runProc As HANDLE
+
+' 動いていれば 1（g_runProc がまだ終わっていない）
+Function EditorRun_Alive() As Long
+    EditorRun_Alive = 0
+    If g_runProc = 0 Then Exit Function
+    If WaitForSingleObject(g_runProc, 0) = WAIT_TIMEOUT Then EditorRun_Alive = 1
+End Function
+
+Sub EditorRun_Forget()
+    If g_runJob <> 0 Then CloseHandle(g_runJob)
+    If g_runProc <> 0 Then CloseHandle(g_runProc)
+    g_runJob = 0
+    g_runProc = 0
+End Sub
+
+' 実行で動いているプログラムを落とす。落としたら 1
+Function EditorRun_Stop() As Long
+    EditorRun_Stop = 0
+    If g_runJob = 0 Then Exit Function
+    If EditorRun_Alive() <> 0 Then EditorRun_Stop = 1
+    EditorRun_KillJob(g_runJob, 1)
+    EditorRun_Forget()
+End Function
+
+' 止めた形で作って Job に入れてから動かす（入れる前に子を作られないように）
+Function EditorRun_Spawn(cmd As String, runDir As String) As Long
+    Dim si As STARTUPINFO, pi As PROCESS_INFORMATION
+    Dim a As *Byte, d As *Byte
+    EditorRun_Spawn = 0
+    FillMemory(VarPtr(si), Len(si), 0)
+    FillMemory(VarPtr(pi), Len(pi), 0)
+    si.cb = Len(si)
+    a = BasicPathWide(StrPtr(cmd))
+    d = 0
+    If Len(runDir) > 0 Then d = BasicPathWide(StrPtr(runDir))
+    If a <> 0 Then EditorRun_Spawn = CreateProcessW(0, a, 0, 0, 0, CREATE_SUSPENDED Or CREATE_NEW_CONSOLE, 0, d, si, pi)
+    If a <> 0 Then free(a)
+    If d <> 0 Then free(d)
+    If EditorRun_Spawn = 0 Then Exit Function
+    EditorRun_Forget()
+    g_runJob = EditorRun_CreateJob(0, 0)
+    If g_runJob <> 0 Then EditorRun_AssignJob(g_runJob, pi.hProcess)
+    ResumeThread(pi.hThread)
+    CloseHandle(pi.hThread)
+    g_runProc = pi.hProcess
+End Function
+
+Function EditorBuild_Shell(hWnd As HWND, target As String, params As String, runDir As String) As Long
+    Dim cmd As String
+    EditorBuild_Shell = 1
+    cmd = Chr$(34) + target + Chr$(34)
+    If Len(params) > 0 Then cmd = cmd + " " + params
+    If EditorRun_Spawn(cmd, runDir) <> 0 Then Exit Function
+    ' 作れなければ前と同じ ShellExecute（停止ボタンでは落とせない）
+    EditorBuild_Shell = 0
+    If ShellExecute(hWnd, "open", target, params, runDir, SW_SHOWNORMAL) > 32 Then EditorBuild_Shell = 1
+End Function
+#endif
+
+' コンソールのプログラムを端末の窓で動かす（終わっても窓は残す）。
+' Windows は cmd.exe /k。Linux は一時フォルダーに書いたスクリプトが端末を選んで（$TERMINAL、
+' x-terminal-emulator、gnome-terminal、konsole、xfce4-terminal、xterm の順）その中で動かし、Enter を待つ
+#ifdef _LINUX
+Function EditorBuild_ConsoleScript$() As String
+    Dim dir As String, s As String, lf As String
+    EditorBuild_ConsoleScript$ = ""
+    dir = EditorBuild_TempDir$()
+    If Len(dir) = 0 Then Exit Function
+    dir = dir + "ActBa64Temp/"
+    EditorBuild_MakeDir(dir)
+    lf = Chr$(10)
+    s = "t=" + Chr$(34) + "$TERMINAL" + Chr$(34) + lf
+    s = s + "if [ -z " + Chr$(34) + "$t" + Chr$(34) + " ]; then for c in x-terminal-emulator gnome-terminal konsole xfce4-terminal xterm; do"
+    s = s + " if command -v $c >/dev/null 2>&1; then t=$c; break; fi; done; fi" + lf
+    s = s + "[ -z " + Chr$(34) + "$t" + Chr$(34) + " ] && exit 127" + lf
+    s = s + "r='" + Chr$(34) + "$0" + Chr$(34) + "; s=$?; echo; echo " + Chr$(34) + "[exit $s]" + Chr$(34) + "; read x'" + lf
+    s = s + "case " + Chr$(34) + "$t" + Chr$(34) + " in *gnome-terminal*) set -- --;; *) set -- -e;; esac" + lf
+    s = s + "exec " + Chr$(34) + "$t" + Chr$(34) + " " + Chr$(34) + "$1" + Chr$(34) + " /bin/sh -c " + Chr$(34) + "$r" + Chr$(34) + " " + Chr$(34) + "$EXE" + Chr$(34) + lf
+    EditorBuild_ConsoleScript$ = dir + "run_console.sh"
+    If WriteAll(StrPtr(EditorBuild_ConsoleScript$), StrPtr(s), Len(s)) = 0 Then EditorBuild_ConsoleScript$ = ""
+End Function
+#endif
+
+#ifdef _LINUX
+' 端末の窓を開けるか（$TERMINAL か、よくある端末が $PATH にある）
+Function EditorBuild_HasTerminal() As Long
+    Dim buf(1023) As Byte
+    Dim names As String, one As String
+    Dim i As Long
+    EditorBuild_HasTerminal = 1
+    If GetEnvironmentVariable("TERMINAL", VarPtr(buf(0)), 1024) > 0 Then Exit Function
+    names = "x-terminal-emulator gnome-terminal konsole xfce4-terminal xterm "
+    one = ""
+    For i = 1 To Len(names)
+        If Mid$(names, i, 1) = " " Then
+            If LxWhich(StrPtr(one), VarPtr(buf(0))) <> 0 Then Exit Function
+            one = ""
+        Else
+            one = one + Mid$(names, i, 1)
+        End If
+    Next
+    EditorBuild_HasTerminal = 0
+End Function
+
+' 端末が無ければ、exe のフォルダーで動かして出力をメッセージ欄に出す（標準入力は /dev/null）
+Function EditorBuild_RunInPane(exePath As String, runDir As String) As Long
+    Dim outText As String, code As Long
+    Dim cur(1023) As Byte
+    Dim n As Long
+    n = GetCurrentDirectory(1024, VarPtr(cur(0)))
+    If Len(runDir) > 0 Then SetCurrentDirectory(StrPtr(runDir))
+    EditorBuild_RunInPane = EditorBuild_RunCapture(EditorBuild_QuoteArg$(exePath), outText, code)
+    If n > 0 Then SetCurrentDirectory(VarPtr(cur(0)))
+    If EditorBuild_RunInPane = 0 Then Exit Function
+    MessageWnd_Append(outText)
+    MessageWnd_Append("[exit " + EditorGutter_Num$(code) + "]" + Chr$(10))
+End Function
+#endif
+
+Function EditorBuild_ShellConsole(hWnd As HWND, exePath As String, runDir As String) As Long
+#ifdef _LINUX
+    Dim script As String
+    EditorBuild_ShellConsole = 0
+    If EditorBuild_HasTerminal() = 0 Then
+        EditorBuild_ShellConsole = EditorBuild_RunInPane(exePath, runDir)
+        Exit Function
+    End If
+    script = EditorBuild_ConsoleScript$()
+    If Len(script) = 0 Then Exit Function
+    EditorBuild_ShellConsole = EditorBuild_Shell(hWnd, "/usr/bin/env", "EXE=" + Chr$(34) + exePath + Chr$(34) + " /bin/sh " + Chr$(34) + script + Chr$(34), runDir)
+#else
+    EditorBuild_ShellConsole = EditorBuild_Shell(hWnd, "cmd.exe", "/k " + Chr$(34) + exePath + Chr$(34), runDir)
+#endif
+End Function
+
+' 作業ディレクトリは exe のあるフォルダ。相対パスのデータファイルを AB 4.20 と同じく exe の隣で開く。
+Function EditorBuild_LaunchExe(hWnd As HWND, exePath As String) As Long
+    Dim runDir As String
+    runDir = RunDir_Of$(exePath)
+    If EditorBuild_WantConsole(exePath) <> 0 Then
+        EditorBuild_LaunchExe = EditorBuild_ShellConsole(hWnd, exePath, runDir)
+    Else
+        EditorBuild_LaunchExe = EditorBuild_Shell(hWnd, exePath, "", runDir)
+    End If
+End Function
+
+Sub EditorBuild_RunBody(hWnd As HWND)
+    Dim exePath As String
+
+    If EditorBuild_DoCompile(hWnd) = 0 Then Exit Sub
+
+    exePath = EditorBuild_ExePathFromDoc$()
+    If EditorBuild_CanRun() = 0 Then
+        MessageWnd_Append("Cannot run this target here (compiled only): " + exePath + Chr$(13) + Chr$(10))
+        Exit Sub
+    End If
+    MessageWnd_Append("Running " + exePath + Chr$(13) + Chr$(10))
+    If EditorBuild_LaunchExe(hWnd, exePath) = 0 Then
+        MessageWnd_Append("Failed to run program." + Chr$(13) + Chr$(10))
+    End If
+End Sub
+
+Sub EditorBuild_Run(hWnd As HWND)
+    g_runKeepConsole = 0
+    EditorBuild_RunBody(hWnd)
+End Sub
+
+Sub EditorBuild_RunWait(hWnd As HWND)
+    g_runKeepConsole = 1
+    EditorBuild_RunBody(hWnd)
+End Sub
