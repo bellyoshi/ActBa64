@@ -1,0 +1,189 @@
+' ParserFieldType - フィールドの型と添字
+
+Dim g_pfFnTyN As Long
+
+' *Function(...) / *Sub(...) のフィールドはポインタ幅の整数として持つ。1=読んだ, 0=関数ポインタでない, -1=エラー
+' 仮引数の鎖は名前の無い関数ポインタの型（TypeDef F = *Function(...) と同じ）に入れ、fieldTy をその型にする。
+' f(x) と呼ぶときに ByRef の仮引数へアドレスを渡すため（this->f(..., x, y)）
+Function ParseFieldFnPtr(p As *Parser, types As *TypeTable, ByRef sz As Long, ByRef fieldTy As Long) As Long
+    Dim isSub As Long
+    Dim params As Long
+    Dim retTy As Long
+    Dim ti As Long
+    ParseFieldFnPtr = 0
+    If Not ParseFnPtrIsSub(p, isSub) Then Exit Function
+    p->pos = p->pos + 1
+    ParseFieldFnPtr = -1
+    If ParseFnPtrBody(p, isSub, params, retTy) = 0 Then Exit Function
+    sz = TyPtrSize()
+    ParseFieldFnPtr = 1
+    g_pfFnTyN = g_pfFnTyN + 1
+    ti = TyAdd(types, "$fnfield" + Str$(g_pfFnTyN))
+    If ti < 0 Then Exit Function
+    If TySetFnPtr(types, ti, params, retTy) Then fieldTy = ti
+End Function
+
+' 戻り値 true : 正常終了  false : エラーあり
+Function ParseFieldTypeSize(p As *Parser, types As *TypeTable, ByRef sz As Long, ByRef fieldTy As Long) As boolean
+    fieldTy = -1
+    g_pfPtrTi = -1
+    If ParseTokKind(p) = TK_STAR Then
+        p->pos = p->pos + 1
+        ParseFieldTypeSize = ParseFieldPtrType(p, types, sz, fieldTy)
+    Else
+        ParseFieldTypeSize = ParseFieldNamedType(p, types, sz, fieldTy)
+    End If
+End Function
+
+' *T（関数ポインタ *Function(...) を含む）。p は * の後ろ
+Function ParseFieldPtrType(p As *Parser, types As *TypeTable, ByRef sz As Long, ByRef fieldTy As Long) As boolean
+    Dim fp As Long
+    ParseFieldPtrType = false
+    fp = ParseFieldFnPtr(p, types, sz, fieldTy)
+    If fp < 0 Then Exit Function
+    ParseFieldPtrType = true
+    If fp > 0 Then Exit Function
+    ParseFieldPtrType = ParseFieldDataPtr(p, types, sz, fieldTy)
+End Function
+
+' *T のデータポインタ（T がポインタ幅なら FIELDTY_PTR_PTRW）
+Function ParseFieldDataPtr(p As *Parser, types As *TypeTable, ByRef sz As Long, ByRef fieldTy As Long) As boolean
+    Dim tname(SYM_NAME_LEN - 1) As Byte
+    ParseFieldDataPtr = false
+    fieldTy = ParseFieldPtrWTag(p)
+    If Not ParseCopyIdent(p, VarPtr(tname)) Then p->err = 1 : Exit Function
+    sz = TyPtrSize()
+    If fieldTy = 0 Then fieldTy = TyPtrFieldTag(VarPtr(tname))
+    ParseFieldNotePtr(types, VarPtr(tname))
+    ParseFieldDataPtr = true
+End Function
+
+Sub ParseFieldNotePtr(types As *TypeTable, tname As *Byte)
+    DbgNoteFieldTy(tname, 1)
+    FpNotePtrName(types, tname)
+End Sub
+
+' 名前の型（Long、Type、TypeDef の別名など）
+Function ParseFieldNamedType(p As *Parser, types As *TypeTable, ByRef sz As Long, ByRef fieldTy As Long) As boolean
+    Dim tname(SYM_NAME_LEN - 1) As Byte
+    ParseFieldNamedType = false
+    If Not ParseCopyIdent(p, VarPtr(tname)) Then p->err = 1 : Exit Function
+    sz = TySizeOfName(types, VarPtr(tname))
+    If sz <= 0 Then p->err = 1 : Exit Function
+    fieldTy = ParseFieldNamedTag(p, types, VarPtr(tname))
+    DbgNoteFieldTy(VarPtr(tname), 0)
+    ParseFieldNamedType = true
+End Function
+
+' 名前の型の印（Type の番号、Double などの印。ポインタの TypeDef は *T と同じ印）
+Function ParseFieldNamedTag(p As *Parser, types As *TypeTable, tname As *Byte) As Long
+    ParseFieldNamedTag = TyFind(types, tname)
+    If ParseFieldNamedTag < 0 Then ParseFieldNamedTag = TyDoubleTag(tname)
+    If ParseFieldNamedTag >= 0 Then ParseFieldNamedTag = ParseFieldPtrAliasTag(p, types, ParseFieldNamedTag)
+End Function
+
+' TypeDef DWordPtr = *DWord などのデータポインタ別名のメンバは、*T と書いたときと同じ印にする
+' （Layer[2] As DWordPtr の Layer[i][j] が 4 バイトの要素になる。ParseAsPtrAlias と同じく TypeDef の *T を読み直す）。
+' 別名でなければ k のまま
+Function ParseFieldPtrAliasTag(p As *Parser, types As *TypeTable, k As Long) As Long
+    Dim at As Long, save As Long
+    ParseFieldPtrAliasTag = k
+    If TyIsFnPtr(types, k) <> 0 Then Exit Function
+    at = types->typePtrAt[k] - 1
+    If at < 0 Then Exit Function
+    save = p->pos : p->pos = at + 1
+    If ParseTokKind(p) = TK_IDENT Then ParseFieldPtrAliasTag = ParseFieldAliasTagHere(p, types)
+    p->pos = save
+End Function
+
+' TypeDef H = *T のメンバ h も h->x で T のフィールドを読めるように T を覚えてから、*T の印
+Function ParseFieldAliasTagHere(p As *Parser, types As *TypeTable) As Long
+    ParseFieldNoteAliasPtr(p, types)
+    ParseFieldAliasTagHere = ParseFieldPtrTagHere(p)
+End Function
+
+' 今の語（TypeDef の *T の T）を *T のメンバの先として覚える。読み進めない
+Sub ParseFieldNoteAliasPtr(p As *Parser, types As *TypeTable)
+    Dim tname(SYM_NAME_LEN - 1) As Byte, save As Long
+    save = p->pos
+    If ParseCopyIdent(p, VarPtr(tname)) Then FpNotePtrName(types, VarPtr(tname))
+    p->pos = save
+End Sub
+
+' 今の語（*T の T）の印。ポインタ幅なら FIELDTY_PTR_PTRW、ほかは TyPtrFieldTag
+Function ParseFieldPtrTagHere(p As *Parser) As Long
+    Dim tname(SYM_NAME_LEN - 1) As Byte
+    ParseFieldPtrTagHere = ParseFieldPtrWTag(p)
+    If ParseFieldPtrTagHere <> 0 Then Exit Function
+    If ParseCopyIdent(p, VarPtr(tname)) Then ParseFieldPtrTagHere = TyPtrFieldTag(VarPtr(tname))
+End Function
+
+' *T の T がポインタ幅（HANDLE / HWND / VoidPtr / LPSTR など）なら FIELDTY_PTR_PTRW、違えば 0。読み進めない
+Function ParseFieldPtrWTag(p As *Parser) As Long
+    ParseFieldPtrWTag = 0
+    If ParseIsPtrWIdent(p) <> 0 Then ParseFieldPtrWTag = FIELDTY_PTR_PTRW
+    ' *BytePtr のメンバも要素はポインタ幅（Dim の *BytePtr と同じ。RGBALib の CommandLine の table As *BytePtr）
+    If ParseIsKw(p, "byteptr") <> 0 Then ParseFieldPtrWTag = FIELDTY_PTR_PTRW
+    ' *WordPtr / *DWordPtr など、TypeDef X = *T の別名を指すメンバも要素はポインタ幅（RGBALib の CommandLineW の table As *WordPtr）
+    If ParseFieldPtrWTag = 0 Then
+        If ParseFieldIsPtrAlias(p) Then ParseFieldPtrWTag = FIELDTY_PTR_PTRW
+    End If
+    If ParseFieldPtrWTag = 0 Then ParseFieldPtrWTag = ParseFieldWidePtrTag(p)
+End Function
+
+' 今の語が TypeDef X = *T のデータポインタの別名なら true。読み進めない
+Function ParseFieldIsPtrAlias(p As *Parser) As boolean
+    Dim tname(SYM_NAME_LEN - 1) As Byte
+    Dim ast As *Ast, types As *TypeTable
+    Dim save As Long, k As Long
+    ParseFieldIsPtrAlias = false
+    If ParseTokKind(p) <> TK_IDENT Then Exit Function
+    save = p->pos
+    If Not ParseCopyIdent(p, VarPtr(tname)) Then p->pos = save : Exit Function
+    p->pos = save
+    ast = p->ast
+    types = ast->types
+    k = TyFind(types, VarPtr(tname))
+    If k < 0 Then Exit Function
+    If TyIsFnPtr(types, k) <> 0 Then Exit Function
+    If types->typePtrAt[k] > 0 Then ParseFieldIsPtrAlias = true
+End Function
+
+' *Int64 / *QWord（字句解析が *Long / *DWord に読み替えた語）なら FIELDTY_PTR_I64 / FIELDTY_PTR_U64、違えば 0。読み進めない
+Function ParseFieldWidePtrTag(p As *Parser) As Long
+    Dim w As Long
+    ParseFieldWidePtrTag = 0
+    w = ParseTakeWide(p)
+    If w = LEX_WIDE_I64 Then ParseFieldWidePtrTag = FIELDTY_PTR_I64
+    If w = LEX_WIDE_U64 Then ParseFieldWidePtrTag = FIELDTY_PTR_U64
+End Function
+
+' name(n) / name[n] の要素数（n+1）。無ければ 1
+' 戻り値 true : 正常終了  false : エラーあり
+Function ParseFieldCount(p As *Parser, ByRef count As Long) As boolean
+    Dim closeTk As Long
+    ParseFieldCount = true
+    count = 1
+    If ParseTokKind(p) = TK_LBRACK Then closeTk = TK_RBRACK Else closeTk = TK_RPAREN
+    If ParseTokKind(p) <> TK_LPAREN And closeTk = TK_RPAREN Then Exit Function
+    p->pos = p->pos + 1
+    ParseFieldCount = false
+    If ParseFieldDims(p, count) Then ParseFieldCount = ParseExpect(p, closeTk)
+End Function
+
+' [n] / [n, m, ...] の要素数（(n+1) * (m+1) * ...）。count は 1 で始める。
+' 2 次元以上のメンバは大きさだけ取る（AB 4.24 の CA_Paired[1, 2] As T など）
+' 戻り値 true : 正常終了  false : エラーあり
+Function ParseFieldDims(p As *Parser, ByRef count As Long) As boolean
+    ParseFieldDims = ParseFieldDimOne(p, count)
+    While ParseFieldDims And ParseTokKind(p) = TK_COMMA
+        p->pos = p->pos + 1
+        ParseFieldDims = ParseFieldDimOne(p, count)
+    Wend
+End Function
+
+Function ParseFieldDimOne(p As *Parser, ByRef count As Long) As boolean
+    Dim v As Long
+    ParseFieldDimOne = ParseConstIntExpr(p, v)
+    If ParseFieldDimOne Then count = count * (v + 1)
+End Function

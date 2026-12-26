@@ -1,0 +1,138 @@
+' AstLowerBinop - 文字列の連結と、二項演算の振り分け
+
+' 文字列連結（+ / &）。1=処理済み, 0=非文字列, -1=エラー
+Function LowExprBinopCat(ctx As *LowerCtx, idx As Long) As Long
+    Dim nodes As *AstNode
+    Dim ast As *Ast
+    Dim list As *IrList
+    Dim lab As Long
+
+    LowExprBinopCat = 0
+    ast = ctx->ast
+    list = ctx->list
+    nodes = ast->nodes
+    If LowIsStringExpr(ctx, nodes[idx].left) = 0 And LowIsStringExpr(ctx, nodes[idx].right) = 0 Then Exit Function
+    If LowIsLitPtr(ctx, idx) <> 0 Then Exit Function
+    LowExprBinopCat = -1
+    If Not LowCatTyOk(ctx, idx) Then Exit Function
+    lab = LowEnsureRtCat(ctx)
+    If LowExpr(ctx, nodes[idx].left) = 0 Then Exit Function
+    If LowStrArgToStr(ctx, nodes[idx].left) = 0 Then Exit Function
+    IrEmit(list, OP_PUSH_RAX, 0, 0)
+    If LowExpr(ctx, nodes[idx].right) = 0 Then Exit Function
+    If LowStrArgToStr(ctx, nodes[idx].right) = 0 Then Exit Function
+    IrEmit(list, OP_MOV_RDX_RAX, 0, 0)
+    IrEmit(list, OP_POP_RCX, 0, 0)
+    LowEmitCallLab2(list, lab)
+    LowExprBinopCat = 1
+End Function
+
+' 左辺を積んだまま右辺の API を呼ぶと x64 の 16 バイト境界が崩れる
+Sub LowEmitBinHold(list As *IrList)
+    IrEmit(list, OP_PUSH_RAX, 0, 0)
+    If TyIs32() <> 0 Then Exit Sub
+    IrEmit(list, OP_SUB_RSP, 8, 0)
+End Sub
+
+Sub LowEmitBinTake(list As *IrList)
+    If TyIs32() = 0 Then IrEmit(list, OP_ADD_RSP, 8, 0)
+    IrEmit(list, OP_POP_RCX, 0, 0)
+End Sub
+
+' 加減乗算・ビット演算
+Function LowExprBinopArith(ctx As *LowerCtx, idx As Long, op As Long, fty As Long) As Long
+    Dim nodes As *AstNode
+    Dim ast As *Ast
+    Dim list As *IrList
+
+    LowExprBinopArith = 0
+    ast = ctx->ast
+    list = ctx->list
+    nodes = ast->nodes
+    ' Single は Double で計算して Single へ戻す
+    If (fty = TY_DOUBLE Or fty = TY_SINGLE) And (op = BOP_ADD Or op = BOP_MUL Or op = BOP_SUB) Then
+        If LowExpr(ctx, nodes[idx].left) = 0 Then Exit Function
+        LowEmitCvtExprToDouble(ctx, nodes[idx].left)
+        LowEmitPushOperand(list, TY_DOUBLE)
+        If LowExpr(ctx, nodes[idx].right) = 0 Then Exit Function
+        LowEmitCvtExprToDouble(ctx, nodes[idx].right)
+        LowEmitPopOperand(list, TY_DOUBLE)
+        If op = BOP_ADD Then
+            IrEmit(list, OP_ADD_SD, 0, 0)
+        ElseIf op = BOP_SUB Then
+            IrEmit(list, OP_SUB_SD, 0, 0)
+        Else
+            IrEmit(list, OP_MUL_SD, 0, 0)
+        End If
+        If fty = TY_SINGLE Then IrEmit(list, OP_CVT_SD_TO_SS, 0, 0)
+        LowExprBinopArith = 1
+        Exit Function
+    End If
+    If LowExpr(ctx, nodes[idx].left) = 0 Then Exit Function
+    LowEmitCvtToLongIfNeeded(ctx, nodes[idx].left, TY_LONG)
+    LowEmitBinHold(list)
+    If LowExpr(ctx, nodes[idx].right) = 0 Then Exit Function
+    LowEmitCvtToLongIfNeeded(ctx, nodes[idx].right, TY_LONG)
+    LowEmitBinTake(list)
+    If op = BOP_ADD Then
+        IrEmit(list, OP_ADD_EAX_ECX, 0, 0)
+    ElseIf op = BOP_SUB Then
+        IrEmit(list, OP_XCHG_RAX_RCX, 0, 0)
+        IrEmit(list, OP_SUB_EAX_ECX, 0, 0)
+    ElseIf op = BOP_MUL Then
+        IrEmit(list, OP_IMUL_EAX_ECX, 0, 0)
+    ElseIf op = BOP_AND Then
+        IrEmit(list, OP_AND_EAX_ECX, 0, 0)
+    ElseIf op = BOP_XOR Then
+        IrEmit(list, OP_XOR_EAX_ECX, 0, 0)
+    Else
+        IrEmit(list, OP_OR_EAX_ECX, 0, 0)
+    End If
+    LowExprBinopArith = 1
+End Function
+
+Function LowExprBinop(ctx As *LowerCtx, idx As Long) As Long
+    Dim stackPad(LOW_STACK_PAD - 1) As Byte
+    Dim nodes As *AstNode
+    Dim ast As *Ast
+    Dim op As Long
+    Dim r As Long
+    Dim fty As Long
+
+    LowExprBinop = 0
+    ast = ctx->ast
+    nodes = ast->nodes
+
+    op = nodes[idx].num
+    If Not LowBinopTyOk(ctx, idx, op) Then Exit Function
+    fty = LowPromoteType(LowExprType(ctx, nodes[idx].left), LowExprType(ctx, nodes[idx].right))
+    If op = BOP_ADD Or op = BOP_CAT Then
+        r = LowExprBinopCat(ctx, idx)
+        If r <> 0 Then
+            If r > 0 Then LowExprBinop = 1
+            Exit Function
+        End If
+    End If
+    If LowPtrArithUse(ctx, idx) <> 0 Then
+        LowExprBinop = LowExprBinopPtr(ctx, idx, op)
+        Exit Function
+    End If
+    If LowBinopWide(ctx, idx) <> 0 Then
+        LowExprBinop = LowExprBinopWide(ctx, idx, op)
+        Exit Function
+    End If
+    If op = BOP_ADD Or op = BOP_MUL Or op = BOP_AND Or op = BOP_OR Or op = BOP_SUB Or op = BOP_XOR Then
+        LowExprBinop = LowExprBinopArith(ctx, idx, op, fty)
+        Exit Function
+    End If
+    If op = BOP_IDIV Or op = BOP_DIV Or op = BOP_MOD Or op = BOP_SHL Or op = BOP_SHR Or op = BOP_POW Then
+        LowExprBinop = LowExprBinopDiv(ctx, idx, op, fty)
+        Exit Function
+    End If
+    If op = BOP_EQ Or op = BOP_NE Or op = BOP_LT Or op = BOP_LE Or op = BOP_GT Or op = BOP_GE Then
+        LowExprBinop = LowExprBinopCmp(ctx, idx, op, fty)
+        Exit Function
+    End If
+    LowPrintErr("error: " + Tr1$(1045, "unsupported binop {0}", Str$(op)))
+    ctx->err = 1
+End Function

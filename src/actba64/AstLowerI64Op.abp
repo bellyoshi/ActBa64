@@ -1,0 +1,183 @@
+' AstLowerI64Op - Int64 / QWord の演算と比較
+
+' 式を評価して 64bit に広げる
+Function LowEmitWideExpr(ctx As *LowerCtx, e As Long) As Long
+    LowEmitWideExpr = 0
+    If LowExpr(ctx, e) = 0 Then Exit Function
+    LowEmitCvtToWide(ctx, e)
+    LowEmitWideExpr = 1
+End Function
+
+' 64bit の二項演算。rcx = 左辺、rax = 右辺にしてから演算する
+Function LowExprBinopWide(ctx As *LowerCtx, idx As Long, op As Long) As Long
+    Dim ast As *Ast
+    Dim nodes As *AstNode
+    Dim list As *IrList
+    LowExprBinopWide = 0
+    ast = ctx->ast
+    nodes = ast->nodes
+    list = ctx->list
+    If TyIs32() <> 0 Then
+        LowExprBinopWide = LowExprBinopW32(ctx, idx, op)
+        Exit Function
+    End If
+    If LowEmitWideExpr(ctx, nodes[idx].left) = 0 Then Exit Function
+    LowEmitBinHold(list)
+    If op = BOP_SHL Or op = BOP_SHR Then
+        If LowExpr(ctx, nodes[idx].right) = 0 Then Exit Function
+        LowEmitCvtToLongIfNeeded(ctx, nodes[idx].right, TY_LONG)
+    Else
+        If LowEmitWideExpr(ctx, nodes[idx].right) = 0 Then Exit Function
+    End If
+    LowEmitBinTake(list)
+    If LowWideOpUnsigned(ctx, idx, op) <> 0 And (op = BOP_IDIV Or op = BOP_MOD Or op = BOP_SHR) Then
+        IrEmit(list, OP_XCHG_RAX_RCX, 0, 0)
+        LowEmitWideUnsigned(list, op)
+    Else
+        LowEmitWideOp(list, op)
+    End If
+    LowExprBinopWide = 1
+End Function
+
+' 符号なしの \ Mod >>（rax = 左辺、rcx = 右辺）
+Sub LowEmitWideUnsigned(list As *IrList, op As Long)
+    If op = BOP_SHR Then IrEmit(list, OP_SHR_RAX_CL, 0, 0)
+    If op = BOP_IDIV Or op = BOP_MOD Then IrEmit(list, OP_DIV_RCX, 0, 0)
+    If op = BOP_MOD Then IrEmit(list, OP_MOV_RAX_RDX, 0, 0)
+End Sub
+
+Sub LowEmitWideOp(list As *IrList, op As Long)
+    If op = BOP_ADD Then
+        IrEmit(list, OP_ADD_RAX_RCX, 0, 0)
+    ElseIf op = BOP_MUL Then
+        IrEmit(list, OP_IMUL_RAX_RCX, 0, 0)
+    ElseIf op = BOP_AND Then
+        IrEmit(list, OP_AND_RAX_RCX, 0, 0)
+    ElseIf op = BOP_OR Then
+        IrEmit(list, OP_OR_RAX_RCX, 0, 0)
+    ElseIf op = BOP_XOR Then
+        IrEmit(list, OP_XOR_RAX_RCX, 0, 0)
+    Else
+        ' 引き算・割り算・シフトは rax = 左辺、rcx = 右辺
+        IrEmit(list, OP_XCHG_RAX_RCX, 0, 0)
+        LowEmitWideOrdered(list, op)
+    End If
+End Sub
+
+Sub LowEmitWideOrdered(list As *IrList, op As Long)
+    If op = BOP_SUB Then IrEmit(list, OP_SUB_RAX_RCX, 0, 0)
+    If op = BOP_SHL Then IrEmit(list, OP_SHL_RAX_CL, 0, 0)
+    If op = BOP_SHR Then IrEmit(list, OP_SAR_RAX_CL, 0, 0)
+    If op = BOP_IDIV Or op = BOP_MOD Then IrEmit(list, OP_IDIV_RCX, 0, 0)
+    If op = BOP_MOD Then IrEmit(list, OP_MOV_RAX_RDX, 0, 0)
+End Sub
+
+' 符号なしとして読める整数の式: QWord、DWord、整数のリテラル（Int64 のリテラルは非負のときだけ）
+Function LowExprUnsignedW(ctx As *LowerCtx, e As Long) As Long
+    Dim ast As *Ast
+    Dim nodes As *AstNode
+    LowExprUnsignedW = 1
+    If LowExprWide(ctx, e) = LOW_PTI_U64 Then Exit Function
+    If LowExprIsU32(ctx, e) <> 0 Then Exit Function
+    If LowWideIsIntLit(ctx, e) <> 0 Then
+        ast = ctx->ast
+        nodes = ast->nodes
+        If nodes[e].extra <> AST_NUM_EXTRA_I64 Then Exit Function
+        If nodes[e].left >= 0 Then Exit Function
+        ' ソースに書いた &H8000000000000000 は正の数（AB 4.24 と同じ）。畳んだ負の数（-3000000000）は符号つき
+        If nodes[e].right = AST_NUM_RAW64 Then Exit Function
+    End If
+    LowExprUnsignedW = 0
+End Function
+
+' 64bit の演算を符号なしでするなら 1（AB 4.20 と同じく、両辺とも符号なしのとき）。>> は左辺が QWord のとき
+Function LowWideOpUnsigned(ctx As *LowerCtx, idx As Long, op As Long) As Long
+    Dim ast As *Ast
+    Dim nodes As *AstNode
+    ast = ctx->ast
+    nodes = ast->nodes
+    LowWideOpUnsigned = 0
+    If op = BOP_SHR Then
+        If LowExprWide(ctx, nodes[idx].left) = LOW_PTI_U64 Then LowWideOpUnsigned = 1
+        Exit Function
+    End If
+    If LowExprUnsignedW(ctx, nodes[idx].left) = 0 Then Exit Function
+    LowWideOpUnsigned = LowExprUnsignedW(ctx, nodes[idx].right)
+End Function
+
+' 64bit の比較: rcx = 左辺、rax = 右辺で cmp rcx, rax
+Function LowEmitWideCmp(ctx As *LowerCtx, idx As Long) As Long
+    Dim ast As *Ast
+    Dim nodes As *AstNode
+    Dim list As *IrList
+    LowEmitWideCmp = 0
+    ast = ctx->ast
+    nodes = ast->nodes
+    list = ctx->list
+    If TyIs32() <> 0 Then
+        LowEmitWideCmp = LowEmitWideCmpW32(ctx, idx)
+        Exit Function
+    End If
+    If LowEmitWideExpr(ctx, nodes[idx].left) = 0 Then Exit Function
+    LowEmitBinHold(list)
+    If LowEmitWideExpr(ctx, nodes[idx].right) = 0 Then Exit Function
+    LowEmitBinTake(list)
+    IrEmit(list, OP_CMP_RCX_RAX, 0, 0)
+    LowEmitWideCmp = 1
+End Function
+
+Function LowExprUnaryWide(ctx As *LowerCtx, idx As Long) As Long
+    Dim ast As *Ast
+    Dim nodes As *AstNode
+    LowExprUnaryWide = 0
+    ast = ctx->ast
+    nodes = ast->nodes
+    If LowEmitWideExpr(ctx, nodes[idx].left) = 0 Then Exit Function
+    If TyIs32() <> 0 Then
+        If nodes[idx].num = UOP_NEG Then IrEmit(ctx->list, OP_W32_NEG, 0, 0)
+        If nodes[idx].num = UOP_NOT Then IrEmit(ctx->list, OP_W32_NOT, 0, 0)
+        LowExprUnaryWide = 1
+        Exit Function
+    End If
+    If nodes[idx].num = UOP_NEG Then IrEmit(ctx->list, OP_NEG_RAX, 0, 0)
+    If nodes[idx].num = UOP_NOT Then IrEmit(ctx->list, OP_NOT_RAX, 0, 0)
+    LowExprUnaryWide = 1
+End Function
+
+' Function の flags から戻り値の変数の typeIdx（Int64 / QWord の印、無ければ -1）
+Function LowFuncRetTi(flags As Long) As Long
+    LowFuncRetTi = -1
+    If (flags And AST_FUNC_RET_I64) <> 0 Then LowFuncRetTi = LOW_PTI_I64
+    If (flags And AST_FUNC_RET_U64) <> 0 Then LowFuncRetTi = LOW_PTI_U64
+    If (flags And AST_FUNC_RET_PTR) <> 0 Then LowFuncRetTi = LOW_PTI_VOID
+    If (flags And AST_FUNC_RET_PTRW) <> 0 Then LowFuncRetTi = LOW_PTI_PW
+    If (flags And AST_FUNC_RET_I16) <> 0 Then LowFuncRetTi = LOW_PTI_S16
+    If (flags And AST_FUNC_RET_U32) <> 0 Then LowFuncRetTi = LOW_PTI_U32
+    If (flags And AST_FUNC_RET_U16) <> 0 Then LowFuncRetTi = LOW_PTI_I16
+End Function
+
+Function LowTiWide(ti As Long) As Long
+    LowTiWide = 0
+    If ti = LOW_PTI_I64 Or ti = LOW_PTI_U64 Then LowTiWide = ti
+End Function
+
+Function LowVarWide(ctx As *LowerCtx, idx As Long) As Long
+    Dim name(SYM_NAME_LEN - 1) As Byte
+    Dim vOff As Long, vTy As Long, vTi As Long, vByRef As Long, vGlob As Long
+    LowVarWide = 0
+    AstCopyName(ctx->ast, idx, VarPtr(name))
+    If Not LowLookupVar(ctx, VarPtr(name), VarPtr(vOff), VarPtr(vTy), VarPtr(vTi), VarPtr(vByRef), VarPtr(vGlob)) Then
+        LowVarWide = LowConstWide(ctx, VarPtr(name))
+        Exit Function
+    End If
+    If vTy = TY_LONG Then LowVarWide = LowTiWide(vTi)
+End Function
+
+Function LowMemberWide(ctx As *LowerCtx, idx As Long) As Long
+    Dim ft As Long
+    LowMemberWide = 0
+    If LowMemberIsArr(ctx, idx) <> 0 Then Exit Function
+    ft = LowMemberFieldTy(ctx, idx)
+    If ft = FIELDTY_INT64 Then LowMemberWide = LOW_PTI_I64
+    If ft = FIELDTY_QWORD Then LowMemberWide = LOW_PTI_U64
+End Function
