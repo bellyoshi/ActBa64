@@ -17,17 +17,29 @@
 
 TypeDef D3DCOLOR = DWord
 
-Type DEFAULTVERTEX2D
-	x As Single
-	y As Single
-	z As Single
-	rhw As Single
-	dwColor As DWord
-	tu As Single
-	tv As Single
+' 四角形の角。位置は NDC（画面の左上が (-1, 1)、右下が (1, -1)）
+Type DX2DVERTEX
+	ndcX As Single
+	ndcY As Single
+	color As DWord
+	u As Single
+	v As Single
 End Type
 
-Const DX_IMG2D_STRIDE = 28
+' 描く四角形。位置と大きさは画面のピクセル、テクスチャの範囲は 0～1
+Type DX2DSPRITE
+	left As Single
+	top As Single
+	width As Single
+	height As Single
+	u0 As Single
+	v0 As Single
+	u1 As Single
+	v1 As Single
+	color As DWord
+End Type
+
+Const DX_IMG2D_STRIDE = 20
 
 Dim g_img2dState As Long        ' 0: まだ作っていない、1: 作った、-1: 作れなかった
 Dim g_img2dVS As *ID3D11VertexShader
@@ -45,22 +57,16 @@ Dim g_img2dWhite As *ID3D11ShaderResourceView
 ' 描画
 '--------------------------------------
 
-' 画面のピクセル座標の頂点 pv[j] を NDC にして pq[i] に入れる
-Sub DxImg2dVtxNdc(pv As *DEFAULTVERTEX2D, j As Long, pq As *DEFAULTVERTEX2D, i As Long)
-	pq[i].x = pv[j].x * 2 / g_vpW - 1
-	pq[i].y = 1 - pv[j].y * 2 / g_vpH
-	pq[i].dwColor = pv[j].dwColor
-	pq[i].tu = pv[j].tu
-	pq[i].tv = pv[j].tv
-End Sub
-
-' AB 4.20 の TRIANGLEFAN の順（左上・右上・右下・左下）を TRIANGLESTRIP の順（左上・右上・左下・右下）に直す。
-' i Xor (i >> 1) で 0, 1, 3, 2 になる
-Sub DxImg2dToNdc(pv As *DEFAULTVERTEX2D, pq As *DEFAULTVERTEX2D)
-	Dim i As Long
-	For i = 0 To 3
-		DxImg2dVtxNdc(pv, i Xor (i >> 1), pq, i)
-	Next
+' 四角形 sp の角 i。TRIANGLESTRIP の順で、i の下位ビットが右側、その上のビットが下側を表す
+Sub DxImg2dCorner(ByRef q As DX2DVERTEX, sp As *DX2DSPRITE, i As Long)
+	Dim px As Single, py As Single
+	px = sp->left : q.u = sp->u0
+	py = sp->top : q.v = sp->v0
+	If (i And 1) <> 0 Then px = px + sp->width : q.u = sp->u1
+	If (i And 2) <> 0 Then py = py + sp->height : q.v = sp->v1
+	q.ndcX = px * 2 / g_vpW - 1
+	q.ndcY = 1 - py * 2 / g_vpH
+	q.color = sp->color
 End Sub
 
 Sub DxImg2dBindPs(pSRV As *ID3D11ShaderResourceView)
@@ -81,11 +87,13 @@ Sub DxImg2dBind(pSRV As *ID3D11ShaderResourceView)
 	DxImg2dBindPs(pSRV)
 End Sub
 
-' 4 頂点の四角形を描き、AB 4.20 と同じく描き終えたら半透明合成を止める
-Sub DxImg2dDraw(pSRV As *ID3D11ShaderResourceView, pv As *DEFAULTVERTEX2D)
-	Dim q[3] As DEFAULTVERTEX2D
+' 四角形 sp を描く。描き終えたら半透明合成と深度の設定を既定に戻す
+Sub DxImg2dDraw(pSRV As *ID3D11ShaderResourceView, sp As *DX2DSPRITE)
+	Dim q[3] As DX2DVERTEX, i As Long
 	If DxImg2dReady() = 0 Then Exit Sub
-	DxImg2dToNdc(pv, VarPtr(q[0]))
+	For i = 0 To 3
+		DxImg2dCorner(q[i], sp, i)
+	Next
 	g_pContext->UpdateSubresource(g_img2dVB, 0, 0, VarPtr(q[0]), 0, 0)
 	DxImg2dBind(pSRV)
 	' 2D は 3D の深度に関係なく上へ描く
@@ -95,84 +103,71 @@ Sub DxImg2dDraw(pSRV As *ID3D11ShaderResourceView, pv As *DEFAULTVERTEX2D)
 	g_pContext->OMSetDepthStencilState(0, 0)
 End Sub
 
+' 位置と色を決めて、テクスチャ全体を描く四角形にする
+Sub DxImg2dSprite(ByRef sp As DX2DSPRITE, x As Single, y As Single, w As Single, h As Single, color As DWord)
+	sp.left = x : sp.top = y
+	sp.width = w : sp.height = h
+	sp.u0 = 0 : sp.v0 = 0
+	sp.u1 = 1 : sp.v1 = 1
+	sp.color = color
+End Sub
+
 '--------------------------------------
-' 頂点バッファ2Dポリゴンモデルのクラス
+' CImage2D: 画像 1 枚。持つのはテクスチャとその大きさ、掛ける色だけで、角の位置は描くたびに計算する
 '--------------------------------------
 
 Class CImage2D
 	pTexView As *ID3D11ShaderResourceView
-	vertices[3] As DEFAULTVERTEX2D
-	TextureSize As SIZE
+	texW As Long
+	texH As Long
+	tint As DWord
 Public
 	Sub CImage2D()
-		Dim i As Long
-		For i = 0 To 3
-			vertices[i].z = 0
-			vertices[i].rhw = 1
-		Next
-		SetColor(&HFFFFFFFF)
 		pTexView = 0
-		TextureSize.cx = 0 : TextureSize.cy = 0
+		texW = 0 : texH = 0
+		tint = &HFFFFFFFF
 	End Sub
 
 	Sub ~CImage2D()
 		dx_ReleaseCom(pTexView)
 	End Sub
 
+	' 次の描画から画像に掛ける色
 	Sub SetColor(dwColor As D3DCOLOR)
-		vertices[0].dwColor = dwColor
-		vertices[1].dwColor = dwColor
-		vertices[2].dwColor = dwColor
-		vertices[3].dwColor = dwColor
+		tint = dwColor
 	End Sub
 
 	' BMP を読んでテクスチャにする。TransparentColor と同じ色の画素は透明（0 なら透明色なし）。成功すると 1
 	Function SetTexture(pFileName As BytePtr, TransparentColor As D3DCOLOR) As Long
-		Dim p As *DWord
-		SetTexture = 0
+		Dim pixels As *DWord, ok As Long
+		ok = 0
 		dx_ReleaseCom(pTexView)
-		If DxImg2dReady() = 0 Then Exit Function
-		p = DxImg2dLoadBmp(pFileName, TransparentColor, TextureSize.cx, TextureSize.cy)
-		If p = 0 Then Exit Function
-		SetTexture = DxImg2dMakeSrv(p, TextureSize.cx, TextureSize.cy, pTexView)
-		free(p)
+		If DxImg2dReady() <> 0 Then
+			pixels = DxImg2dLoadBmp(pFileName, TransparentColor, texW, texH)
+			If pixels <> 0 Then
+				ok = DxImg2dMakeSrv(pixels, texW, texH, pTexView)
+				free(pixels)
+			End If
+		End If
+		SetTexture = ok
 	End Function
 
-	Sub Img2dRect(x As Single, y As Single, width As Single, height As Single)
-		vertices[0].x = x
-		vertices[0].y = y
-		vertices[1].x = x + width
-		vertices[1].y = y
-		vertices[2].x = x + width
-		vertices[2].y = y + height
-		vertices[3].x = x
-		vertices[3].y = y + height
-	End Sub
-
-	Sub Img2dUV(u0 As Single, v0 As Single, u1 As Single, v1 As Single)
-		vertices[0].tu = u0
-		vertices[0].tv = v0
-		vertices[1].tu = u1
-		vertices[1].tv = v0
-		vertices[2].tu = u1
-		vertices[2].tv = v1
-		vertices[3].tu = u0
-		vertices[3].tv = v1
-	End Sub
-
+	' 画像の全体を、画面の (x, y) に width × height で描く
 	Sub Draw(x As Single, y As Single, width As Single, height As Single)
-		Img2dRect(x, y, width, height)
-		Img2dUV(0, 0, 1, 1)
-		DxImg2dDraw(pTexView, VarPtr(vertices[0]))
+		Dim sp As DX2DSPRITE
+		DxImg2dSprite(sp, x, y, width, height, tint)
+		DxImg2dDraw(pTexView, VarPtr(sp))
 	End Sub
 
+	' 画像の一部（ImageX, ImageY から ImageWidth × ImageHeight ピクセル）を描く
 	Sub DrawStretch(x As Single, y As Single, width As Single, height As Single, ImageX As Single, ImageY As Single, ImageWidth As Single, ImageHeight As Single)
-		Dim cx As Single, cy As Single
-		cx = TextureSize.cx : cy = TextureSize.cy
-		If cx <= 0 Then cx = 1
-		If cy <= 0 Then cy = 1
-		Img2dRect(x, y, width, height)
-		Img2dUV(ImageX / cx, ImageY / cy, (ImageX + ImageWidth) / cx, (ImageY + ImageHeight) / cy)
-		DxImg2dDraw(pTexView, VarPtr(vertices[0]))
+		Dim sp As DX2DSPRITE, du As Single, dv As Single
+		du = 1 : dv = 1
+		If texW > 0 Then du = du / texW
+		If texH > 0 Then dv = dv / texH
+		DxImg2dSprite(sp, x, y, width, height, tint)
+		sp.u0 = ImageX * du : sp.u1 = (ImageX + ImageWidth) * du
+		sp.v0 = ImageY * dv : sp.v1 = (ImageY + ImageHeight) * dv
+		DxImg2dDraw(pTexView, VarPtr(sp))
 	End Sub
 End Class
