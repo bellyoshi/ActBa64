@@ -1,6 +1,6 @@
 # コーディング規約
 
-ActBa64 のソース（主に `.abp` / `.sbp` / `.wbp`）向け。言語仕様は [language.md](./language.md)、ビルドは [build.md](./build.md)。
+ActBa64 のソース（主に `.abp` / `.sbp` / `.wbp`）向け。言語仕様は [language.md](./language.md)、ビルドは [build.md](./build.md)。サンプル（`src/actba64/samples`）は、今のところこの規約に沿わなくてよい。
 
 ## 1. ファイル行数
 
@@ -8,7 +8,7 @@ ActBa64 のソース（主に `.abp` / `.sbp` / `.wbp`）向け。言語仕様�
 |---|---|
 | **目標** | **できれば 400 行以下** |
 | **上限** | **最大 1000 行**（これを超えない） |
-| 対象 | `src/actba64`・`src/common`・`src/Include`・`src/projecteditor` の `.abp` / `.sbp` / `.wbp`。テスト・サンプルも同じ |
+| 対象 | `src/actba64`・`src/common`・`src/Include`・`src/projecteditor` の `.abp` / `.sbp` / `.wbp`。テストも同じ。サンプル（`src/actba64/samples`）は今のところ対象外 |
 | 超過時 | 機能単位でファイルを増やす。単一の巨大ファイルに足し続けない |
 
 新規ファイルは最初から 400 行以下を目指す。既存が 400 を超えていても、触る範囲で分割を進める。
