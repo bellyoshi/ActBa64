@@ -1,0 +1,86 @@
+' AstLowerMethCall - メソッドを呼ぶ命令（Virtual は vtable、ほかはラベル）
+
+' 戻り値 true : 正常終了  false : エラーあり
+' name を定義しているクラス（自分か継承元）。見つからなければ typeIdx のまま
+Function LowMethodDefTi(typeIdx As Long, name As *Byte) As Long
+    Dim acc As Long
+    LowMethodDefTi = AccMethOwner(typeIdx, name, acc)
+    If LowMethodDefTi < 0 Then LowMethodDefTi = typeIdx
+End Function
+
+' -actba32 の Virtual の呼び出し: This を ecx にも入れる（AB4 式の入口のメソッドが受ける。AstLowerVt）。
+' 呼ばれた側が外す大きさは分からない（AB4 式の入口は This 1 個分残す）ので、esp は LowEmitFpSave / LowEmitFpRest で戻す
+Sub LowEmitVirtEcx(list As *IrList)
+    If TyIs32() = 0 Then Exit Sub
+    IrEmit(list, OP_LOAD_RSP_RAX, 0, 0)
+    IrEmit(list, OP_MOV_RCX_RAX, 0, 0)
+End Sub
+
+' 節 idx のメソッドがクラス typeIdx の Virtual なら 1
+Function LowMethIsVirt(ctx As *LowerCtx, idx As Long, typeIdx As Long) As Long
+    LowMethIsVirt = 0
+    If LowMethVirtSlot(ctx, idx, typeIdx) >= 0 Then LowMethIsVirt = 1
+End Function
+
+' Virtual の呼び出しの前（引数を積む前）に esp を取っておく（-actba32 だけ）
+Sub LowEmitVirtSave(ctx As *LowerCtx, idx As Long, typeIdx As Long)
+    If LowMethIsVirt(ctx, idx, typeIdx) <> 0 Then LowEmitFpSave(ctx->list)
+End Sub
+
+Function LowExprCallMethodInvoke(ctx As *LowerCtx, idx As Long, typeIdx As Long, nArgs As Long, callBytes As Long) As boolean
+    LowExprCallMethodInvoke = false
+    If LowEmitMethCall(ctx, idx, typeIdx) = 0 Then Exit Function
+    LowEmitCallFinish(ctx->list, callBytes)
+    LowExprCallMethodInvoke = true
+End Function
+
+' Virtual なら vtable から、ほかはメソッドのラベルを呼ぶ。失敗 0
+Function LowEmitMethCall(ctx As *LowerCtx, idx As Long, typeIdx As Long) As Long
+    Dim slot As Long
+    LowEmitMethCall = 1
+    slot = LowMethVirtSlot(ctx, idx, typeIdx)
+    If slot >= 0 Then LowEmitVirtCall(ctx->list, slot) : Exit Function
+    LowEmitMethCall = LowEmitMethCallLab(ctx, idx, typeIdx)
+End Function
+
+' クラス typeIdx の Virtual のスロット。Virtual でなければ -1。中身の無い Virtual と同じ名前のメソッドを
+' クラス（か継承元）が本体つきで書いていれば、AB 4.24 と同じくその本体を直接呼ぶので -1
+Function LowMethVirtSlot(ctx As *LowerCtx, idx As Long, typeIdx As Long) As Long
+    Dim name(SYM_NAME_LEN - 1) As Byte
+    Dim buf(TEXT_LEN - 1) As Byte
+    AstCopyName(ctx->ast, idx, VarPtr(name))
+    LowMethVirtSlot = TyFindVirt(AccCtxTypes(ctx), typeIdx, VarPtr(name))
+    If LowMethVirtSlot < 0 Or VtIsUser(typeIdx) <> 0 Then Exit Function
+    If LowMethLab(ctx, idx, typeIdx, VarPtr(buf)) >= 0 Then LowMethVirtSlot = -1
+End Function
+
+' COM / Virtual: call [ [*this] + slot*8 ]
+Sub LowEmitVirtCall(list As *IrList, slot As Long)
+    LowEmitVirtEcx(list)
+    IrEmit(list, OP_LOAD_PTR, 0, 0)
+    If slot <> 0 Then IrEmit(list, OP_ADD_RAX_IMM, slot * TyPtrSize(), 0)
+    IrEmit(list, OP_LOAD_PTR, 0, 0)
+    ' COM のメソッド（XAudio2 の SetVolume など）は Single / Double を xmm で受け取る。Declare と同じく写しておく
+    LowEmitApiXmm(list, 4)
+    IrEmit(list, OP_CALL_RAX, 0, 0)
+    LowEmitFpRest(list, 0)
+End Sub
+
+' 継承元で定義したメソッドは、定義したクラスの名前で呼ぶ。見つからなければエラーで 0
+Function LowEmitMethCallLab(ctx As *LowerCtx, idx As Long, typeIdx As Long) As Long
+    Dim buf(TEXT_LEN - 1) As Byte
+    Dim lab As Long
+    LowEmitMethCallLab = 0
+    lab = LowMethLab(ctx, idx, typeIdx, VarPtr(buf))
+    If lab < 0 Then LowerDiagError(ctx, idx, Tr1$(1039, "unknown method '{0}'", MakeStr(VarPtr(buf)))) : Exit Function
+    IrEmit(ctx->list, OP_CALL_LAB, lab, 0)
+    LowEmitMethCallLab = 1
+End Function
+
+' メソッド idx のラベル（マングルした名前を buf へ）。無ければ -1
+Function LowMethLab(ctx As *LowerCtx, idx As Long, typeIdx As Long, buf As *Byte) As Long
+    Dim name(SYM_NAME_LEN - 1) As Byte
+    AstCopyName(ctx->ast, idx, VarPtr(name))
+    LowAddrOfMangle(ctx, typeIdx, VarPtr(name), buf)
+    LowMethLab = LowFindFunc(ctx, buf)
+End Function
