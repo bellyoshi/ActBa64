@@ -1,0 +1,192 @@
+' AstLowerFuncBody - 関数の本体、Main、実行時ルーチンを順に出す
+
+' 戻り値 true : 正常終了  false : エラーあり
+Function AstToIrEmitFuncFinish(ctx As *LowerCtx, stmt As Long, retBuf As *Byte, leaveArgCount As Long) As boolean
+    AstToIrEmitFuncFinish = false
+    If Not LowFuncBodyRun(ctx, stmt) Then Exit Function
+    IrEmit(ctx->list, OP_LABEL, g_funcEndLab, 0)
+    LowEmitLocalClassDtors(ctx)
+    If Not LowFuncRetEmit(ctx, stmt, retBuf) Then Exit Function
+    LowFuncLeave(ctx, stmt, leaveArgCount)
+    retBuf[0] = 0
+    AstToIrEmitFuncFinish = true
+End Function
+
+' 本体を下ろす。前からのエラーは残し、本体のエラーは足す。LnPrepare に失敗したら false
+Function LowFuncBodyRun(ctx As *LowerCtx, stmt As Long) As boolean
+    Dim savedErr As Long
+    LowFuncBodyRun = false
+    savedErr = ctx->err
+    ctx->err = 0
+    If LnPrepare(ctx, LowNodeRight(ctx, stmt)) = 0 Then Exit Function
+    If AstToIrEmitFuncBody(ctx, stmt) = 0 Then LowFuncCodegenErr(ctx, stmt)
+    LowErrMerge(ctx, savedErr)
+    LowFuncBodyRun = true
+End Function
+
+' 本体が失敗したのにエラーを出していなければ、関数の名前でエラーにする
+Sub LowFuncCodegenErr(ctx As *LowerCtx, stmt As Long)
+    Dim namePtr(SYM_NAME_LEN - 1) As Byte
+    If ctx->err <> 0 Then Exit Sub
+    AstCopyName(ctx->ast, stmt, VarPtr(namePtr))
+    LowerDiagError(ctx, stmt, Tr1$(1034, "codegen in function '{0}'", MakeStr(VarPtr(namePtr))))
+End Sub
+
+' 今のエラーがあれば 1、無ければ前の savedErr に戻す
+Sub LowErrMerge(ctx As *LowerCtx, savedErr As Long)
+    If ctx->err <> 0 Then ctx->err = 1
+    If ctx->err = 0 Then ctx->err = savedErr
+End Sub
+
+' エピローグでは Collect しない。入れ子の Mid$ / Lower$ 終了時に
+' 呼び出し元の String が conservative 漏れで解放されるのを防ぐ。
+Function LowFuncRetEmit(ctx As *LowerCtx, stmt As Long, retBuf As *Byte) As boolean
+    Dim pi As Long
+    LowFuncRetEmit = true
+    If retBuf[0] = 0 Then Exit Function
+    pi = LowFindSym(ctx, retBuf)
+    LowFuncRetEmit = false
+    If pi < 0 Then Exit Function
+    LowFuncRetLoad(ctx, stmt, pi)
+    LowFuncRetEmit = true
+End Function
+
+' Function ... As Integer は下位 2 バイトを符号で広げて返す
+Sub LowFuncRetLoad(ctx As *LowerCtx, stmt As Long, pi As Long)
+    Dim offs As *Long
+    Dim nodes As *AstNode
+    offs = ctx->offs
+    nodes = LowAstNodes(ctx)
+    LowEmitFuncRet(ctx->list, offs[pi], LowFuncRetMoveTy(nodes[stmt].extra, nodes[stmt].num))
+    If (nodes[stmt].num And AST_FUNC_RET_I16) <> 0 Then IrEmit(ctx->list, OP_MOVSX_EAX_AX, 0, 0)
+End Sub
+
+' Function 名前 cdecl(...) は呼んだ側が引数を片付ける（-actba32 は ret だけ）
+Sub LowFuncLeave(ctx As *LowerCtx, stmt As Long, leaveArgCount As Long)
+    Dim nodes As *AstNode
+    nodes = LowAstNodes(ctx)
+    If (nodes[stmt].num And AST_DECL_CDECL) <> 0 Then leaveArgCount = 0
+    LowEmitLeaveBytes(ctx->list, leaveArgCount)
+    LowEmitThisCallEntry(ctx)
+    LowFixFrame(ctx)
+    DbgFuncEnd(ctx)
+    ctx->inFunc = 0
+    g_funcEndLab = -1
+End Sub
+
+' 戻り値 true : 正常終了  false : エラーあり
+Function AstToIrEmitFuncs(ctx As *LowerCtx, prog As Long) As boolean
+    Dim nodes As *AstNode
+    Dim ast As *Ast
+    Dim stmt As Long
+
+    AstToIrEmitFuncs = false
+    ast = ctx->ast
+    nodes = ast->nodes
+    stmt = nodes[prog].left
+    While stmt >= 0
+        If nodes[stmt].kind = AST_FUNC Then
+            If Not AstToIrEmitFuncTry(ctx, stmt) Then Exit Function
+        End If
+        stmt = nodes[stmt].nxt
+    Wend
+    UnBeginMain()
+    AstToIrEmitFuncs = true
+End Function
+
+' 手続きを 1 つ作る。本体で失敗したら覚えて空の本体で作り直す（AstLowerUnused）
+Function AstToIrEmitFuncTry(ctx As *LowerCtx, stmt As Long) As boolean
+    Dim d0 As Long
+    Dim ir0 As Long
+    Dim err0 As Long
+    Dim list As *IrList
+    list = ctx->list
+    d0 = DiagCount()
+    ir0 = list->count
+    err0 = ctx->err
+    ctx->err = 0
+    UnBegin(ctx, stmt)
+    AstToIrEmitFuncTry = AstToIrEmitFuncOnce(ctx, stmt)
+    If Not AstToIrEmitFuncTry Or ctx->err <> 0 Then
+        UnNoteFail(d0)
+        list->count = ir0
+        ctx->err = 0
+        UnEnd()
+        AstToIrEmitFuncTry = AstToIrEmitFuncStub(ctx, stmt)
+    End If
+    UnEnd()
+    If err0 <> 0 Then ctx->err = err0
+End Function
+
+Function AstToIrEmitFuncOnce(ctx As *LowerCtx, stmt As Long) As boolean
+    Dim retBuf(SYM_NAME_LEN - 1) As Byte
+    Dim leaveArgCount As Long
+    AstToIrEmitFuncOnce = false
+    leaveArgCount = AstToIrEmitFuncSetup(ctx, stmt, VarPtr(retBuf))
+    If leaveArgCount < 0 Then Exit Function
+    AstToIrEmitFuncOnce = AstToIrEmitFuncFinish(ctx, stmt, VarPtr(retBuf), leaveArgCount)
+End Function
+
+' 本体の無い手続きとして作る（呼ばれない失敗した手続きの代わり）
+Function AstToIrEmitFuncStubGo(ctx As *LowerCtx, stmt As Long) As boolean
+    Dim nodes As *AstNode
+    Dim body As Long
+    nodes = AccCtxNodes(ctx)
+    body = nodes[stmt].right
+    nodes[stmt].right = -1
+    AstToIrEmitFuncStubGo = AstToIrEmitFuncOnce(ctx, stmt)
+    nodes = AccCtxNodes(ctx)
+    nodes[stmt].right = body
+End Function
+
+' 基底・メンバ Class の ctor/dtor 呼び出しも出さない（同じ診断を二度出さない）
+Function AstToIrEmitFuncStub(ctx As *LowerCtx, stmt As Long) As boolean
+    g_lowStub = 1
+    AstToIrEmitFuncStub = AstToIrEmitFuncStubGo(ctx, stmt)
+    g_lowStub = 0
+End Function
+
+' 戻り値 true : 正常終了  false : エラーあり
+Function AstToIrEmitFuncBody(ctx As *LowerCtx, stmt As Long) As Long
+    AstToIrEmitFuncBody = LowEmitVtBody(ctx, stmt)
+    If AstToIrEmitFuncBody < 0 Then AstToIrEmitFuncBody = AstToIrEmitFuncBodyStd(ctx, stmt)
+End Function
+
+Function AstToIrEmitFuncBodyStd(ctx As *LowerCtx, stmt As Long) As Long
+    Dim nodes As *AstNode
+    AstToIrEmitFuncBodyStd = 0
+    nodes = AccCtxNodes(ctx)
+    If LowEmitMemCd(ctx, stmt, 0) = 0 Then Exit Function
+    If LowStmtList(ctx, nodes[stmt].right) = 0 Then Exit Function
+    If LowEmitMemCd(ctx, stmt, 1) = 0 Then Exit Function
+    AstToIrEmitFuncBodyStd = 1
+End Function
+
+Function AstToIrEmitMain(ctx As *LowerCtx, prog As Long, labMain As Long) As Long
+    AstToIrEmitMain = 0
+    g_lowClassTi = -1
+    ' main: module Dims are globals; frame only needs temps (16-byte aligned)
+    LowEmitMainOpen(ctx, labMain)
+    If LowEmitModBody(ctx, prog) = 0 Then Exit Function
+    LowEmitMainClose(ctx)
+    AstToIrEmitMain = 1
+End Function
+
+Sub AstToIrEmitRt(ctx As *LowerCtx)
+    g_irSrcLine = 0
+    LowEmitRtCatBody(ctx)
+    LowEmitRtMidBody(ctx)
+    LowEmitRtStrBody(ctx)
+    LowEmitRtPrintBody(ctx)
+    LowEmitRtInput(ctx)
+    LowEmitRtValBody(ctx)
+    LowEmitRtValDoubleBody(ctx)
+    LowEmitRtMakeStrBody(ctx)
+    LowEmitRtStrCmpBody(ctx)
+    LowEmitRtStrHeapAllocBody(ctx)
+    LowEmitRtStrGcPreciseBody(ctx)
+    LowEmitRtStrGcConsBody(ctx)
+    LowEmitRtStrCollectBody(ctx)
+    LowEmitRtStrGcStubs(ctx)
+    LxEmitCbThunks(ctx)
+End Sub

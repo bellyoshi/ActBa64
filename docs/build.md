@@ -85,14 +85,16 @@ cd src\actba64
 使い方:
 
 ```text
-actba64 <src.abp|.pj> [-actba32] [-X] [-debug] [-sjis] [-pN88] [-pAB2] [-o <out>]
+actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-X] [-debug] [-sjis] [-pN88] [-pAB2] [-o <out>]
 ```
 
-`-pN88` は N88-BASIC のソースを読む（行番号は省略可）（[language.md §1.7](./language.md#pn88)）。`-pAB2` は ActiveBasic 2.62 のソースを読む（`ParserAB2*` と `Include\AB2`）（[language.md §1.8](./language.md#pab2)）。`-X` は呼ばれない関数を消して exe を小さくする（下の「呼ばれない関数を消す」と同じ解析を Windows の出力にも使う。Hello World は 144KB → 9KB）。PE の `.data`（大域変数）は中身が全部 0 なので、ファイルには持たない（BSS。`IMAGE_SCN_CNT_UNINITIALIZED_DATA`、ローダーが 0 で埋める）。
+`-pN88` は N88-BASIC のソースを読む（行番号は省略可）（[language.md §1.7](./language.md#pn88)）。`-pAB2` は ActiveBasic 2.62 のソースを読む（`ParserAB2*` と `Include\AB2`）（[language.md §1.8](./language.md#pab2)）。`-X` は呼ばれない関数を消して exe を小さくする（下の「呼ばれない関数を消す」と同じ解析を Windows の出力にも使う。Hello World は 157KB → 10KB）。PE の `.data`（大域変数）は中身が全部 0 なので、ファイルには持たない（BSS。`IMAGE_SCN_CNT_UNINITIALIZED_DATA`、ローダーが 0 で埋める）。
 
 `-debug` は `_DEBUG` を定義する（`#IFDEF _DEBUG` の部分を入れる。AB4 でデバッグ実行したときと同じ。[language.md §7.7](./language.md#77-条件付きコンパイル)）。あわせて exe の隣に**デバッグ情報 `.abdbg`**（行の表・手続き・変数）を書く（`-linux` では書かない）。exe の中身は `_DEBUG` の分と `Debug` 文のほかはリリースと同じ。これを読むデバッガー本体が `abdbg.exe`（`src\abdbg`。`release_build.ps1` が `release\` に入れる）で、ProjectEditor の F5 から使う。作りと `.abdbg` の形式は [debugger.md](./debugger.md)。
 
 `-sjis` は、出力するプログラムの内部の文字列を Shift_JIS（CP932）にし、無印の API を AB4.24 と同じく A 版にする。`_SJIS` を定義する。付けなければ文字列は UTF-8 で、無印の API は W 版（今までどおり）。Windows の出力だけで、`-linux` / `-js` と一緒に使うとエラー。くわしくは [unicode-api.md](./unicode-api.md#sjis)。
+
+`-js` は JavaScript を出す（コンソールのプログラムだけ）。`actba64.exe` の隣の `actba64_jsrt.js`（実行時ライブラリー）を出力に埋め込むので、`node out.js` でそのまま動く。ブラウザーの中でコンパイルして動かすページは [playground](../src/actba64/playground/README.md)。
 
 `.pj` の `#OUTPUT_RELEASE` は `-o` が無いときに使う（パスは `.pj` ディレクトリ基準）。`-debug` のときは `#OUTPUT_DEBUG` を使い、無ければ `#OUTPUT_RELEASE` を使う。DLL は `#MODULETYPE=1` で、再配置は `PeReloc.abp` が `.reloc` に書く（[language.md §8.4](./language.md#84-dll-を出力する)）。
 
@@ -110,12 +112,12 @@ actba64 <src.abp|.pj> [-actba32] [-X] [-debug] [-sjis] [-pN88] [-pAB2] [-o <out>
 
 `src/actba64/test`（`src\actba64` からは `test\`）は統合テストである。`' Target: actba64` 付き `.abp` / `.pj` をコンパイルして実行する。既定 64bit と `-Actba32` の両方で回せる。
 
-ユニットテストは `src/unittest` に置く。将来はプロジェクト全体を覆う。今は `bool` と `ByteCharUtils` の `IsLower` である。`run_test2.ps1` の対象ではない。
+ユニットテストは `src/unittest`（`unittest.pj`。共有の部品、標準ヘッダのラッパー、コンパイラとエディタの部品）と `src/dbgtest`（デバッガーの部分。[debugger.md](./debugger.md#テスト)）に置く。`run_test2.ps1` の対象ではない。
 
 リポジトリ根の `check.ps1` が入口である。
 
-- **git commit の前**は必ず `.\check.ps1 unit`（引数なしも同じ）。失敗したらコミットしない。振る舞いを変えたら、コミットしなくてもユニットテストを回す。
-- **git push の前**は `.\check.ps1 integration`（下の `run_test2.ps1`、既定 stage1）。失敗したら push しない。
+- **git commit の前**は必ず `.\check.ps1 unit`（引数なしも同じ。`src/unittest` と `src/dbgtest`）。ドキュメントを変えたら `.\check.ps1 docs`（相対リンクと見出し）。失敗したらコミットしない。振る舞いを変えたら、コミットしなくてもユニットテストを回す。
+- **git push の前**は `.\check.ps1 integration`（下の `run_test2.ps1`、既定 stage1。続けて WSL での `run_test_linux.ps1` と `run_selfhost_linux.ps1`）。失敗したら push しない。
 
 ```powershell
 .\run_test2.ps1                 # bin\stage1\actba64.exe（既定・64bit）
@@ -142,13 +144,14 @@ actba64 <src.abp|.pj> [-actba32] [-X] [-debug] [-sjis] [-pN88] [-pAB2] [-o <out>
 
 `.github/workflows/ci.yml` が、`main` への push と pull request のたびに Windows で回す。中身はリポジトリ根の `ci.ps1` で、手元でも同じ手順を回せる。
 
-1. stage0 に、リリース（`BOOTSTRAP_TAG`、いまは v0.1.1）の `actba64.exe` を置く。ActiveBasic 4.20 は CI に置けないため
+1. stage0 に、リリース（`BOOTSTRAP_TAG`、いまは v0.1.9）の `actba64.exe` を置く。ActiveBasic 4.20 は CI に置けないため
 2. `build.ps1 -SkipCompare` で stage1・stage2 を作る。stage0 がソースより古いと stage1 と stage2 は一致しないことがあるので比べない
 3. stage2 で自分をビルドした stage3 が stage2 とバイト単位で一致すること（自己ホストの固定点）
-4. stage2 で `rc.exe` と ProjectEditor を作り `release\` に揃える（`release_build.ps1 -SkipSelfHost`。ProjectEditor を起動するテストがある）
-5. ユニットテストと、stage2 での統合テスト（64bit と `-Actba32`。CI の機械は遅いので 1 本 20 秒まで）
+4. stage2 で `rc.exe`・ProjectEditor・ProjectCmd・`abdbg.exe` を作り `release\` に揃える（`release_build.ps1 -SkipSelfHost`。ProjectEditor を起動するテストがある）
+5. ユニットテスト（`src/unittest` と `src/dbgtest`）と、stage2 での統合テスト（64bit と `-Actba32`。CI の機械は遅いので 1 本 20 秒まで）
+6. デバッガーのテスト（`src\abdbg\run_test.ps1`。64bit と `-Actba32`）
 
-`-linux` の出力の実行（WSL）は CI では回さない。手元の `.\check.ps1 integration` で確かめる。GC の領域の配置など、コンパイラが出すコードとリリースのコンパイラの食い違いでブートストラップが通らなくなったら、`BOOTSTRAP_TAG` を新しいリリースに上げる。
+`-linux` の出力の実行（WSL）は CI では回さない。手元の `.\check.ps1 integration` で確かめる。GC の領域の配置など、コンパイラが出すコードとリリースのコンパイラの食い違いでブートストラップが通らなくなったら、`BOOTSTRAP_TAG` を新しいリリースに上げる（`ci.yml` と `release.yml` の両方）。
 
 ### コンパイル診断（複数エラー）
 
@@ -194,7 +197,7 @@ actba64 <src.abp|.pj> [-actba32] [-X] [-debug] [-sjis] [-pN88] [-pAB2] [-o <out>
 - ファイルの API（`LxFile`）はパスの `\` を `/` として扱う（コンパイラが `"Include\"` のように組み立てるため）。`CreateProcess` はコマンドラインを空白で分け（`""` の中は 1 つ）、先頭のプログラムだけ `\` を `/` にして fork + execve。ハンドルは pid + `LX_PROC_BIAS`
 - ファイルの行末も LF（`BaFileWriteNl`）。パスは UTF-8 のまま A 版の代わりへ渡す（`BasicPathWide` は `-linux` で 0）
 - `Include\linux` では `*VoidPtr` / `*Word` の添字と `VoidPtr` の配列を使わない（どれも 4 バイト刻みになる）。8 バイト・2 バイトは `LxGetQ` / `LxSetQ` / `LxSetW` で読み書きする。`VoidPtr` を返す関数の呼び出しに式を足すと（`Lx_StackBase() + n * 8`）32bit に切れるので、いったん局所変数に入れてから足す
-- **呼ばれない関数を消す**（`LinuxPrune`、`-linux` は常に、Windows の PE は `-X` のとき。Windows では API から先はたどらない）: IR を関数（`OP_LABEL` の直後が `OP_ENTER`）に分け、先頭（`jmp main`）から分岐・`OP_CALL_LAB`・`OP_LEA_RAX_LAB`（`AddressOf` / `Virtual`）・次の関数への落ち込み・API の Lx_ 版をたどる。届かない関数は `OP_NOP` にするので、コードも API の取り込みも文字列も出ない（Hello World は 212KB → 29KB）
+- **呼ばれない関数を消す**（`LinuxPrune`、`-linux` は常に、Windows の PE は `-X` のとき。Windows では API から先はたどらない）: IR を関数（`OP_LABEL` の直後が `OP_ENTER`）に分け、先頭（`jmp main`）から分岐・`OP_CALL_LAB`・`OP_LEA_RAX_LAB`（`AddressOf` / `Virtual`）・次の関数への落ち込み・API の Lx_ 版をたどる。届かない関数は `OP_NOP` にするので、コードも API の取り込みも文字列も出ない（Hello World は約 21KB）
 - **警告**（`LinuxCheck`）: 残った呼び出しのうち Linux 版の無い API は `warning: file(行): 'MessageBeep' has no Linux version; …` を出す。行は呼んだ文（`OP_CALL_API` の `arg2`）。実行時ルーチンの中なら `warning: (runtime): …`
 - 実際には通らないが静的には届く Windows 専用の呼び出し（`BasicPath` の W 版、`Sleep` のメッセージ処理など）は `#ifndef _LINUX` で外す
 - **N88BASIC**（`Include\N88BASIC`）: 窓・GDI・UI スレッドの部分（`n88graph` の描く所、`n88thread` / `n88input` / `n88key` / `n88caret` 全体など）は `#ifndef _LINUX` で外し、`n88tty.abp` が同じ名前の関数（`N88_EnsureWindow` / `N88_PutText` / `N88_Print` / `N88_ReadLine` / `N88_DrawOnBoth` ほか）を持つ。`N88_EnsureWindow` が `n88x11.abp` の `N88X_Open`（XOpenDisplay）を試し、つながれば `g_n88X` で X の版（`N88X_*`。Pixmap に描いて窓の背景にする。PAINT は XGetImage → 自前の塗りつぶし → XPutImage）へ、つながらなければ端末へ。`SLEEP` の待ちは `Include\linux\LxTime` の `g_lxMsgWait` で X の版に差し替える。`LINE` などの本体（座標・`STEP`・LP）は共通のまま。`-pN88` の前置き（`PpN88HeadChunks`）にも `Include\linux` を入れる
@@ -255,8 +258,8 @@ Linux の上で `release_build.sh` を動かすと、`release-linux/` に `actba
 リポジトリ根で実行する。
 
 ```powershell
-.\release_build.ps1                 # actba64 ブートストラップ → ProjectEditor → release\
-.\release_build.ps1 -SkipSelfHost   # 既存 stage2 を使い、エディタ再コンパイルとコピーのみ
+.\release_build.ps1                 # actba64 ブートストラップ → rc.exe → ProjectEditor → ProjectCmd → abdbg → release\
+.\release_build.ps1 -SkipSelfHost   # 既存 stage2 を使い、rc.exe・エディタ・ProjectCmd・abdbg の再コンパイルとコピーのみ
 .\release_build.ps1 -SkipCompare
 ```
 
@@ -264,8 +267,12 @@ Linux の上で `release_build.sh` を動かすと、`release-linux/` に `actba
 |---|---|
 | `release\ProjectEditor.exe` | エディタ（64bit GUI） |
 | `release\actba64.exe` | コンパイラ（既定 64bit、`-actba32` で 32bit） |
+| `release\rc.exe` | リソースコンパイラ（`actba64.exe` が起動する） |
+| `release\abdbg.exe` | デバッガー（[debugger.md](./debugger.md)） |
+| `release\ProjectCmd.exe` | プロジェクトの作成・RAD のコードの生成・名前の変更（[projecteditor.md §7.2](./projecteditor.md#72-ab4-プロジェクト作成と-projectcmd)） |
 | `release\Include\` | `src\Include` のコピー |
 | `release\help\` | エディタ向け HTML ヘルプ |
+| `release\templates\` | DirectX 11 のプロジェクトの雛形（ProjectCmd が読む） |
 | `release\actba_lang_ja.csv` | コンパイラのメッセージの日本語訳（消せば英語。[§メッセージの言語](#メッセージの言語)） |
 | `release\actba64_jsrt.js` | `-js` が出力に埋め込む実行時ライブラリー（`actba64.exe` の隣に置く） |
 | `release\ProjectEditor_lang_*.csv` | UI 言語パック（既定は英語組み込み） |
@@ -273,6 +280,8 @@ Linux の上で `release_build.sh` を動かすと、`release-linux/` に `actba
 | `release\setting.ini` | `Language=ja` 等（ファイル無し / `en` なら英語） |
 
 `Include` の正本は [`src/Include`](../src/Include) のみ。`VoidPtr` は `*Byte`（ポインタ幅は **コンパイル対象** に従う: 既定 8、`-actba32` で 4）。
+
+`Include\default` の Win32 の定数の値は Windows SDK のヘッダーから作る。`python tools/gen_win32_consts.py` が今の値と SDK の差を報告し、`--write` を付けると書き換える（Windows SDK と MSVC が要る）。定数を足すときは、`.sbp` に `Const` を書いてからこれを動かす。
 
 前提:
 
@@ -311,3 +320,5 @@ GitHub の Actions で「Release draft」（`.github/workflows/release.yml`）�
 標準ヘッダの正本は [`src/Include`](../src/Include) です。`release_build.ps1` が `release\Include` へコピーします。ProjectEditor 専用の Include コピーはリポジトリに置きません。
 
 AB 4.20 と actba64 の両方で組むソースでは、AB 4.20 の標準ヘッダが既に持つ Win32 定数を `.sbp` に書きません。actba64 向けの共有定義は `WinConsts.sbp` に置き、`default.idx` が自動挿入します。
+
+ProjectEditor を AB 4.20 でビルドするときの道具が 2 つあります。`python tools/ab4_literals.py` は、AB 4.20 が Shift_JIS として読むと閉じなくなる UTF-8 の文字列リテラルを探します（`--fix` で直す）。`python tools/ab4_stage.py` は、コンパイルが止まる場所を探すために、手続きの中身をコメントにした写しを `bin\ab4min` に作ります。

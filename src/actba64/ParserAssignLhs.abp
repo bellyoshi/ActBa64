@@ -1,0 +1,216 @@
+' ParserAssignLhs - 代入の左辺
+
+Function ParseAssignWithDot(p As *Parser) As Long
+    Dim ast As *Ast
+    Dim nodes As *AstNode
+    Dim nIdx As Long
+    Dim nAsg As Long
+    Dim e As Long
+
+    ParseAssignWithDot = -1
+    If p->withExprIdx < 0 Then
+        p->err = 1
+        Exit Function
+    End If
+    g_withSave = p->withExprIdx
+    nIdx = ParseWithLval(p)
+    p->withExprIdx = g_withSave
+    If nIdx < 0 Then Exit Function
+    ast = p->ast
+    nodes = ast->nodes
+    If nodes[nIdx].kind = AST_CALL Then
+        ParseAssignWithDot = nIdx
+        Exit Function
+    End If
+    If Not ParseExpect(p, TK_EQ) Then Exit Function
+    e = ParseExpr(p)
+    If e < 0 Then Exit Function
+    nAsg = AstAddNode(ast, AST_ASSIGN)
+    If nAsg < 0 Then Exit Function
+    nodes = ast->nodes
+    nodes[nAsg].left = nIdx
+    nodes[nAsg].right = e
+    ParseAssignWithDot = nAsg
+End Function
+
+Function ParseAssignMemberLhs(p As *Parser, name As *Byte) As Long
+    Dim ast As *Ast
+    Dim nodes As *AstNode
+    Dim nVar As Long
+    Dim nIdx As Long
+    Dim n As Long
+
+    ParseAssignMemberLhs = -1
+    ast = p->ast
+    ' メソッド内の field.x = ... は読むときと同じく This.field.x にする
+    nVar = ParseClassIdentExpr(p, name)
+    If nVar < 0 Then Exit Function
+    nIdx = ParsePostfixMemIdx(p, nVar)
+    If nIdx < 0 Then Exit Function
+    n = ParseMemberCall(p, nIdx)
+    If n < 0 Then Exit Function
+    nodes = ast->nodes
+    If nodes[n].kind = AST_CALL Then
+        ParseAssignMemberLhs = n
+        Exit Function
+    End If
+    ParseAssignMemberLhs = ParseAssignOpRhs(p, n)
+End Function
+
+Function ParseAssignIndexLhs(p As *Parser, name As *Byte) As Long
+    Dim ast As *Ast
+    Dim nodes As *AstNode
+    Dim nVar As Long
+    Dim nIdx As Long
+    Dim nCall As Long
+    Dim head As Long
+    Dim nArgs As Long
+    Dim idLine As Long
+
+    ParseAssignIndexLhs = -1
+    ast = p->ast
+    idLine = ParseTokLine(p)
+    p->pos = p->pos + 1
+    head = ParseIdxExprs(p, nArgs)
+    If head < 0 Then Exit Function
+    If Not ParseExpect(p, TK_RBRACK) Then Exit Function
+    If nArgs >= 3 Then
+        nIdx = ParseIdxCall(ast, name, head, nArgs)
+        If nIdx < 0 Then Exit Function
+    Else
+        nVar = AstAddNode(ast, AST_VAR)
+        If nVar < 0 Then Exit Function
+        AstSetStr(ast, nVar, name)
+        nIdx = AstAddNode(ast, AST_INDEX)
+        If nIdx < 0 Then Exit Function
+        nodes = ast->nodes
+        nodes[nIdx].left = nVar
+        nodes[nIdx].right = nodes[head].left
+        nodes[nIdx].extra = -1
+        If nArgs = 2 Then nodes[nIdx].extra = ParseIdxSecond(ast, head)
+        nodes[nIdx].num = 1
+    End If
+    AstSetSrcLine(ast, nIdx, idLine)
+    ' pp[i][j] = v（*BytePtr の変数。pp[i] の指す先の j バイト目。AstLowerPtrElem の LowPtrPtrVarTy）
+    While ParseTokKind(p) = TK_LBRACK
+        nIdx = ParseAssignChainIdx(p, nIdx)
+        If nIdx < 0 Then Exit Function
+        AstSetSrcLine(ast, nIdx, idLine)
+    Wend
+    ' a[i].x / a[i]->x / a[i].x[j] / a[i].M() と続く左辺
+    If ParseTokKind(p) = TK_DOT Or ParseTokKind(p) = TK_ARROW Then
+        nIdx = ParsePostfixMemIdx(p, nIdx)
+        If nIdx < 0 Then Exit Function
+        AstSetSrcLine(ast, nIdx, idLine)
+        nCall = ParseMemberCall(p, nIdx)
+        If nCall < 0 Then Exit Function
+        nodes = ast->nodes
+        If nodes[nCall].kind = AST_CALL Then
+            ParseAssignIndexLhs = nCall
+            Exit Function
+        End If
+        nIdx = nCall
+    End If
+    ParseAssignIndexLhs = ParseAssignOpRhs(p, nIdx)
+End Function
+
+' 左辺 base の後ろの [e] を読み、AST_INDEX(base, e) を返す。失敗 -1
+Function ParseAssignChainIdx(p As *Parser, base As Long) As Long
+    Dim ast As *Ast
+    Dim nodes As *AstNode
+    Dim e As Long, n As Long
+    ParseAssignChainIdx = -1
+    ast = p->ast
+    p->pos = p->pos + 1
+    e = ParseExpr(p)
+    If e < 0 Then Exit Function
+    If Not ParseExpect(p, TK_RBRACK) Then Exit Function
+    n = AstAddNode(ast, AST_INDEX)
+    If n < 0 Then Exit Function
+    nodes = ast->nodes
+    nodes[n].left = base
+    nodes[n].right = e
+    nodes[n].extra = -1
+    nodes[n].num = 1
+    ParseAssignChainIdx = n
+End Function
+
+' 配列要素のメンバへの代入 a(i, j).x = v（メソッド呼び出し a(i).M() はそのまま文）
+Function ParseAssignParenMem(p As *Parser, name As *Byte, arg0 As Long, nArgs As Long, idLine As Long) As Long
+    Dim ast As *Ast
+    Dim nodes As *AstNode
+    Dim n As Long
+
+    ParseAssignParenMem = -1
+    ast = p->ast
+    n = AstAddNode(ast, AST_CALL)
+    If n < 0 Then Exit Function
+    AstSetStr(ast, n, name)
+    nodes = ast->nodes
+    nodes[n].left = arg0
+    nodes[n].right = -1
+    nodes[n].extra = -1
+    nodes[n].num = nArgs
+    AstSetSrcLine(ast, n, idLine)
+    n = ParsePostfixMemIdx(p, n)
+    If n < 0 Then Exit Function
+    n = ParseMemberCall(p, n)
+    If n < 0 Then Exit Function
+    nodes = ast->nodes
+    If nodes[n].kind = AST_CALL Then
+        ParseAssignParenMem = n
+        Exit Function
+    End If
+    ParseAssignParenMem = ParseAssignOpRhs(p, n)
+End Function
+
+' f() = 式 は名前だけの f への代入。Function の中の GetFileHandle() = hFile は戻り値へ入れる（AB 4.24 と同じ）
+Function ParseAssignNamed(p As *Parser, name As *Byte, idLine As Long) As Long
+    Dim ast As *Ast, nVar As Long
+    ParseAssignNamed = -1
+    ast = p->ast
+    nVar = AstAddNode(ast, AST_VAR)
+    If nVar < 0 Then Exit Function
+    AstSetStr(ast, nVar, name)
+    AstSetSrcLine(ast, nVar, idLine)
+    ParseAssignNamed = ParseAssignOpRhs(p, nVar)
+End Function
+
+Function ParseAssignParen(p As *Parser, name As *Byte) As Long
+    Dim arg0 As Long, nArgs As Long, idLine As Long
+    ParseAssignParen = -1
+    idLine = ParseTokLine(p)
+    p->pos = p->pos + 1
+    If ParseArgList(p, arg0, nArgs) = 0 Then Exit Function
+    If ParseTokKind(p) = TK_DOT Then ParseAssignParen = ParseAssignParenMem(p, name, arg0, nArgs, idLine) : Exit Function
+    If ParseIsAssignOpAhead(p) Then ParseAssignParen = ParseAssignParenLhs(p, name, arg0, nArgs, idLine) : Exit Function
+    ParseAssignParen = ParseCallNode(p->ast, name, arg0, nArgs, idLine)
+End Function
+
+' 名前(...) = 値。() は戻り値の変数（f() = 値）、1 つは a(i)、2 つ以上は AST_CALL の左辺
+Function ParseAssignParenLhs(p As *Parser, name As *Byte, arg0 As Long, nArgs As Long, idLine As Long) As Long
+    ParseAssignParenLhs = -1
+    If nArgs = 0 Then ParseAssignParenLhs = ParseAssignNamed(p, name, idLine) : Exit Function
+    If nArgs > ARR_RANK_MAX Then ParseFail(p, Tr1$(1001, "array rank exceeds {0}", Str$(ARR_RANK_MAX))) : Exit Function
+    If nArgs < 1 Then ParseFail(p, Tr$(1109, "bad array index count")) : Exit Function
+    If nArgs >= 2 Then ParseAssignParenLhs = ParseAssignParenMulti(p, name, arg0, nArgs, idLine) : Exit Function
+    ParseAssignParenLhs = ParseAssignParenOne(p, name, arg0, idLine)
+End Function
+
+Function ParseAssignParenMulti(p As *Parser, name As *Byte, arg0 As Long, nArgs As Long, idLine As Long) As Long
+    Dim nCall As Long
+    ParseAssignParenMulti = -1
+    nCall = ParseCallNode(p->ast, name, arg0, nArgs, idLine)
+    If nCall >= 0 Then ParseAssignParenMulti = ParseAssignOpRhs(p, nCall)
+End Function
+
+Function ParseAssignParenOne(p As *Parser, name As *Byte, arg0 As Long, idLine As Long) As Long
+    Dim ast As *Ast, nodes As *AstNode, nIdx As Long
+    ParseAssignParenOne = -1
+    ast = p->ast
+    nIdx = ParseIdxNodeNew(ast, name)
+    If nIdx < 0 Then Exit Function
+    nodes = ast->nodes : nodes[nIdx].right = nodes[arg0].left
+    AstSetSrcLine(ast, nIdx, idLine)
+    ParseAssignParenOne = ParseAssignOpRhs(p, nIdx)
+End Function

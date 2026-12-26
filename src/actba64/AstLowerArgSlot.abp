@@ -1,0 +1,135 @@
+' AstLowerArgSlot - 引数の枠の大きさと、省いた引数の 0
+
+Function LowNextArgBytes(ctx As *LowerCtx, name As *Byte, argIdx As Long, useAddr As Long, isApi As Long) As Long
+    LowNextArgBytes = TyPtrSize()
+    If TyIs32() = 0 Or useAddr <> 0 Then Exit Function
+    If LowArgIs8(ctx, name, argIdx, isApi) Then LowNextArgBytes = 8
+End Function
+
+' -actba32 で 8 バイトの枠を取る仮引数（Double・Int64・QWord）。isApi なら Declare の仮引数
+Function LowArgIs8(ctx As *LowerCtx, name As *Byte, argIdx As Long, isApi As Long) As boolean
+    Dim ty As Long, pti As Long
+    pti = -1
+    If isApi <> 0 Then ty = LowStrictDeclScan(ctx, name, argIdx, pti)
+    If isApi = 0 Then ty = LowCallParamTy(ctx, name, argIdx, pti)
+    LowArgIs8 = false
+    If ty = TY_DOUBLE Or (ty = TY_LONG And LowTiWide(pti) <> 0) Then LowArgIs8 = true
+End Function
+
+Sub LowEmitHomeStore(list As *IrList, disp As Long, slot As Long)
+    If slot = 8 And TyIs32() <> 0 Then
+        IrEmit(list, OP_STORE_RSP_DBL, disp, 0)
+        Exit Sub
+    End If
+    IrEmit(list, OP_STORE_RSP_RAX, disp, 0)
+End Sub
+
+Function LowHomesStep(ctx As *LowerCtx, name As *Byte, argNode As Long, argIdx As Long, byBits As Long, bit As Long, isApi As Long) As Long
+    Dim useAddr As Long, nodes As *AstNode
+    nodes = LowAstNodes(ctx)
+    useAddr = LowCallArgNeedsAddr(ctx, argNode, byBits, bit, isApi)
+    If useAddr = 0 Then useAddr = LowUdtToPtrParam(ctx, name, argIdx, argNode, isApi)
+    LowHomesStep = LowArgSlot(ctx, name, argIdx, useAddr, isApi, nodes[argNode].left)
+End Function
+
+' 引数の枠のバイト数。-actba32 で Declare の ... に渡す実数は 8 バイト（C の可変長引数は double）
+Function LowArgSlot(ctx As *LowerCtx, name As *Byte, argIdx As Long, useAddr As Long, isApi As Long, expr As Long) As Long
+    LowArgSlot = LowNextArgBytes(ctx, name, argIdx, useAddr, isApi)
+    If TyIs32() = 0 Or useAddr <> 0 Then Exit Function
+    If LowIsVarArgFloat(ctx, name, argIdx, expr, isApi) Then LowArgSlot = 8
+End Function
+
+' Declare の仮引数より後ろ（...）の実数の実引数なら true
+Function LowIsVarArgFloat(ctx As *LowerCtx, name As *Byte, argIdx As Long, expr As Long, isApi As Long) As boolean
+    Dim pti As Long, ty As Long
+    LowIsVarArgFloat = false
+    If isApi = 0 Or LowDeclIndex(ctx, name) < 0 Then Exit Function
+    If LowStrictDeclScan(ctx, name, argIdx, pti) <> -1 Then Exit Function
+    ty = LowExprType(ctx, expr)
+    LowIsVarArgFloat = (ty = TY_DOUBLE Or ty = TY_SINGLE)
+    If LowIsVarArgFloat Then LowIsVarArgFloat = LowExprHasFloatLeaf(ctx, expr)
+End Function
+
+' ... に渡す Single は Double にする（C の既定の昇格。printf の %f）
+Sub LowEmitVarArgDbl(ctx As *LowerCtx, expr As Long, name As *Byte, argIdx As Long)
+    If LowIsVarArgFloat(ctx, name, argIdx, expr, 1) Then LowEmitArgCvtFlt(ctx, expr, TY_DOUBLE) : Exit Sub
+    If LowIsVarArgIntDiv(ctx, name, argIdx, expr) Then LowEmitCvtToLongIfNeeded(ctx, expr, TY_LONG)
+End Sub
+
+Function LowStackHomes(ctx As *LowerCtx, idx As Long, nArgs As Long, byBits As Long, name As *Byte, isApi As Long) As Long
+    Dim nodes As *AstNode, argNode As Long, argIdx As Long
+    nodes = LowAstNodes(ctx)
+    LowStackHomes = 0
+    argNode = nodes[idx].left
+    For argIdx = 0 To nArgs - 1
+        LowStackHomes = LowStackHomes + LowHomesStep(ctx, name, argNode, argIdx, byBits, LowArgBit(argIdx), isApi)
+        argNode = nodes[argNode].nxt
+    Next
+End Function
+
+Function LowEmitCallBytes(ctx As *LowerCtx, idx As Long, nArgs As Long, byBits As Long, isApi As Long, name As *Byte) As Long
+    Dim nAll As Long
+    nAll = LowCallAllArgs(ctx, name, nArgs, isApi)
+    If TyIs32() <> 0 Then
+        LowEmitCallBytes = LowStackHomes(ctx, idx, nArgs, byBits, name, isApi) + LowPadBytes(ctx, name, nArgs, nAll, byBits)
+        Exit Function
+    End If
+    LowEmitCallBytes = LowCallBytes(nAll)
+End Function
+
+' 省略した引数も仮引数の数だけ渡す
+Function LowCallAllArgs(ctx As *LowerCtx, name As *Byte, nArgs As Long, isApi As Long) As Long
+    Dim i As Long
+    LowCallAllArgs = nArgs
+    If isApi <> 0 Then Exit Function
+    i = LowFuncIndex(ctx, name)
+    If i < 0 Then Exit Function
+    If LowNargsAt(i) > nArgs Then LowCallAllArgs = LowNargsAt(i)
+End Function
+
+Function LowArgBit(argIdx As Long) As Long
+    Dim j As Long
+    LowArgBit = 1
+    j = 0
+    While j < argIdx
+        LowArgBit = LowArgBit * 2
+        j = j + 1
+    Wend
+End Function
+
+Function LowPadSlot(ctx As *LowerCtx, name As *Byte, argIdx As Long, byBits As Long) As Long
+    Dim useAddr As Long
+    useAddr = 0
+    If (byBits And LowArgBit(argIdx)) <> 0 Then useAddr = 1
+    LowPadSlot = LowNextArgBytes(ctx, name, argIdx, useAddr, 0)
+End Function
+
+Function LowPadBytes(ctx As *LowerCtx, name As *Byte, nArgs As Long, nAll As Long, byBits As Long) As Long
+    Dim k As Long
+    LowPadBytes = 0
+    For k = nArgs To nAll - 1
+        LowPadBytes = LowPadBytes + LowPadSlot(ctx, name, k, byBits)
+    Next
+End Function
+
+Function LowPadStart(ctx As *LowerCtx, idx As Long, nArgs As Long, byBits As Long, name As *Byte) As Long
+    LowPadStart = nArgs * TyPtrSize()
+    If TyIs32() <> 0 Then LowPadStart = LowStackHomes(ctx, idx, nArgs, byBits, name, 0)
+End Function
+
+' 足りない引数の場所に 0 を置く。ByRef なら NULL。
+Sub LowEmitPadArgs(ctx As *LowerCtx, idx As Long, nArgs As Long, byBits As Long, isApi As Long, name As *Byte)
+    Dim k As Long, home As Long, slot As Long
+    home = LowPadStart(ctx, idx, nArgs, byBits, name)
+    For k = nArgs To LowCallAllArgs(ctx, name, nArgs, isApi) - 1
+        slot = LowPadSlot(ctx, name, k, byBits)
+        LowEmitPadZero(ctx->list, home, slot)
+        home = home + slot
+    Next
+End Sub
+
+Sub LowEmitPadZero(list As *IrList, home As Long, slot As Long)
+    IrEmit(list, OP_MOV_EAX_IMM, 0, 0)
+    IrEmit(list, OP_STORE_RSP_RAX, home, 0)
+    If slot = 8 And TyIs32() <> 0 Then IrEmit(list, OP_STORE_RSP_RAX, home + 4, 0)
+End Sub

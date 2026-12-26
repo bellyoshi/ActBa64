@@ -7,31 +7,42 @@ Function ParseIsSelfField(p As *Parser, name As *Byte) As Long
     Dim off As Long, sz As Long, cnt As Long
     ParseIsSelfField = 0
     If p->classTypeIdx < 0 Then Exit Function
-    ' 同じ名前の仮引数があれば、フィールドより仮引数が先
-    If ParseIsMethParam(p, name) <> 0 Then Exit Function
     ast = p->ast
-    If TyFindField(ast->types, p->classTypeIdx, name, off, sz, cnt) <> 0 Then ParseIsSelfField = 1
+    If TyFindField(ast->types, p->classTypeIdx, name, off, sz, cnt) = 0 Then Exit Function
+    If Not ParseIsMethVar(ast, name) Then ParseIsSelfField = 1
 End Function
 
-' メソッドの仮引数の名前なら 1。同じ名前のフィールドより仮引数が先（Sub Init(Max As DWord) の Max）
-Function ParseIsMethParam(p As *Parser, name As *Byte) As Long
-    Dim ast As *Ast
-    Dim nodes As *AstNode
-    Dim cur As Long
-    Dim pname(SYM_NAME_LEN - 1) As Byte
-    ParseIsMethParam = 0
+' 読んでいるメソッドの仮引数か、ここまでに Dim したローカル変数なら true。同じ名前のフィールドより先に選ぶ
+Function ParseIsMethVar(ast As *Ast, name As *Byte) As boolean
+    ParseIsMethVar = false
     If g_parseProcDepth <= 0 Or g_clsMethParams <= 0 Then Exit Function
-    ast = p->ast
-    cur = g_clsMethParams
+    ParseIsMethVar = true
+    If ParseIsParamOf(ast, g_clsMethParams, name) Then Exit Function
+    ParseIsMethVar = ParseHasDimIn(ast, g_clsMethBodyS, ast->count, name)
+End Function
+
+' 仮引数の鎖 params に name があれば true（Sub Init(Max As DWord) の Max）。
+' AB 4.24 と同じく、大文字小文字だけ違う名前は別の変数
+Function ParseIsParamOf(ast As *Ast, params As Long, name As *Byte) As boolean
+    Dim cur As Long
+    ParseIsParamOf = true
+    cur = params
     While cur >= 0
-        AstCopyName(ast, cur, VarPtr(pname))
-        If TyNameEq(VarPtr(pname), name) <> 0 Then
-            ParseIsMethParam = 1
-            Exit Function
-        End If
-        nodes = ast->nodes
-        cur = nodes[cur].nxt
+        If ParseNodeNameSame(ast, cur, name) Then Exit Function
+        cur = ParseNodeNext(ast, cur)
     Wend
+    ParseIsParamOf = false
+End Function
+
+' 節の範囲 [s, e) に name の Dim があれば true。Dim より前に書いた name はフィールドを指すので、
+' 使う場所の手前までを渡す
+Function ParseHasDimIn(ast As *Ast, s As Long, e As Long, name As *Byte) As boolean
+    Dim k As Long
+    ParseHasDimIn = true
+    For k = s To e - 1
+        If ParseIsDimNamed(ast, k, name) Then Exit Function
+    Next
+    ParseHasDimIn = false
 End Function
 
 Function ParseClassIdentExpr(p As *Parser, name As *Byte) As Long
@@ -230,32 +241,10 @@ Sub ParseLateNoteMeth(bodyS As Long, bodyE As Long, params As Long)
     g_cmN = g_cmN + 1
 End Sub
 
-' 仮引数の鎖 params に name があれば 1
-Function ParseLateIsParam(ast As *Ast, params As Long, name As *Byte) As Long
-    Dim cur As Long
-    ParseLateIsParam = 1
-    cur = params
-    While cur >= 0
-        If ParseNodeNameIs(ast, cur, name) Then Exit Function
-        cur = ParseNodeNext(ast, cur)
-    Wend
-    ParseLateIsParam = 0
-End Function
-
-' m 番目のメソッドの本体で Dim した名前なら 1
-Function ParseLateIsLocal(ast As *Ast, m As Long, name As *Byte) As Long
-    Dim k As Long
-    ParseLateIsLocal = 1
-    For k = g_cmBodyS[m] To g_cmBodyE[m] - 1
-        If ParseIsDimNamed(ast, k, name) Then Exit Function
-    Next
-    ParseLateIsLocal = 0
-End Function
-
 Function ParseIsDimNamed(ast As *Ast, k As Long, name As *Byte) As boolean
     ParseIsDimNamed = false
     If ParseNodeKind(ast, k) <> AST_DIM Then Exit Function
-    ParseIsDimNamed = ParseNodeNameIs(ast, k, name)
+    ParseIsDimNamed = ParseNodeNameSame(ast, k, name)
 End Function
 
 ' ノード k がクラス ti のフィールドの名前の AST_VAR なら This.field にする
@@ -266,7 +255,7 @@ Function ParseLateFieldNode(ast As *Ast, ti As Long, m As Long, k As Long) As bo
     ParseLateFieldNode = ParseMakeThisMember(ast, k)
 End Function
 
-' 節 k がクラス ti のフィールドの名前の AST_VAR で、同じ名前の仮引数・ローカル変数が無ければ true
+' 節 k がクラス ti のフィールドの名前の AST_VAR で、同じ名前の仮引数・手前で Dim したローカル変数が無ければ true
 Function ParseLateIsField(ast As *Ast, ti As Long, m As Long, k As Long) As boolean
     Dim name(SYM_NAME_LEN - 1) As Byte
     Dim off As Long, sz As Long, cnt As Long
@@ -274,8 +263,9 @@ Function ParseLateIsField(ast As *Ast, ti As Long, m As Long, k As Long) As bool
     If ParseNodeKind(ast, k) <> AST_VAR Then Exit Function
     AstCopyName(ast, k, VarPtr(name))
     If TyFindField(ast->types, ti, VarPtr(name), off, sz, cnt) = 0 Then Exit Function
-    If ParseLateIsParam(ast, g_cmParams[m], VarPtr(name)) <> 0 Then Exit Function
-    ParseLateIsField = (ParseLateIsLocal(ast, m, VarPtr(name)) = 0)
+    If ParseIsParamOf(ast, g_cmParams[m], VarPtr(name)) Then Exit Function
+    If ParseHasDimIn(ast, g_cmBodyS[m], k, VarPtr(name)) Then Exit Function
+    ParseLateIsField = true
 End Function
 
 ' AST_VAR の節 k を This.名前 の AST_MEMBER に書き換える

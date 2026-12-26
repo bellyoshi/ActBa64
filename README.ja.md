@@ -19,6 +19,7 @@ ActBa64 は非公式のプロジェクトであり、ActiveBasic の開発元で
 - **libc を使わない Linux 版。** `-linux` はカーネルを直接呼ぶ静的 ELF を出します。コンソール、ファイル、ヒープ、時刻、コマンドライン、子プロセスが使えます。`Lib` に `.so` を書いた `Declare` があると動的リンクの ELF になり、libc や libm を呼べます。
 - **DirectX 11。** COM の vtable 経由で呼びます（DirectX 9 は非対応）。サンプルは `src/actba64/samples/dx*` にあります。
 - **ProjectEditor。** 64bit の MDI エディタです。プロジェクト（`.pj`）、コンパイルと実行、エラー行へのジャンプ、検索、キーワードの色分け、F1 ヘルプ、日本語 / 英語の表示に対応しています。
+- **デバッガー。** `-debug` を付けると、行と変数の情報を exe の隣の `.abdbg` に書きます。`abdbg.exe`（これも ActiveBasic で書いています）がそれを読み、ブレークポイント（条件付きも）、ステップ オーバー / イン / アウト、呼び出し履歴、変数のツリー、ウォッチ式が使えます。ProjectEditor からは F5 / F9 / F10 / F11 で動かします。Windows の 64bit と 32bit の exe が対象です。
 - **わかりやすい診断。** エラーと警告は `error: ファイル(行): メッセージ` の形で、1 回のコンパイルで複数報告します。
 
 ## ダウンロード
@@ -30,8 +31,13 @@ ActBa64 は非公式のプロジェクトであり、ActiveBasic の開発元で
 | `ProjectEditor.exe` | エディタ。同一フォルダの `actba64.exe` を呼びます |
 | `actba64.exe` | コンパイラ |
 | `rc.exe` | リソースコンパイラ。`actba64.exe` に起動されます。 |
+| `abdbg.exe` | デバッガー。ProjectEditor が起動します（F5） |
+| `ProjectCmd.exe` | AB4 形式のプロジェクトの作成、RAD のコードの生成、名前の変更をするコマンド。ProjectEditor も使います |
 | `Include\` | 標準ヘッダ。`actba64.exe` と同一フォルダに置きます |
 | `help\` | F1 で開く HTML リファレンス |
+| `templates\` | 新しい DirectX 11 プロジェクトの雛形 |
+| `actba_lang_ja.csv` | コンパイラのメッセージの日本語訳（消すと英語になります） |
+| `actba64_jsrt.js` | `-js` が出力に埋め込む実行時ライブラリー |
 | `ProjectEditor_lang_*.csv`、`keywords.txt`、`setting.ini` | 表示言語、色分けするキーワード、設定 |
 
 ## はじめかた
@@ -54,7 +60,7 @@ actba64 hello.abp -linux -o hello           # x86-64 Linux ELF
 ### コマンドライン
 
 ```text
-actba64 <src.abp|.pj> [-actba32] [-linux] [-X] [-pN88] [-pAB2] [-o <out>]
+actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-X] [-debug] [-sjis] [-pN88] [-pAB2] [-o <out>]
 ```
 
 | オプション | 意味 |
@@ -62,7 +68,10 @@ actba64 <src.abp|.pj> [-actba32] [-linux] [-X] [-pN88] [-pAB2] [-o <out>]
 | `-o <out>` | 出力先。`.abp` では必須です。`.pj` に `#OUTPUT_RELEASE` があれば省略でき、そのパスは `.pj` のあるフォルダが基準です |
 | `-actba32` | 64bit の代わりに 32bit の PE を出す |
 | `-linux` | x86-64 Linux の ELF を出す |
-| `-X` | 呼ばれない関数・メソッドと、そこからしか使わない API を exe に入れない（Hello World 64bit: 163KB → 12KB）。`-linux` では付けなくても常にこうなる |
+| `-js` | JavaScript を出す（コンソールのプログラムだけ。Node で動かすか、[プレイグラウンド](src/actba64/playground/README.md)で使う） |
+| `-X` | 呼ばれない関数・メソッドと、そこからしか使わない API を exe に入れない（Hello World 64bit: 157KB → 10KB）。`-linux` では付けなくても常にこうなる |
+| `-debug` | `_DEBUG` を定義し、デバッグ情報 `.abdbg` を書く |
+| `-sjis` | 文字列を Shift_JIS にし、無印の API を AB4 と同じく A 版にする（Windows の出力だけ。[文字コードと API](docs/unicode-api.md#sjis)） |
 | `-pN88` | ソースを N88-BASIC として読む |
 | `-pAB2` | ソースを ActiveBasic 2.62 として読む |
 
@@ -79,7 +88,7 @@ actba64 <src.abp|.pj> [-actba32] [-linux] [-X] [-pN88] [-pAB2] [-o <out>]
 cd src\actba64
 .\build.ps1                     # stage0 → stage1 → stage2 のあと比較
 cd ..\..
-.\release_build.ps1             # ブートストラップ + rc.exe + ProjectEditor → release\
+.\release_build.ps1             # ブートストラップ + rc.exe + ProjectEditor + ProjectCmd + abdbg → release\
 .\release_build.ps1 -SkipSelfHost   # 既存の stage2 を使う
 ```
 
@@ -88,7 +97,8 @@ ProjectEditor のビルドには、ActiveBasic の RAD が書く `Callback.wbp` 
 ## テスト
 
 ```powershell
-.\check.ps1 unit           # src\unittest のユニットテスト（コミット前に必ず）
+.\check.ps1 unit           # src\unittest と src\dbgtest のユニットテスト（コミット前に必ず）
+.\check.ps1 docs           # ドキュメントの相対リンクと見出し
 .\check.ps1 integration    # src\actba64\test をコンパイルして実行する統合テスト + WSL での Linux テストと Linux セルフホスト（プッシュ前に必ず）
 ```
 
@@ -105,11 +115,13 @@ cd src\actba64
 | パス | 内容 |
 |---|---|
 | `src/actba64` | コンパイラ（字句解析、構文解析、AST から中間表現への変換、x64 / x86 のコード生成、PE と ELF の書き出し）。統合テストの `test/`、`samples/`、`example/` もここ |
-| `src/Include` | コンパイラとエディタが共有する標準ヘッダ（`default`、`console`、`N88BASIC`、`d3d11`、`linux`） |
+| `src/Include` | コンパイラとエディタが共有する標準ヘッダ（`default`、`console`、`N88BASIC`、`AB2`、`Forms`、`d3d11`、`linux` など） |
 | `src/rc` | リソースコンパイラ（`rc.exe`） |
 | `src/projecteditor` | ProjectEditor のソース、ヘルプ、言語ファイル |
+| `src/abdbg` | デバッガー（`abdbg.exe`）とそのテスト |
 | `src/common` | コンパイラとエディタで共有する部品 |
 | `src/unittest` | ユニットテスト |
+| `src/dbgtest` | abdbg と ProjectEditor のデバッグの部分のユニットテスト |
 | `docs/` | ドキュメント |
 
 初期の試作（旧アセンブラ / リンカ）は [bellyoshi/Actba64-prototype](https://github.com/bellyoshi/Actba64-prototype) に移しました。今のツールチェーンでは使いません。
@@ -123,6 +135,9 @@ cd src\actba64
 - [既知の問題](docs/known.md)（ActiveBasic 4.20 と同じ挙動のもの）
 - [ビルドとテスト](docs/build.md)
 - [ProjectEditor](docs/projecteditor.md)
+- [デバッガー](docs/debugger.md)
+- [文字コードと API](docs/unicode-api.md)
+- [AB4 のコードの移し方](docs/migrate-ab4.md)
 - [String GC の設計](docs/string-gc.md)
 - [コーディング規約](docs/coding.md)
 - [リリースノート](docs/release-notes.md)
@@ -130,7 +145,7 @@ cd src\actba64
 
 ## 現状
 
-開発中です。主にまだ無いもの: DirectX 9、`On Error` / `Resume`、`MENU` リソース、`-actba32` での配列・Type のメンバ・Declare の仮引数の 64bit 整数（`Int64` / `QWord`）。`-linux` では `Include\linux` に Linux 版がある API だけが動き、それ以外はコンパイル時に警告します。
+開発中です。主にまだ無いもの: DirectX 9、`On Error` / `Resume`、`.rc` の `MENU` / `DIALOG` / `VERSIONINFO`。`-linux` では `Include\linux` に Linux 版がある API だけが動き、それ以外はコンパイル時に警告します。
 
 ## ライセンス
 

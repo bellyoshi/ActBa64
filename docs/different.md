@@ -14,13 +14,13 @@
 ### DirectX 9（ActiveBasic 付属ライブラリ）
 
 - **ActiveBasic 仕様:** DirectX 9.0。Include は `d3d9types.sbp`、`dx_graphics.sbp`、`dx_input.sbp`、`dx_music.sbp`。`dx_Init(hWnd, ...)` → `dx_BeginScene` / `dx_EndScene` / `dx_Present`、`dx_GetDevice` で `IDirect3DDevice9` 取得。クラス `CAudio` / `CImage2D` / `CMeshModel` / `CInputKeyboard` 等。
-- **ActBa64:** DirectX 9 は非対応。D3D9 プロジェクトはそのまま動かない。`Include\d3d11\` の D3D11 版に `dx_Init` などの関数と `CImage2D`（画像は BMP だけ、色は `D3DCOLOR_XRGB` と同じく赤が下位バイト）がある。`CMeshModel` / `CAudio` / `CInputKeyboard` などはまだない。
+- **ActBa64:** DirectX 9 は非対応。D3D9 プロジェクトはそのまま動かない。`Include\d3d11\` の D3D11 版に、`dx_Init` などの関数と、AB 4.20 と同じ書き方の `CImage2D` / `CRectPolygon` / `CMeshModel` / `CAudio` / `CAudio3D` / `CListener` / `CInputKeyboard` / `CInputMouse` がある（画像は BMP だけ、X ファイルはテキスト形式だけなどの制限は [language.md §7.6](./language.md#76-カメラと射影dx_camerasbp) から §7.6.4）。
 
 ### 制御・プリプロセス
 
 | 項目 | ActiveBasic 仕様 (BasicHelp) | ActBa64 |
 |---|---|---|
-| `#ifdef` / `#ifndef` | 条件付きコンパイル（`_DEBUG`, `_WIN64`, `_AB_VER4` 等を自動定義） | 構文は [language.md §7.7](./language.md#77-条件付きコンパイル)。`.pj` の各ソースと `#include` にも適用する。自動定義は **`_WIN64`（64bit 時）、`_AB_VER4`、`_ACTBA64`**。`_DEBUG` は自動定義せず、`-debug` を付けたときだけ定義する（`_SJIS` も `-sjis` を付けたときだけ）（デバッグ情報 `.abdbg` も書く。デバッガーは作っているところ: [debugger.md](./debugger.md)）。`_ACTBA64` は AB 4.20 には無い |
+| `#ifdef` / `#ifndef` | 条件付きコンパイル（`_DEBUG`, `_WIN64`, `_AB_VER4` 等を自動定義） | 構文は [language.md §7.7](./language.md#77-条件付きコンパイル)。`.pj` の各ソースと `#include` にも適用する。自動定義は **`_WIN64`（64bit 時）、`_AB_VER4`、`_ACTBA64`**。`_DEBUG` は自動定義せず、`-debug` を付けたときだけ定義する（デバッグ情報 `.abdbg` も書く。[debugger.md](./debugger.md)）。`_SJIS` も `-sjis` を付けたときだけ。`_ACTBA64` は AB 4.20 には無い |
 | `#include` の再取り込み | 同じパスを複数回 `#include` すると、都度展開される | **パス単位で一度だけ**（2 回目以降はスキップ。AB 4.20 の都度展開とは異なる） |
 | `On Error` / `Resume` | AB 4.24 の BasicHelp の目次には無く、AB 4.24 の BasicCompiler でもコンパイルエラー | 非対応（AB 4.24 と同じ） |
 | `#define` | `#ifdef` / `#ifndef` で調べるだけの名前を定義する（値は持てない） | 同じ。`#define N 5` の `N` を式で使うとエラー（AB 4.24 も同じ）。値の定数は `Const` |
@@ -32,7 +32,7 @@
 | 省略できる引数 | `Function F(a)(ByRef e As Long)` の 2 つ目の括弧 | 対応。省いた引数は 0、`ByRef` は `VarPtr` が 0。2 つ目の括弧がない `Sub` / `Function` も、省いた残りは 0（AB 4.24 は、省略できない引数が足りないとエラー） |
 | 多すぎる引数 | 「パラメータ指定が間違っています」のエラー | 同じ。本体の無い `Virtual` と、`Type` のメンバ・仮引数・仮引数の無い関数ポインタの呼び出しは調べない（[language.md §3.2](./language.md#32-手続き)） |
 | 文字列と数の取り違え | `String` と数の代入・`+`・比較・計算は「型が違います」のエラー | 同じ。ただし `HANDLE` / `LPARAM` などポインタ幅の値と `String` の代入・比較（`lp = s`、`s = lp`）と、`Declare` した関数の戻り値は通す。`Dim s = 64 As String` は、AB 4.24 では通るが ActBa64 ではエラー（[language.md §5](./language.md#5-式)） |
-| Byte / Word で始まる式の代入 | 整数の変数へ入れると、いちばん左の項の型で切り詰める（`b = 200` で `d = b + 100` は 44）。`(b * 2) As DWord` も中を切り詰める（144） | 変数（`Function` の戻り値も）へ入れるときは同じ。`(b * 2) As DWord` の中は切り詰めない（400）。配列の要素・`Type` のメンバ・`ByRef` の仮引数・`Dim d = 式` へ入れるときも切り詰めない（AB 4.24 ではまだ確かめていない） |
+| Byte / Word で始まる式の代入 | 整数の変数へ入れると、いちばん左の項の型で切り詰める（`b = 200` で `d = b + 100` は 44）。`(b * 2) As DWord` も中を切り詰める（144） | 変数（`Function` の戻り値も）へ入れるときは同じ。`ByRef` の仮引数へ入れるときと、`(b * 2) As DWord` の中（144）も同じ。配列の要素・`Type` のメンバ・`Dim d = 式` へ入れるときは切り詰めない（AB 4.24 ではまだ確かめていない） |
 | 名前の `&` | （BasicHelp に記載なし）AB 4.24 は `Const`・`Type`・`Type` のメンバの名前に `&` を書ける。`Const` の名前はほかの `Const` の式の中だけで使える | 同じ（[language.md §3.1](./language.md#31-const--dim)、[§2.2](./language.md#22-ユーザ定義型)）。`Type` とメンバの名前は `As T&X` / `SizeOf(T&X)` などで使える |
 | 関数ポインタの引数型 | 引数型の一致検査 | `Dim` した変数と `Type` / `Class` のメンバの関数ポインタは実引数を仮引数の型へ変換する。型が合わないときのエラーは未。仮引数の関数ポインタは変換しない（[language.md §5.2.1](./language.md#521-関数ポインタ型)） |
 
@@ -40,7 +40,7 @@
 
 | 項目 | ActiveBasic 仕様 (BasicHelp) | ActBa64 |
 |---|---|---|
-| `rc` ファイル取り込み | リソース埋め込み | **部分対応**（`#resource "file"` → RCDATA 1。`.rc` の ICON / BITMAP は隣の `rc.exe`。MENU は未） |
+| `rc` ファイル取り込み | リソース埋め込み | **部分対応**（`#resource "file"` → RCDATA 1。`.rc` の ICON / BITMAP は隣の `rc.exe`。MENU / DIALOG / VERSIONINFO は未） |
 
 ### GUI・対話・マルチメディア命令
 
@@ -52,7 +52,7 @@
 | `Color` / `Locate`（Prompt 窓） | `basic\prompt.sbp` の Prompt 窓の文字色・カーソル位置 | `#console` には `Color` が無い（`API / 関数 'Color' が見つかりません`。AB 4.24 も `#console` ではエラー）。`Locate` は `#console` ではコンソールのカーソル、`#n88basic` / `#prompt` では N88 の画面 |
 | `#console` と `#prompt` / `#n88basic` を両方書く | — | コンパイルエラー（`#console と #prompt は同時に定義できません`）。どちらか一方にする |
 | `Debug` | プログラムを止めてブレーク ポイント ダイアログを出す（IDE のデバッガー） | デバッガー（`abdbg.exe`）の下で動いているときだけ止まる（`IsDebuggerPresent` を見て `DebugBreak`）。デバッガー無しで動かしたときと `-linux` では何もしない（[debugger.md](./debugger.md#debug-文)） |
-| RAD / `#RESOURCE` | Project Editor・リソース | `#resource` 埋め込みは部分対応。RAD / `.pj` `#RESOURCE=` は未 |
+| RAD / `#RESOURCE` | Project Editor・リソース | AB4 の `.wnd` の RAD は ProjectEditor と `ProjectCmd -regen` で使える（[projecteditor.md §7.1](./projecteditor.md#71-ab4-互換の-radusewindow1)）。`#resource` 埋め込みは部分対応。`.pj` の `#RESOURCE=` は読まない |
 
 ---
 
@@ -82,7 +82,7 @@ BasicHelp どおりに書いても結果が一致しない、または別の経�
 | 前方参照の型 | 後ろで定義する型を使える | `TypeDef` / `Enum` も先に名前と大きさを登録する。基本型の別名（`TypeDef A = DWord` など）は、型の位置（`As` / `As *` / `SizeOf(` の後ろ）で元の型名に置き換えて読む。値で持つフィールドの型が後ろで定義される `Type` / `Class` は、字句の並びでその型の後ろへ移してから読む |
 | `Len` | 文字列は文字数、それ以外は変数・式のバイト数 | 文字列・`BytePtr`・関数の戻り値は文字列の長さ。Byte 配列は AB 4.24 と同じく配列のバイト数（`Dim b[16] As Byte` の `Len(b)` は 17。中の文字列の長さは `lstrlen(b)`）。数値のスカラー変数・数値のメンバ・数値の配列・数値リテラル・数値の式はバイト数（`Integer` / `Word` は 2）（`Len(len)` = 配列全体、`Len(0)` = 4）。`len` のように組み込み関数と同じ名前の変数も、`(` が続かなければ変数 |
 | Win32 API | `api_*.sbp` に `Declare` 定義が同梱 | **`default.idx` + `api.idx` + `UnicodeApi.sbp` 自動挿入**。任意 `Declare Lib "dll"`（自作 DLL 含む）可。未登録呼び出しはエラー |
-| DirectX | DirectX 9 + `dx_*.sbp` | **DirectX 11**（[改良点](#directx-11)）。高レベル `dx_*` 一式はサンプルのみ |
+| DirectX | DirectX 9 + `dx_*.sbp` | **DirectX 11**（[改良点](#directx-11)）。高レベルの `dx_*` は `Include\d3d11\` |
 | 64bit | ver 4.20 はバグで実質困難 | **64bit PE32+ を正式サポート**（ポインタ・`String`・`HANDLE` = 8、`Long` = 4） |
 | コンパイル | GUI IDE が主 | **CLI** `actba64 src -o out.exe` |
 
@@ -165,14 +165,14 @@ API 別の詳細（変換する API・戻り値の決まり・まだ A 版のま
 
 | 項目 | ActiveBasic 仕様 (BasicHelp) | メモ |
 |---|---|---|
-| `rc` / `#resource` | リソースファイル取り込み | ファイル→RCDATA(1) は済。ICON / BITMAP は隣の `rc.exe`。MENU は未 |
+| `rc` / `#resource` | リソースファイル取り込み | ファイル→RCDATA(1) は済。ICON / BITMAP は隣の `rc.exe`。MENU / DIALOG / VERSIONINFO は未 |
 
 ### GUI・Win32・マルチメディア
 
 | 項目 | ActiveBasic 仕様 (BasicHelp) | メモ |
 |---|---|---|
-| DirectX 9 Include | `Include\directx9\`（`d3d9` / `d3dx9*` / `dinput` / `dsound` / `dmusic*`） | **未移植**。D3D11 基盤はサンプルで動作。`dx_input`・`dx_music` 相当は未 |
-| RAD | Project Editor | 機能拡充予定 |
+| DirectX 9 Include | `Include\directx9\`（`d3d9` / `d3dx9*` / `dinput` / `dsound` / `dmusic*`） | DirectX 9 のヘッダーそのものは移植しない。`dx_graphics` / `dx_input` / `dx_music` に当たる部品は `Include\d3d11\` にある（[改良点](#directx-11)）。バイナリの X ファイル・JPEG / PNG のテクスチャ・アニメーションなどは未（[todo.md](./todo.md)） |
+| RAD | Project Editor | AB4 の `.wnd` の編集とコードの生成、`Forms.sbp` のフォームデザイナは済。残りは [todo.md](./todo.md#p2--projecteditor-の-rad) |
 | Prompt 窓 | `basic\prompt.sbp`（`PromptProc` / `DrawPromptBuffer`） | `#prompt`（`#n88basic` の別名）の N88 画面が受け持つ（`Color` / `Locate` / `Cls` / `Inkey$` / `Input$`）。`prompt.sbp` そのものは移植しない。`#console` では `Print` / `Input` はコンソールで、`Inkey$` / `Input$` は無い（AB 4.24 も同じ） |
 | デバッガランタイム | `system\debug.sbp` の `_DebugSys_*` | IDE デバッガ用。移植しない（ActBa64 のデバッガーは別プロセスの `abdbg.exe` と `.abdbg` を使う。[debugger.md](./debugger.md)） |
 

@@ -1,0 +1,192 @@
+' AdExprVar - ウォッチ式の変数と呼び出し: 名前の道筋を作って読む
+
+' ---- 変数の式 ----
+
+' 名前(...) は、同じ名前の変数があれば配列の添字、無くてウォッチ式の関数（AdExprFn）ならその関数、
+' どちらでもなければプログラムの関数として呼ぶ（AdCall）
+Sub AxCall(n As Long)
+    Dim name As String, fn As Long
+    If AxIsLibCall(n) <> 0 Then
+        AxLibCall(n)
+        Exit Sub
+    End If
+    name = AxName$(n)
+    If AxRight(n) < 0 And AxExtra(n) <> -3 And AxVarExists(name) = 0 Then
+        fn = AcFnFind(name)
+        If fn = -1 Then g_aeErr = "no such variable or function: " + name
+        If fn = -2 Then g_aeErr = "more than one function is named " + name
+        If fn >= 0 Then AcCallUser(n, fn)
+        Exit Sub
+    End If
+    AxVar(n)
+End Sub
+
+Sub AxVar(n As Long)
+    Dim p As String
+    g_axPrims = g_axPrims + 1
+    p = AxPath$(n)
+    If g_aeErr <> "" Then Exit Sub
+    g_axPath = p
+    If AdEval(p) = 0 Then Exit Sub
+    AxFromEval(p)
+End Sub
+
+' 変数の式のノードを、AdEval が読む文字列に（添字は計算して数にする）
+Function AxPath$(n As Long) As String
+    Dim nodes As *AstNode, k As Long
+    AxPath$ = ""
+    nodes = AxNodes()
+    k = nodes[n].kind
+    If k = AST_VAR Then
+        AxPath$ = AxName$(n)
+    ElseIf k = AST_MEMBER Then
+        AxPath$ = AxPathMember$(n)
+    ElseIf k = AST_INDEX Then
+        AxPath$ = AxPathIndex$(n)
+    ElseIf k = AST_CALL Then
+        AxPath$ = AxPathCall$(n)
+    Else
+        g_aeErr = "not a variable"
+    End If
+End Function
+
+' x.m / p->m（num が 1 なら ->）
+Function AxPathMember$(n As Long) As String
+    Dim base As String, sep As String
+    AxPathMember$ = ""
+    base = AxPath$(AxLeft(n))
+    If g_aeErr <> "" Then Exit Function
+    sep = "."
+    If AxNumOf(n) = 1 Then sep = "->"
+    AxPathMember$ = base + sep + AxName$(n)
+End Function
+
+' a[i]（left が元、right が添字、extra が 2 つ目の添字）
+Function AxPathIndex$(n As Long) As String
+    Dim base As String, i As Int64
+    AxPathIndex$ = ""
+    If AxExtra(n) >= 0 Then g_aeErr = "only one index can be used in a watch"
+    If g_aeErr <> "" Then Exit Function
+    base = AxPath$(AxLeft(n))
+    If g_aeErr <> "" Then Exit Function
+    If AxSubInt(AxRight(n), i) = 0 Then Exit Function
+    AxPathIndex$ = base + "[" + Str$(i) + "]"
+End Function
+
+' a(i) はパーサでは呼び出し（AST_CALL）。名前の後の ( ) は配列の添字として読む。
+' 引数の並びは AST_ARG の鎖（left が式）。extra = -3 はメソッドの呼び出し（right が受け手）。
+' b.v(1) / p->v(1) もそう読まれるので、受け手のメンバの配列の添字として読む
+Function AxPathCall$(n As Long) As String
+    Dim nodes As *AstNode, name As String, i As Int64, arg As Long, base As String
+    AxPathCall$ = ""
+    nodes = AxNodes()
+    name = AxName$(n)
+    If nodes[n].right >= 0 And nodes[n].extra <> -3 Then g_aeErr = "calling a function is not supported in a watch: " + name
+    If g_aeErr = "" And nodes[n].num <> 1 Then g_aeErr = "only one index can be used in a watch: " + name
+    If g_aeErr <> "" Then Exit Function
+    If nodes[n].extra = -3 Then base = AxPathRecv$(nodes[n].right)
+    If g_aeErr <> "" Then Exit Function
+    arg = nodes[n].left
+    If AxSubInt(AxLeft(arg), i) = 0 Then Exit Function
+    AxPathCall$ = base + name + "(" + Str$(i) + ")"
+End Function
+
+' メソッドの呼び出しの形の受け手 r を、メンバの前の "r." か "r->" に（Type へのポインタなら ->）
+Function AxPathRecv$(r As Long) As String
+    Dim base As String
+    AxPathRecv$ = ""
+    base = AxPath$(r)
+    If g_aeErr <> "" Then Exit Function
+    If AdEval(base) = 0 Then Exit Function
+    AxPathRecv$ = base + "."
+    If g_aeCnt = 0 And g_aeVk = VK_PUDT Then AxPathRecv$ = base + "->"
+End Function
+
+' 添字の式を求めて整数を i に。外側の式の数え（項・演算子・変数の式）は元に戻す
+Function AxSubInt(n As Long, ByRef i As Int64) As Long
+    Dim path As String, obj As String, prims As Long, ops As Long, k As Long, inner As String
+    AxSubInt = 0
+    path = g_axPath
+    obj = g_axObj
+    prims = g_axPrims
+    ops = g_axOps
+    AxNode(n)
+    k = g_axK
+    i = g_axI
+    ' 添字が変数の式 1 つだけなら、誤りの文にその式を付ける
+    inner = ""
+    If g_axPrims = prims + 1 And g_axOps = ops Then inner = ": " + g_axPath
+    If k = AX_OBJ Or k = AX_STR Then inner = ": " + g_axObj
+    g_axPath = path
+    g_axObj = obj
+    g_axPrims = prims
+    g_axOps = ops
+    If g_aeErr <> "" Then Exit Function
+    If k = AX_DBL Then g_aeErr = "index must be an integer" + inner
+    If k = AX_OBJ Or k = AX_STR Then g_aeErr = "not a number" + inner
+    If g_aeErr = "" Then AxSubInt = 1
+End Function
+
+' AdEval の値（g_ae*）を数か文字列に。Type・配列は数でない
+Sub AxFromEval(p As String)
+    Dim vk As Long
+    vk = g_aeVk
+    If vk = VK_UDT And AdUdtScalar(g_aeArg) <> 0 Then vk = AdUdtScalar(g_aeArg)
+    g_axK = AX_OBJ
+    g_axObj = p
+    g_axW = AX_W32
+    If vk = VK_INT64 Then g_axW = AX_W64
+    If vk = VK_QWORD Then g_axW = AX_WQ
+    If g_aeCnt = 0 And vk = VK_STRING Then
+        g_axK = AX_STR
+        g_axStr = AxReadStr$(AdReadP(g_aeAddr))
+        Exit Sub
+    End If
+    If g_aeCnt > 0 Or vk = VK_STRING Or vk = VK_UDT Then Exit Sub
+    If vk = VK_DOUBLE Or vk = VK_SINGLE Then
+        g_axK = AX_DBL
+        g_axD = AxReadReal(vk)
+        If vk = VK_SINGLE Then g_axW = AX_WS
+        Exit Sub
+    End If
+    g_axK = AX_INT
+    g_axI = AdReadN(g_aeAddr, AdVkSize(vk, g_aeArg))
+    If vk = VK_LONG Or vk = VK_INTEGER Or vk = VK_LPTR Then g_axI = AdSigned(AdReadN(g_aeAddr, AdVkSize(vk, g_aeArg)), vk)
+End Sub
+
+' String の中身（p は文字の先頭。4 バイト前が長さ）。表示用の AdReadText$ と違い、制御文字もそのまま読む
+Function AxReadStr$(p As QWord) As String
+    Dim n As Long, buf As *Byte
+    AxReadStr$ = ""
+    If p = 0 Then Exit Function
+    n = AdReadL(p - 4) And &H7FFFFFFF
+    If n > AX_MAX_STR Then n = AX_MAX_STR
+    buf = calloc(n + 1)
+    If buf = NULL Then Exit Function
+    Ad_ReadMem(g_adHProc, p, buf, n, 0)
+    AxReadStr$ = MakeStr(buf)
+    free(buf)
+End Function
+
+' 計算した文字列を 1 行に（p と同じく "..."。AD_MAX_TEXT バイトまで、制御文字は ?）
+Function AxFmtStr$() As String
+    Dim n As Long, m As Long, buf As *Byte
+    n = Len(g_axStr)
+    m = n
+    If m > AD_MAX_TEXT Then m = AD_MAX_TEXT
+    buf = calloc(m + 1)
+    memcpy(buf, StrPtr(g_axStr), m)
+    AdNoCtrl(buf, m)
+    AxFmtStr$ = AdQuote$(MakeStr(buf), n)
+    free(buf)
+End Function
+
+Function AxReadReal(vk As Long) As Double
+    Dim d As Double, s As Single
+    d = 0
+    s = 0
+    If vk = VK_DOUBLE Then Ad_ReadMem(g_adHProc, g_aeAddr, VarPtr(d), 8, 0)
+    If vk = VK_SINGLE Then Ad_ReadMem(g_adHProc, g_aeAddr, VarPtr(s), 4, 0)
+    If vk = VK_SINGLE Then d = s
+    AxReadReal = d
+End Function

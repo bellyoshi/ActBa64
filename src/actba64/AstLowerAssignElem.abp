@@ -1,0 +1,212 @@
+' AstLowerAssignElem - 配列の要素への格納と、要素の型
+
+Function LowWide32(sz As Long) As Long
+    LowWide32 = 0
+    If TyIs32() = 0 Then Exit Function
+    If sz = 8 Then LowWide32 = 1
+End Function
+
+' 要素が 8 バイトの値（Double・Int64・QWord の配列）なら 1。-actba32 ではその値は edx:eax の組
+Function LowTyIsDblArr(ty As Long) As Long
+    LowTyIsDblArr = 0
+    If ty = TY_DOUBLE_ARR Or LowIsWideArr(ty) <> 0 Then LowTyIsDblArr = 1
+End Function
+
+Function LowSizeIs8(sz As Long) As Long
+    LowSizeIs8 = 0
+    If sz = 8 Then LowSizeIs8 = 1
+End Function
+
+Function LowNameTy(ctx As *LowerCtx, idx As Long) As Long
+    Dim vOff As Long, vTy As Long, vTi As Long, vBr As Long, vGl As Long
+    Dim name(SYM_NAME_LEN - 1) As Byte
+    LowNameTy = -1
+    AstCopyName(ctx->ast, idx, VarPtr(name))
+    If Not LowLookupVar(ctx, VarPtr(name), VarPtr(vOff), VarPtr(vTy), VarPtr(vTi), VarPtr(vBr), VarPtr(vGl)) Then Exit Function
+    LowNameTy = vTy
+End Function
+
+Function LowBaseWide(ctx As *LowerCtx, base As Long) As Long
+    LowBaseWide = 0
+    If LowNodeKind(ctx, base) = AST_VAR Then LowBaseWide = LowTyIsDblArr(LowNameElemTy(ctx, base))
+    If LowNodeKind(ctx, base) = AST_MEMBER Then
+        LowBaseWide = LowSizeIs8(LowMemberFieldSize(ctx, base))
+        If LowMemberFieldTy(ctx, base) = FIELDTY_PTR_DOUBLE Then LowBaseWide = 1
+        If LowMemberArrWide(ctx, base) <> 0 Then LowBaseWide = 1
+    End If
+End Function
+
+Function LowIndexAssignWide(ctx As *LowerCtx, leftIdx As Long, leftK As Long) As Long
+    LowIndexAssignWide = 0
+    If TyIs32() = 0 Then Exit Function
+    If leftK = AST_CALL Then
+        LowIndexAssignWide = LowTyIsDblArr(LowNameTy(ctx, leftIdx))
+        Exit Function
+    End If
+    ' a[i][j]（*Double / *Int64 の配列）
+    If LowNodeKind(ctx, LowNodeLeft(ctx, leftIdx)) = AST_INDEX Then
+        LowIndexAssignWide = LowSizeIs8(LowNestPtrSize(ctx, leftIdx))
+        Exit Function
+    End If
+    LowIndexAssignWide = LowBaseWide(ctx, LowNodeLeft(ctx, leftIdx))
+End Function
+
+Sub LowPushWide(list As *IrList, wide As Long)
+    If wide <> 0 Then
+        IrEmit(list, OP_PUSH_DBL, 0, 0)
+    Else
+        IrEmit(list, OP_PUSH_RAX, 0, 0)
+    End If
+End Sub
+
+Sub LowPopWide(list As *IrList, wide As Long)
+    If wide <> 0 Then
+        IrEmit(list, OP_MOV_ECX_EAX, 0, 0)
+        IrEmit(list, OP_POP_DBL, 0, 0)
+    Else
+        IrEmit(list, OP_POP_RCX, 0, 0)
+    End If
+End Sub
+
+Sub LowStoreArrPtr(list As *IrList, vTy As Long)
+    If LowTyIsDblArr(vTy) <> 0 And TyIs32() <> 0 Then
+        IrEmit(list, OP_STORE_DBL_MEM, 0, 0)
+    Else
+        IrEmit(list, OP_STORE_PTR, 0, 0)
+    End If
+End Sub
+
+Sub LowStoreArrElem(ctx As *LowerCtx, vTy As Long, allowPtrLong As Long)
+    If LowIsPtrSlot(vTy) <> 0 Or vTy = TY_DOUBLE_ARR Or LowIsWideArr(vTy) <> 0 Then
+        LowStoreArrPtr(ctx->list, vTy)
+        Exit Sub
+    End If
+    LowStoreSized(ctx->list, LowArrElemStoreW(vTy, allowPtrLong))
+End Sub
+
+' 配列の要素を書く幅（Long / Single / Word / Integer の配列。ほかは 1 バイト）
+Function LowArrElemStoreW(vTy As Long, allowPtrLong As Long) As Long
+    LowArrElemStoreW = 1
+    If vTy = TY_LONG_ARR Or vTy = TY_SINGLE_ARR Then LowArrElemStoreW = 4
+    If vTy = TY_WORD_ARR Or vTy = TY_INT16_ARR Then LowArrElemStoreW = 2
+    If allowPtrLong <> 0 And vTy = TY_PTR_LONG Then LowArrElemStoreW = 4
+End Function
+
+' a.b(i) = v — メンバ配列／ポインタフィールドへのストア
+' 戻り値 true : 正常終了  false : エラーあり
+Function LowStoreIndexMember(ctx As *LowerCtx, base As Long) As boolean
+    Dim vOff As Long
+    Dim vTy As Long
+    Dim vTypeIdx As Long
+    Dim vByRef As Long
+    Dim vGlob As Long
+    Dim ast As *Ast
+    Dim typeTable As *TypeTable
+    Dim name(SYM_NAME_LEN - 1) As Byte
+    Dim fname(SYM_NAME_LEN - 1) As Byte
+    Dim fieldOff As Long
+    Dim fieldSize As Long
+    Dim fieldCount As Long
+    Dim fieldTy As Long
+    Dim typeIdx As Long
+
+    LowStoreIndexMember = false
+    ast = ctx->ast
+    typeTable = ast->types
+    AstCopyName(ast, base, VarPtr(fname))
+    ' ネストしたメンバ（h.Raw.GameID[3]）や *T の -> もたどる
+    If Not LowResolveMemberField(ctx, base, fieldOff, fieldSize, fieldCount, fieldTy) Then
+        ctx->err = 1
+        Exit Function
+    End If
+    If fieldCount > 1 Then
+        LowStoreSized(ctx->list, fieldSize)
+    ElseIf fieldSize = TyPtrSize() Then
+        LowStoreSized(ctx->list, LowPtrFieldElemSize(fieldTy))
+    Else
+        ctx->err = 1
+        Exit Function
+    End If
+    LowStoreIndexMember = true
+End Function
+
+' 戻り値 true : 正常終了  false : エラーあり
+Function LowStmtAssignIndexStore(ctx As *LowerCtx, leftIdx As Long, leftK As Long) As boolean
+    LowStmtAssignIndexStore = true
+    ' m.f[i][j] = v（f はポインタの配列のメンバ。AstLowerPtrElem）
+    If LowNestPtrSize(ctx, leftIdx) > 0 Then LowStoreSized(ctx->list, LowNestPtrSize(ctx, leftIdx)) : Exit Function
+    If leftK = AST_CALL Then LowStoreNamedElem(ctx, leftIdx, 0) : Exit Function
+    If LowNodeKind(ctx, LowNodeLeft(ctx, leftIdx)) = AST_MEMBER Then LowStmtAssignIndexStore = LowStoreIndexMember(ctx, LowNodeLeft(ctx, leftIdx)) : Exit Function
+    LowStoreNamedElem(ctx, LowNodeLeft(ctx, leftIdx), 1)
+End Function
+
+' 名前 nameNode の配列の要素へ書く。a(i)（AST_CALL）は isIdx = 0、a[i] は 1（*Double などの添字の型も見る）。
+' 引けない名前は 1 バイト
+Sub LowStoreNamedElem(ctx As *LowerCtx, nameNode As Long, isIdx As Long)
+    Dim name(SYM_NAME_LEN - 1) As Byte
+    Dim vOff As Long, vTy As Long, vTypeIdx As Long, vByRef As Long, vGlob As Long
+    AstCopyName(ctx->ast, nameNode, VarPtr(name))
+    If Not LowLookupVar(ctx, VarPtr(name), VarPtr(vOff), VarPtr(vTy), VarPtr(vTypeIdx), VarPtr(vByRef), VarPtr(vGlob)) Then IrEmit(ctx->list, OP_STORE_BYTE_RAX_CL, 0, 0) : Exit Sub
+    If isIdx = 0 Then LowStoreArrElem(ctx, vTy, 0)
+    If isIdx <> 0 Then LowStoreArrElem(ctx, LowElemTyOf(vTy, vTypeIdx), 1)
+End Sub
+
+' 添字で書く要素が 4 バイト以下の整数なら 1（実数の右辺を整数へ切り捨てる先）
+Function LowElemTyIsInt(ty As Long) As Long
+    LowElemTyIsInt = 0
+    If ty = TY_LONG_ARR Or ty = TY_WORD_ARR Or ty = TY_INT16_ARR Or ty = TY_BYTE_ARR Then LowElemTyIsInt = 1
+    If ty = TY_PTR_LONG Or ty = TY_PTR_BYTE Then LowElemTyIsInt = 1
+End Function
+
+' 名前(a, b, ...) = 値 の名前が配列でなかったときの診断。Mid$(s, i, n) = x（Mid$ ステートメント）は
+' AB 4.24 でも書けない（「閉じカッコ ")" の後に不正な文字が含まれています」）ので、それと分かる文で出す
+Sub LowCallLhsDiag(ctx As *LowerCtx, leftIdx As Long)
+    Dim name(SYM_NAME_LEN - 1) As Byte
+    Dim s As String
+    AstCopyName(ctx->ast, leftIdx, VarPtr(name))
+    s = MakeStr(VarPtr(name))
+    If lstrcmpi(VarPtr(name), "Mid$") = 0 Or lstrcmpi(VarPtr(name), "Mid") = 0 Then
+        LowerDiagError(ctx, leftIdx, Tr1$(1190, "cannot assign to {0}(...): the Mid$ statement is not supported; build the string with Left$ / Mid$ and + instead", s))
+    Else
+        LowerDiagError(ctx, leftIdx, LowUndefMsg$(VarPtr(name)))
+    End If
+End Sub
+
+' 名前の配列・ポインタの整数の要素 leftIdx へ入れる値を整数へ（DWord は符号なし）
+Sub LowCvtNameElem(ctx As *LowerCtx, leftIdx As Long, rhs As Long)
+    If LowExprIsU32(ctx, leftIdx) <> 0 Then LowEmitCvtToU32IfNeeded(ctx, rhs) Else LowEmitCvtToLongIfNeeded(ctx, rhs, TY_LONG)
+End Sub
+
+' t.a[i] = 実数・t.p[i] = 実数・a[i][j] = 実数（整数の配列のメンバ、*Long などのメンバ、ポインタの配列の指す先）は整数へ
+Sub LowCvtFieldElem(ctx As *LowerCtx, leftIdx As Long, rhs As Long)
+    Dim ft As Long
+    ft = LowFieldElemTag(ctx, leftIdx)
+    If ft = 0 Then Exit Sub
+    If ft = FIELDTY_DWORD Or ft = FIELDTY_PTR_DWORD Then LowEmitCvtToU32IfNeeded(ctx, rhs) Else LowEmitCvtToLongIfNeeded(ctx, rhs, TY_LONG)
+End Sub
+
+' leftIdx の要素が 4 バイト以下の整数なら、その印（FIELDTY_*。印の無い整数は -1）。違えば 0
+Function LowFieldElemTag(ctx As *LowerCtx, leftIdx As Long) As Long
+    Dim base As Long, ft As Long, arr As Long
+    LowFieldElemTag = 0
+    base = LowNodeLeft(ctx, leftIdx)
+    If LowNodeKind(ctx, base) = AST_INDEX Then
+        ft = LowNestPtrFieldTy(ctx, leftIdx)
+        If LowIdxOfBytePtrElem(ctx, leftIdx) <> 0 Then ft = FIELDTY_PTR_BYTE
+        If LowPtrTagIsInt(ft) <> 0 Then LowFieldElemTag = ft
+        Exit Function
+    End If
+    If LowNodeKind(ctx, base) <> AST_MEMBER Then Exit Function
+    ft = LowMemberFieldTy(ctx, base)
+    arr = LowMemberIsArr(ctx, base)
+    If arr <> 0 And (ft = FIELDTY_DWORD Or ft = FIELDTY_INT16) Then LowFieldElemTag = ft
+    If arr <> 0 And ft = -1 And LowMemberFieldSize(ctx, base) <= 4 Then LowFieldElemTag = ft
+    If arr = 0 And LowPtrTagIsInt(ft) <> 0 Then LowFieldElemTag = ft
+End Function
+
+' 指す先が 4 バイト以下の整数のポインタの印なら 1
+Function LowPtrTagIsInt(ft As Long) As Long
+    LowPtrTagIsInt = 0
+    If ft = FIELDTY_PTR_BYTE Or ft = FIELDTY_PTR_LONG Or ft = FIELDTY_PTR_DWORD Then LowPtrTagIsInt = 1
+    If ft = FIELDTY_PTR_WORD Or ft = FIELDTY_PTR_INT16 Then LowPtrTagIsInt = 1
+End Function

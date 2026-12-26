@@ -6,6 +6,8 @@ ActiveBasic 互換の **サブセット** 仕様です。完全互換ではあ�
 |---|---|---|
 | **actba64**（既定） | `actba64.exe` | 64bit PE（PE32+ / AMD64） |
 | **actba64 -actba32** | 同じ `actba64.exe` | 32bit PE（PE32 / i386） |
+| **actba64 -linux** | 同じ `actba64.exe` | x86-64 Linux の ELF（[build.md](./build.md#linux-linux)） |
+| **actba64 -js** | 同じ `actba64.exe` | JavaScript（コンソールのプログラムだけ） |
 
 言語仕様は 1 本です。残る差分はポインタ / `String` / `HANDLE` の幅（8 vs 4）、呼び出し規則（Microsoft x64 vs stdcall）、PE 形式だけです。  
 ビルド手順は [build.md](./build.md)、ActiveBasic との差分は [different.md](./different.md) を参照。
@@ -32,7 +34,7 @@ ActiveBasic 互換の **サブセット** 仕様です。完全互換ではあ�
 - 整数: 十進 / `&H` 十六進
 - 小数リテラル: `1.5` / `1.12345` など（符号・小数点付き十進）。字句テキストを保持し、**AST 上で IEEE 754 Double ビット**（`num`=下位32 / `left`=上位32）に変換する。指数（`1.5e10` / `2.5E-3` / `1E+3`）も Double。`4294967295` を超える十進の整数リテラル（`4294967296` など）は `9223372036854775807` まで Int64、`18446744073709551615` まで QWord、それより大きいものは Double として読む（`4294967295` までは従来どおり 32bit のビット列で、`2147483648` 以上を Double へ入れるときは符号なしで読む。`-actba32` も同じ）。整数のリテラルだけの `-x`・`x + y`・`x - y`・`x * y` は 64bit で計算してから 1 つのリテラルにする（`-3000000000` と `3000000000 * 2` は Int64 のリテラル、`2147483647 + 1` は 32bit の `2147483648`。`-2147483648`〜`-1` になるものは 32bit の式のまま）。`Const` の名前を含む式は畳まない（`-BIG` は 32bit で符号を反転する）。9〜16 桁の `&H` も Int64。コード生成は 64bit が `movabs rax, imm64`、`-actba32` は `edx:eax`
 - 文字列リテラル: `"..."`（`""` で `"`）。`Ex"..."` はエスケープが効く（AB 4.20 と同じ）: `\\` `\0` `\n` `\r` `\t` `\q`（`"`）`\xhh`（16 進 2 桁の文字コード。1 桁なら 1 桁、無ければ `x`）。`\"` も `"`
-- 識別子の大小文字: **定数・変数・Sub/Function・Type/Class 名は区別する**（AB 4.20 同様。`Foo` と `foo` は別）。**言語キーワード**（`If` / `Then` / `Dim` 等）と **組み込みランタイム名**（`FillMemory` / `malloc` 等）の認識のみ大小無視
+- 識別子の大小文字: **変数名は区別する**（AB 4.20 同様。`Foo` と `foo` は別）。関数・`Declare`・`Const` は綴りどおりのものを先に探し、無ければ区別せずに探す。型・フィールド・メソッド名は区別しない（[different.md](./different.md) の「名前の大文字小文字」）。メソッドの中では、同じ綴りの仮引数と、手前で `Dim` したローカル変数がメンバより先（メンバは `This.名前`）。組み込みの `TRUE` / `FALSE` は綴りどおりだけ。**言語キーワード**（`If` / `Then` / `Dim` 等）と **組み込みランタイム名**（`FillMemory` / `malloc` 等）は大小無視
 - 未定義の名前はコンパイルエラー。メッセージは `"名前" is not a valid identifier`（`actba_lang_ja.csv` があれば AB 4.20 と同じ `"名前" 無効な識別子です。`。[build.md](./build.md#メッセージの言語)）
 - 空白を挟まない `SelectCase` / `EndSelect` / `EndIf` / `EndSub` / `EndFunction` / `ExitFunction` / `ExitSub` は、間に空白を入れた形と同じ
 - 文の区切りは改行。同一行の `:` 連結可（`a = 1: b = 2`）。単行 `If ... Then` では、同じ行の `:` で続く文と `Else` はその `If` の一部です
@@ -95,10 +97,10 @@ b.abp
 ### 1.5 CLI
 
 ```text
-actba64 <src.abp|.pj> [-actba32] [-X] [-pN88] [-pAB2] [-o <out>]
+actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-X] [-debug] [-sjis] [-pN88] [-pAB2] [-o <out>]
 ```
 
-`-o` は `.abp` では必須。`.pj` に `#OUTPUT_RELEASE` があれば省略でき、そのパスは `.pj` のあるディレクトリ基準になる。`-o` を付けたときはそちらが優先。`-actba32` は引数のどこでも可。省略時は PE32+。`-pN88` は N88-BASIC のソースとして読む（[§1.7](#pn88)。`.pj` には効かない）。`-pAB2` は ActiveBasic 2.62 のソースとして読む（[§1.8](#pab2)）。`-X` は使っていない（どこからも呼ばれない）関数・メソッドを exe に入れない。そこからしか呼ばない API も取り込まない。`AddressOf` で取った関数と `Virtual` の Override は残る。`-linux` では付けなくても常にこうなる。
+`-o` は `.abp` では必須。`.pj` に `#OUTPUT_RELEASE` があれば省略でき、そのパスは `.pj` のあるディレクトリ基準になる。`-o` を付けたときはそちらが優先。`-actba32` は引数のどこでも可。省略時は PE32+。`-pN88` は N88-BASIC のソースとして読む（[§1.7](#pn88)。`.pj` には効かない）。`-pAB2` は ActiveBasic 2.62 のソースとして読む（[§1.8](#pab2)）。`-X` は使っていない（どこからも呼ばれない）関数・メソッドを exe に入れない。そこからしか呼ばない API も取り込まない。`AddressOf` で取った関数と `Virtual` の Override は残る。`-linux` では付けなくても常にこうなる。`-linux` は x86-64 Linux の ELF、`-js` は JavaScript を出す（[build.md](./build.md)）。`-debug` は `_DEBUG` を定義し、デバッグ情報 `.abdbg` を書く（[debugger.md](./debugger.md)）。`-sjis` は内部の文字列を Shift_JIS にし、無印の API を A 版にする（[unicode-api.md](./unicode-api.md#sjis)。`-linux` / `-js` とは使えない）。
 
 EXE のエントリは結合後ソースのトップレベル文です。終了は `ExitProcess(n)` または `End`（終了コード 0）。  
 DLL（`#MODULETYPE=1`）の入口は `DllMain` です（[§8.4](#84-dll-を出力する)）。  
@@ -606,14 +608,14 @@ ExitProcess(式)
 | 演算 | 対応 |
 |---|---|
 | `+ - *`（整数） | ○ |
-| `+ - * /`（`Double`） | ○（IEEE。64bit と `-actba32`） |
+| `+ - *`（`Double`）と `/` | ○（IEEE。64bit と `-actba32`）。`/` は整数どうしでも `Double`（`7 / 2` は 3.5） |
 | 文字列 `+` / `&`（連結・同義） | ○（`String` と数の `+` / `&` は型が違いますのエラー） |
 | `String` と数の代入・比較・計算 | AB 4.24 と同じく型が違いますのエラー（`s = 64`、`n = s`、`If s = 5`、`s * 2`、`-s`）。`Str$` / `Val` で変換する。文字列リテラルと文字列の `Const` は番地として扱うので、`n = "text"` は通る。`VoidPtr` / `*Byte` / `HANDLE` / `LPARAM` などポインタ幅の値と `String` は、代入も比較もできる（AB 4.24 は `s = ポインタ` だけ）。`Declare` した関数の戻り値と、`Sub` / `Function` の実引数は調べない |
 | 文字列リテラル `+` 数 | ○（AB 4.24 と同じくポインタの足し算で、連結ではない。`"Hello" + 1` は `"ello"` を指す。`GetByte(" A" + n)` のように先頭を飛ばす書き方で使う。`String` へ入れるときは指す先から複製する。`s = "n=" + n`・`Print "n=" + n`・`String` の仮引数・連結・比較のように文字列として使うと、連結の書き間違いが多いので警告を出す。`*Byte` へ入れるときと、`*Byte` の仮引数・`Declare` した関数へ渡すときは出さない） |
 | 単項 `-` / `Not` | ○（`Not` はビット反転。条件でも同じで、`If Not 1 Then` は `Not 1` = -2 なので真。中身が比較のときは結果が同じなので飛び先を入れ替えるだけ） |
 | `= <> >< < > <= >=` | ○（値は -1/0。文字列は辞書順。`Double` 比較は 64bit と `-actba32`）。`=>` は `>=`、`=<` は `<=` と同じ |
 | `And` / `Or` / `Xor` | ○（ビット。`If` / `While` などの条件でも同じビット演算で、`If 2 And 1 Then` は偽。両辺が比較（とその `Not` / `And` / `Or`）だけのときは結果が同じなので短絡する） |
-| `\` `/`（整数除算） | ○（Long では同義） |
+| `\`（整数除算） | ○ |
 | `Mod` | ○ |
 | `<<` / `>>`（`>>` は符号付き。左が `DWord` の式・`-actba32` の `WPARAM` なら符号なし。`Double` / `Single` は両辺とも 32bit の整数に切り捨ててからシフトし、結果は `Long`） | ○ |
 | `^`（累乗。`Double` は `pow`、それ以外は非負の整数累乗） | ○ |
@@ -782,6 +784,7 @@ SetByte(p, n) / SetWord(p, n) / SetDWord(p, n) / SetSingle(p, sng) / SetDouble(p
 ### 7.3 自動 Include
 
 `Include\default\default.idx`（`Windows.sbp` / `WinConsts.sbp` / `WinTypes.sbp`、`Math.abp`、`CvtNum.abp`、`Pow.abp`、`Sleep.abp`、`Space.abp`、`DoubleStr.abp`、`BasicFile.abp`、`StringGc.abp`、`StrUtils.abp`、`Val.abp`、`UsingDig.abp` / `UsingNum.abp` / `Using.abp`、`SplitPath.abp`、`Memory.abp`、`BasicCmd.abp`）は **常時** 先頭へ挿入される。実体はリポジトリの [`src/Include`](../src/Include) 1 本。コンパイラは exe 隣 → 親〜3 階層上 → カレントの `Include\` を順に探す（詳細は [build.md](./build.md#include-の置き場所)）。  
+文字列を渡す無印の API は、既定では W 版へ変換するラッパー（`BasicUtf8.abp` など）、`-sjis` では A 版の別名（`SjisApi.sbp`）を `default.idx` が読む（[unicode-api.md](./unicode-api.md)）。  
 続けて Preproc が `api.idx`（主要 Win32 の `Declare Lib`）と `UnicodeApi.sbp`（Unicode 版 API）を挿入する。  
 加えてソースのディレクティブでプロファイルを挿入する:
 
@@ -1167,7 +1170,7 @@ actba64 samples\dllcall\dllcall\dllcall.pj
 
 ## 9. 32bit / 64bit ターゲット
 
-同じ言語・同じパーサです。切替は CLI の `-actba32` のみ。
+同じ言語・同じパーサです。切替は CLI の `-actba32` のみ（Linux の ELF は `-linux`）。
 
 | 観点 | 既定（64bit） | `-actba32` |
 |---|---|---|
@@ -1270,4 +1273,4 @@ End
 - N88 図形サンプル: [src/actba64/samples/n88_shapes.abp](../src/actba64/samples/n88_shapes.abp)
 - Math サンプル: [src/actba64/samples/math_test.abp](../src/actba64/samples/math_test.abp)
 - 統合テスト: `src/actba64/test/`（`' Target: actba64`。`run_test2.ps1` / `-Actba32`）。GUI 系は既定 SKIP（`-IncludeGui`）。詳細は [build.md](./build.md)
-- ユニットテスト: `src/unittest`。将来はプロジェクト全体を覆う。今は `bool` と `ByteCharUtils` の `IsLower`。
+- ユニットテスト: `src/unittest` と `src/dbgtest`（`.\check.ps1 unit`）

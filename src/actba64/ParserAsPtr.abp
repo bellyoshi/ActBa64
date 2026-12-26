@@ -1,0 +1,138 @@
+' ParserAsPtr - Dim の添字の上限と、As *型
+
+' bound: -1=scalar, 1D expr, or AST_ARG chain for rank >= 2 (max ARR_RANK_MAX)
+' 戻り値 true : 正常終了  false : エラーあり
+Function ParseDimBound(p As *Parser, ByRef bound As Long) As boolean
+    Dim ast As *Ast
+    Dim nodes As *AstNode
+    Dim nArgs As Long
+    Dim closeKind As Long
+
+    ParseDimBound = false
+    bound = -1
+    If ParseTokKind(p) = TK_LPAREN Then
+        closeKind = TK_RPAREN
+    ElseIf ParseTokKind(p) = TK_LBRACK Then
+        closeKind = TK_RBRACK
+    Else
+        ParseDimBound = true
+        Exit Function
+    End If
+    p->pos = p->pos + 1
+    ast = p->ast
+    bound = ParseIdxExprs(p, nArgs)
+    If bound < 0 Then Exit Function
+    If nArgs = 1 Then
+        nodes = ast->nodes
+        bound = nodes[bound].left
+    End If
+    If Not ParseExpect(p, closeKind) Then Exit Function
+    ParseDimBound = true
+End Function
+
+' 戻り値 true : 名前が $ で終わる
+Function ParseDimEndsDollar(name As *Byte) As boolean
+    Dim i As Long
+    ParseDimEndsDollar = false
+    i = 0
+    While name[i] <> 0
+        i = i + 1
+    Wend
+    If i > 0 And name[i - 1] = CH_DOLLAR Then ParseDimEndsDollar = true
+End Function
+
+' 戻り値 true : 正常終了  false : エラーあり
+Function ParseDimStringSuffix(name As *Byte, bound As Long, ByRef ty As Long, ByRef ti As Long) As boolean
+    ParseDimStringSuffix = false
+    ti = -1
+    If Not ParseDimEndsDollar(name) Then Exit Function
+    ty = TY_STRING
+    If bound >= 0 Then ty = TY_STRING_ARR
+    ParseDimStringSuffix = true
+End Function
+
+' 戻り値 true : 正常終了  false : エラーあり
+Function ParseAsPtrByteLong(p As *Parser, ByRef ty As Long) As boolean
+    Dim kw(KW_LEN - 1) As Byte
+
+    ParseAsPtrByteLong = false
+    lstrcpy(VarPtr(kw), "byte")
+    If ParseIdentIs(p, VarPtr(kw)) <> 0 Then
+        p->pos = p->pos + 1
+        ty = TY_PTR_BYTE
+        ParseAsPtrByteLong = true
+        Exit Function
+    End If
+    lstrcpy(VarPtr(kw), "long")
+    If ParseIdentIs(p, VarPtr(kw)) <> 0 Then
+        p->pos = p->pos + 1
+        ty = TY_PTR_LONG
+        ParseAsPtrByteLong = true
+        Exit Function
+    End If
+    If ParseEatLongAlias(p) Then
+        ty = TY_PTR_LONG
+        ParseAsPtrByteLong = true
+    End If
+End Function
+
+' As の後の型名を読んで TyFind する。無い型なら型名の行に unknown type を出す
+' （黙って p->err だけ立てると、次の行で syntax error になって原因が分からない）
+' 戻り値 true : 見つかった  false : エラー（p->err が立つ）
+Function ParseFindTypeName(p As *Parser, ByRef ti As Long) As boolean
+    Dim typeName(SYM_NAME_LEN - 1) As Byte
+    Dim ast As *Ast
+    Dim srcLine As Long
+    Dim save As Long
+
+    ParseFindTypeName = false
+    save = p->pos
+    srcLine = ParseTokLine(p)
+    If Not ParseCopyIdent(p, VarPtr(typeName)) Then
+        p->err = 1
+        Exit Function
+    End If
+    ast = p->ast
+    ti = TyFind(ast->types, VarPtr(typeName))
+    If ti < 0 Then
+        DiagError(srcLine, Tr1$(1187, "unknown type '{0}'", MakeStr(VarPtr(typeName))))
+        ' 型名の上に戻す。進めたままだと次の行の頭にいて、立て直しで次の行まで読み飛ばす
+        p->pos = save
+        p->err = 1
+        Exit Function
+    End If
+    ParseFindTypeName = true
+End Function
+
+Function ParseAsPtrUdt(p As *Parser, ByRef ty As Long, ByRef ti As Long) As Long
+    ParseAsPtrUdt = 0
+    If Not ParseFindTypeName(p, ti) Then Exit Function
+    ty = TY_PTR_UDT
+    ParseAsPtrUdt = 1
+End Function
+
+Function ParseAsPtrDataType(p As *Parser, ByRef ty As Long, ByRef ti As Long) As Long
+    ParseAsPtrDataType = 1
+    ty = TY_PTR_LONG
+    If ParseEatStarElem(p, ti) <> 0 Then Exit Function
+    ParseAsPtrDataType = 0
+    If ParseAsPtrByteLong(p, ty) Then
+        ParseAsPtrDataType = 1
+        Exit Function
+    End If
+    ParseAsPtrDataType = ParseAsPtrUdt(p, ty, ti)
+End Function
+
+' ti: UDT 型番号、または TY_PTR_FUNC のとき戻り型（Sub は -1）
+' params: TY_PTR_FUNC の仮引数鎖（それ以外は -1）
+Function ParseAsPtrType(p As *Parser, ByRef ty As Long, ByRef ti As Long, ByRef params As Long) As Long
+    ParseAsPtrType = 0
+    params = -1
+    p->pos = p->pos + 1
+    If ParseFnPtrTry(p, ty, ti, params) Then
+        ParseAsPtrType = 1
+        Exit Function
+    End If
+    If p->err <> 0 Then Exit Function
+    ParseAsPtrType = ParseAsPtrDataType(p, ty, ti)
+End Function

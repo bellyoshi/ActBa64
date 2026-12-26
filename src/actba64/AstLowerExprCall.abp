@@ -1,29 +1,15 @@
-' AstLowerExprCall - メソッド呼び出しと組み込み呼び出し
-
-' ===================================================
-'  AstLowerExprOps - call / binop / cast / cmp
-' ===================================================
+' AstLowerExprCall - メソッドと、関数ポインタのフィールドの呼び出し
 
 ' AST_ARG チェーンの個数を base から数える。LOW_MAX_ARGS を超えたら -1
 Function LowCountCallArgs(ctx As *LowerCtx, idx As Long, base As Long) As Long
-    Dim nodes As *AstNode
-    Dim ast As *Ast
-    Dim argIdx As Long
     Dim argNode As Long
-
-    ast = ctx->ast
-    nodes = ast->nodes
-    argIdx = base
-    argNode = nodes[idx].left
+    LowCountCallArgs = base
+    argNode = LowNodeLeft(ctx, idx)
     While argNode >= 0
-        If argIdx >= LOW_MAX_ARGS Then
-            LowCountCallArgs = -1
-            Exit Function
-        End If
-        argIdx = argIdx + 1
-        argNode = nodes[argNode].nxt
+        If LowCountCallArgs >= LOW_MAX_ARGS Then LowCountCallArgs = -1 : Exit Function
+        LowCountCallArgs = LowCountCallArgs + 1
+        argNode = LowArgNext(ctx, argNode)
     Wend
-    LowCountCallArgs = argIdx
 End Function
 
 ' メソッド呼び出しのユーザー引数を rsp+8.. のホーム領域へ
@@ -34,16 +20,8 @@ Dim g_methSig(MANGLED_LEN - 1) As Byte
 ' メソッド idx（クラス ti）の関数名を dst へ
 Sub LowMethodSigTo(ctx As *LowerCtx, idx As Long, ti As Long, dst As *Byte)
     Dim name(SYM_NAME_LEN - 1) As Byte
-    Dim off As Long
-    Dim ast As *Ast
-    Dim typeTable As *TypeTable
-    Dim names As *Byte
-    ast = ctx->ast
-    typeTable = ast->types
-    names = typeTable->typeNames
-    AstCopyName(ast, idx, VarPtr(name))
-    off = LowMethodDefTi(ti, VarPtr(name)) * TYNAME_LEN
-    LowMangleClass(VarPtr(names[off]), VarPtr(name), dst)
+    AstCopyName(ctx->ast, idx, VarPtr(name))
+    LowAddrOfMangle(ctx, ti, VarPtr(name), dst)
 End Sub
 
 ' 中身の無い Virtual は関数が無いので、宣言の仮引数の鎖を付けた名前にする（AstLowerFnSig）
@@ -59,14 +37,12 @@ End Sub
 ' obj.M(...) / This なしの M(...) なら呼ぶメソッドのクラス番号。メソッドでなければ -1
 Function LowCallMethodTi(ctx As *LowerCtx, idx As Long) As Long
     Dim name(SYM_NAME_LEN - 1) As Byte
-    Dim ast As *Ast
-    Dim nodes As *AstNode
-    ast = ctx->ast
-    nodes = ast->nodes
+    Dim how As Long
+    how = LowNodeExtra(ctx, idx)
     LowCallMethodTi = -1
-    If nodes[idx].extra = -3 Then LowCallMethodTi = LowRecvClassTi(ctx, nodes[idx].right)
-    If nodes[idx].extra = -3 Or nodes[idx].extra = -4 Then Exit Function
-    AstCopyName(ast, idx, VarPtr(name))
+    If how = -3 Then LowCallMethodTi = LowRecvClassTi(ctx, LowNodeRight(ctx, idx))
+    If how = -3 Or how = -4 Then Exit Function
+    AstCopyName(ctx->ast, idx, VarPtr(name))
     LowCallMethodTi = LowSelfMethodTi(ctx, VarPtr(name))
 End Function
 
@@ -161,74 +137,75 @@ End Function
 ' 呼べるメソッドなら 1（Virtual か、Class_名前 の関数がある）
 Function LowFnFieldIsMethod(ctx As *LowerCtx, ti As Long, name As *Byte) As Long
     Dim buf(TEXT_LEN - 1) As Byte
-    Dim ast As *Ast
-    Dim typeTable As *TypeTable
-    Dim names As *Byte
-    Dim vals As *Long
     LowFnFieldIsMethod = 0
-    ast = ctx->ast
-    typeTable = ast->types
-    If TyIsClass(typeTable, ti) = 0 Then Exit Function
-    vals = typeTable->typeVirtCount
-    If vals[ti] > 0 Then
-        If TyFindVirt(typeTable, ti, name) >= 0 Then
-            LowFnFieldIsMethod = 1
-            Exit Function
-        End If
-    End If
-    names = typeTable->typeNames
-    LowMangleClass(VarPtr(names[LowMethodDefTi(ti, name) * TYNAME_LEN]), name, VarPtr(buf))
-    If LowFindFunc(ctx, VarPtr(buf)) >= 0 Then LowFnFieldIsMethod = 1
+    If TyIsClass(AccCtxTypes(ctx), ti) = 0 Then Exit Function
+    LowFnFieldIsMethod = 1
+    If TyFindVirt(AccCtxTypes(ctx), ti, name) >= 0 Then Exit Function
+    LowAddrOfMangle(ctx, ti, name, VarPtr(buf))
+    If LowFindFunc(ctx, VarPtr(buf)) < 0 Then LowFnFieldIsMethod = 0
 End Function
 
 ' 関数ポインタのフィールドの呼び出しなら出力して 1、エラーは 0。フィールドでなければ -2
 Function LowExprCallFnField(ctx As *LowerCtx, idx As Long) As Long
-    Dim stackPad(LOW_STACK_PAD - 1) As Byte
-    Dim nodes As *AstNode
-    Dim ast As *Ast
-    Dim list As *IrList
-    Dim name(SYM_NAME_LEN - 1) As Byte
-    Dim recv As Long, ti As Long, nArgs As Long, callBytes As Long, keep As Long
-    Dim fOff As Long, fSize As Long, fCnt As Long, fTy As Long
-    Dim sig(MANGLED_LEN - 1) As Byte
+    Dim stackPad(LOW_STACK_PAD - 1) As Byte, name(SYM_NAME_LEN - 1) As Byte
+    Dim ti As Long, fOff As Long
     LowExprCallFnField = -2
-    ast = ctx->ast
-    list = ctx->list
-    nodes = ast->nodes
-    recv = nodes[idx].right
-    AstCopyName(ast, idx, VarPtr(name))
-    ti = LowFnFieldRecvTi(ctx, recv)
-    If ti < 0 Then Exit Function
-    If TyFindFieldEx(ast->types, ti, VarPtr(name), fOff, fSize, fCnt, fTy) = 0 Then Exit Function
-    If fSize <> TyPtrSize() Or fCnt > 1 Then Exit Function
-    If LowFnFieldIsMethod(ctx, ti, VarPtr(name)) <> 0 Then Exit Function
+    AstCopyName(ctx->ast, idx, VarPtr(name))
+    If Not LowFnFieldFind(ctx, idx, VarPtr(name), ti, fOff) Then Exit Function
     LowExprCallFnField = 0
-    nArgs = nodes[idx].num
-    If nArgs > LOW_MAX_ARGS Then
-        ctx->err = 1
-        Exit Function
-    End If
-    ' 呼ぶ先を先に読み、引数の領域の上へ置く（引数を並べると rax / rcx が変わるため）
-    ' -actba32 は呼ぶ先を置く前の esp を取っておき、呼んだ後にそこまで戻す（keep の分も戻る）
-    LowEmitFpSave(list)
+    If LowNodeNum(ctx, idx) > LOW_MAX_ARGS Then ctx->err = 1 : Exit Function
+    If LowFnFieldLoad(ctx, LowNodeRight(ctx, idx), fOff) Then LowExprCallFnField = LowFnFieldCall(ctx, idx, ti, VarPtr(name))
+End Function
+
+' 呼び出し idx の name が受け手の関数ポインタのフィールドなら true（受け手の型を ti、フィールドの位置を fOff へ）
+Function LowFnFieldFind(ctx As *LowerCtx, idx As Long, name As *Byte, ByRef ti As Long, ByRef fOff As Long) As boolean
+    Dim fSize As Long, fCnt As Long, fTy As Long
+    LowFnFieldFind = false
+    ti = LowFnFieldRecvTi(ctx, LowNodeRight(ctx, idx))
+    If ti < 0 Then Exit Function
+    If TyFindFieldEx(AccCtxTypes(ctx), ti, name, fOff, fSize, fCnt, fTy) = 0 Then Exit Function
+    If fSize <> TyPtrSize() Or fCnt > 1 Then Exit Function
+    LowFnFieldFind = (LowFnFieldIsMethod(ctx, ti, name) = 0)
+End Function
+
+' 呼ぶ先を先に読み、引数の領域の上へ置く（引数を並べると rax / rcx が変わるため）
+' -actba32 は呼ぶ先を置く前の esp を取っておき、呼んだ後にそこまで戻す（LowFnFieldKeep の分も戻る）
+Function LowFnFieldLoad(ctx As *LowerCtx, recv As Long, fOff As Long) As boolean
+    LowFnFieldLoad = false
+    LowEmitFpSave(ctx->list)
     If Not LowFnFieldRecvAddr(ctx, recv) Then Exit Function
-    If fOff <> 0 Then IrEmit(list, OP_ADD_RAX_IMM, fOff, 0)
-    IrEmit(list, OP_LOAD_PTR, 0, 0)
-    keep = ABI_ALIGN
-    If TyIs32() <> 0 Then keep = 4
-    IrEmit(list, OP_SUB_RSP, keep, 0)
-    IrEmit(list, OP_STORE_RSP_RAX, 0, 0)
-    LowSigWithChain(VarPtr(sig), VarPtr(name), LowFieldFpChain(ctx, ti, VarPtr(name)))
+    If fOff <> 0 Then IrEmit(ctx->list, OP_ADD_RAX_IMM, fOff, 0)
+    IrEmit(ctx->list, OP_LOAD_PTR, 0, 0)
+    IrEmit(ctx->list, OP_SUB_RSP, LowFnFieldKeep(), 0)
+    IrEmit(ctx->list, OP_STORE_RSP_RAX, 0, 0)
+    LowFnFieldLoad = true
+End Function
+
+' 呼ぶ先を置く領域のバイト数
+Function LowFnFieldKeep() As Long
+    LowFnFieldKeep = ABI_ALIGN
+    If TyIs32() <> 0 Then LowFnFieldKeep = 4
+End Function
+
+Function LowFnFieldCall(ctx As *LowerCtx, idx As Long, ti As Long, name As *Byte) As Long
+    Dim sig(MANGLED_LEN - 1) As Byte
+    Dim nArgs As Long, callBytes As Long
+    LowFnFieldCall = 0
+    nArgs = LowNodeNum(ctx, idx)
+    LowSigWithChain(VarPtr(sig), name, LowFieldFpChain(ctx, ti, name))
     callBytes = LowFieldCallBytes(ctx, idx, nArgs, VarPtr(sig))
-    If callBytes > 0 Then IrEmit(list, OP_SUB_RSP, callBytes, 0)
-    If Not LowEmitCallArgHomes(ctx, idx, nArgs, LowFindFuncByRefs(ctx, VarPtr(sig)), 0, VarPtr(sig)) Then Exit Function
+    If callBytes > 0 Then IrEmit(ctx->list, OP_SUB_RSP, callBytes, 0)
+    If LowEmitCallArgHomes(ctx, idx, nArgs, LowFindFuncByRefs(ctx, VarPtr(sig)), 0, VarPtr(sig)) Then LowFnFieldCall = LowFnFieldRun(ctx->list, nArgs, callBytes)
+End Function
+
+Function LowFnFieldRun(list As *IrList, nArgs As Long, callBytes As Long) As Long
     LowEmitLoadRegArgs(list, nArgs)
     LowEmitApiXmm(list, nArgs)
     IrEmit(list, OP_LOAD_RSP_RAX, callBytes, 0)
     IrEmit(list, OP_CALL_RAX, 0, 0)
     LowEmitFpRest(list, callBytes)
-    If TyIs32() = 0 Then IrEmit(list, OP_ADD_RSP, keep, 0)
-    LowExprCallFnField = 1
+    If TyIs32() = 0 Then IrEmit(list, OP_ADD_RSP, LowFnFieldKeep(), 0)
+    LowFnFieldRun = 1
 End Function
 
 Function LowExprCallMethod(ctx As *LowerCtx, idx As Long) As Long
@@ -290,332 +267,4 @@ Function LowMethCallRest(ctx As *LowerCtx, idx As Long, typeIdx As Long, nArgs A
     LowEmitMethodRegArgs(ctx->list, nArgs)
     If Not LowEmitMethodThis(ctx, idx) Then Exit Function
     If LowExprCallMethodInvoke(ctx, idx, typeIdx, nArgs, callBytes) Then LowMethCallRest = 1
-End Function
-
-' memcpy / fillmemory 相当の 3 引数 API 呼び出し。成功 1 / エラー -1
-Function LowEmitMemOp3(ctx As *LowerCtx, idx As Long, api As *Byte) As Long
-    Dim nodes As *AstNode
-    Dim ast As *Ast
-    Dim list As *IrList
-    Dim a0 As Long
-    Dim a1 As Long
-    Dim a2 As Long
-    Dim argIdx As Long
-    Dim callBytes As Long
-
-    LowEmitMemOp3 = -1
-    ast = ctx->ast
-    list = ctx->list
-    nodes = ast->nodes
-    argIdx = LowCountCallArgs(ctx, idx, 0)
-    If argIdx < 0 Or argIdx <> 3 Then
-        ctx->err = 1
-        Exit Function
-    End If
-    a0 = nodes[idx].left
-    a1 = nodes[a0].nxt
-    a2 = nodes[a1].nxt
-    callBytes = LowCallBytes(3)
-    If callBytes > 0 Then
-        IrEmit(list, OP_SUB_RSP, callBytes, 0)
-    End If
-    If LowExpr(ctx, nodes[a0].left) = 0 Then Exit Function
-    IrEmit(list, OP_STORE_RSP_RAX, 0, 0)
-    If LowExpr(ctx, nodes[a1].left) = 0 Then Exit Function
-    IrEmit(list, OP_STORE_RSP_RAX, TyPtrSize(), 0)
-    If LowExpr(ctx, nodes[a2].left) = 0 Then Exit Function
-    IrEmit(list, OP_STORE_RSP_RAX, TyPtrSize() + TyPtrSize(), 0)
-    LowEmitLoadRegArgs(list, 3)
-    IrEmitStr(list, OP_CALL_API, IR_DLL_KERNEL32, api)
-    LowEmitCallFinish(list, callBytes)
-    LowEmitMemOp3 = 1
-End Function
-
-Function LowExprCallMemOp(ctx As *LowerCtx, idx As Long) As Long
-    Dim stackPad(LOW_STACK_PAD - 1) As Byte
-    Dim ast As *Ast
-    Dim name(SYM_NAME_LEN - 1) As Byte
-    Dim buf(TEXT_LEN - 1) As Byte
-    Dim apiName(KW_LEN - 1) As Byte
-
-    LowExprCallMemOp = -1
-    ast = ctx->ast
-    AstCopyName(ast, idx, VarPtr(name))
-    lstrcpy(VarPtr(buf), "memcpy")
-    If LowIntrinNameEq(VarPtr(name), VarPtr(buf)) <> 0 Then
-        lstrcpy(VarPtr(apiName), "RtlMoveMemory")
-        LowExprCallMemOp = LowEmitMemOp3(ctx, idx, VarPtr(apiName))
-        Exit Function
-    End If
-    lstrcpy(VarPtr(buf), "fillmemory")
-    If LowIntrinNameEq(VarPtr(name), VarPtr(buf)) <> 0 Then
-        lstrcpy(VarPtr(apiName), "RtlFillMemory")
-        LowExprCallMemOp = LowEmitMemOp3(ctx, idx, VarPtr(apiName))
-    End If
-End Function
-
-' AST_ARG を剥がして単一引数を評価
-Function LowExprIntrinArg1(ctx As *LowerCtx, idx As Long) As Long
-    Dim argNode As Long
-    argNode = LowNodeLeft(ctx, idx)
-    If argNode >= 0 Then
-        If LowNodeKind(ctx, argNode) = AST_ARG Then argNode = LowNodeLeft(ctx, argNode)
-    End If
-    LowExprIntrinArg1 = LowExpr(ctx, argNode)
-    If LowExprIntrinArg1 <> 0 Then LowEmitCvtFloatToInt(ctx, argNode)
-End Function
-
-Function LowExprCallIntrin(ctx As *LowerCtx, idx As Long) As Long
-    Dim stackPad(LOW_STACK_PAD - 1) As Byte
-    Dim ast As *Ast
-    Dim name(SYM_NAME_LEN - 1) As Byte
-    Dim buf(TEXT_LEN - 1) As Byte
-    Dim list As *IrList
-    Dim r As Long
-
-    LowExprCallIntrin = -1
-    ast = ctx->ast
-    list = ctx->list
-    AstCopyName(ast, idx, VarPtr(name))
-    lstrcpy(VarPtr(buf), "free")
-    If LowIntrinNameEq(VarPtr(name), VarPtr(buf)) <> 0 Then
-        If LowExprIntrinArg1(ctx, idx) = 0 Then Exit Function
-        LowEmitHeapFreeRax(list)
-        LowExprCallIntrin = 1
-        Exit Function
-    End If
-    lstrcpy(VarPtr(buf), "malloc")
-    If LowIntrinNameEq(VarPtr(name), VarPtr(buf)) <> 0 Then
-        If LowExprIntrinArg1(ctx, idx) = 0 Then Exit Function
-        LowEmitHeapAllocRax(list, 0)
-        LowExprCallIntrin = 1
-        Exit Function
-    End If
-    lstrcpy(VarPtr(buf), "calloc")
-    If LowIntrinNameEq(VarPtr(name), VarPtr(buf)) <> 0 Then
-        ' calloc(n) → HeapAlloc(heap, HEAP_ZERO_MEMORY, n)
-        If LowExprIntrinArg1(ctx, idx) = 0 Then Exit Function
-        LowEmitHeapAllocRax(list, LOW_HEAP_ZERO)
-        LowExprCallIntrin = 1
-        Exit Function
-    End If
-    lstrcpy(VarPtr(buf), "realloc")
-    If LowIntrinNameEq(VarPtr(name), VarPtr(buf)) <> 0 Then
-        LowExprCallIntrin = LowExprCallRealloc(ctx, idx)
-        Exit Function
-    End If
-    r = LowExprCallMemOp(ctx, idx)
-    If ctx->err <> 0 Then Exit Function
-    If r > 0 Then
-        LowExprCallIntrin = r
-    End If
-End Function
-
-
-' 実引数は変数の仮引数の鎖で変換する（AstLowerFnSig）。-actba32 の Double・Int64 の枠は 8 バイト
-Function LowExprCallFnPtrEmit(ctx As *LowerCtx, idx As Long, vOff As Long, vGlob As Long, nArgs As Long) As Long
-    Dim name(SYM_NAME_LEN - 1) As Byte
-    Dim callBytes As Long
-    LowExprCallFnPtrEmit = 0
-    AstCopyName(ctx->ast, idx, VarPtr(name))
-    If Not LowArgCountOk(ctx, idx, VarPtr(name), nArgs, LowParamsMax(LowAstNodes(ctx), LowVarFpChain(ctx, VarPtr(name)))) Then Exit Function
-    callBytes = LowFnPtrCallBytes(ctx, idx, nArgs, VarPtr(name))
-    LowEmitFpSave(ctx->list)
-    If callBytes > 0 Then IrEmit(ctx->list, OP_SUB_RSP, callBytes, 0)
-    If LowEmitCallArgHomes(ctx, idx, nArgs, LowFpChainByBits(ctx, LowVarFpChain(ctx, VarPtr(name))), 0, VarPtr(name)) Then LowExprCallFnPtrEmit = LowFnPtrCallRun(ctx->list, vOff, vGlob, nArgs, callBytes)
-End Function
-
-Function LowFnPtrCallBytes(ctx As *LowerCtx, idx As Long, nArgs As Long, name As *Byte) As Long
-    LowFnPtrCallBytes = LowCallBytes(nArgs)
-    If TyIs32() <> 0 Then LowFnPtrCallBytes = LowStackHomes(ctx, idx, nArgs, 0, name, 0)
-End Function
-
-Function LowFnPtrCallRun(list As *IrList, vOff As Long, vGlob As Long, nArgs As Long, callBytes As Long) As Long
-    LowEmitLoadRegArgs(list, nArgs)
-    ' 関数ポインタで呼ぶ DLL の関数も Single / Double を xmm で受け取る
-    LowEmitApiXmm(list, nArgs)
-    LowEmitLoadOff(list, vOff, vGlob)
-    IrEmit(list, OP_CALL_RAX, 0, 0)
-    LowEmitFpRest(list, callBytes)
-    LowFnPtrCallRun = 1
-End Function
-
-Function LowExprCallFnPtr(ctx As *LowerCtx, idx As Long, vOff As Long, vGlob As Long) As Long
-    Dim ast As *Ast
-    Dim nodes As *AstNode
-    Dim nArgs As Long
-
-    LowExprCallFnPtr = 0
-    ast = ctx->ast
-    nodes = ast->nodes
-    nArgs = nodes[idx].num
-    If nArgs > LOW_MAX_ARGS Then
-        ctx->err = 1
-        Exit Function
-    End If
-    LowExprCallFnPtr = LowExprCallFnPtrEmit(ctx, idx, vOff, vGlob, nArgs)
-End Function
-
-Function LowExprCallArrLoad(ctx As *LowerCtx, idx As Long, vTy As Long) As Long
-    Dim nodes As *AstNode
-    LowExprCallArrLoad = 0
-    nodes = LowAstNodes(ctx)
-    If nodes[idx].num < 1 Or nodes[idx].num > ARR_RANK_MAX Then Exit Function
-    If LowArrLoadOk(vTy) = 0 Then Exit Function
-    If LowAddr(ctx, idx) = 0 Then Exit Function
-    LowEmitArrLoad(ctx->list, vTy)
-    LowExprCallArrLoad = 1
-End Function
-
-' 要素を読む命令（Double・Int64 の配列は LowLoadWide なので OP_NOP）
-Function LowArrLoadOp(vTy As Long) As Long
-    LowArrLoadOp = OP_NOP
-    If vTy = TY_BYTE_ARR Then LowArrLoadOp = OP_LOADZX_BYTE_RAX
-    If vTy = TY_LONG_ARR Or vTy = TY_SINGLE_ARR Then LowArrLoadOp = OP_LOAD_DWORD_RAX
-    If vTy = TY_WORD_ARR Or vTy = TY_INT16_ARR Then LowArrLoadOp = OP_LOADZX_WORD_RAX
-    If LowArrLoadOp = OP_NOP And LowIsPtrSlot(vTy) <> 0 Then LowArrLoadOp = OP_LOAD_PTR
-End Function
-
-' 呼び出しの形の配列の読み出しを、この型で下ろせるなら 1
-Function LowArrLoadOk(vTy As Long) As Long
-    LowArrLoadOk = 1
-    If vTy = TY_DOUBLE_ARR Or LowIsWideArr(vTy) <> 0 Then Exit Function
-    If LowArrLoadOp(vTy) = OP_NOP Then LowArrLoadOk = 0
-End Function
-
-Sub LowEmitArrLoad(list As *IrList, vTy As Long)
-    If vTy = TY_DOUBLE_ARR Or LowIsWideArr(vTy) <> 0 Then
-        LowLoadWide(list)
-        Exit Sub
-    End If
-    IrEmit(list, LowArrLoadOp(vTy), 0, 0)
-    If vTy = TY_INT16_ARR Then IrEmit(list, OP_MOVSX_EAX_AX, 0, 0)
-End Sub
-
-Function LowExprCallArr(ctx As *LowerCtx, idx As Long) As Long
-    Dim stackPad(LOW_STACK_PAD - 1) As Byte
-    Dim vOff As Long
-    Dim vTy As Long
-    Dim vTypeIdx As Long
-    Dim vByRef As Long
-    Dim vGlob As Long
-    Dim ast As *Ast
-    Dim nodes As *AstNode
-    Dim name(SYM_NAME_LEN - 1) As Byte
-    Dim nArgs As Long
-
-    LowExprCallArr = 0
-    ast = ctx->ast
-    nodes = ast->nodes
-    nArgs = nodes[idx].num
-    AstCopyName(ast, idx, VarPtr(name))
-    If Not LowLookupVar(ctx, VarPtr(name), VarPtr(vOff), VarPtr(vTy), VarPtr(vTypeIdx), VarPtr(vByRef), VarPtr(vGlob)) Then Exit Function
-    If vTy = TY_PTR_FUNC Then
-        LowExprCallArr = LowExprCallFnPtr(ctx, idx, vOff, vGlob)
-        Exit Function
-    End If
-    ' 配列でも関数ポインタでもない変数の v() は v の値（ActiveBasic は通す。next_sloveFile(hf())）
-    If nArgs = 0 And Not LowIsArrTy(vTy) Then
-        LowExprCallArr = LowExprVar(ctx, idx)
-        Exit Function
-    End If
-    If LowIsArrTy(vTy) Then
-        If LowArrIdxOk(vTy, vTypeIdx, nArgs) = 0 Then
-            LowerDiagError(ctx, idx, Tr1$(1005, "bad array index count '{0}'", MakeStr(VarPtr(name))))
-            Exit Function
-        End If
-    End If
-    LowExprCallArr = LowExprCallArrLoad(ctx, idx, vTy)
-End Function
-
-
-
-' 戻り値 true : 正常終了  false : エラーあり
-' name を定義しているクラス（自分か継承元）。見つからなければ typeIdx のまま
-Function LowMethodDefTi(typeIdx As Long, name As *Byte) As Long
-    Dim acc As Long
-    LowMethodDefTi = AccMethOwner(typeIdx, name, acc)
-    If LowMethodDefTi < 0 Then LowMethodDefTi = typeIdx
-End Function
-
-' -actba32 の Virtual の呼び出し: This を ecx にも入れる（AB4 式の入口のメソッドが受ける。AstLowerVt）。
-' 呼ばれた側が外す大きさは分からない（AB4 式の入口は This 1 個分残す）ので、esp は LowEmitFpSave / LowEmitFpRest で戻す
-Sub LowEmitVirtEcx(list As *IrList)
-    If TyIs32() = 0 Then Exit Sub
-    IrEmit(list, OP_LOAD_RSP_RAX, 0, 0)
-    IrEmit(list, OP_MOV_RCX_RAX, 0, 0)
-End Sub
-
-' 節 idx のメソッドがクラス typeIdx の Virtual なら 1
-Function LowMethIsVirt(ctx As *LowerCtx, idx As Long, typeIdx As Long) As Long
-    LowMethIsVirt = 0
-    If LowMethVirtSlot(ctx, idx, typeIdx) >= 0 Then LowMethIsVirt = 1
-End Function
-
-' Virtual の呼び出しの前（引数を積む前）に esp を取っておく（-actba32 だけ）
-Sub LowEmitVirtSave(ctx As *LowerCtx, idx As Long, typeIdx As Long)
-    If LowMethIsVirt(ctx, idx, typeIdx) <> 0 Then LowEmitFpSave(ctx->list)
-End Sub
-
-Function LowExprCallMethodInvoke(ctx As *LowerCtx, idx As Long, typeIdx As Long, nArgs As Long, callBytes As Long) As boolean
-    LowExprCallMethodInvoke = false
-    If LowEmitMethCall(ctx, idx, typeIdx) = 0 Then Exit Function
-    LowEmitCallFinish(ctx->list, callBytes)
-    LowExprCallMethodInvoke = true
-End Function
-
-' Virtual なら vtable から、ほかはメソッドのラベルを呼ぶ。失敗 0
-Function LowEmitMethCall(ctx As *LowerCtx, idx As Long, typeIdx As Long) As Long
-    Dim slot As Long
-    LowEmitMethCall = 1
-    slot = LowMethVirtSlot(ctx, idx, typeIdx)
-    If slot >= 0 Then LowEmitVirtCall(ctx->list, slot) : Exit Function
-    LowEmitMethCall = LowEmitMethCallLab(ctx, idx, typeIdx)
-End Function
-
-' クラス typeIdx の Virtual のスロット。Virtual でなければ -1。中身の無い Virtual と同じ名前のメソッドを
-' クラス（か継承元）が本体つきで書いていれば、AB 4.24 と同じくその本体を直接呼ぶので -1
-Function LowMethVirtSlot(ctx As *LowerCtx, idx As Long, typeIdx As Long) As Long
-    Dim name(SYM_NAME_LEN - 1) As Byte
-    Dim buf(TEXT_LEN - 1) As Byte
-    Dim t As *TypeTable, vals As *Long
-    LowMethVirtSlot = -1
-    t = AccCtxTypes(ctx)
-    vals = t->typeVirtCount
-    If vals[typeIdx] <= 0 Then Exit Function
-    AstCopyName(ctx->ast, idx, VarPtr(name))
-    LowMethVirtSlot = TyFindVirt(t, typeIdx, VarPtr(name))
-    If LowMethVirtSlot < 0 Or VtIsUser(typeIdx) <> 0 Then Exit Function
-    If LowMethLab(ctx, idx, typeIdx, VarPtr(buf)) >= 0 Then LowMethVirtSlot = -1
-End Function
-
-' COM / Virtual: call [ [*this] + slot*8 ]
-Sub LowEmitVirtCall(list As *IrList, slot As Long)
-    LowEmitVirtEcx(list)
-    IrEmit(list, OP_LOAD_PTR, 0, 0)
-    If slot <> 0 Then IrEmit(list, OP_ADD_RAX_IMM, slot * TyPtrSize(), 0)
-    IrEmit(list, OP_LOAD_PTR, 0, 0)
-    ' COM のメソッド（XAudio2 の SetVolume など）は Single / Double を xmm で受け取る。Declare と同じく写しておく
-    LowEmitApiXmm(list, 4)
-    IrEmit(list, OP_CALL_RAX, 0, 0)
-    LowEmitFpRest(list, 0)
-End Sub
-
-' 継承元で定義したメソッドは、定義したクラスの名前で呼ぶ。見つからなければエラーで 0
-Function LowEmitMethCallLab(ctx As *LowerCtx, idx As Long, typeIdx As Long) As Long
-    Dim buf(TEXT_LEN - 1) As Byte
-    Dim lab As Long
-    LowEmitMethCallLab = 0
-    lab = LowMethLab(ctx, idx, typeIdx, VarPtr(buf))
-    If lab < 0 Then LowerDiagError(ctx, idx, Tr1$(1039, "unknown method '{0}'", MakeStr(VarPtr(buf)))) : Exit Function
-    IrEmit(ctx->list, OP_CALL_LAB, lab, 0)
-    LowEmitMethCallLab = 1
-End Function
-
-' メソッド idx のラベル（マングルした名前を buf へ）。無ければ -1
-Function LowMethLab(ctx As *LowerCtx, idx As Long, typeIdx As Long, buf As *Byte) As Long
-    Dim name(SYM_NAME_LEN - 1) As Byte
-    AstCopyName(ctx->ast, idx, VarPtr(name))
-    LowAddrOfMangle(ctx, typeIdx, VarPtr(name), buf)
-    LowMethLab = LowFindFunc(ctx, buf)
 End Function

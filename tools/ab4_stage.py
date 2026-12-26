@@ -32,10 +32,10 @@ MARK = b"'@ "
 
 
 def idx_files():
-    """ProjectEditor.idx の本体（MainWnd.sbp から Setting.sbp まで）の順"""
+    """ProjectEditor.idx の本体（MainWndInput.sbp から Setting.sbp まで）の順"""
     data = open(os.path.join(SRC, PE, 'ProjectEditor.idx'), 'rb').read()
     names = [m.group(1).decode('cp932') for m in re.finditer(rb'^#include "([^"]+)"', data, re.M)]
-    i, j = names.index('MainWnd.sbp'), names.index('Setting.sbp')
+    i, j = names.index('MainWndInput.sbp'), names.index('Setting.sbp')
     return names[i:j + 1]
 
 

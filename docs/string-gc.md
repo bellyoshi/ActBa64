@@ -6,7 +6,7 @@
 |---|---|
 | 確保・precise マーク・掃き出し（Basic） | [`src/Include/default/StringGc.abp`](../src/Include/default/StringGc.abp) |
 | GC 定数・武装フラグ | [`src/actba64/AstLower.abp`](../src/actba64/AstLower.abp) |
-| 組込スタブ（Region / InRange / MarkUserBss / MarkStack） | [`src/actba64/StrGcRt.abp`](../src/actba64/StrGcRt.abp) |
+| 組込スタブ（Region / InRange / MarkUserBss / MarkStack） | [`src/actba64/StrGcStub.abp`](../src/actba64/StrGcStub.abp) |
 | IR Collect 本体（主に `-actba32` セーフポイント） | [`src/actba64/StrGcCollect.abp`](../src/actba64/StrGcCollect.abp) |
 | precise ルート登録 | [`src/actba64/AstLowerApi.abp`](../src/actba64/AstLowerApi.abp) / [`AstLowerStrQuery.abp`](../src/actba64/AstLowerStrQuery.abp) |
 | セーフポイント・`LowFindFunc` 呼出 | [`src/actba64/AstLowerRt.abp`](../src/actba64/AstLowerRt.abp) |

@@ -1,0 +1,176 @@
+' ParserRetType - 戻り値の型
+
+' As Long / As String / As Integer / As DWord。As Integer は 2 バイトの符号つき（印 AST_FUNC_RET_I16）、
+' As DWord は符号なし（印 AST_FUNC_RET_U32）、As Word は 2 バイトの符号なし（印 AST_FUNC_RET_U16）
+Function ParseFuncRetLongStr(p As *Parser, ByRef retTy As Long) As Long
+    ParseFuncRetLongStr = 1
+    If ParseFuncRetAs(p, "long", TY_LONG, retTy) Then Exit Function
+    If ParseFuncRetAs(p, "string", TY_STRING, retTy) Then Exit Function
+    If ParseRetMark(p, "integer", AST_FUNC_RET_I16) Then
+        retTy = TY_LONG
+        Exit Function
+    End If
+    If ParseRetMark(p, "dword", AST_FUNC_RET_U32) Then
+        retTy = TY_LONG
+        Exit Function
+    End If
+    If ParseRetMark(p, "word", AST_FUNC_RET_U16) Then
+        retTy = TY_LONG
+        Exit Function
+    End If
+    ParseFuncRetLongStr = -2
+End Function
+
+Function ParseFuncRetAs(p As *Parser, lit As String, ty As Long, ByRef retTy As Long) As boolean
+    ParseFuncRetAs = ParseEatKw(p, lit)
+    If ParseFuncRetAs Then retTy = ty
+End Function
+
+' As *T（T は Type / Class）の戻り値の T の型番号。ParseFuncRetType が -1 に戻す。
+' 戻り値の変数（関数名）の Func->x でメンバを読むため、AST_FUNC の strId に入れる（ParseSetRetUdt）
+Dim g_parseRetUdtTi As Long
+
+' 関数の節 nFunc に、As *T の T を覚える（無ければ何もしない）
+Function ParseSetRetUdt(ast As *Ast, nFunc As Long, ti As Long) As Long
+    Dim nodes As *AstNode
+    ParseSetRetUdt = nFunc
+    If nFunc < 0 Or ti < 0 Then Exit Function
+    nodes = ast->nodes
+    nodes[nFunc].strId = ti
+End Function
+
+Function ParseFuncRetStar(p As *Parser, ByRef retTy As Long) As Long
+    Dim pti As Long
+    p->pos = p->pos + 1
+    pti = -1
+    ParseFuncRetStar = ParseStarTarget(p, retTy, pti)
+    If ParseFuncRetStar = 1 And retTy = TY_PTR_UDT Then g_parseRetUdtTi = pti
+End Function
+
+Function ParseFuncRetOne(p As *Parser, lit As *Byte, ty As Long, ByRef retTy As Long) As Long
+    ParseFuncRetOne = 0
+    If ParseIdentIs(p, lit) = 0 Then Exit Function
+    p->pos = p->pos + 1
+    retTy = ty
+    ParseFuncRetOne = 1
+End Function
+
+Function ParseFuncRetTail(p As *Parser, ByRef retTy As Long) As Long
+    Dim typeName(SYM_NAME_LEN - 1) As Byte
+
+    ParseFuncRetTail = 0
+    lstrcpy(VarPtr(typeName), "double")
+    If ParseFuncRetOne(p, VarPtr(typeName), TY_DOUBLE, retTy) <> 0 Then
+        ParseFuncRetTail = 1
+        Exit Function
+    End If
+    lstrcpy(VarPtr(typeName), "single")
+    If ParseFuncRetOne(p, VarPtr(typeName), TY_SINGLE, retTy) <> 0 Then
+        ParseFuncRetTail = 1
+        Exit Function
+    End If
+    lstrcpy(VarPtr(typeName), "byte")
+    If ParseFuncRetOne(p, VarPtr(typeName), TY_BYTE, retTy) <> 0 Then
+        ParseFuncRetTail = 1
+        Exit Function
+    End If
+    If ParseEatBytePtrAlias(p) Then
+        retTy = TY_PTR_BYTE
+        ParseFuncRetTail = 1
+        Exit Function
+    End If
+    ' As VoidPtr / LPSTR / LPCSTR は Long のまま、印 AST_FUNC_RET_PTR を付ける（戻り値の変数は VoidPtr、
+    ' BigPtr() + n はポインタの演算で 64bit）
+    If ParseEatLongStrPtr(p) Then
+        retTy = TY_LONG
+        g_parseRetWide = AST_FUNC_RET_PTR
+        ParseFuncRetTail = 1
+        Exit Function
+    End If
+    If ParseEatPtrWAlias(p) Then
+        retTy = TY_LONG
+        g_parseRetWide = AST_FUNC_RET_PTRW
+        ParseFuncRetTail = 1
+        Exit Function
+    End If
+    If ParseEatLongAlias(p) Then
+        retTy = TY_LONG
+        ParseFuncRetTail = 1
+        Exit Function
+    End If
+    ParseFuncRetTail = ParseFuncRetUser(p, retTy)
+End Function
+
+Function ParseFuncRetUser(p As *Parser, ByRef retTy As Long) As Long
+    Dim name(SYM_NAME_LEN - 1) As Byte, pos0 As Long, ast As *Ast
+    ParseFuncRetUser = 1
+    retTy = TY_LONG
+    pos0 = p->pos
+    ' As E（Enum）の E の型番号を AST_FUNC の strId に覚える（Enum の変数への代入を調べる LowEnumAssignOk が読む）
+    If ParseEatUserLong(p) <> 0 Then
+        p->pos = pos0
+        ast = p->ast
+        If ParseCopyIdent(p, VarPtr(name)) Then g_parseRetUdtTi = TyFind(ast->types, VarPtr(name))
+        Exit Function
+    End If
+    ' TypeDef WordPtr = *Word などポインタ幅の別名（64bit では 8 バイト）はポインタ値で返す
+    retTy = TY_PTR_BYTE
+    If ParseEatUserPtr(p) <> 0 Then Exit Function
+    ParseFuncRetUser = 0
+    p->err = 1
+End Function
+
+' 直前の ParseFuncRetType が読んだ Int64 / QWord の印（AST_FUNC_RET_I64 / AST_FUNC_RET_U64、無ければ 0）
+Dim g_parseRetWide As Long
+
+Function ParseFuncRetType(p As *Parser, ByRef retTy As Long) As Long
+    Dim r As Long
+    retTy = TY_LONG
+    ParseFuncRetType = ParseFuncRetWide(p)
+    If ParseFuncRetType <> 0 Then Exit Function
+    r = ParseFuncRetLongStr(p, retTy)
+    If r <> -2 Then ParseFuncRetType = r : Exit Function
+    ParseFuncRetType = ParseFuncRetPtrOrTail(p, retTy)
+End Function
+
+' 印を戻す。As Int64 / QWord なら読み進めて 1（印は g_parseRetWide）、ほかは 0
+Function ParseFuncRetWide(p As *Parser) As Long
+    Dim w As Long
+    g_parseRetWide = 0 : g_parseRetUdtTi = -1
+    ParseFuncRetWide = 0
+    w = ParseTakeWide(p)
+    If w = 0 Then Exit Function
+    p->pos = p->pos + 1
+    If w = LEX_WIDE_U64 Then g_parseRetWide = AST_FUNC_RET_U64 Else g_parseRetWide = AST_FUNC_RET_I64
+    ParseFuncRetWide = 1
+End Function
+
+Function ParseFuncRetPtrOrTail(p As *Parser, ByRef retTy As Long) As Long
+    If ParseTokKind(p) = TK_STAR Then ParseFuncRetPtrOrTail = ParseFuncRetStar(p, retTy) : Exit Function
+    ParseFuncRetPtrOrTail = ParseFuncRetTail(p, retTy)
+End Function
+
+Function ParseUdtFirst(p As *Parser, pti As Long) As Long
+    Dim ast As *Ast
+    Dim types As *TypeTable
+    Dim firsts As *Long
+    ParseUdtFirst = -1
+    ast = p->ast
+    types = ast->types
+    firsts = types->typeFirst
+    If pti >= 0 Then ParseUdtFirst = firsts[pti]
+End Function
+
+Function ParseUdtNeedsByRef(p As *Parser, pty As Long, isByRef As Long, pti As Long) As Long
+    ParseUdtNeedsByRef = 0
+    If pty <> TY_UDT Then Exit Function
+    If isByRef <> 0 Then Exit Function
+    If ParseUdtFirst(p, pti) < 0 Then Exit Function
+    ParseUdtNeedsByRef = 1
+End Function
+
+' TypeDef F = *Function(...) の仮引数は関数ポインタ（Dim と同じく TY_PTR_FUNC、pti は戻り型）
+Sub ParseParamFnPtrAlias(p As *Parser, ByRef pty As Long, ByRef pti As Long)
+    Dim params As Long
+    ParseDimResolveFnPtrAlias(p, pty, pti, params)
+End Sub

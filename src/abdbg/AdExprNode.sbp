@@ -1,0 +1,256 @@
+' AdExprNode - ウォッチ式の木をたどる: 数・文字列・キャスト・演算
+
+' ---- AST をたどる ----
+
+Function AxNodes() As *AstNode
+    AxNodes = g_axAst->nodes
+End Function
+
+Function AxKind(n As Long) As Long
+    Dim nodes As *AstNode
+    nodes = g_axAst->nodes
+    AxKind = nodes[n].kind
+End Function
+
+Function AxNumOf(n As Long) As Long
+    Dim nodes As *AstNode
+    nodes = g_axAst->nodes
+    AxNumOf = nodes[n].num
+End Function
+
+Function AxLeft(n As Long) As Long
+    Dim nodes As *AstNode
+    nodes = g_axAst->nodes
+    AxLeft = nodes[n].left
+End Function
+
+Function AxRight(n As Long) As Long
+    Dim nodes As *AstNode
+    nodes = g_axAst->nodes
+    AxRight = nodes[n].right
+End Function
+
+Function AxExtra(n As Long) As Long
+    Dim nodes As *AstNode
+    nodes = g_axAst->nodes
+    AxExtra = nodes[n].extra
+End Function
+
+Function AxName$(n As Long) As String
+    Dim name(SYM_NAME_LEN - 1) As Byte
+    AstCopyName(g_axAst, n, VarPtr(name))
+    AxName$ = MakeStr(VarPtr(name))
+End Function
+
+' 二項の演算子の AST 上の番号を、AxApply の op に。使えないものは ""
+Function AxBinOp$(bop As Long) As String
+    AxBinOp$ = ""
+    If bop = BOP_ADD Then AxBinOp$ = "+"
+    If bop = BOP_SUB Then AxBinOp$ = "-"
+    If bop = BOP_MUL Then AxBinOp$ = "*"
+    If bop = BOP_DIV Then AxBinOp$ = "/"
+    If bop = BOP_IDIV Then AxBinOp$ = Chr$(92)
+    If bop = BOP_MOD Then AxBinOp$ = "Mod"
+    If bop = BOP_EQ Then AxBinOp$ = "="
+    If bop = BOP_NE Then AxBinOp$ = "<>"
+    If bop = BOP_LT Then AxBinOp$ = "<"
+    If bop = BOP_LE Then AxBinOp$ = "<="
+    If bop = BOP_GT Then AxBinOp$ = ">"
+    If bop = BOP_GE Then AxBinOp$ = ">="
+    If bop = BOP_AND Then AxBinOp$ = "And"
+    If bop = BOP_OR Then AxBinOp$ = "Or"
+    If bop = BOP_XOR Then AxBinOp$ = "Xor"
+    If bop = BOP_CAT Then AxBinOp$ = "&"
+    If bop = BOP_POW Then AxBinOp$ = "^"
+    If bop = BOP_SHL Then AxBinOp$ = "<<"
+    If bop = BOP_SHR Then AxBinOp$ = ">>"
+End Function
+
+Function AxIsCmp(op As String) As Long
+    AxIsCmp = 0
+    If op = "=" Or op = "<>" Or op = "<" Or op = "<=" Or op = ">" Or op = ">=" Then AxIsCmp = 1
+End Function
+
+Sub AxNode(n As Long)
+    Dim k As Long
+    If g_aeErr <> "" Then Exit Sub
+    k = AxKind(n)
+    If k = AST_NUM Then
+        AxNum(n)
+    ElseIf k = AST_BINOP Then
+        AxBin(n)
+    ElseIf k = AST_UNARY Then
+        AxUnary(n)
+    ElseIf k = AST_CALL Then
+        AxCall(n)
+    ElseIf k = AST_VAR Or k = AST_MEMBER Or k = AST_INDEX Then
+        AxVar(n)
+    ElseIf k = AST_STRING Then
+        AxStrLit(n)
+    ElseIf k = AST_BUILTIN Then
+        AxBuiltin(n)
+    ElseIf k = AST_CAST Then
+        AxCast(n)
+    Else
+        g_aeErr = "not supported in a watch (AST kind" + Str$(k) + ")"
+    End If
+End Sub
+
+' x As 型（コンパイラの LowExprCast と同じ）。num がマスク（Byte 255、Word 65535）、extra が変換先
+'   TY_LONG（Long・DWord・Byte・Word）: 32bit の整数に（実数は切り捨て、Long に入らなければ -2147483648）してマスク
+'   LOW_PTI_S16（Integer）: 32bit にしてから下位 2 バイトを符号で広げる
+'   LOW_PTI_I64 / LOW_PTI_U64: 64bit に。TY_DOUBLE / TY_SINGLE: 実数に。LOW_PTI_PTRV: ポインタの幅に。-1: 変えない
+Sub AxCast(n As Long)
+    Dim x As Long, mask As Long
+    x = AxExtra(n)
+    mask = AxNumOf(n)
+    g_axOps = g_axOps + 1
+    AxNode(AxLeft(n))
+    If g_aeErr <> "" Then Exit Sub
+    If g_axK = AX_STR Or g_axK = AX_OBJ Then g_aeErr = "cannot cast: " + g_axObj
+    If g_aeErr <> "" Then Exit Sub
+    If x = TY_DOUBLE Then
+        g_axD = AxToDbl(g_axK, g_axI, g_axD)
+        g_axK = AX_DBL
+        g_axW = AX_W32
+    ElseIf x = TY_SINGLE Then
+        g_axD = AxToDbl(g_axK, g_axI, g_axD)
+        AxToSingle()
+    ElseIf x = TY_LONG Or x = LOW_PTI_U32 Or x = LOW_PTI_S16 Then
+        AxCast32(x, mask)
+    ElseIf x = LOW_PTI_I64 Or x = LOW_PTI_U64 Then
+        If g_axK = AX_DBL Then g_axI = AxDblToI64(g_axD)
+        g_axK = AX_INT
+        g_axW = AX_W64
+        If x = LOW_PTI_U64 Then g_axW = AX_WQ
+    ElseIf x = LOW_PTI_PTRV Then
+        If g_axK = AX_DBL Then g_axI = AxDblToI64(g_axD)
+        g_axK = AX_INT
+        g_axW = AX_W64
+        If AdIs32() <> 0 Then AxCast32(TY_LONG, 0)
+    End If
+End Sub
+
+Sub AxCast32(x As Long, mask As Long)
+    Dim v As Long
+    If g_axK = AX_DBL Then
+        v = AxDblToI32(g_axD)
+    Else
+        v = AxLo32(g_axI)
+    End If
+    If x = LOW_PTI_S16 Then
+        v = v And 65535
+        If v >= 32768 Then v = v - 65536
+    End If
+    If mask <> 0 Then v = v And mask
+    g_axK = AX_INT
+    g_axI = v
+    g_axW = AX_W32
+End Sub
+
+' 実数を整数に（切り捨て）。入らないときは CPU と同じく最小の値（cvttsd2si）
+Function AxDblToI32(d As Double) As Long
+    Dim t As Int64
+    AxDblToI32 = -2147483647
+    AxDblToI32 = AxDblToI32 - 1
+    If d <> d Then Exit Function
+    If d >= 2147483648.0 Or d <= -2147483649.0 Then Exit Function
+    t = d
+    AxDblToI32 = AxLo32(t)
+End Function
+
+Function AxDblToI64(d As Double) As Int64
+    Dim lim As Double
+    AxDblToI64 = &H8000000000000000
+    lim = 9223372036854775807.0
+    If d <> d Then Exit Function
+    If d >= lim Or d < -lim Then Exit Function
+    AxDblToI64 = d
+End Function
+
+' 数。Double / Single は IEEE のビット（Double は num が下位、left が上位）、64bit の整数は left が上位
+Sub AxNum(n As Long)
+    Dim nodes As *AstNode, x As Long, lo As Long, hi As Long, s As Single, w As Int64
+    g_axPrims = g_axPrims + 1
+    g_axW = AX_W32
+    nodes = AxNodes()
+    x = nodes[n].extra
+    lo = nodes[n].num
+    hi = nodes[n].left
+    If x = AST_NUM_EXTRA_DOUBLE Then
+        g_axK = AX_DBL
+        memcpy(VarPtr(g_axD), VarPtr(lo), 4)
+        memcpy(VarPtr(g_axD) + 4, VarPtr(hi), 4)
+    ElseIf x = AST_NUM_EXTRA_SINGLE Then
+        g_axK = AX_DBL
+        memcpy(VarPtr(s), VarPtr(lo), 4)
+        g_axD = s
+    ElseIf x = AST_NUM_EXTRA_I64 Or x = AST_NUM_EXTRA_U64 Then
+        g_axK = AX_INT
+        memcpy(VarPtr(w), VarPtr(lo), 4)
+        memcpy(VarPtr(w) + 4, VarPtr(hi), 4)
+        g_axI = w
+        g_axW = AX_W64
+        If x = AST_NUM_EXTRA_U64 Then g_axW = AX_WQ
+    Else
+        ' 印の無い 32bit のリテラルは 0 .. 4294967295（ParserLitFold と同じ。-2147483648 は単項の - と 2147483648 の木）
+        g_axK = AX_INT
+        g_axI = 0
+        memcpy(VarPtr(g_axI), VarPtr(lo), 4)
+    End If
+End Sub
+
+' 文字列のリテラル。num が長さ。255 バイトまでは節に、それより長いものは LongStr にある（right が番号）
+Sub AxStrLit(n As Long)
+    Dim buf(AST_STR_LEN - 1) As Byte, lid As Long
+    g_axPrims = g_axPrims + 1
+    lid = AstLongStr(g_axAst, n)
+    If lid >= 0 Then
+        g_axStr = MakeStr(LongStrPtr(lid))
+    Else
+        AstCopyStrTo(g_axAst, n, VarPtr(buf), AxNumOf(n))
+        g_axStr = MakeStr(VarPtr(buf))
+    End If
+    g_axK = AX_STR
+    g_axW = AX_W32
+    g_axObj = Chr$(34) + g_axStr + Chr$(34)
+End Sub
+
+Sub AxBin(n As Long)
+    Dim op As String, k As Long, i As Int64, d As Double, o As String, r As Long, s As String, w As Long
+    op = AxBinOp$(AxNumOf(n))
+    If op = "" Then g_aeErr = "this operator is not supported in a watch yet"
+    If op = "" Then Exit Sub
+    g_axOps = g_axOps + 1
+    r = AxRight(n)
+    AxNode(AxLeft(n))
+    If g_aeErr <> "" Then Exit Sub
+    k = g_axK
+    i = g_axI
+    d = g_axD
+    o = g_axObj
+    s = g_axStr
+    w = g_axW
+    AxNode(r)
+    If g_aeErr = "" Then AxApply(op, k, i, d, o, s, w)
+End Sub
+
+' 単項の -、Not（ビットごと。Double は切り捨ててから。Not 0 = -1、Not -1 = 0）
+Sub AxUnary(n As Long)
+    Dim u As Long
+    u = AxNumOf(n)
+    If u <> UOP_NEG And u <> UOP_NOT Then g_aeErr = "this operator is not supported in a watch yet"
+    If g_aeErr <> "" Then Exit Sub
+    g_axOps = g_axOps + 1
+    AxNode(AxLeft(n))
+    If g_aeErr <> "" Then Exit Sub
+    If g_axK = AX_OBJ Or g_axK = AX_STR Then g_aeErr = "not a number: " + g_axObj
+    If g_aeErr <> "" Then Exit Sub
+    If u = UOP_NOT Then
+        g_axI = Not AxToInt(g_axK, g_axI, g_axD)
+        g_axK = AX_INT
+        Exit Sub
+    End If
+    If g_axK = AX_INT Then g_axI = 0 - g_axI
+    If g_axK = AX_DBL Then g_axD = 0 - g_axD
+End Sub

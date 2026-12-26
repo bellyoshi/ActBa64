@@ -1,0 +1,153 @@
+' AstLowerRecv - メソッドの受け手のクラスと、デストラクタの呼び出し
+
+' メソッドの受け手のクラス。メンバ（値で持つ Class）、*Class のフィールド（メソッドの中の p->M()）、
+' Class の配列の要素（a[i].M()）、変数。違えば -1
+Function LowRecvClassTi(ctx As *LowerCtx, recvIdx As Long) As Long
+    Dim k As Long
+    LowRecvClassTi = -1
+    If recvIdx < 0 Then Exit Function
+    k = LowNodeKind(ctx, recvIdx)
+    If k = AST_MEMBER Then LowRecvClassTi = LowRecvMemberTi(ctx, recvIdx)
+    If LowRecvClassTi < 0 Then LowRecvClassTi = LowFieldPtrClassTi(ctx, recvIdx)
+    If k = AST_INDEX Or k = AST_CALL Then LowRecvClassTi = LowRecvIdxClassTi(ctx, recvIdx) : Exit Function
+    If k = AST_VAR Then LowRecvClassTi = LowRecvVarClassTi(ctx, recvIdx, LowRecvClassTi)
+End Function
+
+' 変数の受け手（Class か *Class）のクラス。違えば prev
+Function LowRecvVarClassTi(ctx As *LowerCtx, recvIdx As Long, prev As Long) As Long
+    Dim v As LowVarInfo
+    LowRecvVarClassTi = prev
+    If Not LowNodeVarV(ctx, recvIdx, VarPtr(v)) Then Exit Function
+    If v.ty <> TY_UDT And v.ty <> TY_PTR_UDT Then Exit Function
+    If TyIsClass(AccCtxTypes(ctx), v.ti) <> 0 Then LowRecvVarClassTi = v.ti
+End Function
+
+' a[i].M() の a[i] が Class の要素なら、そのクラスの型番号。ほかは -1
+Function LowRecvIdxClassTi(ctx As *LowerCtx, recvIdx As Long) As Long
+    Dim ti As Long
+    LowRecvIdxClassTi = -1
+    ti = LowIdxFieldPtrTi(ctx, recvIdx)
+    If ti < 0 Then ti = LowIdxVarUdtTi(ctx, recvIdx)
+    If ti < 0 Then ti = LowIdxPtrArrClassTi(ctx, recvIdx)
+    If ti < 0 Then Exit Function
+    If TyIsClass(AccCtxTypes(ctx), ti) <> 0 Then LowRecvIdxClassTi = ti
+End Function
+
+' a[i] の a が Type（Class）の配列の変数なら型番号。ほかは -1
+Function LowIdxVarUdtTi(ctx As *LowerCtx, recvIdx As Long) As Long
+    Dim name(SYM_NAME_LEN - 1) As Byte
+    Dim v As LowVarInfo
+    LowIdxVarUdtTi = -1
+    If LowNodeKind(ctx, LowNodeLeft(ctx, recvIdx)) <> AST_VAR Then Exit Function
+    LowIdxBaseName(ctx->ast, recvIdx, VarPtr(name))
+    If Not LowLookupVarV(ctx, VarPtr(name), VarPtr(v)) Then Exit Function
+    If v.ty = TY_UDT_ARR Then LowIdxVarUdtTi = v.ti
+End Function
+
+' a[i] の a が Dim a[n] As *Class なら、そのクラスの型番号。ほかは -1（a[i]->M() / Delete a[i]）
+Function LowIdxPtrArrClassTi(ctx As *LowerCtx, recvIdx As Long) As Long
+    Dim v As LowVarInfo, ti As Long
+    LowIdxPtrArrClassTi = -1
+    If Not LowIdxBaseVarV(ctx, recvIdx, VarPtr(v)) Then Exit Function
+    If v.ty <> TY_PTR_BYTE_ARR Then Exit Function
+    ti = ArrPtrTi(v.gl, v.off)
+    If ti < 0 Then Exit Function
+    If TyIsClass(AccCtxTypes(ctx), ti) <> 0 Then LowIdxPtrArrClassTi = ti
+End Function
+
+' a[i] / a(i) の変数 a を引く。節がその形でないか、変数が無ければ false
+Function LowIdxBaseVarV(ctx As *LowerCtx, idx As Long, v As *LowVarInfo) As boolean
+    Dim name(SYM_NAME_LEN - 1) As Byte
+    LowIdxBaseVarV = false
+    If Not LowIdxOnVar(ctx, idx) Then Exit Function
+    LowIdxBaseName(ctx->ast, idx, VarPtr(name))
+    LowIdxBaseVarV = LowLookupVarV(ctx, VarPtr(name), v)
+End Function
+
+' 節が、名前に添字を付けた形（a[i] / a(i)）なら true
+Function LowIdxOnVar(ctx As *LowerCtx, idx As Long) As boolean
+    LowIdxOnVar = false
+    If idx < 0 Then Exit Function
+    If LowNodeKind(ctx, idx) = AST_INDEX Then
+        LowIdxOnVar = (LowNodeKind(ctx, LowNodeLeft(ctx, idx)) = AST_VAR)
+    Else
+        LowIdxOnVar = (LowNodeKind(ctx, idx) = AST_CALL)
+    End If
+End Function
+
+' obj.field.M() / メソッドの中の field.M()（This.field）: 値で持つ Class のフィールドの型
+Function LowRecvMemberTi(ctx As *LowerCtx, recvIdx As Long) As Long
+    Dim off As Long, sz As Long, cnt As Long, fty As Long
+    Dim ast As *Ast
+    LowRecvMemberTi = -1
+    If Not LowResolveMemberField(ctx, recvIdx, off, sz, cnt, fty) Then Exit Function
+    ast = ctx->ast
+    If fty >= 0 And cnt = 1 And TyIsClass(ast->types, fty) <> 0 Then LowRecvMemberTi = fty
+End Function
+
+Function LowRecvIsPtr(ctx As *LowerCtx, recvIdx As Long) As Long
+    Dim v As LowVarInfo
+    LowRecvIsPtr = 0
+    If recvIdx < 0 Then Exit Function
+    If LowFieldPtrClassTi(ctx, recvIdx) >= 0 Then LowRecvIsPtr = 1
+    If LowIdxPtrArrClassTi(ctx, recvIdx) >= 0 Then LowRecvIsPtr = 1 : Exit Function
+    If LowNodeKind(ctx, recvIdx) <> AST_VAR Then Exit Function
+    If Not LowNodeVarV(ctx, recvIdx, VarPtr(v)) Then Exit Function
+    If v.ty = TY_PTR_UDT Then LowRecvIsPtr = 1
+End Function
+
+' メソッドの内部名「クラス名.メソッド名」。名前に使えない . でつなぐので、ユーザーの名前（クラス Foo のメンバ Foo_Init など）とぶつからない
+Sub LowMangleClass(className As *Byte, member As *Byte, dst As *Byte)
+    lstrcpy(dst, className)
+    lstrcat(dst, ".")
+    lstrcat(dst, member)
+End Sub
+
+' クラス typeIdx のデストラクタのラベル。クラスでないか、デストラクタが無ければ -1
+Function LowClassDtorLab(ctx As *LowerCtx, typeIdx As Long) As Long
+    Dim mangled(MANGLED_LEN - 1) As Byte
+    Dim typeTable As *TypeTable, names As *Byte
+    LowClassDtorLab = -1
+    typeTable = AccCtxTypes(ctx)
+    If TyIsClass(typeTable, typeIdx) = 0 Then Exit Function
+    names = typeTable->typeNames
+    LowMangleClass(VarPtr(names[typeIdx * TYNAME_LEN]), "Dtor", VarPtr(mangled))
+    LowClassDtorLab = LowFindFunc(ctx, VarPtr(mangled))
+End Function
+
+Sub LowEmitOneClassDtor(ctx As *LowerCtx, typeIdx As Long, vOff As Long, vGlob As Long)
+    Dim lab As Long, callBytes As Long
+    If typeIdx < 0 Then Exit Sub
+    lab = LowClassDtorLab(ctx, typeIdx)
+    If lab < 0 Then Exit Sub
+    callBytes = LowCallBytes(1)
+    If callBytes > 0 Then IrEmit(ctx->list, OP_SUB_RSP, callBytes, 0)
+    LowEmitLeaOff(ctx->list, vOff, vGlob)
+    LowEmitCallLab1(ctx->list, lab, callBytes)
+End Sub
+
+' rax をただ 1 つの引数にして lab を呼び、取っておいた callBytes を戻す
+Sub LowEmitCallLab1(list As *IrList, lab As Long, callBytes As Long)
+    IrEmit(list, OP_STORE_RSP_RAX, 0, 0)
+    LowEmitLoadRegArgs(list, 1)
+    IrEmit(list, OP_CALL_LAB, lab, 0)
+    LowEmitCallFinish(list, callBytes)
+End Sub
+
+Sub LowEmitLocalClassDtors(ctx As *LowerCtx)
+    LowEmitClassDtorsRev(ctx, ctx->types, ctx->typeIdxs, ctx->offs, ctx->symCount, 0)
+End Sub
+
+Sub LowEmitGlobalClassDtors(ctx As *LowerCtx)
+    LowEmitClassDtorsRev(ctx, g_globTypes As *Long, g_globTypeIdxs As *Long, g_globOffs As *Long, g_globCount, 1)
+End Sub
+
+' n 個の変数のうち Class のものを、宣言と逆の順に後始末する
+Sub LowEmitClassDtorsRev(ctx As *LowerCtx, types As *Long, typeIdxs As *Long, offs As *Long, n As Long, isGlob As Long)
+    Dim i As Long
+    i = n - 1
+    While i >= 0
+        If types[i] = TY_UDT Then LowEmitOneClassDtor(ctx, typeIdxs[i], offs[i], isGlob)
+        i = i - 1
+    Wend
+End Sub

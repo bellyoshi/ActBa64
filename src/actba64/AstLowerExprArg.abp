@@ -1,0 +1,106 @@
+' AstLowerExprArg - 式の番地と、実引数を番地で渡すかの判定
+
+Function LowAddrIndex(ctx As *LowerCtx, idx As Long) As Long
+    If LowNodeKind(ctx, idx) = AST_CALL Then
+        LowAddrIndex = LowAddrArrayCall(ctx, idx)
+    ElseIf LowNodeKind(ctx, LowNodeLeft(ctx, idx)) = AST_MEMBER Then
+        LowAddrIndex = LowAddrIndexMember(ctx, idx)
+    Else
+        LowAddrIndex = LowAddrIndexName(ctx, idx)
+    End If
+End Function
+
+' 名前の変数・ポインタの添字の番地（BytePtr の配列の a[i][j]、ポインタの配列のメンバの m.f[i][j] を含む）
+Function LowAddrIndexName(ctx As *LowerCtx, idx As Long) As Long
+    If LowIdxOfBytePtrElem(ctx, idx) <> 0 Then
+        LowAddrIndexName = LowAddrBytePtrElem(ctx, idx)
+    ElseIf LowNestPtrSize(ctx, idx) > 0 Then
+        LowAddrIndexName = LowAddrNestPtr(ctx, idx)
+    Else
+        LowAddrIndexName = LowAddrIndexBase(ctx, idx)
+    End If
+End Function
+
+' ByRef の引数に渡せるもの（変数・メンバ・配列の要素）か。違えば呼び出し callIdx の行でエラーにして false
+' 戻り値 true : 成り立つ  false : 成り立たない
+Function LowByRefArgOk(ctx As *LowerCtx, idx As Long, callIdx As Long, fn As *Byte) As boolean
+    Dim nodes As *AstNode
+    Dim kind As Long
+    LowByRefArgOk = true
+    nodes = LowAstNodes(ctx)
+    kind = nodes[idx].kind
+    If kind = AST_VAR Or kind = AST_MEMBER Or kind = AST_INDEX Or kind = AST_CALL Then Exit Function
+    LowByRefArgOk = false
+    LowerDiagError(ctx, callIdx, Tr1$(1036, "Pass a variable to a ByRef parameter ('{0}')", LowSigShown(fn)))
+End Function
+
+Function LowAddr(ctx As *LowerCtx, idx As Long) As Long
+    Dim k As Long
+    LowAddr = 0
+    If idx < 0 Then ctx->err = 1 : Exit Function
+    k = LowNodeKind(ctx, idx)
+    If k = AST_VAR Then LowAddr = LowAddrVar(ctx, idx) : Exit Function
+    If k = AST_MEMBER Then LowAddr = LowAddrMember(ctx, idx) : Exit Function
+    If k = AST_INDEX Or k = AST_CALL Then LowAddr = LowAddrIndex(ctx, idx) : Exit Function
+    ctx->err = 1
+End Function
+
+
+
+' 配列名を *Byte 等へ渡すとき先頭アドレスに減衰する
+Function LowExprArg(ctx As *LowerCtx, idx As Long) As Long
+    LowExprArg = 0
+    If idx < 0 Then Exit Function
+    If LowArgIsArrName(ctx, idx) Then
+        LowExprArg = LowAddr(ctx, idx)
+    Else
+        LowExprArg = LowExpr(ctx, idx)
+    End If
+End Function
+
+Function LowArgIsArrName(ctx As *LowerCtx, idx As Long) As boolean
+    Dim name(SYM_NAME_LEN - 1) As Byte
+    Dim v As LowVarInfo
+    LowArgIsArrName = false
+    If LowNodeKind(ctx, idx) <> AST_VAR Then Exit Function
+    AstCopyName(ctx->ast, idx, VarPtr(name))
+    If Not LowLookupVarV(ctx, VarPtr(name), VarPtr(v)) Then Exit Function
+    LowArgIsArrName = LowIsArrTy(v.ty)
+End Function
+
+' WinAPI へ UDT 変数を渡すときはアドレス渡し（LPRECT 等）。TypeDef H = Long などフィールドの無い別名は値で渡す
+Function LowArgIsUdtVar(ctx As *LowerCtx, idx As Long) As Long
+    Dim v As LowVarInfo
+    LowArgIsUdtVar = 0
+    If idx < 0 Then Exit Function
+    If LowNodeKind(ctx, idx) <> AST_VAR Then Exit Function
+    If Not LowNodeVarV(ctx, idx, VarPtr(v)) Then Exit Function
+    If v.ty <> TY_UDT Then Exit Function
+    If TyIsBareAlias(AccCtxTypes(ctx), v.ti) = 0 Then LowArgIsUdtVar = 1
+End Function
+
+Function LowCallArgNeedsAddr(ctx As *LowerCtx, argNode As Long, byBits As Long, bit As Long, isApi As Long) As Long
+    Dim nodes As *AstNode
+    Dim ast As *Ast
+    LowCallArgNeedsAddr = 0
+    If argNode < 0 Then Exit Function
+    ast = ctx->ast
+    nodes = ast->nodes
+    If nodes[argNode].num <> 0 Then Exit Function
+    LowCallArgNeedsAddr = LowExprNeedsAddr(ctx, nodes[argNode].left, byBits, bit, isApi)
+End Function
+
+Function LowExprNeedsAddr(ctx As *LowerCtx, idx As Long, byBits As Long, bit As Long, isApi As Long) As Long
+    LowExprNeedsAddr = 0
+    If LowIsAddrOfCall(ctx, idx) <> 0 Then Exit Function
+    If (byBits And bit) <> 0 Then LowExprNeedsAddr = 1 : Exit Function
+    If isApi <> 0 Then LowExprNeedsAddr = LowArgIsUdtVar(ctx, idx)
+End Function
+
+' VarPtr(...) / StrPtr(...) なら 1（値がもう番地なので、番地渡しにしない）
+Function LowIsAddrOfCall(ctx As *LowerCtx, idx As Long) As Long
+    LowIsAddrOfCall = 0
+    If idx < 0 Then Exit Function
+    If LowNodeKind(ctx, idx) <> AST_BUILTIN Then Exit Function
+    If LowNodeNum(ctx, idx) = BIK_VARPTR Or LowNodeNum(ctx, idx) = BIK_STRPTR Then LowIsAddrOfCall = 1
+End Function
