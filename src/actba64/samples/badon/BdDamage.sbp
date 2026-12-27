@@ -88,6 +88,8 @@ Sub MdDefender(v As Long, sd As Long, missile As Long)
 End Sub
 
 Function BuSideOf(v As Long, ac As Long) As Long
+	BuSideOf = 0
+	If ac = uCell[v] Then Exit Function         ' 真上から
 	BuSideOf = BdDirDiff(BdDirTo(uCell[v], ac), uDir[v])
 End Function
 
@@ -119,6 +121,7 @@ Function BuMeleeDmg(a As Long, ac As Long, v As Long, ran As Long) As Long
 		If ran >= 3 And (sd >= 2 Or BuShieldOk(v) = 0) Then MdAdd(0, 30, "騎馬突撃")
 		If BuFootShield(v) <> 0 And sd < 2 Then MdAdd(0, -35, "槍ぶすま")
 	End If
+	If bdAmbush <> 0 Then MdAdd(0, 40, "奇襲")
 	MdDefender(v, sd, 0)
 	BuMeleeDmg = MdFinish(a, v, BtMelee(uType[a]))
 End Function
@@ -140,30 +143,63 @@ Function BuMissileDmg(a As Long, ac As Long, v As Long) As Long
 	BuMissileDmg = MdFinish(a, v, BtMissile(uType[a]))
 End Function
 
+Const JAV_MIN = 2               ' 隣の敵には投げられず、必ず斬り込みになる
+Const JAV_MAX = 4               ' 投げ槍の届く距離
+Const BOW_MIN = 1
+Const BOW_MAX = 6               ' 高い所からは +1
+
+' 狙ったマスに落ちる率（%）。熟練が高いほど、近いほど当たる。
+' 外れると、まわりの 6 マスのどこかへ同じ率で落ちる
+Function BuAccuracy(a As Long, d As Long) As Long
+	BuAccuracy = BdClamp(42 + (uLv[a] - 1) * 8 - (d - 1) * 4, 15, 95)
+End Function
+
+' a がマス ac から放って、狙いを外したものが n に落ちうるか（人の入れないマスは除く）。
+' 矢だけは、真上に打って自分に落ちてくることがある
+Function BuStrayOk(a As Long, ac As Long, n As Long) As Long
+	BuStrayOk = 0
+	If n < 0 Then Exit Function
+	If n = ac And BtBow(uType[a]) = 0 Then Exit Function
+	If BdTerrCost(MV_FOOT, bdTerr[n]) < BD_NOWAY Then BuStrayOk = 1
+End Function
+
 ' 距離 d の相手に投げる・射ることができるか
 Function BuInRange(a As Long, ac As Long, d As Long) As Long
 	BuInRange = 0
 	If BtMissile(uType[a]) = 0 Or BtCast(uType[a]) <> 0 Then Exit Function
 	If BtBow(uType[a]) <> 0 Then
-		If d >= 2 And d <= 3 + BdMin(BdTerrLevel(bdTerr[ac]), 1) Then BuInRange = 1
+		If d >= BOW_MIN And d <= BOW_MAX + BdMin(BdTerrLevel(bdTerr[ac]), 1) Then BuInRange = 1
 	Else
-		If d >= 1 And d <= 2 Then BuInRange = 1
+		If d >= JAV_MIN And d <= JAV_MAX Then BuInRange = 1
 	End If
 End Function
 
 Function BuCanThrow(a As Long, v As Long) As Long
 	BuCanThrow = 0
-	If uDone[a] <> DN_READY Or uThrown[a] <> 0 Or uJav[a] <= 0 Or uRout[a] <> 0 Then Exit Function
+	If uDone[a] <> DN_READY Or uJav[a] <= 0 Or uRout[a] <> 0 Then Exit Function
 	If uSide[a] = uSide[v] Or uHp[v] <= 0 Then Exit Function
 	If BuKnown(uSide[a], v) = 0 Then Exit Function
 	BuCanThrow = BuInRange(a, uCell[a], BdDist(uCell[a], uCell[v]))
+End Function
+
+' 得物を持っているか。投げ槍を使う部隊は、手持ちが 0 本だと丸腰
+Function BuArmed(u As Long) As Long
+	BuArmed = 1
+	If BtSpear(uType[u]) <> 0 And uJav[u] <= 0 Then BuArmed = 0
+End Function
+
+' 斬り込みや反撃ができるか。弓兵・ドルイドは白兵ができず、荷車は戦わない
+Function BuMeleeOk(u As Long) As Long
+	BuMeleeOk = 0
+	If BtMelee(uType[u]) = 0 Or uType[u] = UT_WAGON Then Exit Function
+	BuMeleeOk = BuArmed(u)
 End Function
 
 Function BuCanMelee(a As Long, v As Long) As Long
 	BuCanMelee = 0
 	If uDone[a] <> DN_READY Or uRout[a] <> 0 Then Exit Function
 	If uSide[a] = uSide[v] Or uHp[v] <= 0 Then Exit Function
-	If uType[a] = UT_WAGON Then Exit Function
+	If BuMeleeOk(a) = 0 Then Exit Function
 	If BdDist(uCell[a], uCell[v]) <> 1 Then Exit Function
 	BuCanMelee = 1
 End Function
@@ -171,7 +207,7 @@ End Function
 ' 斬り込まれた v が反撃できるか（眠っているかどうかは、起こす前に呼ぶ側が見る）
 Function BuCanCounter(v As Long, sd As Long) As Long
 	BuCanCounter = 0
-	If sd >= 3 Or uRout[v] <> 0 Or uType[v] = UT_WAGON Then Exit Function
+	If sd >= 3 Or uRout[v] <> 0 Or BuMeleeOk(v) = 0 Then Exit Function
 	BuCanCounter = 1
 End Function
 
@@ -186,14 +222,14 @@ End Function
 
 ' ---- ドルイドの術（マス c と、まわりの 6 マス。敵も味方も焼く）
 
-Const CAST_MIN = 2
+Const CAST_MIN = 1              ' 隣を狙うと、術の範囲に自分も入る（自爆）
 Const CAST_MAX = 4
 
 Function BuCanCast(a As Long, c As Long) As Long
 	Dim d As Long
 	BuCanCast = 0
 	If c < 0 Or BtCast(uType[a]) = 0 Then Exit Function
-	If uDone[a] <> DN_READY Or uThrown[a] <> 0 Or uJav[a] <= 0 Or uRout[a] <> 0 Then Exit Function
+	If uDone[a] <> DN_READY Or uJav[a] <= 0 Or uRout[a] <> 0 Then Exit Function
 	If uSide[a] = SD_BRITON And bdVis[c] = 0 Then Exit Function
 	d = BdDist(uCell[a], c)
 	If d >= CAST_MIN And d <= CAST_MAX Then BuCanCast = 1

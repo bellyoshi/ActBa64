@@ -59,17 +59,33 @@ Sub BaMakeField(u As Long, md As Long)
 		Next
 	ElseIf md = AI_GOTO Or md = AI_FLEE Then
 		BdFieldSeed(uGoal[u])
-	Else
+	ElseIf BaSeedSpears(u) = 0 Then
+		i = 0
 		For w = 0 To BU_LAST
-			If uHp[w] > 0 And uSide[w] <> uSide[u] Then
+			If BaTarget(u, w) <> 0 Then
 				If BaIsGoalFoe(u, w) <> 0 Then
 					BdFieldSeed(uCell[w])
+					i = i + 1
 				End If
 			End If
 		Next
+		If i = 0 And uSide[u] = SD_BRITON And stBossU >= 0 Then BdFieldSeed(stBossC)     ' だれも見えない
 	End If
 	BdFieldRun(BtMoveKind(uType[u]))
 End Sub
+
+' 丸腰の部隊は、落ちている槍を目指す。目指す槍があれば 1
+Function BaSeedSpears(u As Long) As Long
+	Dim c As Long
+	BaSeedSpears = 0
+	If BuArmed(u) <> 0 Then Exit Function
+	For c = 0 To BD_LAST
+		If dropJav[c] > 0 Then
+			BdFieldSeed(c)
+			BaSeedSpears = 1
+		End If
+	Next
+End Function
 
 ' 目指す相手か。荷車の戦いでは荷車、族長を討つ戦いではみなを目指す
 Function BaIsGoalFoe(u As Long, w As Long) As Long
@@ -106,7 +122,11 @@ Function BaCellScore(u As Long, c As Long, md As Long) As Long
 	Dim p As Long, n As Long
 	p = BaGoalScore(u, c, md) + BdTerrDef(bdTerr[c]) \ 3
 	' 落ちている槍
-	If BtSpear(uType[u]) <> 0 Then p = p + BdMin(BuMaxAmmo(u) - uJav[u], dropJav[c]) * 9
+	If BtSpear(uType[u]) <> 0 Then
+		n = BuPickable(u, c)
+		p = p + n * 9
+		If n > 0 And uJav[u] = 0 Then p = p + 40
+	End If
 	' 盾は並ぶ。盾のない兵は敵の隣を避ける
 	n = BuFoeNextTo(uSide[u], c)
 	If BuFootShield(u) <> 0 Then
@@ -212,19 +232,18 @@ End Function
 
 ' マス c に立ったときの一番よい攻め方を調べ、よければ手として覚える
 Sub BaTryCell(u As Long, c As Long, md As Long)
-	Dim p As Long
+	Dim p As Long, have As Long
 	p = BaCellScore(u, c, md)
 	BaClearTry()
 	If md <> AI_FLEE Then
-		If uJav[u] > 0 And uThrown[u] = 0 Then
+		have = uJav[u]
+		If BtSpear(uType[u]) <> 0 Then have = have + BuPickable(u, c)
+		If have > 0 Then
 			If BtCast(uType[u]) <> 0 Then BaFindCast(u, c) Else BaFindThrow(u, c)
+			If BtSpear(uType[u]) <> 0 Then BaPickOne(u, c, have)
 		End If
-		If tyCast < 0 And (BtBow(uType[u]) = 0 Or tyThrow < 0) Then BaFindMelee(u, c)
-	End If
-	' 弱った総大将は、割に合わない斬り込みをしない
-	If uType[u] = UT_ARTHUR And uHp[u] < 60 Then
-		tyMeleeV = tyMeleeV \ 2
-		If tyMeleeV < 8 Then tyMelee = -1
+		' 丸腰で敵の隣に残るのは避ける
+		If BtSpear(uType[u]) <> 0 And (have = 0 Or (have = 1 And tyThrow >= 0)) Then p = p - BuFoeNextTo(uSide[u], c) * 12
 	End If
 	If tyThrow >= 0 Or tyCast >= 0 Then p = p + tyShotV * 2
 	If tyMelee >= 0 Then p = p + tyMeleeV * 2
@@ -241,7 +260,6 @@ Dim tyThrow As Long
 Dim tyCast As Long
 Dim tyMelee As Long
 Dim tyShotV As Long             ' 投げる・射る・術の値打ち
-Dim tyShotD As Long             ' 投げる・射るの損害
 Dim tyMeleeV As Long
 
 Sub BaClearTry()
@@ -249,7 +267,27 @@ Sub BaClearTry()
 	tyCast = -1
 	tyMelee = -1
 	tyShotV = 0
-	tyShotD = 0
+	tyMeleeV = 0
+End Sub
+
+' 投げるか斬り込むか、1 手番にどちらか 1 回。値打ちの高いほうを残す
+Sub BaPickOne(u As Long, c As Long, have As Long)
+	Dim v As Long, k As Long
+	v = tyThrow
+	k = tyShotV
+	If have = 1 Then k = k - 15             ' 最後の 1 本を投げれば丸腰になる
+	tyThrow = -1
+	tyShotV = 0
+	BaFindMelee(u, c)
+	' 弱った総大将は、割に合わない斬り込みをしない
+	If uType[u] = UT_ARTHUR And uHp[u] < 60 Then
+		tyMeleeV = tyMeleeV \ 2
+		If tyMeleeV < 8 Then tyMelee = -1
+	End If
+	If v < 0 Or k <= tyMeleeV Then Exit Sub
+	tyThrow = v
+	tyShotV = k
+	tyMelee = -1
 	tyMeleeV = 0
 End Sub
 
@@ -282,19 +320,52 @@ Sub BaFindThrow(u As Long, c As Long)
 	For v = 0 To BU_LAST
 		If BaTarget(u, v) <> 0 Then
 			If BuInRange(u, c, BdDist(c, uCell[v])) <> 0 Then
-				d = BuMissileDmg(u, c, v)
-				k = BaHitValue(v, d, uHp[v])
+				k = BaShotValue(u, c, uCell[v])
 				If k > tyShotV Then
 					tyShotV = k
 					tyThrow = v
-					tyShotD = d
 				End If
 			End If
 		End If
 	Next
 End Sub
 
-' 斬り込む相手。先に投げる相手なら、その損害を引いた兵力で見る
+' マス c からマス t を狙う値打ち。それて落ちるマスも、その率で数える。味方に当たる分は大きく引く
+Function BaShotValue(u As Long, c As Long, t As Long) As Long
+	Dim i As Long, n As Long, k As Long, v As Long, p As Long, stray As Long
+	k = 0
+	stray = 0
+	For i = 0 To 5
+		n = BdNext(t, i)
+		If BuStrayOk(u, c, n) <> 0 Then
+			k = k + 1
+			v = bdUnitAt[n]
+			If v = u Then v = -1            ' もう動いたあと
+			If n = c Then v = u             ' 自分に落ちてくる
+			If v >= 0 Then stray = stray + BaShotOn(u, c, v)
+		End If
+	Next
+	p = 100
+	If k > 0 Then
+		p = BuAccuracy(u, BdDist(c, t))
+		stray = stray * (100 - p) \ k
+	End If
+	BaShotValue = (BaShotOn(u, c, bdUnitAt[t]) * p + stray) \ 100
+End Function
+
+' v に当たったときの値打ち
+Function BaShotOn(u As Long, c As Long, v As Long) As Long
+	Dim k As Long
+	BaShotOn = 0
+	k = BaHitValue(v, BuMissileDmg(u, c, v), uHp[v])
+	If uSide[v] = uSide[u] Then
+		BaShotOn = k * -2
+	ElseIf BuKnown(uSide[u], v) <> 0 Then
+		BaShotOn = k
+	End If
+End Function
+
+' 斬り込む相手
 Sub BaFindMelee(u As Long, c As Long)
 	Dim v As Long, d As Long, k As Long, left As Long, ran As Long
 	ran = BdDist(c, uCell[u])
@@ -302,7 +373,6 @@ Sub BaFindMelee(u As Long, c As Long)
 		If BaTarget(u, v) <> 0 Then
 			If BdDist(c, uCell[v]) = 1 Then
 				left = uHp[v]
-				If v = tyThrow Then left = BdMax(left - tyShotD, 1)
 				d = BuMeleeDmg(u, c, v, ran)
 				k = BaHitValue(v, d, left) - BaBack(u, c, v, left - d)
 				If k > tyMeleeV Then
@@ -342,8 +412,7 @@ End Function
 Function BaBack(u As Long, c As Long, v As Long, left As Long) As Long
 	Dim k As Long
 	BaBack = 0
-	If left <= 0 Or uType[v] = UT_WAGON Or uRout[v] <> 0 Or uAi[v] = AI_SLEEP Then Exit Function
-	If BuSideOf(v, c) = 3 Then Exit Function
+	If left <= 0 Or uAi[v] = AI_SLEEP Or BuCanCounter(v, BuSideOf(v, c)) = 0 Then Exit Function
 	' 反撃の強さは、攻めたあとの相手の兵力でおおよそに見る
 	k = BtMelee(uType[v]) * (45 + left * 55 \ 100) \ 100
 	k = k * MD_SCALE \ (100 + BtDef(uType[u]) + BdTerrDef(bdTerr[c])) * 7 \ 10
@@ -378,7 +447,11 @@ End Sub
 
 ' 決めた手をすぐに実行する（画面なし）
 Sub BaAct(u As Long)
-	If baCell <> uCell[u] Then BuWalk(u, baCell)
+	If baCell <> uCell[u] Then
+		BuWalk(u, baCell)
+		BuAmbush(u)
+		If uHp[u] <= 0 Then Exit Sub
+	End If
 	If uRout[u] <> 0 Then
 		BaRoutEnd(u)
 		Exit Sub
@@ -396,6 +469,7 @@ Sub BaAct(u As Long)
 	If baMelee >= 0 Then
 		If BuCanMelee(u, baMelee) <> 0 Then BuFight(u, baMelee)
 	End If
+	If uHp[u] > 0 And uDone[u] = DN_READY Then BuShareAll(u)
 	If uHp[u] > 0 And uDone[u] = DN_READY Then BuWait(u)
 End Sub
 

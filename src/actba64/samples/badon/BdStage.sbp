@@ -54,6 +54,17 @@ Dim evB[EV_LAST] As Long
 Dim evC[EV_LAST] As Long
 Dim evD[EV_LAST] As Long
 Dim evN As Long
+
+' 敵の旗持ち。霧の中でも、この 1 隊だけは、ずれた位置が人に分かる
+Const BOSS_ERR = 5              ' ずれの大きさ（マス）
+Dim stBossU As Long             ' 旗持ちの部隊（-1 = なし）
+Dim stBossC As Long             ' 手番の初めに聞いた位置（ずれている）
+Dim stBossEnd As Long           ' 1 = 倒れて、もう継ぐ者がない
+
+Dim ffBy As Long                ' 初めて味方に当てた部隊と、当てられた部隊
+Dim ffOn As Long
+Const TALK_STRAY = 92
+Const TALK_JOIN = 93
 Dim evTalk As Long              ' これから見せる会話（0 = なし）
 
 Sub StClear()
@@ -79,6 +90,11 @@ Sub StClear()
 	stDepDir = 0
 	evN = 0
 	evTalk = 0
+	stBossU = -1
+	stBossC = -1
+	stBossEnd = 0
+	bdAmbusher = -1
+	bdAmbush = 0
 	bdFog = 0
 	bdNight = 0
 	fxN = 0
@@ -189,6 +205,97 @@ Sub StWave(tn As Long, s As Long, t As Long, n As Long, x As Long, y As Long, ai
 End Sub
 
 ' マス c のまわりで、兵種 t が立てる空きマス
+' 旗持ちが倒れたら、ほかの隊が旗を継ぐか（すべて倒す戦いと、荷車をすべて壊す戦い）
+Function StBossPasses() As Long
+	StBossPasses = 0
+	If stGoal = GO_ELIM Or stGoal = GO_WAGON Then StBossPasses = 1
+End Function
+
+' 旗を持たせる隊を選ぶ。族長、いなければ強い隊。荷車の戦いでは荷車
+Sub StBossPick()
+	Dim u As Long, k As Long, best As Long, top As Long
+	stBossU = -1
+	best = -1
+	top = UT_CHIEF
+	If stGoal = GO_WAGON Then top = UT_WAGON
+	For u = 0 To BU_LAST
+		If BuMate(u, SD_SAXON) <> 0 Then
+			k = BtMelee(uType[u]) * 10 + uHp[u]
+			If uType[u] = top Then k = k + 10000
+			If k > best Then
+				best = k
+				stBossU = u
+			End If
+		End If
+	Next
+End Sub
+
+' 旗持ちの位置を聞き直す。見えていれば正しく、見えなければ BOSS_ERR マスまでずれる
+Sub StBossGuess()
+	Dim c As Long, i As Long
+	If stBossU < 0 Then Exit Sub
+	stBossC = uCell[stBossU]
+	If BuSeen(stBossU) <> 0 Then Exit Sub
+	For i = 1 To 400
+		c = BdRnd(BD_LAST + 1)
+		If bdVis[c] = 0 And BdDist(c, uCell[stBossU]) <= BOSS_ERR Then
+			If BdTerrCost(MV_FOOT, bdTerr[c]) < BD_NOWAY Then
+				stBossC = c
+				Exit Sub
+			End If
+		End If
+	Next
+End Sub
+
+' 旗持ちが倒れていたら、旗を継がせる
+Sub StBossCheck()
+	Dim had As Long
+	had = 0
+	If stBossU >= 0 Then
+		If BuMate(stBossU, SD_SAXON) <> 0 Then Exit Sub
+		had = 1
+		stBossU = -1
+		If StBossPasses() = 0 Then stBossEnd = 1
+	End If
+	If stBossEnd <> 0 Then Exit Sub
+	StBossPick()
+	StBossGuess()
+	If had <> 0 And stBossU >= 0 Then BdLog("旗持ちを倒した。だが、別の隊が旗を拾い上げた！")
+End Sub
+
+' 手番の初め。遅れて来た族長は旗を受け取る
+Sub StBossTurn(s As Long)
+	StBossCheck()
+	If stGoal <> GO_WAGON And BuCountType(SD_SAXON, UT_CHIEF) > 0 Then
+		If stBossU < 0 Then
+			stBossEnd = 0
+			StBossPick()
+			StBossGuess()
+		ElseIf uType[stBossU] <> UT_CHIEF Then
+			StBossPick()
+			StBossGuess()
+		End If
+	End If
+	If s = SD_BRITON Then StBossGuess()
+End Sub
+
+' 人に見せる旗持ちの位置。見えていれば今いるマス
+Function StBossShown() As Long
+	StBossShown = -1
+	If stBossU < 0 Then Exit Function
+	StBossShown = stBossC
+	If BuSeen(stBossU) <> 0 Then StBossShown = uCell[stBossU]
+End Function
+
+' a の槍や矢が、味方の v に当たった。遠征で初めてなら文句の会話を出す
+Sub StStrayHit(a As Long, v As Long)
+	If uSide[a] <> SD_BRITON Or cpStrayed <> 0 Then Exit Sub
+	cpStrayed = 1
+	ffBy = a
+	ffOn = v
+	evTalk = TALK_STRAY
+End Sub
+
 Function StFreeCell(c As Long, t As Long) As Long
 	Dim n As Long, v As Long, best As Long
 	best = 8
@@ -275,6 +382,7 @@ Sub StRunEvents(s As Long)
 		If s = SD_SAXON Then BdLog("敵の新手が現れた！") Else BdLog("援軍が来た！")
 	End If
 	BdCalcVis()
+	StBossTurn(s)
 End Sub
 
 ' まだ来ていない敵の数
@@ -323,6 +431,7 @@ End Sub
 Sub StJudge()
 	Dim foes As Long
 	If stWin <> 0 Then Exit Sub
+	StBossCheck()
 	If BuCountType(SD_BRITON, UT_ARTHUR) = 0 And stOutArthur = 0 Then
 		StEnd(2, "アーサーが倒れた")
 		Exit Sub
