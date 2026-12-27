@@ -283,6 +283,8 @@ Linux の上で `release_build.sh` を動かすと、`release-linux/` に `actba
 
 `Include\default` の Win32 の定数の値は Windows SDK のヘッダーから作る。`python tools/gen_win32_consts.py` が今の値と SDK の差を報告し、`--write` を付けると書き換える（Windows SDK と MSVC が要る）。定数を足すときは、`.sbp` に `Const` を書いてからこれを動かす。
 
+`Type` の大きさと、メンバの位置と幅も SDK に合わせる。`python tools/gen_win32_types.py` が 64bit と 32bit の差を報告し、`--write` を付けるとテスト（`test\t_sdk_types*.abp`）を作り直す（Windows SDK と MSVC、`build.ps1` で作った stage2 が要る）。`Type` を足すか直したときは、`build.ps1` のあとにこれを動かす。64bit で 8 バイトになる整数のメンバは `_System_ULongPtr` / `_System_LongPtr`（32bit では `DWord` / `Long`）で書く。
+
 前提:
 
 - 初回は `src\actba64\bin\stage0\actba64.exe`（AB4.20）があること
