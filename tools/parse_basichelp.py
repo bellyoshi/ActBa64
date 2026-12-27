@@ -1,11 +1,13 @@
 """Parse ActiveBasic BasicHelp.html and extract language specification."""
+# BasicHelp.html は環境変数 BASICHELP_HTML か、このフォルダに置いたものを読む
+import os
 import re
 import json
 import sys
 from html import unescape
 from collections import defaultdict, Counter
 
-PATH = r'c:\Users\bellm\Downloads\BasicHelp.html'
+PATH = os.environ.get('BASICHELP_HTML') or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'BasicHelp.html')
 
 def clean_html(text):
     text = re.sub(r'<br\s*/?>', '\n', text, flags=re.I)
@@ -69,7 +71,7 @@ def main():
 
     if mode == 'full':
         result = parse_full(content)
-        out = r'c:\Users\bellm\source\repos\bellyoshi\ActBa64\tools\basichelp_extract.json'
+        out = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'basichelp_extract.json')
         with open(out, 'w', encoding='utf-8') as f:
             json.dump(result, f, ensure_ascii=False, indent=2)
         print(f"Written to {out}")

@@ -1,5 +1,13 @@
 # リリースノート
 
+## 未リリース（v0.3.8 からの変更点）
+
+- `samples/viewerby2nd` に入れていた `pdfium.dll` の同梱をやめました。ビルドしたビューアーを動かすには、同じフォルダの `get_pdfium.ps1` を 1 回実行してください（決めた版をダウンロードし、SHA-256 を確かめて置きます）。無いと起動しません。以前同梱していた PDFium のライセンスは [licenses/pdfium](../licenses/pdfium/README.md) に置きました。
+- DirectX11対応アプリケーションのひな形（`templates\directx\main.abp`）を書き直しました。`InitProc` / `QuitProc` / `InputActionProc` / `RenderProc` の名前と呼ばれる順は同じです。準備に失敗したときの終了コードは 1 になります（前は 0）。
+- 「AB4プロジェクト作成」と `ProjectCmd -createPj` が書くコメントを英語にし、役に立つものだけにしました（`.abp`・`MainWnd.sbp`・`.idx`・DirectX11 のひな形・`Callback.wbp`・`MakeWindow.wbp`）。コードは変わりません。
+- 自作プログラムの配布条件（`docs/distribution.md`）を分かりやすく書き直しました。条件は変わりません。
+- リリースの一式に `LICENSE` を入れました。
+
 ## v0.3.8（v0.3.7 からの変更点）
 
 Win32 の構造体の大きさとメンバの位置を Windows SDK に合わせ、ProjectEditor に「コメント化」「コメント解除」を足し、`/` や `..` の入ったパスと相対パスで開いたファイルの保存とデバッグ実行を直す更新です。大きさや位置を直した構造体を使うプログラムは、動きが変わることがあります。

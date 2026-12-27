@@ -6,7 +6,8 @@ $ErrorActionPreference = "Stop"
 $Root = $PSScriptRoot
 
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
-$files = @(git -C $Root -c core.quotepath=false ls-files -co --exclude-standard -- "*.md" "*.mdc")
+# 第三者のライセンス文（libjpeg_turbo.md）は原文のまま置くので見ない
+$files = @(git -C $Root -c core.quotepath=false ls-files -co --exclude-standard -- "*.md" "*.mdc" ":!licenses/pdfium/libjpeg_turbo.md")
 if ($LASTEXITCODE -ne 0) { exit 2 }
 
 $fence = [regex]'(?ms)^[ \t]*(```|~~~).*?^[ \t]*\1[^\n]*$'

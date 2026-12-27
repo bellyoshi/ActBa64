@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
+import os
 import json, sys, io, re
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
 
-with open(r'C:\Users\bellm\source\repos\bellyoshi\ActBa64\tools\basichelp_final.json', encoding='utf-8') as f:
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'basichelp_final.json'), encoding='utf-8') as f:
     d = json.load(f)
 
 by_id = {}

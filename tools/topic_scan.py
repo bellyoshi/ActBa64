@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
+# BasicHelp.html は環境変数 BASICHELP_HTML か、このフォルダに置いたものを読む
+import os
 import re, sys, io
 from html import unescape
 from collections import Counter, defaultdict
 
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
 
-path = r'c:\Users\bellm\Downloads\BasicHelp.html'
+path = os.environ.get('BASICHELP_HTML') or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'BasicHelp.html')
 with open(path, 'r', encoding='utf-8') as f:
     content = f.read()
 

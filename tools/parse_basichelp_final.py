@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
 """Final ActiveBasic 4.20 BasicHelp.html extractor - splits by chmtopic anchors."""
+# BasicHelp.html は環境変数 BASICHELP_HTML か、このフォルダに置いたものを読む
+import os
 import re, json, sys, io
 from html import unescape
 from collections import defaultdict
 
-PATH = r'c:\Users\bellm\Downloads\BasicHelp.html'
-OUT = r'c:\Users\bellm\source\repos\bellyoshi\ActBa64\tools\basichelp_final.json'
+PATH = os.environ.get('BASICHELP_HTML') or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'BasicHelp.html')
+OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'basichelp_final.json')
 
 def clean(t):
     t = re.sub(r'<br\s*/?>', '\n', t, flags=re.I)
