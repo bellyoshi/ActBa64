@@ -7,6 +7,7 @@
 - 「AB4プロジェクト作成」と `ProjectCmd -createPj` が書くコメントを英語にし、役に立つものだけにしました（`.abp`・`MainWnd.sbp`・`.idx`・DirectX11 のひな形・`Callback.wbp`・`MakeWindow.wbp`）。コードは変わりません。
 - 自作プログラムの配布条件（`docs/distribution.md`）を分かりやすく書き直しました。条件は変わりません。
 - リリースの一式に `LICENSE` を入れました。
+- DirectX 11 の `dx_DrawText` が、文字列の中の改行（`\n` と `\r\n`）で次の行へ移るようにしました（AB 4.20 と同じ）。前は 1 行につなげて描いていました。
 
 ## v0.3.8（v0.3.7 からの変更点）
 
