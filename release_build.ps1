@@ -185,6 +185,7 @@ Remove-Item -LiteralPath $tmpRc -Force
 Copy-Item -LiteralPath (Join-Path $Actba64Dir "actba_lang_ja.csv") -Destination (Join-Path $ReleaseDir "actba_lang_ja.csv") -Force
 # -js が出力に埋め込む実行時ライブラリー（actba64.exe の隣から読む）
 Copy-Item -LiteralPath (Join-Path $Actba64Dir "actba64_jsrt.js") -Destination (Join-Path $ReleaseDir "actba64_jsrt.js") -Force
+Copy-Item -LiteralPath (Join-Path $Root "LICENSE") -Destination (Join-Path $ReleaseDir "LICENSE") -Force
 Copy-Item -LiteralPath $IncludeSrc -Destination (Join-Path $ReleaseDir "Include") -Recurse -Force
 Copy-Item -LiteralPath $HelpSrc -Destination (Join-Path $ReleaseDir "help") -Recurse -Force
 Copy-Item -LiteralPath (Join-Path $EditorDir "templates") -Destination (Join-Path $ReleaseDir "templates") -Recurse -Force

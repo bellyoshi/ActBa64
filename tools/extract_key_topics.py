@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
+import os
 import json, sys, io
 
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
 
-with open(r'C:\Users\bellm\source\repos\bellyoshi\ActBa64\tools\basichelp_final.json', encoding='utf-8') as f:
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'basichelp_final.json'), encoding='utf-8') as f:
     d = json.load(f)
 
 all_topics = (d['syntax_features'] + d['builtin_functions'] + d['types_and_structures'] + 
