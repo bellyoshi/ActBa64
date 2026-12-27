@@ -1,0 +1,266 @@
+' ============================================================
+' BdFight.sbp - 攻撃の実行（投げる・射る・術・白兵）と士気
+'
+' 見込みは BdDamage.sbp。ここで乱数を加え、盤に反映する。
+' ============================================================
+
+' ---- 損害と士気
+
+Sub BuGainExp(u As Long, v As Long)
+	uExp[u] = uExp[u] + v
+	If uExp[u] < 100 Or uLv[u] >= 9 Then Exit Sub
+	uExp[u] = uExp[u] - 100
+	uLv[u] = uLv[u] + 1
+	BdFx(uCell[u], FX_LEVEL, uLv[u])
+	If bdSimple = 0 Then BdLogU(u, "の熟練が " + BdNum(uLv[u]) + " になった")
+End Sub
+
+Sub BuMorale(u As Long, v As Long)
+	uMor[u] = BdClamp(uMor[u] + v, 0, 100)
+	If uMor[u] > 0 Or uRout[u] <> 0 Or uHp[u] <= 0 Then Exit Sub
+	If uType[u] = UT_ARTHUR Then
+		uMor[u] = 10                    ' 総大将は逃げない
+		Exit Sub
+	End If
+	uRout[u] = 1
+	uBrace[u] = 0
+	BdFx(uCell[u], FX_ROUT, 0)
+	BdLogU(u, "は総崩れになった")
+	BuShake(u, -5)
+End Sub
+
+' 部隊 u のまわり 2 マスの味方の士気を動かす
+Sub BuShake(u As Long, v As Long)
+	Dim w As Long
+	For w = 0 To BU_LAST
+		If uHp[w] > 0 And uSide[w] = uSide[u] And w <> u Then
+			If uRout[w] = 0 And BdDist(uCell[w], uCell[u]) <= 2 Then BuMorale(w, v)
+		End If
+	Next
+End Sub
+
+Sub BuHurt(v As Long, d As Long, byWho As Long)
+	Dim w As Long, k As Long
+	k = BdMin(d, uHp[v])
+	uHp[v] = uHp[v] - k
+	BdFx(uCell[v], FX_DMG, k)
+	If uAi[v] = AI_SLEEP Or uAi[v] = AI_HOLD Then BuWake(v)
+	If byWho >= 0 Then BuGainExp(byWho, k \ 2)
+	If uHp[v] > 0 Then Exit Sub
+	BdFx(uCell[v], FX_DEAD, 0)
+	BdSfx(SE_FALL)
+	BdLogU(v, "の隊は倒れた")
+	If BtSpear(uType[v]) <> 0 Then
+		If BuAngon(v) <> 0 Then DropAdd(uCell[v], 0, uJav[v]) Else DropAdd(uCell[v], uJav[v] + uStuck[v], 0)
+	End If
+	uJav[v] = 0
+	uStuck[v] = 0
+	bdUnitAt[uCell[v]] = -1
+	If BuLeader(uType[v]) <> 0 Then
+		For w = 0 To BU_LAST
+			If uHp[w] > 0 And uSide[w] = uSide[v] Then BuMorale(w, -25)
+		Next
+	End If
+	BuShake(v, -8)
+	If byWho >= 0 Then
+		uKill[byWho] = uKill[byWho] + 1
+		BuGainExp(byWho, 20)
+		BuMorale(byWho, 10)
+		BuShake(byWho, 4)
+	End If
+End Sub
+
+' 起こす。近くの仲間も気づく
+Sub BuWake(u As Long)
+	Dim w As Long
+	For w = 0 To BU_LAST
+		If uHp[w] > 0 And uSide[w] = uSide[u] Then
+			If BdDist(uCell[w], uCell[u]) <= 3 Then
+				If uAi[w] = AI_SLEEP Or uAi[w] = AI_HOLD Then uAi[w] = AI_ADV
+			End If
+		End If
+	Next
+End Sub
+
+' 盾の壁の中にいると、士気の落ち方が半分になる
+Function BuFear(v As Long, d As Long, sd As Long) As Long
+	Dim m As Long
+	m = d * 6 \ 10
+	If sd = 2 Then m = m + 6
+	If sd = 3 Then m = m + 12
+	If sd < 2 Then
+		If BuWall(v) > 0 Then m = m \ 2
+	End If
+	BuFear = m
+End Function
+
+' ---- 投げる・射る
+
+Sub BuThrow(a As Long, v As Long)
+	Dim d As Long, sd As Long, vc As Long
+	uThrown[a] = 1
+	uBrace[a] = 0
+	uJav[a] = uJav[a] - 1
+	uDir[a] = BdDirTo(uCell[a], uCell[v])
+	vc = uCell[v]
+	sd = BuSideOf(v, uCell[a])
+	d = BuVary(BuMissileDmg(a, uCell[a], v))
+	BdSfx(SE_HIT)
+	If BtBow(uType[a]) <> 0 Then
+		uDone[a] = DN_FOUGHT
+	ElseIf BuAngon(a) <> 0 Then
+		BuAngonLand(v, vc)
+	Else
+		BuJavLand(a, v, vc, sd)
+	End If
+	If bdSimple = 0 Then BdLogU(a, BuThrowWord(a) + BuName(v) + "に " + BdNum(d) + " の損害")
+	BuMorale(v, 0 - BuFear(v, d, sd))
+	BuHurt(v, d, a)
+End Sub
+
+Function BuThrowWord(a As Long) As String
+	BuThrowWord = "の投げ槍。"
+	If BtBow(uType[a]) <> 0 Then BuThrowWord = "の矢。"
+	If BuAngon(a) <> 0 Then BuThrowWord = "のアンゴン。"
+End Function
+
+' 返しの付いたアンゴンは抜けず、盾を捨てるしかない。曲がるので拾えない
+Sub BuAngonLand(v As Long, vc As Long)
+	DropAdd(vc, 0, 1)
+	If BtShield(uType[v]) = 0 Then Exit Sub
+	If uBroke[v] = 0 Then
+		BdFx(vc, FX_SHIELD, 0)
+		BdLogU(v, "の盾にアンゴンが刺さった。抜けない！ 盾を捨てた")
+	End If
+	uBroke[v] = 2
+	DropAdd(vc, uStuck[v], 0)
+	uStuck[v] = 0
+	BdSfx(SE_BLOCK)
+End Sub
+
+' ふつうの投げ槍: 盾に刺さる / 足元に落ちる / 隣へそれる / 折れる
+Sub BuJavLand(a As Long, v As Long, vc As Long, sd As Long)
+	Dim r As Long, c As Long
+	r = BdRnd(100)
+	If sd < 2 And BuShieldOk(v) <> 0 And uStuck[v] < 2 And r < 40 Then
+		uStuck[v] = uStuck[v] + 1
+		BdFx(vc, FX_BLOCK, 0)
+		BdSfx(SE_BLOCK)
+		Exit Sub
+	End If
+	r = BdRnd(100)
+	If r < 18 Then
+		DropAdd(vc, 0, 1)
+		Exit Sub
+	End If
+	c = vc
+	If r >= 70 Then
+		c = BdNext(vc, (BdDirTo(uCell[a], vc) + 5 + BdRnd(3)) Mod 6)
+		If c < 0 Then c = vc
+		If BdTerrCost(MV_FOOT, bdTerr[c]) >= BD_NOWAY Then c = vc
+	End If
+	DropAdd(c, 1, 0)
+End Sub
+
+' ---- ドルイドの術（中心と、まわりの 6 マス。敵も味方も焼く）
+
+Sub BuCast(a As Long, c As Long)
+	Dim i As Long, n As Long, v As Long, d As Long, hits As Long, own As Long
+	uThrown[a] = 1
+	uDone[a] = DN_FOUGHT
+	uBrace[a] = 0
+	uJav[a] = uJav[a] - 1
+	uDir[a] = BdDirTo(uCell[a], c)
+	BdSfx(SE_FIRE)
+	hits = 0
+	own = 0
+	For i = 0 To 6
+		n = BdAround(c, i)
+		If n >= 0 Then
+			BdFx(n, FX_FIRE, 0)
+			v = bdUnitAt[n]
+			If v >= 0 Then
+				d = BuVary(BuCastDmg(a, c, v))
+				hits = hits + 1
+				If uSide[v] = uSide[a] Then own = own + 1
+				BuMorale(v, 0 - d - 4)          ' 火の恐ろしさ
+				If uSide[v] = uSide[a] Then BuHurt(v, d, -1) Else BuHurt(v, d, a)
+			End If
+		End If
+	Next
+	If bdSimple <> 0 Then Exit Sub
+	BdLogU(a, "の炎が " + BdNum(hits) + " 部隊を包んだ")
+	If own > 0 Then BdLog("味方も " + BdNum(own) + " 部隊が巻き込まれた！")
+End Sub
+
+' ---- 白兵
+
+Sub BuFight(a As Long, v As Long)
+	Dim d As Long, r As Long, sd As Long, k As Long
+	sd = BuSideOf(v, uCell[a])
+	uDir[a] = BdDirTo(uCell[a], uCell[v])
+	uBrace[a] = 0
+	d = BuVary(BuMeleeDmg(a, uCell[a], v, uRan[a]))
+	BdSfx(SE_CLASH)
+	uDone[a] = DN_FOUGHT
+	k = uAi[v]
+	If bdSimple = 0 Then BdLogU(a, BuSideWord(sd) + BuName(v) + "に " + BdNum(d) + " の損害")
+	BuMorale(v, 0 - BuFear(v, d, sd))
+	BuHurt(v, d, a)
+	If uHp[v] <= 0 Then Exit Sub
+	r = 0
+	If k <> AI_SLEEP And BuCanCounter(v, sd) <> 0 Then
+		r = BuVary(BuCounterDmg(v, a))
+		BuMorale(a, 0 - BuFear(a, r, 0))
+		BuHurt(a, r, v)
+	End If
+	' 正面にほかの敵がいなければ、攻めてきた方へ向き直る
+	If sd >= 2 And uRout[v] = 0 Then
+		If BuFrontFoes(v) = 0 Then uDir[v] = BdDirTo(uCell[v], uCell[a])
+	End If
+	If uHp[a] <= 0 Then Exit Sub
+	BuTryPush(a, v, d - r, sd)
+End Sub
+
+Function BuSideWord(sd As Long) As String
+	BuSideWord = "が斬り込んだ。"
+	If sd = 2 Then BuSideWord = "が側面を突いた。"
+	If sd = 3 Then BuSideWord = "が背後を襲った。"
+End Function
+
+Function BuFrontFoes(u As Long) As Long
+	Dim i As Long, w As Long, k As Long
+	k = 0
+	For i = 5 To 7
+		w = BuNextTo(uCell[u], (uDir[u] + i) Mod 6)
+		If w >= 0 Then
+			If uSide[w] <> uSide[u] Then k = k + 1
+		End If
+	Next
+	BuFrontFoes = k
+End Function
+
+' 押し負けると 1 マス下がる。足元の槍は攻めた側のものになる
+Sub BuTryPush(a As Long, v As Long, gain As Long, sd As Long)
+	Dim p As Long, d As Long, i As Long, c As Long, t As Long
+	t = bdTerr[uCell[v]]
+	If t = TR_FORT Or t = TR_GATE Or t = TR_CAMP Or uType[v] = UT_WAGON Then Exit Sub
+	p = 10 + gain * 2 - BuWall(v) * 25
+	If sd >= 2 Then p = p + 20
+	If uMor[v] < 35 Then p = p + 20
+	If BdRnd(100) >= p Then Exit Sub
+	d = BdDirTo(uCell[a], uCell[v])
+	For i = 0 To 2
+		c = BdNext(uCell[v], (d + i * 5) Mod 6)
+		If i = 2 Then c = BdNext(uCell[v], (d + 1) Mod 6)
+		If c >= 0 Then
+			If bdUnitAt[c] < 0 And BdTerrCost(BtMoveKind(uType[v]), bdTerr[c]) < BD_NOWAY Then
+				BdFx(uCell[v], FX_BACK, 0)
+				BuSetCell(v, c)
+				BdLogU(v, "は押されて下がった")
+				Exit Sub
+			End If
+		End If
+	Next
+	BuMorale(v, -10)                    ' 逃げ場がない
+End Sub

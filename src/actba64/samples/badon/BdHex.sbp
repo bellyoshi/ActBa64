@@ -1,0 +1,316 @@
+' ============================================================
+' BdHex.sbp - 六角マップの座標・向き・地形
+'
+' ヘックスは「とがった角が上」。奇数の段は右へ半マスずれる。
+' マスは番号（y * BD_W + x）で持ち、盤の外は -1。
+' 向き: 0 = 右から時計回りに 1 = 右下、2 = 左下、3 = 左、4 = 左上、5 = 右上
+' ============================================================
+
+Const BD_W = 40
+Const BD_H = 28
+Const BD_LAST = 1119            ' BD_W * BD_H - 1
+Const BD_FAR = 9999
+Const BD_NOWAY = 99
+
+' 地形（BD_TERR_CHARS の順）
+Const TR_PLAIN = 0
+Const TR_ROAD = 1
+Const TR_FOREST = 2
+Const TR_HILL = 3
+Const TR_HIGH = 4
+Const TR_WATER = 5
+Const TR_FORD = 6
+Const TR_MARSH = 7
+Const TR_BEACH = 8
+Const TR_VILLAGE = 9
+Const TR_FORT = 10
+Const TR_WALL = 11
+Const TR_CAMP = 12
+Const TR_CLIFF = 13
+Const TR_GATE = 14
+Const BD_TERR_CHARS = ".=fhH~-mbvFWc^G"
+
+' 動き方
+Const MV_FOOT = 0
+Const MV_LIGHT = 1
+Const MV_HORSE = 2
+Const MV_WAGON = 3
+
+Dim bdTerr[BD_LAST] As Long     ' 地形
+Dim bdField[BD_LAST] As Long    ' BdFieldRun の結果（目標までの移動力）
+Dim bdQueue[BD_LAST] As Long    ' 広げる途中のマス（輪にして使う）
+Dim bdInQ[BD_LAST] As Long
+Dim bdQHead As Long
+Dim bdQCount As Long
+
+Dim bdSeed As Long              ' 乱数の種（1 以上）
+
+' ---- 小さな関数
+
+Function BdAbs(v As Long) As Long
+	BdAbs = v
+	If v < 0 Then BdAbs = -v
+End Function
+
+Function BdMax(a As Long, b As Long) As Long
+	BdMax = a
+	If b > a Then BdMax = b
+End Function
+
+Function BdMin(a As Long, b As Long) As Long
+	BdMin = a
+	If b < a Then BdMin = b
+End Function
+
+Function BdClamp(v As Long, lo As Long, hi As Long) As Long
+	BdClamp = BdMax(lo, BdMin(hi, v))
+End Function
+
+Function BdNum(v As Long) As String
+	Dim s As String
+	s = Str$(v)
+	If Left$(s, 1) = " " Then s = Mid$(s, 2)
+	BdNum = s
+End Function
+
+' 0 から n - 1 の乱数。32bit に収まる掛け算だけで作る
+Function BdRnd(n As Long) As Long
+	Dim k As Long
+	If bdSeed <= 0 Then bdSeed = 4242
+	k = bdSeed \ 127773
+	bdSeed = 16807 * (bdSeed - k * 127773) - 2836 * k
+	If bdSeed <= 0 Then bdSeed = bdSeed + 2147483647
+	BdRnd = (bdSeed \ 8) Mod n
+End Function
+
+' ---- 座標
+
+Function BdCell(x As Long, y As Long) As Long
+	BdCell = -1
+	If x < 0 Or y < 0 Then Exit Function
+	If x >= BD_W Or y >= BD_H Then Exit Function
+	BdCell = y * BD_W + x
+End Function
+
+Function BdDx(d As Long, y As Long) As Long
+	BdDx = 1
+	If d = 1 Or d = 5 Then BdDx = y And 1
+	If d = 2 Or d = 4 Then BdDx = (y And 1) - 1
+	If d = 3 Then BdDx = -1
+End Function
+
+Function BdDy(d As Long) As Long
+	BdDy = 0
+	If d = 1 Or d = 2 Then BdDy = 1
+	If d = 4 Or d = 5 Then BdDy = -1
+End Function
+
+Function BdNext(c As Long, d As Long) As Long
+	Dim x As Long, y As Long
+	x = c Mod BD_W
+	y = c \ BD_W
+	BdNext = BdCell(x + BdDx(d, y), y + BdDy(d))
+End Function
+
+' マス c を中心にした 7 マスの i 番目（0 = 中心、1 から 6 = 隣）
+Function BdAround(c As Long, i As Long) As Long
+	BdAround = c
+	If i > 0 Then BdAround = BdNext(c, i - 1)
+End Function
+
+Function BdQ(c As Long) As Long
+	Dim y As Long
+	y = c \ BD_W
+	BdQ = c Mod BD_W - (y - (y And 1)) \ 2
+End Function
+
+Function BdDist(a As Long, b As Long) As Long
+	Dim q As Long, r As Long
+	q = BdQ(b) - BdQ(a)
+	r = b \ BD_W - a \ BD_W
+	BdDist = BdMax(BdMax(BdAbs(q), BdAbs(r)), BdAbs(q + r))
+End Function
+
+' マス a から b への向き。隣でなくても一番近い向きを返す
+Function BdDirTo(a As Long, b As Long) As Long
+	Dim px As Long, py As Long, d As Long, v As Long, best As Long, hx As Long
+	px = (b Mod BD_W) * 2 + ((b \ BD_W) And 1) - (a Mod BD_W) * 2 - ((a \ BD_W) And 1)
+	py = b \ BD_W - a \ BD_W
+	best = -99999
+	BdDirTo = 0
+	For d = 0 To 5
+		hx = 1
+		If d = 0 Then hx = 2
+		If d = 3 Then hx = -2
+		If d = 2 Or d = 4 Then hx = -1
+		v = px * hx + 3 * py * BdDy(d)
+		If v > best Then
+			best = v
+			BdDirTo = d
+		End If
+	Next
+End Function
+
+' 向きの差（0 から 3）
+Function BdDirDiff(a As Long, b As Long) As Long
+	Dim v As Long
+	v = (a - b + 12) Mod 6
+	If v > 3 Then v = 6 - v
+	BdDirDiff = v
+End Function
+
+' ---- 地形の性質
+
+Function BdTerrName(t As Long) As String
+	Dim s As String
+	s = "平地"
+	Select Case t
+		Case TR_ROAD
+			s = "ローマ街道"
+		Case TR_FOREST
+			s = "森"
+		Case TR_HILL
+			s = "丘"
+		Case TR_HIGH
+			s = "高地"
+		Case TR_WATER
+			s = "深い水"
+		Case TR_FORD
+			s = "浅瀬"
+		Case TR_MARSH
+			s = "沼地"
+		Case TR_BEACH
+			s = "砂浜"
+		Case TR_VILLAGE
+			s = "村"
+		Case TR_FORT
+			s = "砦"
+		Case TR_WALL
+			s = "防柵"
+		Case TR_CAMP
+			s = "陣地"
+		Case TR_CLIFF
+			s = "崖"
+		Case TR_GATE
+			s = "門"
+	End Select
+	BdTerrName = s
+End Function
+
+' 守りの効果（%）
+Function BdTerrDef(t As Long) As Long
+	Dim v As Long
+	v = 0
+	Select Case t
+		Case TR_FOREST, TR_HILL, TR_VILLAGE
+			v = 20
+		Case TR_HIGH
+			v = 30
+		Case TR_FORT
+			v = 40
+		Case TR_GATE
+			v = 45
+		Case TR_CAMP
+			v = 10
+		Case TR_FORD, TR_MARSH
+			v = -20
+		Case TR_BEACH
+			v = -10
+	End Select
+	BdTerrDef = v
+End Function
+
+' 高さ（投げ下ろす・攻め下ると強い）
+Function BdTerrLevel(t As Long) As Long
+	BdTerrLevel = 0
+	If t = TR_HILL Or t = TR_FORT Then BdTerrLevel = 1
+	If t = TR_HIGH Then BdTerrLevel = 2
+End Function
+
+Function BdPick4(m As Long, a As Long, b As Long, c As Long, d As Long) As Long
+	BdPick4 = a
+	If m = 1 Then BdPick4 = b
+	If m = 2 Then BdPick4 = c
+	If m = 3 Then BdPick4 = d
+End Function
+
+' 動き方 m で地形 t に入る移動力（平地 = 3）
+Function BdTerrCost(m As Long, t As Long) As Long
+	Dim v As Long
+	v = 3
+	Select Case t
+		Case TR_ROAD
+			v = 2
+		Case TR_FOREST
+			v = BdPick4(m, 5, 3, 9, BD_NOWAY)
+		Case TR_HILL
+			v = BdPick4(m, 5, 4, 6, 8)
+		Case TR_HIGH
+			v = BdPick4(m, 7, 5, 11, BD_NOWAY)
+		Case TR_FORD
+			v = BdPick4(m, 6, 5, 6, 8)
+		Case TR_MARSH
+			v = BdPick4(m, 8, 6, 12, BD_NOWAY)
+		Case TR_BEACH
+			v = BdPick4(m, 4, 4, 5, 6)
+		Case TR_WATER, TR_WALL, TR_CLIFF
+			v = BD_NOWAY
+	End Select
+	BdTerrCost = v
+End Function
+
+' ---- 広がり（どこからでも、目標までの移動力を出す）
+
+Sub BdFieldClear()
+	Dim c As Long
+	For c = 0 To BD_LAST
+		bdField[c] = BD_FAR
+		bdInQ[c] = 0
+	Next
+	bdQHead = 0
+	bdQCount = 0
+End Sub
+
+Sub BdPush(c As Long)
+	If bdInQ[c] <> 0 Then Exit Sub
+	bdQueue[(bdQHead + bdQCount) Mod (BD_LAST + 1)] = c
+	bdQCount = bdQCount + 1
+	bdInQ[c] = 1
+End Sub
+
+Function BdPop() As Long
+	Dim c As Long
+	c = bdQueue[bdQHead]
+	bdQHead = (bdQHead + 1) Mod (BD_LAST + 1)
+	bdQCount = bdQCount - 1
+	bdInQ[c] = 0
+	BdPop = c
+End Function
+
+Sub BdFieldSeed(c As Long)
+	If c < 0 Then Exit Sub
+	bdField[c] = 0
+	BdPush(c)
+End Sub
+
+' 目標のマスから逆にたどるので、「入るときの移動力」は今いるマスの地形で数える
+Sub BdFieldRun(m As Long)
+	Dim c As Long, d As Long, n As Long, v As Long
+	While bdQCount > 0
+		c = BdPop()
+		v = BdTerrCost(m, bdTerr[c])
+		If v >= BD_NOWAY Then v = 3
+		v = v + bdField[c]
+		For d = 0 To 5
+			n = BdNext(c, d)
+			If n >= 0 Then
+				If BdTerrCost(m, bdTerr[n]) < BD_NOWAY Then
+					If v < bdField[n] Then
+						bdField[n] = v
+						BdPush(n)
+					End If
+				End If
+			End If
+		Next
+	Wend
+End Sub

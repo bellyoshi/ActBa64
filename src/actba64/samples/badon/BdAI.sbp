@@ -1,0 +1,433 @@
+' ============================================================
+' BdAI.sbp - コンピューターの手
+'
+' 1 部隊ずつ BaPlan で「どこへ動き、だれに投げ、だれに斬り込むか」を決める。
+' 決めるだけで盤は動かさない。画面のある側は動きを見せながら、自動対戦では
+' BaRunSide がすぐに実行する。ブリトン軍の委任と自動対戦にも同じ手を使う。
+' ============================================================
+
+Dim baCell As Long              ' 止まるマス
+Dim baThrow As Long             ' 投げる・射る相手（-1 = なし）
+Dim baMelee As Long             ' 斬り込む相手（-1 = なし）
+Dim baCast As Long              ' 術の中心のマス（-1 = なし）
+Dim baBest As Long
+
+' まだ動いていない部隊。敵に近いものから。無ければ -1
+Function BaNextUnit(s As Long) As Long
+	Dim u As Long, v As Long, best As Long, r As Long, w As Long
+	best = BD_FAR
+	r = -1
+	For u = 0 To BU_LAST
+		If BuMate(u, s) <> 0 And uDone[u] = DN_READY Then
+			w = BuNearFoe(s, uCell[u])
+			v = 50
+			If w >= 0 Then v = BdDist(uCell[u], uCell[w]) * 2
+			If BtShield(uType[u]) = 0 Then v = v + 5      ' 軽い兵は盾のあと
+			If uType[u] = UT_ARTHUR Then v = 90          ' 総大将は最後
+			If uRout[u] <> 0 Then v = 0
+			If v < best Then
+				best = v
+				r = u
+			End If
+		End If
+	Next
+	BaNextUnit = r
+End Function
+
+' この部隊の動き方。ブリトン軍はステージごとの方針に従う
+Function BaMode(u As Long) As Long
+	BaMode = uAi[u]
+	If uSide[u] = SD_BRITON Then BaMode = stBriAi
+End Function
+
+' 待っている部隊が動き出すか
+Sub BaCheckWake(u As Long)
+	Dim w As Long
+	If uAi[u] <> AI_HOLD And uAi[u] <> AI_SLEEP Then Exit Sub
+	w = BuNearFoe(uSide[u], uCell[u])
+	If w < 0 Then Exit Sub
+	If BdDist(uCell[u], uCell[w]) <= uAwake[u] Then BuWake(u)
+End Sub
+
+' 目標までの移動力を bdField に入れる
+Sub BaMakeField(u As Long, md As Long)
+	Dim w As Long, i As Long
+	BdFieldClear()
+	If md = AI_GOTO And uSide[u] = SD_BRITON Then
+		For i = 0 To stExitN - 1
+			BdFieldSeed(stExit[i])
+		Next
+	ElseIf md = AI_GOTO Or md = AI_FLEE Then
+		BdFieldSeed(uGoal[u])
+	Else
+		For w = 0 To BU_LAST
+			If uHp[w] > 0 And uSide[w] <> uSide[u] Then
+				If BaIsGoalFoe(u, w) <> 0 Then
+					BdFieldSeed(uCell[w])
+				End If
+			End If
+		Next
+	End If
+	BdFieldRun(BtMoveKind(uType[u]))
+End Sub
+
+' 目指す相手か。荷車の戦いでは荷車、族長を討つ戦いではみなを目指す
+Function BaIsGoalFoe(u As Long, w As Long) As Long
+	BaIsGoalFoe = 1
+	If uSide[u] <> SD_BRITON Then Exit Function
+	If stGoal = GO_WAGON And uType[w] <> UT_WAGON Then
+		If BuCountType(SD_SAXON, UT_WAGON) > 0 Then BaIsGoalFoe = 0
+	End If
+End Function
+
+' 相手の値打ち（%）
+Function BaWorth(v As Long) As Long
+	Dim w As Long
+	w = 100
+	If uType[v] = UT_CHIEF Then w = 135
+	If uType[v] = UT_ARTHUR Then w = 115
+	If uType[v] = UT_WAGON Then w = 160
+	If uType[v] = UT_GESITH Then w = 115
+	If BtBow(uType[v]) <> 0 Then w = 110
+	If uRout[v] <> 0 Then w = 70
+	BaWorth = w
+End Function
+
+' 損害 d を与える値打ち。倒せるなら上乗せ
+Function BaHitValue(v As Long, d As Long, left As Long) As Long
+	Dim k As Long
+	k = BdMin(d, left) * BaWorth(v) \ 100
+	If d >= left Then k = k + 30
+	BaHitValue = k
+End Function
+
+' マス c に立つことの点
+Function BaCellScore(u As Long, c As Long, md As Long) As Long
+	Dim p As Long, n As Long
+	p = BaGoalScore(u, c, md) + BdTerrDef(bdTerr[c]) \ 3
+	' 落ちている槍
+	If BtSpear(uType[u]) <> 0 Then p = p + BdMin(BuMaxAmmo(u) - uJav[u], dropJav[c]) * 9
+	' 盾は並ぶ。盾のない兵は敵の隣を避ける
+	n = BuFoeNextTo(uSide[u], c)
+	If BuFootShield(u) <> 0 Then
+		p = p + BaMates(u, c) * 5 - BdMax(n - 2, 0) * 8
+	Else
+		p = p - n * 9
+		If uType[u] = UT_ARTHUR Then p = p - BaArthurRisk(u, c, n)
+	End If
+	If uHp[u] < 40 Then p = p - n * 10
+	If uSide[u] = SD_BRITON Then p = p + BaFlagScore(u, c)
+	BaCellScore = p
+End Function
+
+' 動き方 md から見た、マス c のよさ
+Function BaGoalScore(u As Long, c As Long, md As Long) As Long
+	Dim p As Long, f As Long
+	f = BdMin(bdField[c], 900)
+	p = 0
+	Select Case md
+		Case AI_GUARD
+			f = BdDist(c, uHome[u])
+			p = f * -14
+			If f > 2 And (c <> stHold Or uSide[u] <> SD_BRITON) Then p = p - 300
+		Case AI_HOLD, AI_SLEEP
+			If c <> uCell[u] Then p = -500
+		Case AI_GOTO
+			p = f * -5
+		Case AI_FLEE
+			p = f * -12
+		Case Else
+			p = f * -4
+	End Select
+	BaGoalScore = p
+End Function
+
+' 総大将がマス c に立つ危なさ。n = 隣の敵の数
+Function BaArthurRisk(u As Long, c As Long, n As Long) As Long
+	BaArthurRisk = n * 10 + BdMax(BaThreat(u, c) - 1, 0) * 26 + BaLonely(u, c) * 22 + BaAhead(u, c) * 24
+End Function
+
+' 守るべき旗のマスには盾を置き、そこから離れない
+Function BaFlagScore(u As Long, c As Long) As Long
+	Dim p As Long
+	p = 0
+	If c = stHold And BtShield(uType[u]) <> 0 Then p = 150
+	If uCell[u] = stHold And c <> stHold Then p = p - 250
+	BaFlagScore = p
+End Function
+
+' マス c の 3 マス以内にいる敵の数
+Function BaThreat(u As Long, c As Long) As Long
+	Dim v As Long, n As Long
+	n = 0
+	For v = 0 To BU_LAST
+		If uHp[v] > 0 And uSide[v] <> uSide[u] Then
+			If uRout[v] = 0 And BdDist(c, uCell[v]) <= 3 Then n = n + 1
+		End If
+	Next
+	BaThreat = n
+End Function
+
+' マス c が、盾を持つ味方から 2 マスを超えてどれだけ離れているか
+Function BaLonely(u As Long, c As Long) As Long
+	Dim v As Long, n As Long
+	n = 8
+	For v = 0 To BU_LAST
+		If uHp[v] > 0 And uSide[v] = uSide[u] And v <> u Then
+			If BtShield(uType[v]) <> 0 Or stFast <> 0 Then n = BdMin(n, BdDist(c, uCell[v]))
+		End If
+	Next
+	BaLonely = BdMax(n - 2, 0)
+End Function
+
+' マス c が、盾を持つ味方の先頭よりどれだけ敵に近いか
+Function BaAhead(u As Long, c As Long) As Long
+	Dim v As Long, f As Long, best As Long
+	BaAhead = 0
+	If stFast <> 0 Then Exit Function
+	f = BuNearFoe(uSide[u], c)
+	If f < 0 Then Exit Function
+	best = BD_FAR
+	For v = 0 To BU_LAST
+		If uHp[v] > 0 And uSide[v] = uSide[u] And v <> u Then
+			If BtShield(uType[v]) <> 0 And uRout[v] = 0 Then best = BdMin(best, BdDist(uCell[v], uCell[f]))
+		End If
+	Next
+	If best = BD_FAR Then Exit Function
+	BaAhead = BdClamp(best + 1 - BdDist(c, uCell[f]), 0, 6)
+End Function
+
+' マス c の隣にいる、盾を使える味方の数（3 まで）
+Function BaMates(u As Long, c As Long) As Long
+	Dim d As Long, w As Long, k As Long
+	k = 0
+	For d = 0 To 5
+		w = BuNextTo(c, d)
+		If w >= 0 And w <> u Then
+			If uSide[w] = uSide[u] And BuShieldOk(w) <> 0 Then k = k + 1
+		End If
+	Next
+	BaMates = BdMin(k, 3)
+End Function
+
+' マス c に立ったときの一番よい攻め方を調べ、よければ手として覚える
+Sub BaTryCell(u As Long, c As Long, md As Long)
+	Dim p As Long
+	p = BaCellScore(u, c, md)
+	BaClearTry()
+	If md <> AI_FLEE Then
+		If uJav[u] > 0 And uThrown[u] = 0 Then
+			If BtCast(uType[u]) <> 0 Then BaFindCast(u, c) Else BaFindThrow(u, c)
+		End If
+		If tyCast < 0 And (BtBow(uType[u]) = 0 Or tyThrow < 0) Then BaFindMelee(u, c)
+	End If
+	' 弱った総大将は、割に合わない斬り込みをしない
+	If uType[u] = UT_ARTHUR And uHp[u] < 60 Then
+		tyMeleeV = tyMeleeV \ 2
+		If tyMeleeV < 8 Then tyMelee = -1
+	End If
+	If tyThrow >= 0 Or tyCast >= 0 Then p = p + tyShotV * 2
+	If tyMelee >= 0 Then p = p + tyMeleeV * 2
+	If p <= baBest Then Exit Sub
+	baBest = p
+	baCell = c
+	baThrow = tyThrow
+	baMelee = tyMelee
+	baCast = tyCast
+End Sub
+
+' 1 つのマスで見つけた一番よい攻め方（BaFind* が入れる）
+Dim tyThrow As Long
+Dim tyCast As Long
+Dim tyMelee As Long
+Dim tyShotV As Long             ' 投げる・射る・術の値打ち
+Dim tyShotD As Long             ' 投げる・射るの損害
+Dim tyMeleeV As Long
+
+Sub BaClearTry()
+	tyThrow = -1
+	tyCast = -1
+	tyMelee = -1
+	tyShotV = 0
+	tyShotD = 0
+	tyMeleeV = 0
+End Sub
+
+' v が、部隊 u の攻められる（居場所を知っている）敵か
+Function BaTarget(u As Long, v As Long) As Long
+	BaTarget = 0
+	If BuFoe(v, uSide[u]) = 0 Then Exit Function
+	BaTarget = BuKnown(uSide[u], v)
+End Function
+
+' 術の中心。敵のいるマスだけを試す
+Sub BaFindCast(u As Long, c As Long)
+	Dim v As Long, d As Long, k As Long
+	For v = 0 To BU_LAST
+		If BaTarget(u, v) <> 0 Then
+			d = BdDist(c, uCell[v])
+			If d >= CAST_MIN And d <= CAST_MAX Then
+				k = BaCastValue(u, c, uCell[v])
+				If k > tyShotV Then
+					tyShotV = k
+					tyCast = uCell[v]
+				End If
+			End If
+		End If
+	Next
+End Sub
+
+Sub BaFindThrow(u As Long, c As Long)
+	Dim v As Long, d As Long, k As Long
+	For v = 0 To BU_LAST
+		If BaTarget(u, v) <> 0 Then
+			If BuInRange(u, c, BdDist(c, uCell[v])) <> 0 Then
+				d = BuMissileDmg(u, c, v)
+				k = BaHitValue(v, d, uHp[v])
+				If k > tyShotV Then
+					tyShotV = k
+					tyThrow = v
+					tyShotD = d
+				End If
+			End If
+		End If
+	Next
+End Sub
+
+' 斬り込む相手。先に投げる相手なら、その損害を引いた兵力で見る
+Sub BaFindMelee(u As Long, c As Long)
+	Dim v As Long, d As Long, k As Long, left As Long, ran As Long
+	ran = BdDist(c, uCell[u])
+	For v = 0 To BU_LAST
+		If BaTarget(u, v) <> 0 Then
+			If BdDist(c, uCell[v]) = 1 Then
+				left = uHp[v]
+				If v = tyThrow Then left = BdMax(left - tyShotD, 1)
+				d = BuMeleeDmg(u, c, v, ran)
+				k = BaHitValue(v, d, left) - BaBack(u, c, v, left - d)
+				If k > tyMeleeV Then
+					tyMeleeV = k
+					tyMelee = v
+				End If
+			End If
+		End If
+	Next
+End Sub
+
+' マス c から中心 t へ術を使う値打ち。味方を焼くと大きく引く
+Function BaCastValue(u As Long, c As Long, t As Long) As Long
+	Dim i As Long, n As Long, v As Long, k As Long, d As Long
+	k = 0
+	For i = 0 To 6
+		n = BdAround(t, i)
+		If n >= 0 Then
+			v = bdUnitAt[n]
+			If n = c Then v = u
+			If v = u And n <> c Then v = -1
+			If v >= 0 Then
+				d = BuCastDmg(u, t, v)
+				If n = c Then d = 20
+				If uSide[v] = uSide[u] Then
+					k = k - BaHitValue(v, d, uHp[v]) * 2
+				ElseIf BuKnown(uSide[u], v) <> 0 Then
+					k = k + BaHitValue(v, d, uHp[v])
+				End If
+			End If
+		End If
+	Next
+	BaCastValue = k
+End Function
+
+' 反撃で受ける損害の値打ち
+Function BaBack(u As Long, c As Long, v As Long, left As Long) As Long
+	Dim k As Long
+	BaBack = 0
+	If left <= 0 Or uType[v] = UT_WAGON Or uRout[v] <> 0 Or uAi[v] = AI_SLEEP Then Exit Function
+	If BuSideOf(v, c) = 3 Then Exit Function
+	' 反撃の強さは、攻めたあとの相手の兵力でおおよそに見る
+	k = BtMelee(uType[v]) * (45 + left * 55 \ 100) \ 100
+	k = k * MD_SCALE \ (100 + BtDef(uType[u]) + BdTerrDef(bdTerr[c])) * 7 \ 10
+	If uType[u] = UT_ARTHUR Then k = k * 14 \ 10
+	If uHp[u] <= k Then k = k + 30
+	BaBack = k * 8 \ 10
+End Function
+
+' 部隊 u の手を決める
+Sub BaPlan(u As Long)
+	Dim c As Long, md As Long
+	baThrow = -1
+	baMelee = -1
+	baCast = -1
+	baCell = uCell[u]
+	If uRout[u] <> 0 Then
+		baCell = BuFleeCell(u)
+		Exit Sub
+	End If
+	If uSide[u] = SD_SAXON Then BaCheckWake(u)
+	md = BaMode(u)
+	If md = AI_SLEEP Then Exit Sub
+	BaMakeField(u, md)
+	If uMoved[u] <> 0 Then BuCalcReach(u, -1) Else BuCalcReach(u, BuMove(u))
+	baBest = -99999
+	For c = 0 To BD_LAST
+		If bdReach[c] < BD_FAR Then
+			If BuCanStop(u, c) <> 0 Then BaTryCell(u, c, md)
+		End If
+	Next
+End Sub
+
+' 決めた手をすぐに実行する（画面なし）
+Sub BaAct(u As Long)
+	If baCell <> uCell[u] Then BuWalk(u, baCell)
+	If uRout[u] <> 0 Then
+		BaRoutEnd(u)
+		Exit Sub
+	End If
+	BuFaceFoe(u)
+	BuPick(u)
+	StLeave(u)
+	If uHp[u] <= 0 Then Exit Sub
+	If baThrow >= 0 Then
+		If BuCanThrow(u, baThrow) <> 0 Then BuThrow(u, baThrow)
+	End If
+	If baCast >= 0 Then
+		If BuCanCast(u, baCast) <> 0 Then BuCast(u, baCast)
+	End If
+	If baMelee >= 0 Then
+		If BuCanMelee(u, baMelee) <> 0 Then BuFight(u, baMelee)
+	End If
+	If uHp[u] > 0 And uDone[u] = DN_READY Then BuWait(u)
+End Sub
+
+' 総崩れの部隊は、盤の端まで来たら消える
+Sub BaRoutEnd(u As Long)
+	Dim x As Long, y As Long
+	uDone[u] = DN_END
+	x = uCell[u] Mod BD_W
+	y = uCell[u] \ BD_W
+	If uSide[u] = SD_BRITON Then Exit Sub
+	If x > 0 And y > 0 And x < BD_W - 1 And y < BD_H - 1 Then Exit Sub
+	BdLogU(u, "は戦場から逃げ去った")
+	StRemove(u)
+End Sub
+
+' 軍 s の手番を最後まで進める（画面なし）
+Sub BaRunSide(s As Long)
+	Dim u As Long, n As Long
+	stPhase = s
+	StRunEvents(s)
+	BuTurnStart(s)
+	StJudge()
+	For n = 0 To BU_LAST
+		If stWin = 0 Then
+			u = BaNextUnit(s)
+			If u >= 0 Then
+				BaPlan(u)
+				BaAct(u)
+				fxN = 0
+				StJudge()
+			End If
+		End If
+	Next
+	BuTurnEnd(s)
+End Sub
