@@ -2,8 +2,18 @@
 
 ## 未リリース（v0.3.7 からの変更点）
 
+### 標準ヘッダー（Include）
+
+- `OPENFILENAME` に、Windows 2000 からの `pvReserved`・`dwReserved`・`FlagsEx` を足しました。大きさは 32bit で 88 バイト、64bit で 152 バイトになり、Windows SDK と同じです（AB 4.24 の標準のヘッダーは 76 バイト）。`SizeOf(OPENFILENAME)` からこの 3 項目の分を引いて `lStructSize` に入れるソースでも、ファイルのダイアログが開きます。`76` を直に書いたソースは、今までどおり動きます。
+- ほかの構造体も Windows SDK と比べ、大きさ・メンバの位置・メンバの幅が違っていた 17 個を SDK に合わせました（`tools/gen_win32_types.py`）。64bit の違いの多くは、8 バイトになるメンバが 4 バイトのままだったためです。
+  - 64bit だけ: `ICONINFO`（`GetIconInfo` が構造体の後ろのメモリを書き換えていました）、`COPYDATASTRUCT`、`TBBUTTON`、`LOGBRUSH`、`WSADATA`、`SERVENT`、`COMPAREITEMSTRUCT`、`DELETEITEMSTRUCT`、`HELPINFO`、`MENUITEMINFO`、`MSGFILTER`、`STATSTG`
+  - 32bit だけ: `SHFILEOPSTRUCT`（30 バイト）
+  - 両方: `CHARFORMAT2`（`wWeight` と `sSpacing` が 2 バイト後ろへ）、`NMLVKEYDOWN`（`flags` が 2 バイト前へ）、`XAUDIO2_BUFFER`、`XAUDIO2_VOICE_STATE`
+  - 32bit のメンバの型は変えていません。大きさを数で書いているソースと、メンバを順に並べて初期化しているソースは、見直してください。
+
 ### ProjectEditor
 
+- 編集メニューとツールバーに「コメント化」と「コメント解除」を足しました。選択した行（選択が無ければカーソルの行）の `'` を 1 つ付ける・はずします（ツールバーは Windows 版だけ）。
 - `/` 区切りのパスのファイル（`ProjectEditor.exe C:/a/x.abp` や、`.pj` の `#SOURCE` に `sub/z.abp` と書いたもの）でも、「名前を付けて保存」のダイアログが出て、デバッグ実行のブレークポイントで止まるようにしました。前は何も出ず、止まりませんでした。開いたパスをフルパスにし、`/` を `\` にそろえます（Windows 版だけ）。
 - `.pj` の `#SOURCE` に `..\common\a.sbp` のように `..` があるファイルでも、デバッグ実行のブレークポイントで止まるようにしました。前は `no such file` になり、止まりませんでした（Windows 版だけ）。
 - `ProjectEditor.exe sub\x.abp` のように相対パスを付けて起動しても、デバッグ実行できるようにしました（Windows 版だけ）。
