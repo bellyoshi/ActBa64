@@ -14,7 +14,7 @@
 ### DirectX 9（ActiveBasic 付属ライブラリ）
 
 - **ActiveBasic 仕様:** DirectX 9.0。Include は `d3d9types.sbp`、`dx_graphics.sbp`、`dx_input.sbp`、`dx_music.sbp`。`dx_Init(hWnd, ...)` → `dx_BeginScene` / `dx_EndScene` / `dx_Present`、`dx_GetDevice` で `IDirect3DDevice9` 取得。クラス `CAudio` / `CImage2D` / `CMeshModel` / `CInputKeyboard` 等。
-- **ActBa64:** DirectX 9 は非対応。D3D9 プロジェクトはそのまま動かない。`Include\d3d11\` の D3D11 版に、`dx_Init` などの関数と、AB 4.20 と同じ書き方の `CImage2D` / `CRectPolygon` / `CMeshModel` / `CAudio` / `CAudio3D` / `CListener` / `CInputKeyboard` / `CInputMouse` がある（画像は BMP だけ、X ファイルはテキスト形式だけなどの制限は [language.md §7.6](./language.md#76-カメラと射影dx_camerasbp) から §7.6.4）。
+- **ActBa64:** DirectX 9 は非対応。D3D9 プロジェクトはそのままでは動かない（移し方は [migrate-ab4.md §3](./migrate-ab4.md#3-directx-9-のプロジェクト--dx_sbp-を差し替える)）。`Include\d3d11\` の D3D11 版に、`dx_Init` などの関数と、AB 4.20 と同じ書き方の `CImage2D` / `CRectPolygon` / `CMeshModel` / `CAudio` / `CAudio3D` / `CListener` / `CInputKeyboard` / `CInputMouse` がある（画像は BMP だけ、X ファイルはテキスト形式だけなどの制限は [language.md §7.6](./language.md#76-カメラと射影dx_camerasbp) から §7.6.4）。
 
 ### 制御・プリプロセス
 
