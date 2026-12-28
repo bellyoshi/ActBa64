@@ -9,6 +9,8 @@ WebAssembly の出力（`-wasm`）を足し、大きなプロジェクトをコ�
 - 「AB4プロジェクト作成」と `ProjectCmd -createPj` が書くコメントを英語にし、役に立つものだけにしました（`.abp`・`MainWnd.sbp`・`.idx`・DirectX11 のひな形・`Callback.wbp`・`MakeWindow.wbp`）。コードは変わりません。
 - 自作プログラムの配布条件（`docs/distribution.md`）を分かりやすく書き直しました。条件は変わりません。
 - リリースの一式に `LICENSE` を入れました。
+- DirectX 11 の `dx_DrawText` が、文字列の中の改行（`\n` と `\r\n`）で次の行へ移るようにしました（AB 4.20 と同じ）。前は 1 行につなげて描いていました。
+- [migrate-ab4.md](./migrate-ab4.md) に、AB 4.20 の DirectX 9 のプロジェクトの移し方と、色を 16 進数で書くと赤と青が入れ替わることを書きました。
 - `-wasm` を足しました。`-js` と同じ `.js` を 1 つ出しますが、コードの部分が WebAssembly になり、計算の多いプログラムが速くなります。使える API は `-js` と同じです。
 - `.pj` の全ソースの合計や、`#include` で読み込むソースの合計が 2 MB を超えるプログラムをコンパイルできるようにしました。決まった上限は無くなり、メモリが足りる大きさまで読めます。前は `cannot load project` や `preprocess failed` のエラーになっていました。
 - ProjectEditor のバージョンを 0.3.9 にしました。
