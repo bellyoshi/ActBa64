@@ -80,21 +80,24 @@ cd src\actba64
 | `AstLower*` | AST → IR（`AstToIr`） | `AstLower` / `AstLowerApi` / `AstLowerRt*` / `AstLowerAddr` / `AstLowerExpr*` / `AstLowerPrint` / `AstLowerStmt*` / `AstLowerCond` / `AstLowerNew` / `AstLowerFileStmt` / `AstLowerDriver` ほか |
 | `Preproc*` | `#include` / `.pj` 結合 | `Preproc` / `PreprocInc` / `PreprocStrict` / `PreprocCond` / `PreprocPj` / `PreprocPjSrc` / `PreprocRes` ほか |
 | `Js*` | IR → JavaScript（`-js`） | `JsWriter`（共有の変数・出力バッファー） / `JsRegion` / `JsRename` / `JsStmt` / `JsOpMov` / `JsOpAlu` / `JsEmit`（`CompileIrToJs`） |
+| `Wasm*` | IR → WebAssembly（`-wasm`） | `WasmWriter`（説明・共有の変数・バイト列） / `WasmPlan` / `WasmStmt` / `WasmOpMov` / `WasmOpAlu` / `WasmImport` / `WasmEmit`（`CompileIrToWasm`）。領域の切り分けと出力バッファーは `Js*` の物を使う |
 
 `#SOURCE` の順序どおりに連結されるため、分割ファイル間で共有の `Type` / `Dim` / 手続きを参照できる。
 使い方:
 
 ```text
-actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-X] [-debug] [-sjis] [-pN88] [-pAB2] [-o <out>]
+actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-sjis] [-pN88] [-pAB2] [-o <out>]
 ```
 
 `-pN88` は N88-BASIC のソースを読む（行番号は省略可）（[language.md §1.7](./language.md#pn88)）。`-pAB2` は ActiveBasic 2.62 のソースを読む（`ParserAB2*` と `Include\AB2`）（[language.md §1.8](./language.md#pab2)）。`-X` は呼ばれない関数を消して exe を小さくする（下の「呼ばれない関数を消す」と同じ解析を Windows の出力にも使う。Hello World は 157KB → 10KB）。PE の `.data`（大域変数）は中身が全部 0 なので、ファイルには持たない（BSS。`IMAGE_SCN_CNT_UNINITIALIZED_DATA`、ローダーが 0 で埋める）。
 
 `-debug` は `_DEBUG` を定義する（`#IFDEF _DEBUG` の部分を入れる。AB4 でデバッグ実行したときと同じ。[language.md §7.7](./language.md#77-条件付きコンパイル)）。あわせて exe の隣に**デバッグ情報 `.abdbg`**（行の表・手続き・変数）を書く（`-linux` では書かない）。exe の中身は `_DEBUG` の分と `Debug` 文のほかはリリースと同じ。これを読むデバッガー本体が `abdbg.exe`（`src\abdbg`。`release_build.ps1` が `release\` に入れる）で、ProjectEditor の F5 から使う。作りと `.abdbg` の形式は [debugger.md](./debugger.md)。
 
-`-sjis` は、出力するプログラムの内部の文字列を Shift_JIS（CP932）にし、無印の API を AB4.24 と同じく A 版にする。`_SJIS` を定義する。付けなければ文字列は UTF-8 で、無印の API は W 版（今までどおり）。Windows の出力だけで、`-linux` / `-js` と一緒に使うとエラー。くわしくは [unicode-api.md](./unicode-api.md#sjis)。
+`-sjis` は、出力するプログラムの内部の文字列を Shift_JIS（CP932）にし、無印の API を AB4.24 と同じく A 版にする。`_SJIS` を定義する。付けなければ文字列は UTF-8 で、無印の API は W 版（今までどおり）。Windows の出力だけで、`-linux` / `-js` / `-wasm` と一緒に使うとエラー。くわしくは [unicode-api.md](./unicode-api.md#sjis)。
 
 `-js` は JavaScript を出す（コンソールのプログラムだけ）。`actba64.exe` の隣の `actba64_jsrt.js`（実行時ライブラリー）を出力に埋め込むので、`node out.js` でそのまま動く。ブラウザーの中でコンパイルして動かすページは [playground](../src/actba64/playground/README.md)。
+
+`-wasm` は `-js` と同じ形の `.js` を出すが、コードの部分が WebAssembly になる（base64 で埋め込むので 1 ファイルのまま。`node out.js` で動く）。使える API は `-js` と同じ。64 ビットの値を 32 ビット 2 つに分けずに計算するので速く、大きなプログラムでは出力も小さい（actba64 自身は `-js` の 16 MB に対して 5 MB）。違いは、まちがったアドレスの読み書きと 0 での割り算が wasm の例外で止まること。プレイグラウンドのコンパイラーはこれで作る。
 
 `.pj` の `#OUTPUT_RELEASE` は `-o` が無いときに使う（パスは `.pj` ディレクトリ基準）。`-debug` のときは `#OUTPUT_DEBUG` を使い、無ければ `#OUTPUT_RELEASE` を使う。DLL は `#MODULETYPE=1` で、再配置は `PeReloc.abp` が `.reloc` に書く（[language.md §8.4](./language.md#84-dll-を出力する)）。
 
@@ -274,7 +277,7 @@ Linux の上で `release_build.sh` を動かすと、`release-linux/` に `actba
 | `release\help\` | エディタ向け HTML ヘルプ |
 | `release\templates\` | DirectX 11 のプロジェクトの雛形（ProjectCmd が読む） |
 | `release\actba_lang_ja.csv` | コンパイラのメッセージの日本語訳（消せば英語。[§メッセージの言語](#メッセージの言語)） |
-| `release\actba64_jsrt.js` | `-js` が出力に埋め込む実行時ライブラリー（`actba64.exe` の隣に置く） |
+| `release\actba64_jsrt.js` | `-js` / `-wasm` が出力に埋め込む実行時ライブラリー（`actba64.exe` の隣に置く） |
 | `release\ProjectEditor_lang_*.csv` | UI 言語パック（既定は英語組み込み） |
 | `release\keywords.txt` | エディタのハイライト予約語（1 行 1 語） |
 | `release\setting.ini` | `Language=ja` 等（ファイル無し / `en` なら英語） |

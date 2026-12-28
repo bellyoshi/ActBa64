@@ -112,7 +112,8 @@ function Invoke-Actba64Build([string]$driverStage, [string]$outStage) {
     $outDir = Get-StageDir $outStage
     $relOut = "bin\$outStage\$ExeName"
     $outPath = Join-Path $outDir $ExeName
-    $pjPath = Join-Path $Root $Pj
+    # 相対パスで渡す（全ソースをつなぐバッファーが 2 MB の v0.3.8 までのコンパイラーでは、長いパスの分であふれる）
+    $pjPath = $Pj
 
     if (-not (Test-Path -LiteralPath $driver)) {
         Write-Error "driver not found: $driver"
@@ -180,7 +181,7 @@ Rebuild actba64.pj with ActiveBasic 4.20 into bin\stage0\actba64.exe
     if (Test-Path -LiteralPath $probeOut) {
         Remove-Item -LiteralPath $probeOut -Force
     }
-    $probeLines = & $stage0Exe (Join-Path $Root $Pj) -o $probeRel 2>&1 | ForEach-Object { "$_" }
+    $probeLines = & $stage0Exe $Pj -o $probeRel 2>&1 | ForEach-Object { "$_" }
     $probeCode = [int]$LASTEXITCODE
     $probeOk = ($probeCode -eq 0) -and (Test-Path -LiteralPath $probeOut)
     $probePeOk = $false

@@ -1,0 +1,609 @@
+' ============================================================
+' BdPlay.sbp - 進行（題・野営・戦い）
+'
+' 1 つの部隊の動きは plStep の段で進む。段の間に動き（anK）を見せる。
+'   歩く → 着いた → 投げる → 投げ終えた → 斬り込む → 斬り終えた → 終わり（PS_*）
+' 人の命令も、コンピューターの手（BaPlan）も、同じ段を通る。
+' ============================================================
+
+' 1 部隊の段（plStep）
+Const PS_NONE = 0
+Const PS_WALK = 1
+Const PS_ARRIVE = 2
+Const PS_SHOOT = 3              ' 投げる・射る・術
+Const PS_SHOT = 4
+Const PS_MELEE = 5
+Const PS_FOUGHT = 6
+Const PS_FINISH = 7
+Const PS_AMBUSH = 8             ' 霧の中の敵が躍り出る
+Const PS_AMBUSHED = 9
+Const PS_SHARE = 10             ' 散兵が槍を配る
+
+Const MD_TITLE = 0
+Const MD_CAMP = 1
+Const MD_BATTLE = 2
+Const MD_RESULT = 3
+Const MD_ENDING = 4
+
+' 会話が終わったあとにすること
+Const TH_NONE = 0
+Const TH_CAMP = 1
+Const TH_BATTLE = 2
+Const TH_RESULT = 3
+Const TH_ENDING = 4
+
+Dim gmMode As Long
+Dim gmHelp As Long
+Dim gmThen As Long
+Dim gmSave As String
+Dim gmHasSave As Long
+
+Dim plU As Long                 ' 動いている部隊（-1 = なし）
+Dim plStep As Long
+Dim plCell As Long
+Dim plThrow As Long
+Dim plMelee As Long
+Dim plCast As Long              ' 術の中心（-1 = なし）
+Dim keyDown[3] As Long          ' 左・上・右・下を押しているか
+Dim edgeT As Double
+Dim edgeX As Long               ' 画面の端を指しているか（-1, 0, 1）
+Dim edgeY As Long
+Dim backX As Long               ' 自分の番に見ていた所
+Dim backY As Long
+Dim plHand As Long              ' 1 = 人の命令
+Dim plBegun As Long             ' 手番の初めの処理をしたか
+
+' 移動の取り消し
+Dim unU As Long
+Dim unCell As Long
+Dim unDir As Long
+Dim unJav As Long
+Dim unDrop[BD_LAST] As Long
+
+Function VwUndoOk() As Long
+	VwUndoOk = 0
+	If unU < 0 Or unU <> gvSel Then Exit Function
+	If uDone[unU] <> DN_READY Or uMoved[unU] = 0 Then Exit Function
+	VwUndoOk = 1
+End Function
+
+' ---- 動き
+
+Sub AnStart(k As Long, u As Long, v As Long, dur As Double)
+	anK = k
+	anU = u
+	anV = v
+	anT = 0
+	anDur = dur
+End Sub
+
+Sub AnBanner(s As String)
+	anMsg = s
+	AnStart(AN_BANNER, 0, 0, 0.9)
+End Sub
+
+' ---- 場面
+
+Sub GmTalk(id As Long, th As Long)
+	gmThen = th
+	If TalkOpen(id) = 0 Then GmTalkEnd()
+End Sub
+
+Sub GmTalkEnd()
+	Dim t As Long
+	tkN = 0
+	t = gmThen
+	gmThen = TH_NONE
+	Select Case t
+		Case TH_CAMP
+			GmCamp()
+		Case TH_BATTLE
+			GmBattle()
+		Case TH_RESULT
+			gmMode = MD_RESULT
+		Case TH_ENDING
+			gmMode = MD_ENDING
+	End Select
+End Sub
+
+Sub GmTalkNext()
+	tkPos = tkPos + 1
+	BdSfx(SE_CLICK)
+	If tkPos >= tkN Then GmTalkEnd()
+End Sub
+
+Sub GmTitle()
+	gmMode = MD_TITLE
+	gmHasSave = MnAny()
+End Sub
+
+Sub GmNew(d As Long)
+	CpNew(d)
+	gmMode = MD_CAMP
+	GmTalk(90, TH_CAMP)
+End Sub
+
+Sub GmCamp()
+	If cpStage > ST_LAST Then
+		gmMode = MD_ENDING
+		Exit Sub
+	End If
+	RgClear()
+	dtSel = 0
+	CpJoin(cpStage)
+	CpSave(gmSave)
+	gmMode = MD_CAMP
+	GmTalk(TALK_JOIN, TH_NONE)      ' 加わった仲間の挨拶
+End Sub
+
+Sub GmBattle()
+	Dim i As Long
+	CpBattle(cpStage)
+	McBake()
+	gmMode = MD_BATTLE
+	gvSel = -1
+	gvAuto = 0
+	gvSure = 0
+	gvBig = 0
+	gvAim = 0
+	CaJump(stDep)
+	backX = caX
+	backY = caY
+	plU = -1
+	plStep = PS_NONE
+	plBegun = 0
+	unU = -1
+	anK = AN_NONE
+	ppN = 0
+	For i = 0 To BU_LAST
+		anShake[i] = 0
+	Next
+	BdLog("第" + BdNum(stNo) + "戦　" + StName(stNo) + "。" + StGoalText() + "。")
+	GmClearShow()
+End Sub
+
+Sub GmBattleEnd()
+	anK = AN_NONE
+	gvSel = -1
+	gvAuto = 0
+	If stWin = 1 Then
+		CpWin()
+		CpSave(gmSave)
+		BdSfx(SE_WIN)
+		If stNo = ST_LAST Then GmTalk(91, TH_ENDING) Else GmTalk(50 + stNo, TH_RESULT)
+	Else
+		CpRestore()
+		BdSfx(SE_LOSE)
+		gmMode = MD_RESULT
+	End If
+End Sub
+
+' ---- 選ぶ
+
+Sub GmClearShow()
+	Dim c As Long
+	For c = 0 To BD_LAST
+		gvShow[c] = 0
+	Next
+End Sub
+
+Sub GmSelect(u As Long)
+	Dim c As Long
+	GmClearShow()
+	gvSel = u
+	gvAim = 0
+	gvSure = 0
+	If u < 0 Then Exit Sub
+	If uMoved[u] <> 0 Or uDone[u] <> DN_READY Then Exit Sub
+	BuCalcReach(u, BuMove(u))
+	For c = 0 To BD_LAST
+		If c <> uCell[u] Then
+			If BuCanStop(u, c) <> 0 Then gvShow[c] = 1
+		End If
+	Next
+End Sub
+
+Function GmCanPick(u As Long) As Long
+	GmCanPick = 0
+	If u < 0 Then Exit Function
+	If uHp[u] <= 0 Or uSide[u] <> SD_BRITON Then Exit Function
+	If uDone[u] <> DN_READY Or uRout[u] <> 0 Then Exit Function
+	GmCanPick = 1
+End Function
+
+' 次の部隊を選ぶ。まだ何もしていない隊が先で、いなければ手番の残る隊
+Sub GmNextUnit()
+	Dim i As Long, u As Long, r As Long
+	r = -1
+	For i = BU_LAST + 1 To 1 Step -1
+		u = (BdMax(gvSel, 0) + i) Mod (BU_LAST + 1)
+		If GmCanPick(u) <> 0 Then
+			If r < 0 Or GmIsFresh(u) <> 0 Then
+				r = u
+			ElseIf GmIsFresh(r) = 0 Then
+				r = u
+			End If
+		End If
+	Next
+	If r < 0 Then Exit Sub
+	GmSelect(r)
+	CaShow(uCell[r])
+	BdSfx(SE_CLICK)
+End Sub
+
+' この手番に、まだ動いていない隊か
+Function GmIsFresh(u As Long) As Long
+	GmIsFresh = 0
+	If GmCanPick(u) = 0 Then Exit Function
+	If uMoved[u] = 0 Then GmIsFresh = 1
+End Function
+
+Function GmReadyCount() As Long
+	Dim u As Long, n As Long
+	n = 0
+	For u = 0 To BU_LAST
+		n = n + GmIsFresh(u)
+	Next
+	GmReadyCount = n
+End Function
+
+' ---- 1 部隊の段
+
+Sub PlBegin(u As Long, stp As Long, c As Long, th As Long, ml As Long, hand As Long)
+	plU = u
+	plStep = stp
+	plCell = c
+	plThrow = th
+	plMelee = ml
+	plCast = -1
+	gvHerb = 0
+	gvAim = 0
+	plHand = hand
+	gvSure = 0
+End Sub
+
+Sub PlFinish()
+	Dim u As Long
+	u = plU
+	plU = -1
+	plStep = PS_NONE
+	If uHp[u] <= 0 Then
+		If gvSel = u Then GmSelect(-1)
+		Exit Sub
+	End If
+	If plHand = 0 Then
+		If uDone[u] = DN_READY Then BuWait(u)
+	Else
+		If uDone[u] <> DN_READY Then GmSelect(-1) Else GmSelect(u)
+	End If
+End Sub
+
+Sub PlTick()
+	Select Case plStep
+		Case PS_WALK
+			PlWalk()
+		Case PS_AMBUSH
+			plStep = PS_AMBUSHED
+			CaShow(uCell[plU])
+			AnStart(AN_MELEE, bdAmbusher, plU, 0.24)
+		Case PS_AMBUSHED
+			BuAmbush(plU)
+			StJudge()
+			plStep = PS_ARRIVE
+			AnStart(AN_WAIT, plU, 0, 0.6)
+		Case PS_ARRIVE
+			PlArrive()
+		Case PS_SHARE
+			PlShare()
+		Case PS_SHOOT
+			PlThrowStart()
+		Case PS_SHOT
+			If plCast < 0 Then
+				BuShoot(plU, uCell[plThrow], anC)
+			ElseIf gvHerb <> 0 Then
+				BuHeal(plU, plCast)
+			Else
+				BuCast(plU, plCast)
+			End If
+			StJudge()
+			plStep = PS_MELEE
+			If uSide[plU] = SD_BRITON Then unU = -1
+			AnStart(AN_WAIT, plU, 0, 0.3)
+		Case PS_MELEE
+			PlMeleeStart()
+		Case PS_FOUGHT
+			BuFight(plU, plMelee)
+			If uSide[plU] = SD_BRITON Then unU = -1
+			StJudge()
+			BdCalcVis()
+			plStep = PS_FINISH
+			AnStart(AN_WAIT, plU, 0, 0.45)
+		Case PS_FINISH
+			PlFinish()
+	End Select
+End Sub
+
+Sub PlWalk()
+	Dim i As Long, hit As Long, seen As Long, u As Long, foes As Long
+	u = plU
+	plStep = PS_ARRIVE
+	If plCell = uCell[u] Then Exit Sub
+	unU = -1
+	If plHand <> 0 Then
+		unU = u
+		unCell = uCell[u]
+		unDir = uDir[u]
+		unJav = uJav[u]
+		For i = 0 To BD_LAST
+			unDrop[i] = dropJav[i]
+		Next
+	End If
+	seen = BuSeen(u)
+	foes = VwSeenFoes()
+	hit = BuWalk(u, plCell)
+	If BuSeen(u) <> 0 Then seen = 1
+	If hit <> 0 And uSide[u] = SD_BRITON Then
+		unU = -1
+		BdLogU(u, "の前に、隠れていた敵が現れた！")
+		BdSfx(SE_HORN)
+		If bdAmbusher >= 0 Then plStep = PS_AMBUSH
+	End If
+	If VwSeenFoes() > foes Then unU = -1          ' 新しく見えた敵は、忘れられない
+	If bdPathN < 2 Or seen = 0 Then Exit Sub
+	For i = 0 To bdPathN - 1
+		anPath[i] = bdPath[i]
+	Next
+	anPathN = bdPathN
+	If plHand = 0 Then CaShow(uCell[u])
+	AnStart(AN_MOVE, u, 0, 0.09 * (bdPathN - 1))
+End Sub
+
+Sub PlArrive()
+	Dim u As Long
+	u = plU
+	If uHp[u] <= 0 Then             ' 奇襲で倒れた
+		PlFinish()
+		Exit Sub
+	End If
+	If uRout[u] <> 0 Then
+		BaRoutEnd(u)
+		PlFinish()
+		Exit Sub
+	End If
+	BuFaceFoe(u)
+	BuPick(u)
+	StLeave(u)
+	StJudge()
+	If uHp[u] <= 0 Then
+		PlFinish()
+		Exit Sub
+	End If
+	plStep = PS_SHOOT
+End Sub
+
+' 1 本ずつ渡す。相手がいなくなったら、手番を終える
+Sub PlShare()
+	Dim v As Long
+	v = BuShareTarget(plU)
+	If v < 0 Then
+		uDone[plU] = DN_END
+		plStep = PS_FINISH
+		Exit Sub
+	End If
+	BuGive(plU, v)
+	unU = -1
+	If BdDist(uCell[plU], uCell[v]) > 1 Then
+		anC = uCell[v]
+		BdSfx(SE_THROW)
+		AnStart(AN_THROW, plU, v, 0.35)
+	Else
+		AnStart(AN_WAIT, plU, 0, 0.2)
+	End If
+End Sub
+
+Sub PlThrowStart()
+	plStep = PS_MELEE
+	If plCast >= 0 Then
+		If BuCanCast(plU, plCast) = 0 Then Exit Sub
+		CaShow(plCast)
+		uDir[plU] = BdDirTo(uCell[plU], plCast)
+		BdSfx(SE_THROW)
+		plStep = PS_SHOT
+		anC = plCast
+		AnStart(AN_THROW, plU, 0, 0.5)
+		Exit Sub
+	End If
+	If plThrow < 0 Then Exit Sub
+	If BuCanThrow(plU, plThrow) = 0 Then Exit Sub
+	uDir[plU] = BdDirTo(uCell[plU], uCell[plThrow])
+	If BtBow(uType[plU]) <> 0 Then BdSfx(SE_BOW) Else BdSfx(SE_THROW)
+	plStep = PS_SHOT
+	CaShow(uCell[plThrow])
+	anC = BuScatter(plU, uCell[plThrow])      ' 落ちるマスは手を離れたときに決まる
+	AnStart(AN_THROW, plU, plThrow, 0.3 + BdDist(uCell[plU], anC) * 0.05)
+	If anC = uCell[plU] Then AnStart(AN_THROW, plU, plThrow, 0.9)
+End Sub
+
+Sub PlMeleeStart()
+	plStep = PS_FINISH
+	' 委任の散兵は、最後に槍を配る
+	If plHand = 0 And uHp[plU] > 0 Then
+		If BuShareTarget(plU) >= 0 And plMelee < 0 Then plStep = PS_SHARE
+	End If
+	If plMelee < 0 Then Exit Sub
+	If BuCanMelee(plU, plMelee) = 0 Then Exit Sub
+	uDir[plU] = BdDirTo(uCell[plU], uCell[plMelee])
+	plStep = PS_FOUGHT
+	CaShow(uCell[plMelee])
+	AnStart(AN_MELEE, plU, plMelee, 0.24)
+End Sub
+
+' ---- 手番
+
+Sub TnBegin()
+	plBegun = 1
+	fxN = 0
+	StRunEvents(stPhase)
+	BuTurnStart(stPhase)
+	StJudge()
+	GmSelect(-1)
+	unU = -1
+	If stPhase = SD_BRITON Then CaGo(backX, backY)
+	If stPhase = SD_BRITON Then AnBanner("ターン " + BdNum(stTurn) + "　アーサー軍") Else AnBanner("サクソン軍")
+End Sub
+
+' 委任中は、アーサーのいる所を見る
+Sub GmAutoBack()
+	Dim u As Long
+	For u = 0 To BU_LAST
+		If uHp[u] > 0 And uType[u] = UT_ARTHUR Then
+			CaCenter(uCell[u])
+			backX = caGoX
+			backY = caGoY
+		End If
+	Next
+End Sub
+
+Sub TnEnd()
+	BuTurnEnd(stPhase)
+	If stPhase = SD_BRITON Then
+		backX = caGoX
+		backY = caGoY
+		If gvAuto <> 0 Then GmAutoBack()
+	End If
+	GmSelect(-1)
+	plBegun = 0
+	If stPhase = SD_BRITON Then
+		stPhase = SD_SAXON
+	Else
+		StJudgeTurn()
+		stPhase = SD_BRITON
+		If stWin = 0 Then stTurn = stTurn + 1
+	End If
+End Sub
+
+' 総崩れの味方は、人が動かせないので先に動かす
+Function TnRouted() As Long
+	Dim u As Long, r As Long
+	r = -1
+	For u = 0 To BU_LAST
+		If BuMate(u, SD_BRITON) <> 0 Then
+			If uRout[u] <> 0 And uDone[u] = DN_READY Then r = u
+		End If
+	Next
+	TnRouted = r
+End Function
+
+Sub TnTick()
+	Dim u As Long
+	If plBegun = 0 Then
+		TnBegin()
+		Exit Sub
+	End If
+	If plStep > PS_NONE Then
+		PlTick()
+		Exit Sub
+	End If
+	If stWin <> 0 Then
+		GmBattleEnd()
+		Exit Sub
+	End If
+	If evTalk > 0 Then
+		u = evTalk
+		evTalk = 0
+		GmTalk(u, TH_NONE)
+		Exit Sub
+	End If
+	If stPhase = SD_BRITON And gvAuto = 0 Then
+		u = TnRouted()
+		If u < 0 Then Exit Sub
+	Else
+		u = BaNextUnit(stPhase)
+		If u < 0 Then
+			TnEnd()
+			Exit Sub
+		End If
+	End If
+	BaPlan(u)
+	PlBegin(u, PS_WALK, baCell, baThrow, baMelee, 0)
+	plCast = baCast
+	gvHerb = baHeal
+End Sub
+
+' 矢印キーと画面の端で地図を動かす。edgeX, edgeY は窓の側（badon.abp）が入れる
+Sub GmScroll(dt As Double)
+	Dim dx As Long, dy As Long, v As Long
+	dx = keyDown[2] - keyDown[0]
+	dy = keyDown[3] - keyDown[1]
+	If edgeX <> 0 Or edgeY <> 0 Then
+		edgeT = edgeT + dt
+		If edgeT > 0.25 Then
+			dx = dx + edgeX
+			dy = dy + edgeY
+		End If
+	Else
+		edgeT = 0
+	End If
+	v = Int(dt * 1500) + 1
+	If dx <> 0 Or dy <> 0 Then CaGo(caGoX + dx * v, caGoY + dy * v)
+	CaTick()
+	If caX <> caGoX Or caY <> caGoY Then GmMouse(gvMouseX, gvMouseY)
+End Sub
+
+' 1 こまぶん進める
+Sub GmUpdate(dt As Double)
+	Dim i As Long
+	gvTime = gvTime + dt
+	If gmMode = MD_BATTLE And gmHelp = 0 Then
+		GmScroll(dt)
+		VwAgePops(dt)
+		If tkN = 0 Then
+			If anK <> AN_NONE Then
+				anT = anT + dt
+				If gvAuto <> 0 Then anT = anT + dt * 2      ' 委任中は早送り
+				If anT >= anDur Then anK = AN_NONE
+			End If
+			' 見せるものがない段は、まとめて進める
+			For i = 1 To 6
+				If anK = AN_NONE And gmMode = MD_BATTLE And tkN = 0 Then
+					TnTick()
+					VwTakeFx()
+				End If
+			Next
+		End If
+	End If
+	If bdSfxReq <> 0 Then
+		SnPlay(bdSfxReq)
+		bdSfxReq = 0
+	End If
+End Sub
+
+Sub GmDraw()
+	bnN = 0
+	Select Case gmMode
+		Case MD_TITLE
+			ScTitle(gmHasSave)
+		Case MD_CAMP
+			ScCamp()
+		Case MD_BATTLE
+			VwBattle()
+		Case MD_RESULT
+			VwBattle()
+			bnN = 0
+			ScResult()
+		Case MD_ENDING
+			ScEnding()
+	End Select
+	If tkN > 0 Then
+		bnN = 0
+		ScTalk()
+	End If
+	If mnMode <> MN_NONE Then
+		bnN = 0
+		MnDraw()
+	End If
+	If gmHelp <> 0 Then
+		bnN = 0
+		ScHelp()
+	End If
+End Sub

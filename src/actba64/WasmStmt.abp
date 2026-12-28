@@ -1,0 +1,195 @@
+' ===================================================
+'  WasmStmt - -wasm: 制御の命令（分岐・呼び出し・手続きの出入り）
+'   WaTry* は、その命令を書いたら 1、ほかの命令なら 0 を返す（-js の JsTry* と同じ）
+' ===================================================
+
+' --- ほかの領域へ ---
+
+' rbp と rax を大域変数へ（受ける側が g_waNeed の領域のとき）
+Sub WoGiveRegs()
+    WoX("20062402200a2403")
+End Sub
+
+' 領域 r の区分 seg を呼ぶ。rsp から down を引いて渡す
+Sub WoCallReg(r As Long, seg As Long, down As Long)
+    If g_waNeed[r] <> 0 Then WoGiveRegs()
+    WoI32(seg)
+    WoX("2001")
+    If down <> 0 Then WoXI("", down, "6b")
+    WoXU("200220032004200510", WA_FIX_IMPORTS + g_waNImp + r, "")
+End Sub
+
+Sub WoCallLab(lab As Long)
+    WoCallReg(JsLabReg(lab), g_waSeg[lab], 8)
+    WoX("210a")
+End Sub
+
+' CALL rax。表の番号は (rax - CODEB) / 16
+Sub WoCallRax()
+    WoGiveRegs()
+    WoX("4100200141086b2002200320042005")
+    WoXI("200aa7", JS_CODE_BASE, "6b410476110000210a")
+End Sub
+
+' --- 分岐 ---
+
+' 分岐の条件を置く（JMP は何も置かない）。ltu のほう
+Function WoCondU(opv As Long) As Long
+    WoCondU = 1
+    If opv = OP_JB Then WoX("2009") : Exit Function
+    If opv = OP_JAE Then WoX("200945") : Exit Function
+    If opv = OP_JBE Then WoX("2009200772") : Exit Function
+    If opv = OP_JA Then WoX("200920077245") : Exit Function
+    If opv = OP_JMP Then Exit Function
+    WoCondU = 0
+End Function
+
+' 戻り値 0 : 分岐でない
+Function WoCond(opv As Long) As Long
+    WoCond = 1
+    If opv = OP_JZ Or opv = OP_JE Then WoX("2007") : Exit Function
+    If opv = OP_JNZ Or opv = OP_JNE Then WoX("200745") : Exit Function
+    If opv = OP_JL Then WoX("2008") : Exit Function
+    If opv = OP_JLE Then WoX("2007200872") : Exit Function
+    If opv = OP_JG Then WoX("200720087245") : Exit Function
+    If opv = OP_JGE Then WoX("200845") : Exit Function
+    WoCond = WoCondU(opv)
+End Function
+
+' br / br_if と、抜ける block の数。前へは飛び先の block の終わり、後ろへは loop の頭
+Sub WoBr(opv As Long, seg As Long)
+    If opv = OP_JMP Then WoX("0c") Else WoX("0d")
+    If seg > g_waCurSeg Then
+        WoU(seg - g_waCurSeg - 1)
+    Else
+        WoU(g_waNSeg - 1 - g_waCurSeg)
+    End If
+End Sub
+
+' 同じ領域の中の飛び。後ろへ飛ぶ前に L を書く（飛ばなければ使わないので、条件の前でよい）
+Function WaJumpIn(opv As Long, seg As Long) As Long
+    If seg <= g_waCurSeg Then WoXI("", seg, "2100")
+    WaJumpIn = WoCond(opv)
+    WoBr(opv, seg)
+End Function
+
+' ほかの領域への飛び（飛び先の戻り値をそのまま返す）
+Function WaJumpOut(opv As Long, lab As Long) As Long
+    WaJumpOut = WoCond(opv)
+    If opv <> OP_JMP Then WoX("0440")
+    WoCallReg(JsLabReg(lab), g_waSeg[lab], 0)
+    WoX("0f")
+    If opv <> OP_JMP Then WoX("0b")
+End Function
+
+Function WaTryJcc(op As *IrOp) As Long
+    WaTryJcc = 0
+    If JsIsJump(op->op) = 0 Then Exit Function
+    If JsLabReg(op->arg1) < 0 Then Exit Function
+    If JsLabReg(op->arg1) <> g_jsCur Then WaTryJcc = WaJumpOut(op->op, op->arg1) : Exit Function
+    WaTryJcc = WaJumpIn(op->op, g_waSeg[op->arg1])
+End Function
+
+' --- API ---
+
+' よく呼ばれる 3 つは、JS を呼ばずに wasm の命令にする
+Function WaIsInline(api As *Byte) As Long
+    WaIsInline = 0
+    If ByteStrEq("RtlFillMemory", api) Then WaIsInline = 1
+    If ByteStrEq("RtlMoveMemory", api) Then WaIsInline = 2
+    If ByteStrEq("lstrcpyA", api) Then WaIsInline = 3
+End Function
+
+' memory.fill(rcx, r8, rdx) / memory.copy(rcx, rdx, r8)
+Sub WoInline(kind As Long)
+    If kind = 1 Then WoX("2002a72004a72003a7fc0b00")
+    If kind = 2 Then WoX("2002a72003a72004a7fc0a0000")
+    If kind = 3 Then WoStrCpy()
+End Sub
+
+' lstrcpyA: 一時の変数を番号にして、rdx の先を rcx へ 0 まで 1 バイトずつ写す。戻り値は rcx
+Sub WoStrCpy()
+    WoX("4200210b0340")
+    WoX("2002200b7ca72003200b7ca72d00003a0000")
+    WoX("2003200b7ca72d0000200b42017c210b0d000b")
+    WoX("2002210a")
+End Sub
+
+' 引数のレジスター（番号 reg）を下位・上位の順に置く
+Sub WoRegPair(reg As Long)
+    WoXU("20", reg, "a7")
+    WoXU("20", reg, "422088a7")
+End Sub
+
+' import した JS の関数を呼ぶ。戻り値は rax の下位で、上位は 16 番地にある
+Sub WoImport(ix As Long)
+    Dim i As Long
+    For i = 2 To 5
+        WoRegPair(i)
+    Next
+    WoXU("200110", ix, "ad")
+    WoX("411035020042208684210a")
+End Sub
+
+Sub WoCallApi(list As *IrList, i As Long, builder As *ImportBuilder)
+    Dim dll(SYM_NAME_LEN - 1) As Byte
+    Dim api(SYM_NAME_LEN - 1) As Byte
+    If Not IrResolveApiNames(list, i, VarPtr(dll), VarPtr(api)) Then WoBad(OP_CALL_API) : Exit Sub
+    If WaIsInline(VarPtr(api)) <> 0 Then WoInline(WaIsInline(VarPtr(api))) : Exit Sub
+    WoImport(g_waImp[WaIatSlot(builder, VarPtr(dll), VarPtr(api))] - 1)
+End Sub
+
+' 使えない命令。動かすと止まる
+Sub WoBad(opv As Long)
+    WoXI("", opv, "1001")
+End Sub
+
+' --- 制御の命令 ---
+
+' 手続きの入口: 前の rbp の場所は使わないので 0 を書く。スタックが足りなければ $.ov
+Sub WoEnter(n As Long)
+    WoX("200141086b22064200370300")
+    WoXI("2006", n, "6b2201230148044010000b")
+End Sub
+
+' 区分の境目（前の block を閉じる）
+Sub WoLabel(lab As Long)
+    If g_waSeg[lab] = g_waCurSeg Then Exit Sub
+    g_waCurSeg = g_waSeg[lab]
+    WoX("0b")
+End Sub
+
+Function WaTryFrame(op As *IrOp) As Long
+    WaTryFrame = 1
+    If op->op = OP_ENTER Then WoEnter(op->arg1) : Exit Function
+    If op->op = OP_LEAVE Or op->op = OP_RET Then WoX("200a0f") : Exit Function
+    If op->op = OP_LABEL Then WoLabel(op->arg1) : Exit Function
+    WaTryFrame = JsIsMark(op->op)
+End Function
+
+Function WaTryCall(op As *IrOp) As Long
+    WaTryCall = 1
+    If op->op = OP_CALL_LAB Then WoCallLab(op->arg1) : Exit Function
+    If op->op = OP_CALL_RAX Then WoCallRax() : Exit Function
+    If op->op = OP_LEA_RAX_LAB Then WoU64(JS_CODE_BASE + op->arg1 * 16) : WoX("210a") : Exit Function
+    If op->op = OP_API_XMM_ARGS Then Exit Function
+    WaTryCall = 0
+End Function
+
+' gs:[8]（スタックの底）と、呼び出しの浮動小数点の戻り値
+Function WaTryXmmRet(opv As Long) As Long
+    WaTryXmmRet = 1
+    If opv = OP_MOV_RAX_GS8 Then WoX("2300ad210a") : Exit Function
+    If opv = OP_MOVQ_RAX_XMM0 Then WoX("1002bd210a") : Exit Function
+    If opv = OP_MOVD_EAX_XMM0 Then WoX("1002b6bcad210a") : Exit Function
+    WaTryXmmRet = 0
+End Function
+
+Function WaTryCtrl(op As *IrOp, list As *IrList, i As Long, builder As *ImportBuilder) As Long
+    WaTryCtrl = 1
+    If op->op = OP_CALL_API Then WoCallApi(list, i, builder) : Exit Function
+    If WaTryFrame(op) <> 0 Then Exit Function
+    If WaTryCall(op) <> 0 Then Exit Function
+    If WaTryXmmRet(op->op) <> 0 Then Exit Function
+    WaTryCtrl = WaTryJcc(op)
+End Function

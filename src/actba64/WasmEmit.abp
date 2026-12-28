@@ -1,0 +1,295 @@
+' ===================================================
+'  WasmEmit - -wasm: 関数・節（section）・base64 と CompileIrToWasm
+' ===================================================
+
+' --- 関数 ---
+
+' 変数の宣言: i32 が 4 つ（rbp・zf・lt・ltu）、i64 が rax・一時とローカル変数 nSlot 個
+Sub WoLocals(nSlot As Long)
+    WoX("02047f")
+    WoU(2 + nSlot)
+    WoX("7e")
+End Sub
+
+' 区分の数だけ block を開き、入った区分へ飛ぶ。loop が要らない領域では区分 0 から始まる
+Sub WoOpen(r As Long)
+    Dim i As Long
+    If g_waNeed[r] <> 0 Then WoX("230221062303210a")
+    If g_waLoop <> 0 Then WoX("03400240")
+    For i = 2 To g_waNSeg
+        WoX("0240")
+    Next
+    If g_waLoop <> 0 Then WoDispatch()
+End Sub
+
+' br_table（最後の区分が既定）と、区分 0 の block の終わり
+Sub WoDispatch()
+    Dim i As Long
+    WoXU("20000e", g_waNSeg - 1, "")
+    For i = 0 To g_waNSeg - 1
+        WoU(i)
+    Next
+    WoX("0b")
+End Sub
+
+' 最後で落ちれば次の領域へ
+Sub WoFall(r As Long)
+    If r + 1 >= g_jsNReg Then WoX("200a0f") : Exit Sub
+    WoCallReg(r + 1, 0, 0)
+    WoX("0f")
+End Sub
+
+' 戻り値 : 印を除いた最後の命令
+Function WaEmitBody(list As *IrList, r As Long, builder As *ImportBuilder) As Long
+    Dim i As Long, last As Long, ops As *IrOp
+    ops = list->ops
+    last = OP_NOP
+    For i = g_jsRegStart[r] To g_jsRegStart[r + 1] - 1
+        WaEmitOp(VarPtr(ops[i]), list, i, builder)
+        If JsIsMark(ops[i].op) = 0 Then last = ops[i].op
+    Next
+    WaEmitBody = last
+End Function
+
+' 領域 r を書く前の計画
+Sub WaBeginReg(ops As *IrOp, r As Long)
+    g_jsCur = r
+    g_waCurSeg = 0
+    g_waNSeg = WaSegCount(ops, r)
+    g_waLoop = g_waNeed[r] Or WaHasBack(ops, r)
+    WoLocals(WaPlanSlots(ops, r))
+End Sub
+
+Sub WoRegion(list As *IrList, r As Long, builder As *ImportBuilder)
+    Dim at As Long
+    at = WoSizeBegin()
+    WaBeginReg(list->ops, r)
+    WoOpen(r)
+    If JsIsRegEnd(WaEmitBody(list, r, builder)) = 0 Then WoFall(r)
+    If g_waLoop <> 0 Then WoX("000b000b") Else WoX("000b")
+    WaFreeSlots()
+    WoSizeEnd(at)
+End Sub
+
+' 領域の途中を指す関数ポインターの踏み台: 区分の番号を付けて呼ぶ
+Sub WoThunk(lab As Long)
+    Dim at As Long
+    at = WoSizeBegin()
+    WoX("00")
+    WoI32(g_waSeg[lab])
+    WoXU("2001200220032004200510", WaFuncIx(JsLabReg(lab)), "0b")
+    WoSizeEnd(at)
+End Sub
+
+' 領域 r の関数の番号（import のあと）
+Function WaFuncIx(r As Long) As Long
+    WaFuncIx = WA_FIX_IMPORTS + g_waNImp + r
+End Function
+
+' --- 節 ---
+
+' 節 id を始める。戻り値は WoSizeEnd に渡す
+Function WoSec(id As Long) As Long
+    JoC(id)
+    WoSec = WoSizeBegin()
+End Function
+
+' 型: 0 手続き / 1 API / 2 引数なし / 3 i32 / 4 Double を返す
+Sub WoSecType()
+    Dim at As Long
+    at = WoSec(1)
+    WoX("0560067f7f7e7e7e7e017e")
+    WoX("60097f7f7f7f7f7f7f7f7f017f")
+    WoX("60000060017f006000017c")
+    WoSizeEnd(at)
+End Sub
+
+' 手続きの型（どれも 0）
+Sub WoSecFunc()
+    Dim at As Long, i As Long
+    at = WoSec(3)
+    WoU(g_jsNReg + g_waNThunk)
+    For i = 1 To g_jsNReg + g_waNThunk
+        JoC(0)
+    Next
+    WoSizeEnd(at)
+End Sub
+
+' 関数の表（ラベルの数だけ）と、rbp・rax を渡す大域変数
+Sub WoSecTable()
+    Dim at As Long
+    at = WoSec(4)
+    WoXU("017000", g_jsNLab + 1, "")
+    WoSizeEnd(at)
+    at = WoSec(6)
+    WoX("027f0141000b7e0142000b")
+    WoSizeEnd(at)
+End Sub
+
+' 手続き 0（main）と表（tab）を JS に見せる
+Sub WoSecExport()
+    Dim at As Long
+    at = WoSec(7)
+    WoX("02")
+    WoName(StrPtr("main"))
+    WoXU("00", WaFuncIx(0), "")
+    WoName(StrPtr("tab"))
+    WoX("0100")
+    WoSizeEnd(at)
+End Sub
+
+' ラベル lab を指す関数ポインターが呼ぶ関数
+Function WaPtrFunc(lab As Long) As Long
+    Dim i As Long
+    WaPtrFunc = WaFuncIx(JsLabReg(lab))
+    If g_waSeg[lab] = 0 Then Exit Function
+    For i = 0 To g_waNThunk - 1
+        If g_waThunk[i] = lab Then WaPtrFunc = WaFuncIx(g_jsNReg + i)
+    Next
+End Function
+
+Function WaIsPtrOp(op As *IrOp) As Long
+    WaIsPtrOp = 0
+    If op->op <> OP_LEA_RAX_LAB Then Exit Function
+    If JsLabReg(op->arg1) >= 0 Then WaIsPtrOp = 1
+End Function
+
+Function WaCountPtrs(list As *IrList) As Long
+    Dim i As Long, n As Long
+    n = 0
+    For i = 0 To list->count - 1
+        n = n + WaIsPtrOp(VarPtr(list->ops[i]))
+    Next
+    WaCountPtrs = n
+End Function
+
+' 表のラベル lab 番に関数を置く
+Sub WoElem(lab As Long)
+    WoXI("00", lab, "0b01")
+    WoU(WaPtrFunc(lab))
+End Sub
+
+Sub WoSecElem(list As *IrList)
+    Dim at As Long, i As Long
+    at = WoSec(9)
+    WoU(WaCountPtrs(list))
+    For i = 0 To list->count - 1
+        If WaIsPtrOp(VarPtr(list->ops[i])) <> 0 Then WoElem(list->ops[i].arg1)
+    Next
+    WoSizeEnd(at)
+End Sub
+
+Sub WoThunks()
+    Dim i As Long
+    For i = 0 To g_waNThunk - 1
+        WoThunk(g_waThunk[i])
+    Next
+End Sub
+
+Sub WoSecCode(list As *IrList, builder As *ImportBuilder)
+    Dim at As Long, i As Long
+    at = WoSec(10)
+    WoU(g_jsNReg + g_waNThunk)
+    For i = 0 To g_jsNReg - 1
+        WoRegion(list, i, builder)
+    Next
+    WoThunks()
+    WoSizeEnd(at)
+End Sub
+
+Sub WoModule(list As *IrList, builder As *ImportBuilder)
+    WoX("0061736d01000000")
+    WoSecType()
+    WoSecImport(list)
+    WoSecFunc()
+    WoSecTable()
+    WoSecExport()
+    WoSecElem(list)
+    WoSecCode(list, builder)
+End Sub
+
+' --- base64 ---
+
+Sub WoB64Char(v As Long)
+    Dim c As Long
+    c = (v And 63) + 65
+    If c >= 91 Then c = c + 6
+    If c >= 123 Then c = c - 75
+    If c = 58 Then c = 43
+    If c = 59 Then c = 47
+    JoC(c)
+End Sub
+
+' p の i 番目から 3 バイト（n の先は 0）を 4 文字に。足りない分は =
+Sub WoB64Group(p As *Byte, i As Long, n As Long)
+    Dim v As Long
+    v = p[i] << 16
+    If i + 1 < n Then v = v Or (p[i + 1] << 8)
+    If i + 2 < n Then v = v Or p[i + 2]
+    WoB64Char(v >> 18)
+    WoB64Char(v >> 12)
+    If i + 1 < n Then WoB64Char(v >> 6) Else JoC(61)
+    If i + 2 < n Then WoB64Char(v) Else JoC(61)
+End Sub
+
+Sub WoB64(p As *Byte, n As Long)
+    Dim i As Long
+    For i = 0 To n - 1 Step 3
+        WoB64Group(p, i, n)
+    Next
+End Sub
+
+' --- 全体 ---
+
+' できた wasm を JS のファイルの中へ入れる
+Function WaWrap(wasm As *Byte, wasmLen As Long, idataBuf As *Byte, idataSize As DWord) As Long
+    WaWrap = 0
+    JsEmitTop(idataSize)
+    If JsEmitRuntime() = 0 Then Exit Function
+    JsEmitData(idataBuf, idataSize)
+    JoS("startWasm(")
+    JoC(34) : WoB64(wasm, wasmLen) : JoC(34)
+    JoL(");")
+    WaWrap = 1
+End Function
+
+' 出力バッファーに wasm を作り、取り外してから、JS のファイルを作り直す
+Function WaEmitAll(list As *IrList, builder As *ImportBuilder, idataBuf As *Byte, idataSize As DWord) As Long
+    Dim wasm As *Byte, wasmLen As Long
+    WaEmitAll = 0
+    WoModule(list, builder)
+    If g_joFail <> 0 Then JsErr("out of memory (wasm)") : Exit Function
+    wasm = g_joBuf : wasmLen = g_joLen
+    g_joBuf = NULL : g_joLen = 0 : g_joCap = 0
+    WaEmitAll = WaWrap(wasm, wasmLen, idataBuf, idataSize)
+    free(wasm)
+End Function
+
+' 領域・区分・import の表を用意する。戻り値 1 : 正常
+Function WaPrepare(list As *IrList, idataSize As DWord) As Long
+    WaPrepare = 0
+    If JsSplitRegions(list) = 0 Then Exit Function
+    If WaPlanAll(list) = 0 Then Exit Function
+    WaPrepare = WaImpAlloc(idataSize, list->count)
+End Function
+
+Function WaEmitPlanned(list As *IrList, builder As *ImportBuilder, idataBuf As *Byte, idataSize As DWord) As Long
+    WaEmitPlanned = 0
+    If WaPrepare(list, idataSize) = 0 Then JsErr("out of memory (wasm)") : Exit Function
+    WaImpCollect(list, builder)
+    WaEmitPlanned = WaEmitAll(list, builder, idataBuf, idataSize)
+    WaImpFree()
+    WaPlanFree()
+    JsFreeTables()
+End Function
+
+Function CompileIrToWasm(list As *IrList, outPath As *Byte) As Long
+    Dim builder As *ImportBuilder, idataBuf As *Byte, codeMem As *Byte, idataSize As DWord, ok As Long
+    CompileIrToWasm = 0
+    JsReset()
+    If Not CompAllocScratch(builder, idataBuf, codeMem) Then Exit Function
+    idataSize = JsLayout(list, builder, idataBuf)
+    ok = WaEmitPlanned(list, builder, idataBuf, idataSize)
+    CompFreePe(codeMem, idataBuf, builder)
+    If ok <> 0 Then CompileIrToWasm = JsWriteOut(outPath)
+End Function

@@ -37,7 +37,7 @@ Get the latest build from [GitHub Releases](https://github.com/bellyoshi/ActBa64
 | `help\` | HTML reference opened with F1 |
 | `templates\` | Templates for new DirectX 11 projects |
 | `actba_lang_ja.csv` | Japanese compiler messages (delete it to get English) |
-| `actba64_jsrt.js` | Runtime library that `-js` embeds in its output |
+| `actba64_jsrt.js` | Runtime library that `-js` and `-wasm` embed in their output |
 | `ProjectEditor_lang_*.csv`, `keywords.txt`, `setting.ini` | UI languages, highlight keywords, settings |
 
 ## Quick start
@@ -60,7 +60,7 @@ Or open `ProjectEditor.exe`, type the program and choose Run from the Basic menu
 ### Command line
 
 ```text
-actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-X] [-debug] [-sjis] [-pN88] [-pAB2] [-o <out>]
+actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-sjis] [-pN88] [-pAB2] [-o <out>]
 ```
 
 | Option | Meaning |
@@ -69,6 +69,7 @@ actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-X] [-debug] [-sjis] [-pN88] [-
 | `-actba32` | 32-bit PE instead of 64-bit |
 | `-linux` | x86-64 Linux ELF |
 | `-js` | JavaScript (console programs only; run it with Node or in the [playground](src/actba64/playground/README.md)) |
+| `-wasm` | Same kind of `.js` file as `-js`, with the code as embedded WebAssembly (faster) |
 | `-X` | Leave out functions and methods that are never called, and the APIs only they use (Hello World 64-bit: 157 KB → 10 KB). `-linux` always does this |
 | `-debug` | Define `_DEBUG` and write the debug info file `.abdbg` |
 | `-sjis` | Use Shift_JIS strings and call the A version of APIs named without A/W, like AB4 (Windows output only; see [docs/unicode-api.md](docs/unicode-api.md#sjis)) |

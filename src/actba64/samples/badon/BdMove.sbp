@@ -1,0 +1,233 @@
+' ============================================================
+' BdMove.sbp - 見える範囲と移動
+'
+' BuCalcReach で行けるマスを出し、BuWalk で歩く。
+' ============================================================
+
+' ---- 見える範囲
+
+Const FOG_SIGHT = 3             ' 霧の中で、ふつうの隊に見える距離
+Const SCOUT_SIGHT = 8           ' 斥候能力を持つ隊に見える距離
+
+' 斥候能力を持つ兵種か（アーサーと散兵）
+Function BtScout(t As Long) As Long
+	BtScout = 0
+	If t = UT_ARTHUR Or t = UT_SKIRM Then BtScout = 1
+End Function
+
+' 霧の中で見通せる距離。森の中のマスは inWood = 1
+Function BuSight(u As Long, inWood As Long) As Long
+	Dim r As Long
+	r = bdFog
+	If inWood <> 0 Then r = 2
+	If BtScout(uType[u]) <> 0 Then
+		r = SCOUT_SIGHT
+		If inWood <> 0 Then r = SCOUT_SIGHT \ 2
+	End If
+	BuSight = r
+End Function
+
+Sub BdCalcVis()
+	Dim u As Long, c As Long, r As Long, r0 As Long, r1 As Long
+	For c = 0 To BD_LAST
+		bdVis[c] = 0
+		If bdFog = 0 Then bdVis[c] = 1
+	Next
+	If bdFog = 0 Then Exit Sub
+	For u = 0 To BU_LAST
+		If BuMate(u, SD_BRITON) <> 0 Then
+			r0 = BuSight(u, 0)
+			r1 = BuSight(u, 1)
+			For c = 0 To BD_LAST
+				If bdVis[c] = 0 Then
+					r = r0
+					If bdTerr[c] = TR_FOREST Then r = r1
+					If BdDist(uCell[u], c) <= r Then bdVis[c] = 1
+				End If
+			Next
+		End If
+	Next
+End Sub
+
+' 部隊 u が、人の側から見えるか
+Function BuSeen(u As Long) As Long
+	BuSeen = 1
+	If uSide[u] = SD_BRITON Then Exit Function
+	If bdFog = 0 Then Exit Function
+	BuSeen = bdVis[uCell[u]]
+End Function
+
+' ---- 移動
+
+' 軍 s の動きを止めるマス（敵の隣）。見えない敵は数えない
+Sub BdCalcZoc(s As Long)
+	Dim u As Long, d As Long, n As Long, c As Long
+	For c = 0 To BD_LAST
+		bdZoc[c] = 0
+	Next
+	For u = 0 To BU_LAST
+		If BuFoe(u, s) <> 0 Then
+			If uRout[u] = 0 And uType[u] <> UT_WAGON And BuKnown(s, u) <> 0 Then
+				For d = 0 To 5
+					n = BdNext(uCell[u], d)
+					If n >= 0 Then bdZoc[n] = 1
+				Next
+			End If
+		End If
+	Next
+End Sub
+
+' 軍 s が部隊 u の居場所を知っているか
+Function BuKnown(s As Long, u As Long) As Long
+	BuKnown = 1
+	If s = SD_BRITON Then BuKnown = BuSeen(u)
+End Function
+
+Sub BuCalcReach(u As Long, budget As Long)
+	Dim c As Long, d As Long, n As Long, v As Long, m As Long, w As Long, ok As Long
+	m = BtMoveKind(uType[u])
+	BdCalcZoc(uSide[u])
+	For c = 0 To BD_LAST
+		bdReach[c] = BD_FAR
+		bdFrom[c] = -1
+		bdInQ[c] = 0
+	Next
+	bdQHead = 0
+	bdQCount = 0
+	bdReach[uCell[u]] = 0
+	BdPush(uCell[u])
+	While bdQCount > 0
+		c = BdPop()
+		ok = 1
+		If bdZoc[c] <> 0 And c <> uCell[u] And uRout[u] = 0 Then ok = 0
+		If ok <> 0 Then
+			For d = 0 To 5
+				n = BdNext(c, d)
+				If n >= 0 Then
+					v = bdReach[c] + BdTerrCost(m, bdTerr[n])
+					' 1 歩目だけは、足りなくても 1 マス動ける
+					If c = uCell[u] And v > budget And v < BD_NOWAY Then v = budget
+					w = bdUnitAt[n]
+					If w >= 0 Then
+						If uSide[w] <> uSide[u] And BuKnown(uSide[u], w) <> 0 Then v = BD_FAR
+					End If
+					If v <= budget And v < bdReach[n] Then
+						bdReach[n] = v
+						bdFrom[n] = c
+						BdPush(n)
+					End If
+				End If
+			Next
+		End If
+	Wend
+End Sub
+
+' 直前の BuCalcReach で、マス c に止まれるか
+Function BuCanStop(u As Long, c As Long) As Long
+	Dim w As Long
+	BuCanStop = 0
+	If bdReach[c] >= BD_FAR Then Exit Function
+	w = bdUnitAt[c]
+	If w >= 0 And w <> u Then
+		If BuKnown(uSide[u], w) <> 0 Then Exit Function
+	End If
+	BuCanStop = 1
+End Function
+
+Sub BuSetCell(u As Long, c As Long)
+	If uCell[u] >= 0 Then
+		If bdUnitAt[uCell[u]] = u Then bdUnitAt[uCell[u]] = -1
+	End If
+	uCell[u] = c
+	If c >= 0 Then bdUnitAt[c] = u
+End Sub
+
+' マス c へ歩く。隠れた敵に出会ったら手前で止まり 1 を返す
+Function BuWalk(u As Long, c As Long) As Long
+	Dim n As Long, i As Long, k As Long, t As Long, hit As Long, last As Long
+	n = 0
+	k = c
+	While k >= 0 And n < BD_LAST
+		bdPath[n] = k
+		n = n + 1
+		k = bdFrom[k]
+	Wend
+	For i = 0 To n \ 2 - 1
+		t = bdPath[i]
+		bdPath[i] = bdPath[n - 1 - i]
+		bdPath[n - 1 - i] = t
+	Next
+	hit = 0
+	last = 0
+	For i = 1 To n - 1
+		If hit = 0 Then
+			If bdUnitAt[bdPath[i]] >= 0 Then
+				If uSide[bdUnitAt[bdPath[i]]] <> uSide[u] Then hit = 1
+			End If
+			If hit = 0 Then
+				last = i
+				If BuHiddenNext(uSide[u], bdPath[i]) <> 0 Then hit = 1
+			End If
+		End If
+	Next
+	' 味方の上では止まれないので、空いたマスまで戻る
+	While last > 0 And bdUnitAt[bdPath[last]] >= 0
+		last = last - 1
+	Wend
+	bdPathN = last + 1
+	If last > 0 Then uDir[u] = BdDirTo(bdPath[last - 1], bdPath[last])
+	uRan[u] = last
+	If last > 0 Then uMoved[u] = 1
+	BuSetCell(u, bdPath[last])
+	bdAmbusher = -1
+	If hit <> 0 Then bdAmbusher = BuFindAmbusher(u)     ' 見えるようになる前に探す
+	BdCalcVis()
+	BuWalk = hit
+End Function
+
+' u の隣に隠れていて、奇襲してくる敵。いちばん痛い相手を選ぶ
+Function BuFindAmbusher(u As Long) As Long
+	Dim d As Long, w As Long, k As Long, best As Long
+	BuFindAmbusher = -1
+	best = 0
+	For d = 0 To 5
+		w = BuNextTo(uCell[u], d)
+		If w >= 0 Then
+			If BuFoe(w, uSide[u]) <> 0 And BuKnown(uSide[u], w) = 0 And BuCanAmbush(w) <> 0 Then
+				k = BuMeleeDmg(w, uCell[w], u, 0)
+				If k > best Then
+					best = k
+					BuFindAmbusher = w
+				End If
+			End If
+		End If
+	Next
+End Function
+
+' 眠っている隊・総崩れの隊・斬り込めない隊は、奇襲できない
+Function BuCanAmbush(w As Long) As Long
+	BuCanAmbush = 0
+	If uRout[w] <> 0 Or uAi[w] = AI_SLEEP Then Exit Function
+	BuCanAmbush = BuMeleeOk(w)
+End Function
+
+Function BuHiddenNext(s As Long, c As Long) As Long
+	Dim d As Long, w As Long
+	BuHiddenNext = 0
+	If s <> SD_BRITON Or bdFog = 0 Then Exit Function
+	For d = 0 To 5
+		w = BuNextTo(c, d)
+		If w >= 0 Then
+			If uSide[w] <> s And BuSeen(w) = 0 Then BuHiddenNext = 1
+		End If
+	Next
+End Function
+
+' 動き終えたら、近い敵の方を向く
+Sub BuFaceFoe(u As Long)
+	Dim v As Long
+	v = BuNearFoe(uSide[u], uCell[u])
+	If v < 0 Then Exit Sub
+	If BuKnown(uSide[u], v) = 0 Then Exit Sub
+	If BdDist(uCell[u], uCell[v]) <= 6 Then uDir[u] = BdDirTo(uCell[u], uCell[v])
+End Sub

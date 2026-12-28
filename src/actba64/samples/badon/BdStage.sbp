@@ -1,0 +1,498 @@
+' ============================================================
+' BdStage.sbp - ステージの状態・勝敗・途中の出来事
+'
+' 地図と配置そのものは BdMaps.sbp、会話は BdStory.sbp。
+' ============================================================
+
+Const ST_LAST = 10              ' 全 10 ステージ
+
+' 勝ち方
+Const GO_ELIM = 1               ' 敵をすべて倒す（stGoalN 部隊まで残ってよい）
+Const GO_SURVIVE = 2            ' stLimit ターン守り抜く
+Const GO_CHIEF = 3              ' 族長を討つ
+Const GO_WAGON = 4              ' 荷車をすべて壊す（stEscMax 台まで逃げてよい）
+Const GO_EXIT = 5               ' アーサーと stGoalN 部隊が出口から抜ける
+
+' 途中の出来事
+Const EV_SPAWN = 1              ' 部隊が来る（軍・兵種・マス・AI）
+Const EV_TALK = 2               ' 会話
+Const EV_DEFECT = 3             ' 借りている部隊が裏切る
+Const EV_CHARGE = 4             ' 待っていた敵が動き出す
+
+Dim stNo As Long
+Dim stTurn As Long
+Dim stPhase As Long             ' 手番の軍
+Dim stGoal As Long
+Dim stGoalN As Long
+Dim stLimit As Long             ' このターンまで
+Dim stHold As Long              ' 取られたら負けのマス（-1 = なし）
+Dim stEscMax As Long
+Dim stEscN As Long              ' 逃げた荷車
+Dim stOutN As Long              ' 抜けた味方
+Dim stOutArthur As Long
+Dim stWin As Long               ' 0 = 戦闘中 1 = 勝ち 2 = 負け
+Dim stWhy As String             ' 勝ち負けのわけ
+Dim stFast As Long              ' 1 = 足の速い部隊だけ出られる
+Dim stMaxUnit As Long           ' 出られる部隊の数
+Dim stIron As Long              ' 勝ったときの鉄
+Dim stFoeHp As Long             ' 敵の兵力（%。難しさ）
+Dim stFoeAdj As Long            ' ステージごとの加減
+Dim stBriAi As Long             ' 自動対戦・委任のときのブリトン軍の動き
+
+Const EX_LAST = 7
+Dim stExit[EX_LAST] As Long
+Dim stExitN As Long
+
+Dim stDep As Long               ' 味方が集まるマス
+Dim stDepDir As Long            ' 敵のいる向き
+
+Const EV_LAST = 127
+Dim evTurn[EV_LAST] As Long
+Dim evKind[EV_LAST] As Long
+Dim evA[EV_LAST] As Long
+Dim evB[EV_LAST] As Long
+Dim evC[EV_LAST] As Long
+Dim evD[EV_LAST] As Long
+Dim evN As Long
+
+' 敵の旗持ち。霧の中でも、この 1 隊だけは、ずれた位置が人に分かる
+Const BOSS_ERR = 5              ' ずれの大きさ（マス）
+Dim stBossU As Long             ' 旗持ちの部隊（-1 = なし）
+Dim stBossC As Long             ' 手番の初めに聞いた位置（ずれている）
+Dim stBossEnd As Long           ' 1 = 倒れて、もう継ぐ者がない
+
+Dim ffBy As Long                ' 初めて味方に当てた部隊と、当てられた部隊
+Dim ffOn As Long
+Const TALK_STRAY = 92
+Const TALK_JOIN = 93
+Dim evTalk As Long              ' これから見せる会話（0 = なし）
+
+Sub StClear()
+	stTurn = 1
+	stPhase = SD_BRITON
+	stGoal = GO_ELIM
+	stGoalN = 0
+	stLimit = 15
+	stHold = -1
+	stEscMax = 0
+	stEscN = 0
+	stOutN = 0
+	stOutArthur = 0
+	stWin = 0
+	stWhy = ""
+	stFast = 0
+	stMaxUnit = 16
+	stIron = 10
+	stBriAi = AI_ADV
+	stFoeAdj = 0
+	stExitN = 0
+	stDep = -1
+	stDepDir = 0
+	evN = 0
+	evTalk = 0
+	stBossU = -1
+	stBossC = -1
+	stBossEnd = 0
+	bdAmbusher = -1
+	bdAmbush = 0
+	bdFog = 0
+	bdNight = 0
+	fxN = 0
+	bdLogN = 0
+End Sub
+
+Sub StDeploy(x As Long, y As Long, d As Long)
+	stDep = BdCell(x, y)
+	stDepDir = d
+End Sub
+
+' 兵種 t の初めの位置。盾は前、弓とドルイドは後ろ
+Function StDepCell(t As Long) As Long
+	Dim c As Long, i As Long, n As Long, d As Long
+	c = stDep
+	d = stDepDir
+	n = 0
+	If BtShield(t) <> 0 And BtHorse(t) = 0 Then n = 2
+	If BtBow(t) <> 0 Or BtCast(t) <> 0 Then
+		n = 1
+		d = (d + 3) Mod 6
+	End If
+	For i = 1 To n
+		If BdNext(c, d) >= 0 Then c = BdNext(c, d)
+	Next
+	StDepCell = StFreeCell(c, t)
+End Function
+
+Sub StExitAt(x As Long, y As Long)
+	If stExitN > EX_LAST Then Exit Sub
+	stExit[stExitN] = BdCell(x, y)
+	stExitN = stExitN + 1
+End Sub
+
+Function StIsExit(c As Long) As Long
+	Dim i As Long, k As Long
+	k = 0
+	For i = 0 To stExitN - 1
+		If stExit[i] = c Then k = 1
+	Next
+	StIsExit = k
+End Function
+
+' 敵を置く
+Function StFoe(t As Long, x As Long, y As Long, ai As Long) As Long
+	Dim u As Long
+	u = BuPut(t, SD_SAXON, StFreeCell(BdCell(x, y), t))
+	If u >= 0 Then StFoeInit(u, ai)
+	StFoe = u
+End Function
+
+Sub StFoeInit(u As Long, ai As Long)
+	uAi[u] = ai
+	uHp[u] = BdClamp(stFoeHp + stFoeAdj, 40, 100)
+	uLv[u] = 1 + (stNo - 1) \ 4
+	If ai = AI_GOTO Then uGoal[u] = stHold
+	If ai = AI_FLEE And stExitN > 0 Then uGoal[u] = stExit[0]
+	If ai = AI_SLEEP Then
+		uAwake[u] = 2
+		uDir[u] = BdRnd(6)
+	End If
+End Sub
+
+' 兵種 t の敵を n 部隊、(x, y) のまわりへ
+Sub StBand(t As Long, n As Long, x As Long, y As Long, ai As Long)
+	Dim i As Long, u As Long, c As Long
+	For i = 1 To n
+		c = StFreeCell(BdCell(x, y), t)
+		If c >= 0 Then
+			u = BuPut(t, SD_SAXON, c)
+			If u >= 0 Then StFoeInit(u, ai)
+		End If
+	Next
+End Sub
+
+' 名簿にない味方を置く
+Function StAlly(t As Long, x As Long, y As Long, guest As Long) As Long
+	Dim u As Long
+	u = BuPut(t, SD_BRITON, StFreeCell(BdCell(x, y), t))
+	If u >= 0 Then
+		uGuest[u] = guest
+		uLv[u] = 1 + (stNo - 1) \ 4
+	End If
+	StAlly = u
+End Function
+
+Sub StEvent(tn As Long, k As Long, a As Long, b As Long, c As Long, d As Long)
+	If evN > EV_LAST Then Exit Sub
+	evTurn[evN] = tn
+	evKind[evN] = k
+	evA[evN] = a
+	evB[evN] = b
+	evC[evN] = c
+	evD[evN] = d
+	evN = evN + 1
+End Sub
+
+Sub StReinforce(tn As Long, s As Long, t As Long, x As Long, y As Long, ai As Long)
+	StEvent(tn, EV_SPAWN, s, t, BdCell(x, y), ai)
+End Sub
+
+' tn ターンに、兵種 t が n 部隊来る
+Sub StWave(tn As Long, s As Long, t As Long, n As Long, x As Long, y As Long, ai As Long)
+	Dim i As Long
+	For i = 1 To n
+		StReinforce(tn, s, t, x, y, ai)
+	Next
+End Sub
+
+' マス c のまわりで、兵種 t が立てる空きマス
+' 旗持ちが倒れたら、ほかの隊が旗を継ぐか（すべて倒す戦いと、荷車をすべて壊す戦い）
+Function StBossPasses() As Long
+	StBossPasses = 0
+	If stGoal = GO_ELIM Or stGoal = GO_WAGON Then StBossPasses = 1
+End Function
+
+' 旗を持たせる隊を選ぶ。族長、いなければ強い隊。荷車の戦いでは荷車
+Sub StBossPick()
+	Dim u As Long, k As Long, best As Long, top As Long
+	stBossU = -1
+	best = -1
+	top = UT_CHIEF
+	If stGoal = GO_WAGON Then top = UT_WAGON
+	For u = 0 To BU_LAST
+		If BuMate(u, SD_SAXON) <> 0 Then
+			k = BtMelee(uType[u]) * 10 + uHp[u]
+			If uType[u] = top Then k = k + 10000
+			If k > best Then
+				best = k
+				stBossU = u
+			End If
+		End If
+	Next
+End Sub
+
+' 旗持ちの位置を聞き直す。見えていれば正しく、見えなければ BOSS_ERR マスまでずれる
+Sub StBossGuess()
+	Dim c As Long, i As Long
+	If stBossU < 0 Then Exit Sub
+	stBossC = uCell[stBossU]
+	If BuSeen(stBossU) <> 0 Then Exit Sub
+	For i = 1 To 400
+		c = BdRnd(BD_LAST + 1)
+		If bdVis[c] = 0 And BdDist(c, uCell[stBossU]) <= BOSS_ERR Then
+			If BdTerrCost(MV_FOOT, bdTerr[c]) < BD_NOWAY Then
+				stBossC = c
+				Exit Sub
+			End If
+		End If
+	Next
+End Sub
+
+' 旗持ちが倒れていたら、旗を継がせる
+Sub StBossCheck()
+	Dim had As Long
+	had = 0
+	If stBossU >= 0 Then
+		If BuMate(stBossU, SD_SAXON) <> 0 Then Exit Sub
+		had = 1
+		stBossU = -1
+		If StBossPasses() = 0 Then stBossEnd = 1
+	End If
+	If stBossEnd <> 0 Then Exit Sub
+	StBossPick()
+	StBossGuess()
+	If had <> 0 And stBossU >= 0 Then BdLog("旗持ちを倒した。だが、別の隊が旗を拾い上げた！")
+End Sub
+
+' 手番の初め。遅れて来た族長は旗を受け取る
+Sub StBossTurn(s As Long)
+	StBossCheck()
+	If stGoal <> GO_WAGON And BuCountType(SD_SAXON, UT_CHIEF) > 0 Then
+		If stBossU < 0 Then
+			stBossEnd = 0
+			StBossPick()
+			StBossGuess()
+		ElseIf uType[stBossU] <> UT_CHIEF Then
+			StBossPick()
+			StBossGuess()
+		End If
+	End If
+	If s = SD_BRITON Then StBossGuess()
+End Sub
+
+' 人に見せる旗持ちの位置。見えていれば今いるマス
+Function StBossShown() As Long
+	StBossShown = -1
+	If stBossU < 0 Then Exit Function
+	StBossShown = stBossC
+	If BuSeen(stBossU) <> 0 Then StBossShown = uCell[stBossU]
+End Function
+
+' a の槍や矢が、味方の v に当たった。遠征で初めてなら文句の会話を出す
+Sub StStrayHit(a As Long, v As Long)
+	If uSide[a] <> SD_BRITON Or cpStrayed <> 0 Then Exit Sub
+	cpStrayed = 1
+	ffBy = a
+	ffOn = v
+	evTalk = TALK_STRAY
+End Sub
+
+Function StFreeCell(c As Long, t As Long) As Long
+	Dim n As Long, v As Long, best As Long
+	best = 8
+	StFreeCell = -1
+	For n = 0 To BD_LAST
+		If bdUnitAt[n] < 0 Then
+			If BdTerrCost(BtMoveKind(t), bdTerr[n]) < BD_NOWAY Then
+				v = BdDist(n, c)
+				If v < best Then
+					best = v
+					StFreeCell = n
+				End If
+			End If
+		End If
+	Next
+End Function
+
+Sub StSpawn(s As Long, t As Long, c As Long, ai As Long)
+	Dim u As Long, n As Long
+	n = StFreeCell(c, t)
+	If n < 0 Then Exit Sub
+	u = BuPut(t, s, n)
+	If u < 0 Then Exit Sub
+	If s = SD_SAXON Then
+		StFoeInit(u, ai)
+	Else
+		uGuest[u] = 1
+		uLv[u] = 1 + (stNo - 1) \ 4
+	End If
+	BuFaceFoe(u)
+End Sub
+
+' 借りている部隊が敵になる
+Sub StDefect()
+	Dim u As Long
+	For u = 0 To BU_LAST
+		If uHp[u] > 0 And uGuest[u] = 2 Then
+			uSide[u] = SD_SAXON
+			uGuest[u] = 0
+			uAi[u] = AI_ADV
+			uMor[u] = 90
+			uDone[u] = DN_END
+			If uType[u] = UT_CAV Then uType[u] = UT_RIDER
+			If uType[u] = UT_SPEAR Then uType[u] = UT_WARRIOR
+		End If
+	Next
+	BdLog("ドゥンガルスの兵が裏切った！")
+End Sub
+
+Sub StCharge()
+	Dim u As Long
+	For u = 0 To BU_LAST
+		If BuMate(u, SD_SAXON) <> 0 Then
+			If uAi[u] = AI_HOLD Or uAi[u] = AI_SLEEP Then uAi[u] = AI_ADV
+		End If
+	Next
+End Sub
+
+' 軍 s の手番の初めに起きること
+Sub StRunEvents(s As Long)
+	Dim i As Long, need As Long, came As Long
+	came = 0
+	For i = 0 To evN - 1
+		If evTurn[i] = stTurn Then
+			need = SD_BRITON
+			If evKind[i] = EV_SPAWN Then need = evA[i]
+			If need = s Then
+				Select Case evKind[i]
+					Case EV_SPAWN
+						StSpawn(evA[i], evB[i], evC[i], evD[i])
+						came = 1
+					Case EV_TALK
+						evTalk = evA[i]
+					Case EV_DEFECT
+						StDefect()
+					Case EV_CHARGE
+						StCharge()
+				End Select
+			End If
+		End If
+	Next
+	If came <> 0 Then
+		BdSfx(SE_HORN)
+		If s = SD_SAXON Then BdLog("敵の新手が現れた！") Else BdLog("援軍が来た！")
+	End If
+	BdCalcVis()
+	StBossTurn(s)
+End Sub
+
+' まだ来ていない敵の数
+Function StPending() As Long
+	Dim i As Long, n As Long
+	n = 0
+	For i = 0 To evN - 1
+		If evKind[i] = EV_SPAWN And evA[i] = SD_SAXON Then
+			If evTurn[i] > stTurn Then n = n + 1
+			If evTurn[i] = stTurn And stPhase = SD_BRITON Then n = n + 1
+		End If
+	Next
+	StPending = n
+End Function
+
+' 出口に着いた部隊を外へ出す
+Sub StLeave(u As Long)
+	If stExitN = 0 Or uHp[u] <= 0 Then Exit Sub
+	If StIsExit(uCell[u]) = 0 Then Exit Sub
+	If uSide[u] = SD_SAXON And uType[u] = UT_WAGON Then
+		stEscN = stEscN + 1
+		BdLog("荷車が街道を抜けてしまった！")
+		StRemove(u)
+	ElseIf uSide[u] = SD_BRITON And stGoal = GO_EXIT Then
+		stOutN = stOutN + 1
+		If uType[u] = UT_ARTHUR Then stOutArthur = 1
+		BdLogU(u, "は谷を抜けた")
+		StKeep(u)
+		StRemove(u)
+	End If
+End Sub
+
+Sub StRemove(u As Long)
+	If uCell[u] >= 0 Then bdUnitAt[uCell[u]] = -1
+	uHp[u] = 0
+	uCell[u] = -1
+End Sub
+
+Sub StEnd(w As Long, why As String)
+	If stWin <> 0 Then Exit Sub
+	stWin = w
+	stWhy = why
+End Sub
+
+' いつでも調べてよい勝ち負け
+Sub StJudge()
+	Dim foes As Long
+	If stWin <> 0 Then Exit Sub
+	StBossCheck()
+	If BuCountType(SD_BRITON, UT_ARTHUR) = 0 And stOutArthur = 0 Then
+		StEnd(2, "アーサーが倒れた")
+		Exit Sub
+	End If
+	foes = BuCount(SD_SAXON)
+	If foes = 0 And StPending() = 0 And stGoal <> GO_WAGON Then
+		StEnd(1, "敵をすべて退けた")
+	End If
+	Select Case stGoal
+		Case GO_ELIM
+			If foes <= stGoalN And StPending() = 0 Then StEnd(1, "敵は散り散りに逃げた")
+		Case GO_CHIEF
+			If BuCountType(SD_SAXON, UT_CHIEF) = 0 Then StEnd(1, "族長を討ち取った")
+		Case GO_WAGON
+			If stEscN > stEscMax Then
+				StEnd(2, "荷車に逃げられた")
+			ElseIf BuCountType(SD_SAXON, UT_WAGON) = 0 Then
+				If StPending() = 0 Then StEnd(1, "敵の補給を断った")
+			End If
+		Case GO_EXIT
+			If stOutArthur <> 0 And stOutN > stGoalN Then StEnd(1, "谷を脱出した")
+			If stOutArthur <> 0 And BuCount(SD_BRITON) = 0 Then StEnd(2, "多くの兵を谷に残してしまった")
+	End Select
+End Sub
+
+' サクソン軍の手番が終わったとき
+Sub StJudgeTurn()
+	Dim u As Long
+	StJudge()
+	If stWin <> 0 Then Exit Sub
+	If stHold >= 0 Then
+		u = bdUnitAt[stHold]
+		If u >= 0 Then
+			If uSide[u] = SD_SAXON And uRout[u] = 0 Then StEnd(2, "守るべき地を奪われた")
+		End If
+	End If
+	If stTurn < stLimit Then Exit Sub
+	If stGoal = GO_SURVIVE Then
+		StEnd(1, "最後まで守り抜いた")
+	Else
+		StEnd(2, "時が尽きた")
+	End If
+End Sub
+
+' 目標の文（1 行目と 2 行目）
+Function StGoalText() As String
+	Dim s As String
+	s = "敵をすべて倒す"
+	If stGoal = GO_ELIM And stGoalN > 0 Then s = "敵を残り " + BdNum(stGoalN) + " 部隊まで減らす"
+	If stGoal = GO_SURVIVE Then s = BdNum(stLimit) + " ターン守り抜く"
+	If stGoal = GO_CHIEF Then s = "族長を討つ"
+	If stGoal = GO_WAGON Then s = "荷車をすべて壊す"
+	If stGoal = GO_EXIT Then s = "アーサーとほか " + BdNum(stGoalN) + " 部隊以上が出口へ"
+	StGoalText = s
+End Function
+
+Function StLoseText() As String
+	Dim s As String
+	s = "アーサーが倒れる"
+	If stHold >= 0 Then s = s + "・旗のマスを奪われる"
+	If stGoal = GO_WAGON And stExitN > 0 Then s = s + "・荷車 " + BdNum(stEscMax + 1) + " 台に逃げられる"
+	If stGoal <> GO_SURVIVE Then s = s + "・" + BdNum(stLimit) + " ターンを過ぎる"
+	StLoseText = s
+End Function
