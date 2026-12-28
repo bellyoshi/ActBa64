@@ -1,0 +1,174 @@
+' ============================================================
+' LauncherForm.sbp - ランチャーの窓（要るものが足りないときだけ出る）
+' ============================================================
+
+Const LAUNCH_TITLE = "Viewer By 2nd Monitor ランチャー"
+Const LAUNCH_TIMER = 1
+
+Class LauncherForm
+    Inherits Form
+Private
+    VersionLabel As Label
+    ViewerLabel As Label
+    PdfiumLabel As Label
+    MonitorLabel As Label
+    HintLabel As Label
+    StartButton As Button
+    PdfiumButton As Button
+    pending As String           ' 起動したら開くファイル（引数で受けて、まだ起動できなかったもの）
+    getter As HANDLE            ' 動いている get_pdfium.ps1（0 なら動いていない）
+Public
+    Override Function WndProc(msg As DWord, wParam As WPARAM, lParam As LPARAM) As LRESULT
+        WndProc = 0
+        Select Case msg
+            Case WM_CREATE
+                DragAcceptFiles(Handle, TRUE)
+                UpdateState()
+            Case WM_ACTIVATE, WM_DISPLAYCHANGE
+                UpdateState()
+            Case WM_COMMAND
+                If HIWORD(wParam) = BN_CLICKED Then OnClick(lParam)
+            Case WM_DROPFILES
+                OnDrop(wParam As HANDLE)
+                Exit Function
+            Case WM_TIMER
+                CheckGetter()
+        End Select
+        WndProc = Super.WndProc(msg, wParam, lParam)
+    End Function
+
+    ' 要るものがそろって「起動」を押したときに開くファイル
+    Sub SetPending(files As String)
+        pending = files
+    End Sub
+
+Private
+    Override Sub InitializeComponent()
+        Left = 200 : Top = 200 : Width = 440 : Height = 270
+        Caption = LAUNCH_TITLE
+        Place(VersionLabel, 16, 14, 392, 18, AppVersionText())
+        Place(ViewerLabel, 16, 44, 392, 18, "")
+        Place(PdfiumLabel, 16, 66, 392, 18, "")
+        Place(MonitorLabel, 16, 88, 392, 18, "")
+        Place(StartButton, 16, 120, 120, 36, "起動")
+        Place(PdfiumButton, 144, 120, 140, 36, "PDFium を入手...")
+        Place(HintLabel, 16, 172, 392, 40, "")
+    End Sub
+
+    Sub Place(ByRef c As Control, x As Long, y As Long, w As Long, h As Long, s As String)
+        c.Left = x : c.Top = y : c.Width = w : c.Height = h
+        c.Caption = s
+        AddControl(c)
+    End Sub
+
+    ' ファイルとモニターを調べ直して、表示とボタンを合わせる
+    Sub UpdateState()
+        ViewerLabel.SetCaption("ビューアー: " + FileState(LAUNCH_VIEWER))
+        PdfiumLabel.SetCaption("PDFium: " + FileState(LAUNCH_PDFIUM))
+        MonitorLabel.SetCaption("モニター: " + MonitorState())
+        HintLabel.SetCaption(HintText())
+        StartButton.SetEnabled(LaunchReady())
+        PdfiumButton.SetEnabled(getter = 0 And LaunchHas(LAUNCH_PDFIUM) = 0 And LaunchHas(LAUNCH_GETTER))
+    End Sub
+
+    Function FileState(name As String) As String
+        If LaunchHas(name) Then FileState = name + " があります" Else FileState = name + " がありません"
+    End Function
+
+    Function MonitorState() As String
+        MonitorsLoad()
+        If g_monCount > 1 Then
+            MonitorState = Str$(g_monCount) + " 台"
+        Else
+            MonitorState = "1 台（スクリーンは普通の窓で出ます）"
+        End If
+    End Function
+
+    ' 次にすること
+    Function HintText() As String
+        If getter <> 0 Then
+            HintText = "PDFium をダウンロードしています..."
+        ElseIf LaunchHas(LAUNCH_VIEWER) = 0 Then
+            HintText = "project1.abp をビルドして、" + LAUNCH_VIEWER + " をランチャーと同じフォルダに置いてください。"
+        ElseIf LaunchHas(LAUNCH_PDFIUM) Then
+            HintText = "そろいました。「起動」を押してください。"
+        ElseIf LaunchHas(LAUNCH_GETTER) Then
+            HintText = "ビューアーには PDFium が要ります。「PDFium を入手...」を押してください。"
+        Else
+            HintText = "64bit の pdfium.dll を、ランチャーと同じフォルダに置いてください。"
+        End If
+    End Function
+
+    Sub OnClick(hCtl As LPARAM)
+        If hCtl = StartButton.Handle Then StartWith(pending)
+        If hCtl = PdfiumButton.Handle Then AskGetPdfium()
+    End Sub
+
+    ' ビューアーを起動して、ランチャーは閉じる
+    Sub StartWith(files As String)
+        If LaunchReady() = 0 Then UpdateState() : Exit Sub
+        If LaunchViewer(files) Then
+            PostMessage(Handle, WM_CLOSE, 0, 0)
+        Else
+            Warn(LAUNCH_VIEWER + " を起動できませんでした。")
+        End If
+    End Sub
+
+    ' 落とされたファイルを開いて起動する（開けない種類とフォルダは飛ばす）
+    Sub OnDrop(hDrop As HANDLE)
+        Dim i As Long, n As Long, full As Long, files As String, path As String
+        files = pending
+        n = DragQueryFileW(hDrop, &HFFFFFFFF, 0, 0)
+        For i = 0 To n - 1
+            path = DropPath(hDrop, i)
+            If CanOpen(path) Then
+                If LaunchAddFile(files, path) = 0 Then full = TRUE
+            End If
+        Next
+        DragFinish(hDrop)
+        If full Then Warn("ファイルが多すぎるので、入りきらないものは開きません。")
+        If files = "" Then
+            Warn("開けるファイルがありませんでした（PDF・画像・動画を落としてください）。")
+        ElseIf LaunchReady() Then
+            StartWith(files)
+        Else
+            pending = files         ' PDFium などがそろってから「起動」で開く
+        End If
+    End Sub
+
+    Function DropPath(hDrop As HANDLE, i As Long) As String
+        Dim buf As *Word
+        buf = calloc(VIEWER_WPATH * 2)
+        DragQueryFileW(hDrop, i, buf, VIEWER_WPATH)
+        DropPath = ViewerFromWide(buf)
+        free(buf)
+    End Function
+
+    ' 確かめてから get_pdfium.ps1 を起動し、終わるのをタイマーで待つ（置けたらビューアーを起動する）
+    Sub AskGetPdfium()
+        Dim s As String, h As HANDLE
+        s = "PDFium（約 3 MB）をダウンロードして、このフォルダに置きます。" + Chr$(13) + Chr$(10)
+        s = s + "取得元: github.com/bblanchon/pdfium-binaries（第三者の配布物）" + Chr$(13) + Chr$(10) + Chr$(13) + Chr$(10)
+        s = s + "ダウンロードしますか？"
+        If MessageBox(Handle, StrPtr(s), LAUNCH_TITLE, MB_YESNO Or MB_ICONQUESTION) <> IDYES Then Exit Sub
+        If LaunchGetPdfium(h) = 0 Then Warn("PowerShell を起動できませんでした。") : Exit Sub
+        getter = h
+        SetTimer(Handle, LAUNCH_TIMER, 300, 0)
+        UpdateState()
+    End Sub
+
+    Sub CheckGetter()
+        If getter = 0 Then Exit Sub
+        If WaitForSingleObject(getter, 0) <> 0 Then Exit Sub      ' 0 なら終わった
+        KillTimer(Handle, LAUNCH_TIMER)
+        CloseHandle(getter)
+        getter = 0
+        UpdateState()
+        If LaunchReady() Then StartWith(pending) : Exit Sub
+        If LaunchHas(LAUNCH_PDFIUM) = 0 Then Warn("PDFium を入手できませんでした。ネットワークを確かめてください。" + Chr$(13) + Chr$(10) + "くわしい理由は、PowerShell で " + LAUNCH_GETTER + " を実行すると出ます。")
+    End Sub
+
+    Sub Warn(s As String)
+        MessageBox(Handle, StrPtr(s), LAUNCH_TITLE, MB_OK Or MB_ICONWARNING)
+    End Sub
+End Class
