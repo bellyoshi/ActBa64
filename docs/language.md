@@ -8,6 +8,7 @@ ActiveBasic 互換の **サブセット** 仕様です。完全互換ではあ�
 | **actba64 -actba32** | 同じ `actba64.exe` | 32bit PE（PE32 / i386） |
 | **actba64 -linux** | 同じ `actba64.exe` | x86-64 Linux の ELF（[build.md](./build.md#linux-linux)） |
 | **actba64 -js** | 同じ `actba64.exe` | JavaScript（コンソールのプログラムだけ） |
+| **actba64 -wasm** | 同じ `actba64.exe` | WebAssembly を埋め込んだ JavaScript（`-js` と同じ範囲） |
 
 言語仕様は 1 本です。残る差分はポインタ / `String` / `HANDLE` の幅（8 vs 4）、呼び出し規則（Microsoft x64 vs stdcall）、PE 形式だけです。  
 ビルド手順は [build.md](./build.md)、ActiveBasic との差分は [different.md](./different.md) を参照。
@@ -97,10 +98,10 @@ b.abp
 ### 1.5 CLI
 
 ```text
-actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-X] [-debug] [-sjis] [-pN88] [-pAB2] [-o <out>]
+actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-sjis] [-pN88] [-pAB2] [-o <out>]
 ```
 
-`-o` は `.abp` では必須。`.pj` に `#OUTPUT_RELEASE` があれば省略でき、そのパスは `.pj` のあるディレクトリ基準になる。`-o` を付けたときはそちらが優先。`-actba32` は引数のどこでも可。省略時は PE32+。`-pN88` は N88-BASIC のソースとして読む（[§1.7](#pn88)。`.pj` には効かない）。`-pAB2` は ActiveBasic 2.62 のソースとして読む（[§1.8](#pab2)）。`-X` は使っていない（どこからも呼ばれない）関数・メソッドを exe に入れない。そこからしか呼ばない API も取り込まない。`AddressOf` で取った関数と `Virtual` の Override は残る。`-linux` では付けなくても常にこうなる。`-linux` は x86-64 Linux の ELF、`-js` は JavaScript を出す（[build.md](./build.md)）。`-debug` は `_DEBUG` を定義し、デバッグ情報 `.abdbg` を書く（[debugger.md](./debugger.md)）。`-sjis` は内部の文字列を Shift_JIS にし、無印の API を A 版にする（[unicode-api.md](./unicode-api.md#sjis)。`-linux` / `-js` とは使えない）。
+`-o` は `.abp` では必須。`.pj` に `#OUTPUT_RELEASE` があれば省略でき、そのパスは `.pj` のあるディレクトリ基準になる。`-o` を付けたときはそちらが優先。`-actba32` は引数のどこでも可。省略時は PE32+。`-pN88` は N88-BASIC のソースとして読む（[§1.7](#pn88)。`.pj` には効かない）。`-pAB2` は ActiveBasic 2.62 のソースとして読む（[§1.8](#pab2)）。`-X` は使っていない（どこからも呼ばれない）関数・メソッドを exe に入れない。そこからしか呼ばない API も取り込まない。`AddressOf` で取った関数と `Virtual` の Override は残る。`-linux` では付けなくても常にこうなる。`-linux` は x86-64 Linux の ELF、`-js` は JavaScript、`-wasm` は WebAssembly を埋め込んだ JavaScript を出す（[build.md](./build.md)）。`-debug` は `_DEBUG` を定義し、デバッグ情報 `.abdbg` を書く（[debugger.md](./debugger.md)）。`-sjis` は内部の文字列を Shift_JIS にし、無印の API を A 版にする（[unicode-api.md](./unicode-api.md#sjis)。`-linux` / `-js` とは使えない）。
 
 EXE のエントリは結合後ソースのトップレベル文です。終了は `ExitProcess(n)` または `End`（終了コード 0）。  
 DLL（`#MODULETYPE=1`）の入口は `DllMain` です（[§8.4](#84-dll-を出力する)）。  

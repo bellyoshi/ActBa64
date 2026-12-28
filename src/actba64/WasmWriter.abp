@@ -1,0 +1,167 @@
+' ===================================================
+'  WasmWriter - -wasm: IR を WebAssembly に写す
+' ===================================================
+'
+' 出すファイルは -js と同じ形の JavaScript 1 つ（node out.js で動く）。コードの部分だけが、
+' JS の関数の並びではなく base64 にした wasm になる。実行時ライブラリー（actba64_jsrt.js）・メモリーの並び・
+' 領域の切り分け（JsRegion）は -js と同じ物を使う。-js との違い:
+'   - 64 ビットのレジスターを i64 のまま扱う（-js は 32 ビット 2 つ）
+'   - 手続き（領域）は wasm の関数 1 つ。引数は 区分の番号・rsp・rcx・rdx・r8・r9、戻り値は rax。
+'     rbp・rax・フラグは関数の中の変数に置く
+'   - 呼び出しから戻ると rsp は呼ぶ前と同じなので、返さない（x64 と同じ決まり）
+'   - 飛び先になるラベルで領域を「区分」に分け、block を入れ子にして並べる。前への飛びは br で直に、
+'     後ろへの飛びは L に区分の番号を入れて loop の頭の br_table で振り分ける
+'   - 領域の途中から始まる呼び出し（GOSUB など）と、ほかの領域への飛びだけは、rbp と rax を
+'     大域変数で渡す（受ける側は g_waNeed = 1 の領域）
+'   - アドレスを取られないローカル変数は、-js と同じ条件で wasm の変数（i64）に置く
+'   - API は import した JS の関数を呼ぶ（引数は 32 ビットずつ。rax の上位はメモリーの 16 番地で返る）
+'   - 関数ポインターは CODEB + ラベル * 16 のまま。表（table）のラベル番目に関数を置く
+'
+' ソースの分け方（結合順）:
+'   WasmWriter  共有の変数とバイト列の書き出し
+'   WasmPlan    区分とローカル変数の計画
+'   WasmStmt    制御の命令（分岐・呼び出し・手続きの出入り）
+'   WasmOpMov   即値・レジスター間・スタック・メモリーの命令
+'   WasmOpAlu   演算の命令と WaEmitOp
+'   WasmImport  使う API の番号づけ
+'   WasmEmit    全体の出力（CompileIrToWasm）
+'
+' 命令は 16 進の文字列（WoX）で書く。関数の中の変数の番号:
+'   00 L（区分）/ 01 rsp / 02 rcx / 03 rdx / 04 r8 / 05 r9 / 06 rbp / 07 zf / 08 lt / 09 ltu / 0a rax / 0b 一時 / 0c.. ローカル変数
+' よく出る命令: 20 xx = 変数を読む、21 xx = 書く、22 xx = 書いて残す、41 = i32 の定数、42 = i64 の定数、
+'   a7 = 下位 32 ビット、ac / ad = 64 ビットへ広げる（符号あり / なし）、29 / 37 = 8 バイトの読み / 書き
+
+Const WA_SLOT0 = 12          ' ローカル変数の最初の番号
+Const WA_FIX_IMPORTS = 3     ' いつも import する関数（$.ov / $.bad / $.x0）の数
+
+Dim g_waSeg As *Long         ' ラベル → 領域の中の区分の番号
+Dim g_waUsed As *Byte        ' ラベル → 飛び先か呼び先なら 1
+Dim g_waNeed As *Byte        ' 領域 → 1 なら rbp と rax を大域変数から受け取る
+Dim g_waSlot As *Long        ' いまの領域の -オフセット / 8 → wasm の変数の番号（0 = 置かない）
+Dim g_waSlotN As Long        ' その上限
+Dim g_waNSeg As Long         ' いまの領域の区分の数
+Dim g_waCurSeg As Long       ' いま書いている区分
+Dim g_waLoop As Long         ' いまの領域に loop と br_table が要るなら 1
+Dim g_waImp As *Long         ' IAT の欄の番号 → import の番号 + 1
+Dim g_waImpOp As *Long       ' import の番号 → それを呼ぶ IR の命令の番号
+Dim g_waNImp As Long         ' API の import の数
+Dim g_waThunk As *Long       ' 領域の途中を指す関数ポインターの踏み台のラベル
+Dim g_waNThunk As Long
+
+' -wasm（TyIsJs も 1 にする）
+Dim g_TargetWasm As Long
+
+Sub TySetWasm(v As Long)
+    g_TargetWasm = v
+    TySetJs(v)
+End Sub
+
+Function TyIsWasm() As Long
+    TyIsWasm = g_TargetWasm
+End Function
+
+' --- バイト列（JsWriter の出力バッファーに書く） ---
+
+Function WaHexVal(c As Long) As Long
+    WaHexVal = c - 48
+    If c >= 97 Then WaHexVal = c - 87
+End Function
+
+' 16 進の文字列（小文字・空白なし）をバイト列にして書く
+Sub WoX(s As String)
+    Dim i As Long, p As *Byte
+    p = StrPtr(s)
+    For i = 0 To Len(s) - 2 Step 2
+        JoC(WaHexVal(p[i]) * 16 + WaHexVal(p[i + 1]))
+    Next
+End Sub
+
+' 符号なしの LEB128
+Sub WoU(v As Long)
+    Dim r As Long
+    r = v
+    While (r And &HFFFFFF80) <> 0
+        JoC((r And 127) Or 128)
+        r = (r >> 7) And &H1FFFFFF
+    Wend
+    JoC(r)
+End Sub
+
+' 残りの桁が、書いた桁 b の符号を広げただけか
+Function WaSlebEnd(lo As Long, hi As Long, b As Long) As Long
+    WaSlebEnd = 0
+    If lo = 0 And hi = 0 And (b And 64) = 0 Then WaSlebEnd = 1
+    If lo = -1 And hi = -1 And (b And 64) <> 0 Then WaSlebEnd = 1
+End Function
+
+' 符号付きの LEB128。値は 64 ビット（下位 lo・上位 hi）
+Sub WoS64(lo As Long, hi As Long)
+    Dim l As Long, h As Long, b As Long : l = lo : h = hi
+    Do
+        b = l And 127
+        l = ((l >> 7) And &H1FFFFFF) Or ((h And 127) << 25)
+        h = h >> 7
+        If WaSlebEnd(l, h, b) <> 0 Then JoC(b) : Exit Sub
+        JoC(b Or 128)
+    Loop
+End Sub
+
+' i32 の定数
+Sub WoI32(v As Long)
+    JoC(&H41)
+    WoS64(v, v >> 31)
+End Sub
+
+' i64 の定数（32 ビットの値の上位を 0 で広げる）
+Sub WoU64(v As Long)
+    JoC(&H42)
+    WoS64(v, 0)
+End Sub
+
+' i64 の定数（符号を広げる）
+Sub WoI64(v As Long)
+    JoC(&H42)
+    WoS64(v, v >> 31)
+End Sub
+
+' 命令・数・命令
+Sub WoXU(a As String, v As Long, b As String)
+    WoX(a)
+    WoU(v)
+    WoX(b)
+End Sub
+
+Sub WoXI(a As String, v As Long, b As String)
+    WoX(a)
+    WoI32(v)
+    WoX(b)
+End Sub
+
+' 名前（長さとバイト列）
+Sub WoName(s As *Byte)
+    Dim n As Long
+    n = 0
+    While s[n] <> 0
+        n = n + 1
+    Wend
+    WoU(n)
+    JoBytes(s, n)
+End Sub
+
+' 大きさの欄を 5 バイト空けて、その場所を返す（WoSizeEnd であとから埋める）
+Function WoSizeBegin() As Long
+    WoSizeBegin = g_joLen
+    WoX("8080808000")
+End Function
+
+' 5 バイトの LEB128 で埋める（長い書き方でもよい決まり）
+Sub WoSizeEnd(at As Long)
+    Dim i As Long, v As Long
+    If g_joFail <> 0 Then Exit Sub
+    v = g_joLen - at - 5
+    For i = 0 To 3
+        g_joBuf[at + i] = ((v And 127) Or 128) As Byte
+        v = v >> 7
+    Next
+    g_joBuf[at + 4] = v As Byte
+End Sub

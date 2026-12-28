@@ -1,6 +1,6 @@
 // ActBa64 プレイグラウンドのページ（index.html・page.js・data.js）を作る
 //
-//   node build.mjs <actba64 -js の出力（コンパイラー自身）> [出力フォルダー]
+//   node build.mjs <actba64 -wasm の出力（コンパイラー自身。-js でもよい）> [出力フォルダー]
 //   node build.mjs --serve <作ったフォルダー> [ポート]
 //
 // --serve は、実行中に Input へ打ち込めるようにするヘッダー（COOP / COEP）を付けて配る。

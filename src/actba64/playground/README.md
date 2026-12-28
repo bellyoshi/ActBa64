@@ -1,17 +1,17 @@
 # プレイグラウンド
 
-ブラウザーの中で ActBa64 のコンソールプログラムをコンパイルして動かすページです。`-js` で JavaScript にした ActBa64 自身を Worker で動かし、出てきた JavaScript を別の Worker で実行します。サーバーでの処理はありません。
+ブラウザーの中で ActBa64 のコンソールプログラムをコンパイルして動かすページです。`-wasm` で WebAssembly にした ActBa64 自身を Worker で動かし、出てきた JavaScript を別の Worker で実行します。サーバーでの処理はありません。
 
 ## 作り方
 
 Node が要ります。`src/actba64` で、このツリーからビルドした `actba64`（隣に今の `actba64_jsrt.js` と `Include` があるもの）を使います。
 
 ```
-actba64 actba64.pj -js -X -o actba64.js
+actba64 actba64.pj -wasm -X -o actba64.js
 node playground/build.mjs actba64.js playground/out
 ```
 
-`playground/out` に `index.html`（見た目）・`page.js`（動き）・`data.js`（コンパイラーと `Include`・サンプル。約 17 MB）ができます。`index.html` はそのままブラウザーで開けます。
+`playground/out` に `index.html`（見た目）・`page.js`（動き）・`data.js`（コンパイラーと `Include`・サンプル。約 6 MB）ができます。`index.html` はそのままブラウザーで開けます。
 
 ## Input
 
@@ -31,4 +31,4 @@ node playground/build.mjs actba64.js playground/out
 
 - コンソールだけです。窓・`#prompt`・グラフィックなどは `API not implemented` で止まります。
 - ファイルは仮想のもので、ページを閉じるまで残ります（次の実行でも読めます）。
-- コンパイルには数秒かかります。
+- コンパイルには 1 秒ほどかかります（開いて最初の 1 回は少し長くなります）。

@@ -1,5 +1,5 @@
 // ActBa64 プレイグラウンドの Worker。コンパイラー用とプログラム実行用の両方に使う
-// ページが「メモリーの設定 + このファイル + actba64 -js の出力」をつないで 1 つの Worker にする。
+// ページが「メモリーの設定 + このファイル + actba64 -js / -wasm の出力」をつないで 1 つの Worker にする。
 // （file:// では Worker の中からページの Blob を importScripts できないため）
 'use strict';
 var JSRT_NORUN = true, HOST_OVERRIDE;

@@ -1,10 +1,12 @@
 // ---- actba64_jsrt.js : actba64 -js の実行時ライブラリー ----
-// actba64 -js がこのファイルをそのまま出力の先頭近くに入れる。
+// actba64 -js / -wasm がこのファイルをそのまま出力の先頭近くに入れる。
 // メモリーは 1 つの ArrayBuffer。アドレス 0 から HEAPB までは大域変数と文字列、
 // HEAPB からヒープ、いちばん上の STKSIZE バイトがスタック。
 var MEMSIZE = typeof JSRT_MEM !== 'undefined' ? JSRT_MEM : 768 * 1024 * 1024;
 var STKSIZE = typeof JSRT_STACK !== 'undefined' ? JSRT_STACK : 64 * 1024 * 1024;
-var MEM = new ArrayBuffer(MEMSIZE);
+// -wasm の出力では、wasm の中からも同じメモリーを使う（大きさは 64 KB の倍数）
+var WMEM = typeof JSRT_WASM !== 'undefined' ? new WebAssembly.Memory({ initial: MEMSIZE / 65536, maximum: MEMSIZE / 65536 }) : null;
+var MEM = WMEM ? WMEM.buffer : new ArrayBuffer(MEMSIZE);
 var U8 = new Uint8Array(MEM);
 var I32 = new Int32Array(MEM);
 var STKTOP = MEMSIZE - 64;
@@ -163,6 +165,7 @@ function ucomisd(a, b) {
 
 // 関数ポインター
 function callp(addr) {
+  if (WMEM) { callpWasm(addr); return; }
   var lab = (addr - CODEB) / 16;
   var f = CT[lab];
   if (!f) throw new Error('actba64 -js: bad call target ' + addr);
@@ -657,5 +660,45 @@ var JSRT_MAIN = null;
 function start(main) {
   if (typeof JSRT_NORUN !== 'undefined' && JSRT_NORUN) { JSRT_MAIN = main; return; }
   run(main);
+}
+
+// ---- -wasm ----
+// レジスターは wasm の中では i64。JS の側（API の代わりの関数）には、今までどおり大域の cx・ch などで渡す
+var WTAB = null;
+function big(lo, hi) { return BigInt.asIntN(64, (BigInt(hi) << 32n) | BigInt(lo >>> 0)); }
+function setAx(v) { ax = Number(BigInt.asIntN(32, v)); ah = Number(BigInt.asIntN(32, v >> 32n)); }
+// JS から関数ポインターを呼ぶ。rsp は -js の手続きと同じく、戻ると 8 増える
+function callpWasm(addr) {
+  var lab = (addr - CODEB) / 16, f = lab >= 0 && lab < WTAB.length ? WTAB.get(lab) : null, s = sp;
+  if (!f) throw new Error('actba64 -wasm: bad call target ' + addr);
+  setAx(f(0, s, big(cx, ch), big(dx, dh), big(r8, r8h), big(r9, r9h)));
+  sp = s + 8;
+}
+// wasm から呼ぶ API。戻り値の上位は 16 番地に書く（wasm の側が読む）
+function wasmApi(dll, name) {
+  var f = null;
+  return function (cl, chh, dl, dhh, e, eh, n, nh, s) {
+    cx = cl; ch = chh; dx = dl; dh = dhh; r8 = e; r8h = eh; r9 = n; r9h = nh; sp = s;
+    if (f === null) f = api(dll, name);
+    f();
+    I32[4] = ah;
+    return ax;
+  };
+}
+function wasmBytes(b64) {
+  var s = atob(b64), b = new Uint8Array(s.length);
+  for (var i = 0; i < s.length; i++) b[i] = s.charCodeAt(i);
+  return b;
+}
+function startWasm(b64) {
+  var mod = new WebAssembly.Module(wasmBytes(b64)), imp = {};
+  WebAssembly.Module.imports(mod).forEach(function (m) {
+    if (!imp[m.module]) imp[m.module] = {};
+    if (m.module !== '$') imp[m.module][m.name] = wasmApi(m.module, m.name);
+  });
+  imp.$ = { ov: stkovf, bad: bad, x0: function () { return x0; }, mem: WMEM, top: STKTOP, lim: SPLIM };
+  var ex = new WebAssembly.Instance(mod, imp).exports;
+  WTAB = ex.tab;
+  start(function () { ex.main(0, sp, 0n, 0n, 0n, 0n); });
 }
 // ---- ここまで actba64_jsrt.js ----

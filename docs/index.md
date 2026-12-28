@@ -61,7 +61,7 @@ CallBack.wbpとMakeWindow.wbpをProjectEditorが書き換えます。これら�
 |---|---|
 | [book/ActiveBasic.md](./book/ActiveBasic.md) | ActiveBasic の来歴と入手先 |
 | [book/ActiveBasicで作られたソフト.md](./book/ActiveBasicで作られたソフト.md) | ActiveBasic 製ソフトのリンク集 |
-| [playground](../src/actba64/playground/README.md) | ブラウザーの中でコンパイルして動かすページ（`-js`）の作り方 |
+| [playground](../src/actba64/playground/README.md) | ブラウザーの中でコンパイルして動かすページ（`-js` / `-wasm`）の作り方 |
 | [notes/abassembler-const-limit.md](./notes/abassembler-const-limit.md) | abassembler の `too many Const` 失敗と対処の記録 |
 
 ## ソース側の関連文書

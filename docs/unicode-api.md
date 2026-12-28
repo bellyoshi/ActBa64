@@ -29,7 +29,7 @@ actba64 prog.abp -sjis -o prog.exe
 - CP932 に無い文字（絵文字など）がリテラルにあると警告を出し、`?` か形の似た文字になります。
 - CP932 に重複して入っている文字（NEC 選定 IBM 拡張文字など）は、Windows の決まりの 1 つのコードにそろうので、Shift_JIS のソースと違うバイトになることがあります。
 - A 版の API はシステムの ANSI コードページで文字列を読みます。日本語の Windows（CP932）で使ってください。
-- `-pN88` / `-pAB2` / `-actba32` / `-debug` と一緒に使えます。`-linux` / `-js` とは使えません。
+- `-pN88` / `-pAB2` / `-actba32` / `-debug` と一緒に使えます。`-linux` / `-js` / `-wasm` とは使えません。
 - `#n88basic` の窓だけは Unicode の窓のままで、入力した文字を CP932 にして渡します。
 
 無印の API と A 版の対応は `Include\default\SjisApi.sbp` にあります。`default.idx` が `_SJIS` を見て、下のラッパーの代わりにこれを読みます。無印の API のラッパーを足すときは、この表にも A 版の行を足してください。

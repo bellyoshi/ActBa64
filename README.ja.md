@@ -37,7 +37,7 @@ ActBa64 は非公式のプロジェクトであり、ActiveBasic の開発元で
 | `help\` | F1 で開く HTML リファレンス |
 | `templates\` | 新しい DirectX 11 プロジェクトの雛形 |
 | `actba_lang_ja.csv` | コンパイラのメッセージの日本語訳（消すと英語になります） |
-| `actba64_jsrt.js` | `-js` が出力に埋め込む実行時ライブラリー |
+| `actba64_jsrt.js` | `-js` / `-wasm` が出力に埋め込む実行時ライブラリー |
 | `ProjectEditor_lang_*.csv`、`keywords.txt`、`setting.ini` | 表示言語、色分けするキーワード、設定 |
 
 ## はじめかた
@@ -60,7 +60,7 @@ actba64 hello.abp -linux -o hello           # x86-64 Linux ELF
 ### コマンドライン
 
 ```text
-actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-X] [-debug] [-sjis] [-pN88] [-pAB2] [-o <out>]
+actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-sjis] [-pN88] [-pAB2] [-o <out>]
 ```
 
 | オプション | 意味 |
@@ -69,6 +69,7 @@ actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-X] [-debug] [-sjis] [-pN88] [-
 | `-actba32` | 64bit の代わりに 32bit の PE を出す |
 | `-linux` | x86-64 Linux の ELF を出す |
 | `-js` | JavaScript を出す（コンソールのプログラムだけ。Node で動かすか、[プレイグラウンド](src/actba64/playground/README.md)で使う） |
+| `-wasm` | `-js` と同じ形の `.js` を、WebAssembly を埋め込んで出す（速い） |
 | `-X` | 呼ばれない関数・メソッドと、そこからしか使わない API を exe に入れない（Hello World 64bit: 157KB → 10KB）。`-linux` では付けなくても常にこうなる |
 | `-debug` | `_DEBUG` を定義し、デバッグ情報 `.abdbg` を書く |
 | `-sjis` | 文字列を Shift_JIS にし、無印の API を AB4 と同じく A 版にする（Windows の出力だけ。[文字コードと API](docs/unicode-api.md#sjis)） |

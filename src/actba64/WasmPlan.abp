@@ -1,0 +1,177 @@
+' ===================================================
+'  WasmPlan - -wasm: 区分（飛び先のラベルで分けた、領域の中の部分）と、
+'   ローカル変数を wasm の変数に置く計画（WasmWriter.abp の説明を参照）
+' ===================================================
+
+Function WaPlanAlloc() As Long
+    WaPlanAlloc = 0
+    g_waSeg = calloc(BytesN(g_jsNLab + 1, SizeOf(Long)))
+    g_waUsed = calloc(g_jsNLab + 1)
+    g_waNeed = calloc(g_jsNReg + 1)
+    g_waThunk = calloc(BytesN(g_jsNLab + 1, SizeOf(Long)))
+    g_waNThunk = 0 : g_waSlot = NULL
+    If g_waSeg = NULL Or g_waUsed = NULL Or g_waNeed = NULL Or g_waThunk = NULL Then Exit Function
+    WaPlanAlloc = 1
+End Function
+
+Sub WaPlanFree()
+    free(g_waSeg)
+    free(g_waUsed)
+    free(g_waNeed)
+    free(g_waThunk)
+End Sub
+
+' ラベルを使う命令か（arg1 がラベル）
+Function WaIsLabRef(opv As Long) As Long
+    WaIsLabRef = JsIsJump(opv)
+    If opv = OP_CALL_LAB Or opv = OP_LEA_RAX_LAB Then WaIsLabRef = 1
+End Function
+
+Sub WaMarkUsed(ops As *IrOp, n As Long)
+    Dim i As Long, lab As Long
+    For i = 0 To n - 1
+        If WaIsLabRef(ops[i].op) <> 0 Then
+            lab = ops[i].arg1
+            If JsLabReg(lab) >= 0 Then g_waUsed[lab] = 1
+        End If
+    Next
+End Sub
+
+' ラベルの区分。使うラベルで、いまの区分にもう命令があれば（dirty = 1）、次の区分にする
+Sub WaSegLabel(lab As Long, ByRef cur As Long, ByRef dirty As Long)
+    If g_waUsed[lab] <> 0 Then cur = cur + dirty : dirty = 0
+    g_waSeg[lab] = cur
+End Sub
+
+' 領域 r のラベルに区分の番号を付ける
+Sub WaSegRegion(ops As *IrOp, r As Long)
+    Dim i As Long, cur As Long, dirty As Long
+    cur = 0 : dirty = 0
+    For i = g_jsRegStart[r] To g_jsRegStart[r + 1] - 1
+        If ops[i].op = OP_LABEL Then WaSegLabel(ops[i].arg1, cur, dirty)
+        If JsIsMark(ops[i].op) = 0 Then dirty = 1
+    Next
+End Sub
+
+' 領域の途中から始まりうるか
+Sub WaMarkNeed(r As Long)
+    If g_jsRegBad[r] <> 0 Or g_jsRegEnter[r] < 0 Then g_waNeed[r] = 1
+End Sub
+
+' 関数ポインターが領域の途中を指すなら、踏み台を 1 つ覚える
+Sub WaNoteThunk(lab As Long)
+    Dim i As Long
+    If JsLabReg(lab) < 0 Then Exit Sub
+    If g_waSeg[lab] = 0 Then Exit Sub
+    For i = 0 To g_waNThunk - 1
+        If g_waThunk[i] = lab Then Exit Sub
+    Next
+    g_waThunk[g_waNThunk] = lab
+    g_waNThunk = g_waNThunk + 1
+End Sub
+
+' 戻り値 : いつも 1
+Function WaFindThunks(ops As *IrOp, n As Long) As Long
+    Dim i As Long
+    WaFindThunks = 1
+    For i = 0 To n - 1
+        If ops[i].op = OP_LEA_RAX_LAB Then WaNoteThunk(ops[i].arg1)
+    Next
+End Function
+
+' 戻り値 1 : 正常
+Function WaPlanAll(list As *IrList) As Long
+    Dim r As Long
+    WaPlanAll = 0
+    If WaPlanAlloc() = 0 Then Exit Function
+    WaMarkUsed(list->ops, list->count)
+    For r = 0 To g_jsNReg - 1
+        WaSegRegion(list->ops, r) : WaMarkNeed(r)
+    Next
+    WaPlanAll = WaFindThunks(list->ops, list->count)
+End Function
+
+' --- いまの領域 ---
+
+' 領域 r の区分 cur から lab へ飛ぶのは後ろ向きか
+Function WaIsBack(lab As Long, r As Long, cur As Long) As Long
+    WaIsBack = 0
+    If JsLabReg(lab) <> r Then Exit Function
+    If g_waSeg[lab] <= cur Then WaIsBack = 1
+End Function
+
+' 後ろへの飛びがあるか
+Function WaHasBack(ops As *IrOp, r As Long) As Long
+    Dim i As Long, cur As Long
+    WaHasBack = 0
+    cur = 0
+    For i = g_jsRegStart[r] To g_jsRegStart[r + 1] - 1
+        If ops[i].op = OP_LABEL Then cur = g_waSeg[ops[i].arg1]
+        If JsIsJump(ops[i].op) <> 0 Then WaHasBack = WaHasBack Or WaIsBack(ops[i].arg1, r, cur)
+    Next
+End Function
+
+' 区分の数
+Function WaSegCount(ops As *IrOp, r As Long) As Long
+    Dim i As Long
+    WaSegCount = 1
+    For i = g_jsRegStart[r] To g_jsRegStart[r + 1] - 1
+        If ops[i].op = OP_LABEL Then WaSegCount = g_waSeg[ops[i].arg1] + 1
+    Next
+End Function
+
+' 8 の倍数でない場所のローカル変数があれば置かない（1 つの変数に 8 バイトを丸ごと入れるため）
+Sub WaPlanAligned(ops As *IrOp, r As Long)
+    Dim i As Long
+    For i = g_jsRegStart[r] To g_jsRegStart[r + 1] - 1
+        If JsIsLocOp(ops[i].op) <> 0 And (ops[i].arg1 And 7) <> 0 Then g_jsPromo = 0
+    Next
+End Sub
+
+' 使う場所に順に番号を付ける。戻り値 : wasm の変数の数
+Function WaNumberSlots(used As *Byte) As Long
+    Dim k As Long, n As Long
+    n = 0
+    For k = 1 To g_waSlotN
+        If used[k * 2] <> 0 And 8 - k * 8 <= g_jsMinLea Then g_waSlot[k] = WA_SLOT0 + n : n = n + 1
+    Next
+    WaNumberSlots = n
+End Function
+
+Function WaPlanSlotsIn(ops As *IrOp, r As Long, used As *Byte, n As Long) As Long
+    WaPlanSlotsIn = 0
+    JsPlanScan(ops, r, used, n)
+    WaPlanAligned(ops, r)
+    If g_jsPromo = 0 Then Exit Function
+    g_waSlot = calloc(BytesN(n \ 2 + 1, SizeOf(Long)))
+    If g_waSlot = NULL Then Exit Function
+    g_waSlotN = n \ 2
+    WaPlanSlotsIn = WaNumberSlots(used)
+End Function
+
+' 領域 r のローカル変数を wasm の変数に置く計画。戻り値 : wasm の変数の数
+Function WaPlanSlots(ops As *IrOp, r As Long) As Long
+    Dim n As Long, used As *Byte
+    WaPlanSlots = 0 : g_waSlotN = 0
+    n = JsPlanStart(ops, r)
+    If n = 0 Then Exit Function
+    used = calloc(n + 2)
+    If used = NULL Then Exit Function
+    WaPlanSlots = WaPlanSlotsIn(ops, r, used, n)
+    free(used)
+End Function
+
+Sub WaFreeSlots()
+    If g_waSlot <> NULL Then free(g_waSlot)
+    g_waSlot = NULL
+    g_waSlotN = 0
+End Sub
+
+' [rbp + d] を置いた wasm の変数の番号（0 = メモリーにある）
+Function WaSlotOf(d As Long) As Long
+    Dim k As Long
+    WaSlotOf = 0
+    If d >= 0 Or (d And 7) <> 0 Then Exit Function
+    k = (0 - d) \ 8
+    If k <= g_waSlotN Then WaSlotOf = g_waSlot[k]
+End Function
