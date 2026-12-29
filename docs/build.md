@@ -157,7 +157,8 @@ actba64 <src.abp|.pj> [-actba32] [-linux] [-mac] [-mac-arm64] [-js] [-wasm] [-X]
 3. stage2 で自分をビルドした stage3 が stage2 とバイト単位で一致すること（自己ホストの固定点）
 4. stage2 で `rc.exe`・ProjectEditor・ProjectCmd・`abdbg.exe` を作り `release\` に揃える（`release_build.ps1 -SkipSelfHost`。ProjectEditor を起動するテストがある）
 5. ユニットテスト（`src/unittest` と `src/dbgtest`）と、stage2 での統合テスト（64bit と `-Actba32`。CI の機械は遅いので 1 本 20 秒まで）
-6. デバッガーのテスト（`src\abdbg\run_test.ps1`。64bit と `-Actba32`）
+6. 大きなソース（`tools/test_big_source.py`。33 万行と、合計 1 MB を超える文字列リテラル。64bit と `-actba32`）
+7. デバッガーのテスト（`src\abdbg\run_test.ps1`。64bit と `-Actba32`）
 
 `-linux` の出力の実行（WSL）は CI では回さない。手元の `.\check.ps1 integration` で確かめる。GC の領域の配置など、コンパイラが出すコードとリリースのコンパイラの食い違いでブートストラップが通らなくなったら、`BOOTSTRAP_TAG` を新しいリリースに上げる（`ci.yml` と `release.yml` の両方）。
 

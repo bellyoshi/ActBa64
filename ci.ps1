@@ -95,6 +95,12 @@ Invoke-Step "integration tests (-actba32)" {
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Cc "run_test2.ps1") stage2 -Actba32 -TimeoutSec 20
 }
 
+Invoke-Step "big sources (64bit and -actba32)" {
+    $big = Join-Path $Root "tools\test_big_source.py"
+    & python $big
+    if ($LASTEXITCODE -eq 0) { & python $big (Join-Path $Bin "stage2\actba64.exe") -actba32 }
+}
+
 Invoke-Step "debugger tests (abdbg)" {
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root "src\abdbg\run_test.ps1")
 }
