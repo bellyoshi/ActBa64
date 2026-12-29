@@ -1,8 +1,8 @@
 # ActBa64 ドキュメント
 
-ActBa64 は、ActiveBasic のソース資産を今の環境で動かし、さらに Linux やブラウザーにも広げる、ActiveBasic 製の自己ホスト開発環境です。
+ActBa64 は、ActiveBasic のソース資産を今の環境で動かし、さらに Linux・Mac・ブラウザーにも広げる、ActiveBasic 製の自己ホスト開発環境です。
 
-中心にあるのは、ActiveBasic（4.20 / 4.24）の言語の大部分をコンパイルするコンパイラです。64bit / 32bit の Windows exe のほか、Linux の ELF、JavaScript、WebAssembly を出力します（JavaScript と WebAssembly はコンソールのプログラムが対象です）。エディタ・デバッガー・リソースコンパイラもそろっていて、どれも ActiveBasic で書かれています。
+中心にあるのは、ActiveBasic（4.20 / 4.24）の言語の大部分をコンパイルするコンパイラです。64bit / 32bit の Windows exe のほか、Linux の ELF、Mac の Mach-O（作りかけ）、JavaScript、WebAssembly を出力します（Mac・JavaScript・WebAssembly はコンソールのプログラムが対象です）。エディタ・デバッガー・リソースコンパイラもそろっていて、どれも ActiveBasic で書かれています。
 
 「ActiveBasic で ActiveBasic もどきを作ったらどうなるか？」という実験から始まり、今では自分自身・リソースコンパイラ・専用エディタをすべて自分でコンパイルできるツールチェーンになりました。
 

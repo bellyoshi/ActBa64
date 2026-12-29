@@ -2,9 +2,9 @@
 
 日本語 | [English](README.md)
 
-ActBa64 は、ActiveBasic のソース資産を今の環境で動かし、さらに Linux やブラウザーにも広げる、ActiveBasic 製の自己ホスト開発環境です。
+ActBa64 は、ActiveBasic のソース資産を今の環境で動かし、さらに Linux・Mac・ブラウザーにも広げる、ActiveBasic 製の自己ホスト開発環境です。
 
-中心にあるのは、ActiveBasic（4.20 / 4.24）の言語の大部分をコンパイルするコンパイラです。64bit / 32bit の Windows exe のほか、Linux の ELF、JavaScript、WebAssembly を出力します（JavaScript と WebAssembly はコンソールのプログラムが対象です）。エディタ・デバッガー・リソースコンパイラもそろっていて、どれも ActiveBasic で書かれています。
+中心にあるのは、ActiveBasic（4.20 / 4.24）の言語の大部分をコンパイルするコンパイラです。64bit / 32bit の Windows exe のほか、Linux の ELF、Mac の Mach-O（作りかけ）、JavaScript、WebAssembly を出力します（Mac・JavaScript・WebAssembly はコンソールのプログラムが対象です）。エディタ・デバッガー・リソースコンパイラもそろっていて、どれも ActiveBasic で書かれています。
 
 「ActiveBasic で ActiveBasic もどきを作ったらどうなるか？」という実験から始まり、今では自分自身・リソースコンパイラ・専用エディタをすべて自分でコンパイルできるツールチェーンになりました。
 
@@ -14,7 +14,7 @@ ActBa64 は非公式のプロジェクトであり、ActiveBasic の開発元で
 
 ## 特徴
 
-- **1 本のコンパイラで複数の出力。** `actba64.exe` は既定で 64bit の Windows PE（PE32+）を、`-actba32` で 32bit の PE（PE32）を、`-linux` で x86-64 Linux の ELF を出します。字句解析・構文解析・AST・中間表現は共通で、違うのはコード生成とファイル形式だけです。`-js` と `-wasm` を付けると、コンソールのプログラムを JavaScript / WebAssembly で出します。
+- **1 本のコンパイラで複数の出力。** `actba64.exe` は既定で 64bit の Windows PE（PE32+）を、`-actba32` で 32bit の PE（PE32）を、`-linux` で x86-64 Linux の ELF を出します。字句解析・構文解析・AST・中間表現は共通で、違うのはコード生成とファイル形式だけです。`-mac`（x86-64）と `-mac-arm64`（Apple シリコン）は macOS の Mach-O を出します（作りかけ）。`-js` と `-wasm` を付けると、コンソールのプログラムを JavaScript / WebAssembly で出します。
 - **セルフホスト。** コンパイラは自分自身をコンパイルし、stage1 と stage2 はバイト単位で一致します。Linux 版のコンパイラも自分自身を再現し、Windows 版と同じ PE を出します。
 - **Windows の GUI プログラム。** Win32 API の宣言、ウィンドウクラス、メニュー、ダイアログ、コモンダイアログ、コモンコントロールが使えます。文字列は内部で UTF-8 とし、API に渡すところで UTF-16 に変えるので、日本語が文字化けしません。Shift-JIS のソースもそのまま読めます。
 - **言語機能。** クラス（`New` / `Delete`、継承、`Super`、`Virtual`、`Private` / `Protected`）、`Type`、`Enum`、関数ポインタ、`Const` マクロ、IEEE Double の数学関数、ファイル I/O（`Open`、`Input #`、`Print #`、`Field`、`Get #`、`Put #`）、`Print Using`、条件付きコンパイルなど。
@@ -72,7 +72,7 @@ actba64 hello.abp -linux -o hello           # x86-64 Linux ELF
 ### コマンドライン
 
 ```text
-actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-sjis] [-pN88] [-pAB2] [-o <out>]
+actba64 <src.abp|.pj> [-actba32] [-linux] [-mac] [-mac-arm64] [-js] [-wasm] [-X] [-debug] [-sjis] [-pN88] [-pAB2] [-o <out>]
 ```
 
 | オプション | 意味 |
@@ -80,6 +80,8 @@ actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-sjis] [-
 | `-o <out>` | 出力先。`.abp` では必須です。`.pj` に `#OUTPUT_RELEASE` があれば省略でき、そのパスは `.pj` のあるフォルダが基準です |
 | `-actba32` | 64bit の代わりに 32bit の PE を出す |
 | `-linux` | x86-64 Linux の ELF を出す |
+| `-mac` | x86-64 macOS の Mach-O を出す（作りかけ。Apple シリコンの Mac では Rosetta 2 が要る） |
+| `-mac-arm64` | Apple シリコン用の arm64 の Mach-O を出す（作りかけ） |
 | `-js` | JavaScript を出す（コンソールのプログラムだけ。Node で動かすか、[プレイグラウンド](src/actba64/playground/README.md)で使う） |
 | `-wasm` | `-js` と同じ形の `.js` を、WebAssembly を埋め込んで出す（速い） |
 | `-X` | 呼ばれない関数・メソッドと、そこからしか使わない API を exe に入れない（Hello World 64bit: 157KB → 10KB）。`-linux` では付けなくても常にこうなる |
