@@ -44,6 +44,14 @@ ActBa64 は非公式のプロジェクトであり、ActiveBasic の開発元で
 | `actba64_jsrt.js` | `-js` / `-wasm` が出力に埋め込む実行時ライブラリー |
 | `ProjectEditor_lang_*.csv`、`keywords.txt`、`setting.ini` | 表示言語、色分けするキーワード、設定 |
 
+### 青い画面（SmartScreen）が出たら
+
+はじめて開くと「Windows によって PC が保護されました」という青い画面が出ることがあります。ActBa64 の exe にまだ署名が無いためで、ウイルスが見つかったという意味ではありません。「詳細情報」→「実行」で開けます。「実行」を押すのは、上の Releases などから自分で取ってきたものだけにしてください。
+
+zip を展開する前に、右クリック →「プロパティ」→「許可する」にチェックを入れておくと、この画面は普通は出ません。
+
+画像つきの説明: [亀でもわかる ActBa64 初心者講座 Vol2](https://yoshiby2nd.netlify.app/kame/step02/)
+
 ## はじめかた
 
 `hello.abp`:
