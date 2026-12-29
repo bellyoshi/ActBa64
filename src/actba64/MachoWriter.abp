@@ -1,11 +1,10 @@
 ' ===================================================
-'  MachoWriter - -mac: .text / .data / .idata を PE と同じ RVA で Mach-O（x86-64）に置く
+'  MachoWriter - -mac / -mac-arm64: .text / .data / .idata を PE と同じ RVA で Mach-O に置く
 '   アドレスは MO_BASE（&H1_0000_0000）+ RVA。配置は ELF と同じ ElfLayout を使う
 '   __PAGEZERO / __TEXT（ヘッダと .text）/ __BSS（.data。ファイルに持たない）/ __DATA（.idata）/ __LINKEDIT
-'   libSystem を動的リンクし、入口は LC_MAIN（MacStub の _start）。x86-64 なので署名は付けない
+'   libSystem を動的リンクし、入口は LC_MAIN（MacStub の _start）。arm64 のときだけ終わりに署名（MachoSign）を付ける
 ' ===================================================
 
-Const MO_PAGE = &H1000
 Const MO_CMDS_AT = 32
 Const MO_LINK_FIXED = 4096
 Const MO_LINK_PER = 200
@@ -15,6 +14,8 @@ Type MachoOut
     lk As MachoLink
     linkRva As DWord
     linkOff As DWord
+    signOff As DWord
+    signSize As DWord
     cmds As Long
 End Type
 
@@ -23,14 +24,42 @@ Sub MoMeasure(mo As *MachoOut)
     t = mo->lay.idataRva
     t = t + mo->lay.idataVirt
     mo->linkRva = t
-    mo->linkOff = AlignUp(ElfIdataEnd(VarPtr(mo->lay)), MO_PAGE)
+    mo->linkOff = AlignUp(ElfIdataEnd(VarPtr(mo->lay)), TySectAlign())
 End Sub
 
 Function MoFileSize(mo As *MachoOut) As DWord
     Dim t As DWord
+    t = mo->signOff
+    t = t + mo->signSize
+    MoFileSize = t
+End Function
+
+' __LINKEDIT（表と、その後ろの署名）の大きさ
+Function MoLinkSize(mo As *MachoOut) As DWord
+    MoLinkSize = MoFileSize(mo) - mo->linkOff
+End Function
+
+' 表の大きさが決まった後。署名は 16 の倍数の位置から（表はその大きさに揃えてある）
+Sub MoMeasureSign(mo As *MachoOut)
+    Dim t As DWord
     t = mo->linkOff
     t = t + mo->lk.size
-    MoFileSize = t
+    mo->signOff = t
+    mo->signSize = 0
+    If TyIsArm64() <> 0 Then mo->signSize = MoSignSize(t)
+End Sub
+
+' LC_CODE_SIGNATURE
+Sub MoSignCmd(cb As *CodeBuffer, mo As *MachoOut)
+    If mo->signSize = 0 Then Exit Sub
+    MoCmd(cb, mo, &H1D, 16)
+    EmitDword(cb, mo->signOff)
+    EmitDword(cb, mo->signSize)
+End Sub
+
+' __TEXT の大きさ（ヘッダと .text）
+Function MoTextSize(mo As *MachoOut) As DWord
+    MoTextSize = AlignUp(mo->lay.textEnd, TySectAlign())
 End Function
 
 ' 16 バイトの名前
@@ -81,7 +110,7 @@ Sub MoSeg(cb As *CodeBuffer, mo As *MachoOut, name As String, rva As DWord, vsiz
     MoCmd(cb, mo, &H19, 72 + 80 * nsect)
     MoName16(cb, name)
     MoVa(cb, rva)
-    MoQ(cb, AlignUp(vsize, MO_PAGE))
+    MoQ(cb, AlignUp(vsize, TySectAlign()))
     MoQ(cb, off)
     MoQ(cb, fsize)
     MoSegTail(cb, prot, nsect)
@@ -102,7 +131,7 @@ End Sub
 
 Sub MoSegText(cb As *CodeBuffer, mo As *MachoOut)
     Dim n As DWord
-    n = AlignUp(mo->lay.textEnd, MO_PAGE)
+    n = MoTextSize(mo)
     MoSeg(cb, mo, "__TEXT", 0, n, 0, n, 5, 1)
     MoSect(cb, "__text", "__TEXT", TEXT_RVA, mo->lay.textEnd - TEXT_RVA, TEXT_RVA, &H80000400)
 End Sub
@@ -114,7 +143,7 @@ Sub MoSegData(cb As *CodeBuffer, mo As *MachoOut)
     MoSect(cb, "__bss", "__BSS", mo->lay.dataRva, mo->lay.dataVirt, 0, 1)
     MoSeg(cb, mo, "__DATA", mo->lay.idataRva, mo->lay.idataVirt, off, mo->linkOff - off, 3, 1)
     MoSect(cb, "__data", "__DATA", mo->lay.idataRva, mo->lay.idataSize, off, 0)
-    MoSeg(cb, mo, "__LINKEDIT", mo->linkRva, mo->lk.size, mo->linkOff, mo->lk.size, 1, 0)
+    MoSeg(cb, mo, "__LINKEDIT", mo->linkRva, MoLinkSize(mo), mo->linkOff, MoLinkSize(mo), 1, 0)
 End Sub
 
 ' LC_DYLD_INFO_ONLY: rebase と bind だけ
@@ -205,11 +234,16 @@ Sub MoDylibs(cb As *CodeBuffer, mo As *MachoOut, builder As *ImportBuilder)
     Next
 End Sub
 
-' mach_header_64。flags は NOUNDEFS | DYLDLINK | TWOLEVEL | PIE
+' mach_header_64。cputype / cpusubtype は x86-64 / ALL か arm64 / ALL。flags は NOUNDEFS | DYLDLINK | TWOLEVEL | PIE
 Sub MoHead(cb As *CodeBuffer)
     EmitDword(cb, &HFEEDFACF)
-    EmitDword(cb, &H01000007)
-    EmitDword(cb, 3)
+    If TyIsArm64() <> 0 Then
+        EmitDword(cb, &H0100000C)
+        EmitDword(cb, 0)
+    Else
+        EmitDword(cb, &H01000007)
+        EmitDword(cb, 3)
+    End If
     EmitDword(cb, 2)
     EmitDword(cb, 0)
     EmitDword(cb, 0)
@@ -234,6 +268,7 @@ Function MoPutHeaders(outBuf As *Byte, mo As *MachoOut, builder As *ImportBuilde
     MoUuid(VarPtr(cb), mo, code, n)
     MoEntry(VarPtr(cb), mo)
     MoDylibs(VarPtr(cb), mo, builder)
+    MoSignCmd(VarPtr(cb), mo)
     PutDword(outBuf, 16, mo->cmds)
     PutDword(outBuf, 20, cb.size - MO_CMDS_AT)
     MoPutHeaders = 1
@@ -254,6 +289,7 @@ Function MoMakeLink(cb As *CodeBuffer, mo As *MachoOut, builder As *ImportBuilde
     cb->buf = calloc(cb->capacity)
     If cb->buf = NULL Then Exit Function
     MoBuildLink(cb, VarPtr(mo->lk), builder, mo->lay.idataRva)
+    MoMeasureSign(mo)
     MoMakeLink = 1
 End Function
 
@@ -261,6 +297,7 @@ Function MoFlush(outPath As *Byte, outBuf As *Byte, mo As *MachoOut, lk As *Byte
     MemCopyAt(outBuf, TEXT_RVA, code, n)
     MemCopyAt(outBuf, ElfIdataOff(VarPtr(mo->lay)), idataBuf, mo->lay.idataSize)
     MemCopyAt(outBuf, mo->linkOff, lk, mo->lk.size)
+    If mo->signSize <> 0 Then MoSign(outBuf, mo->signOff, MoTextSize(mo))
     MoFlush = WriteAll(outPath, outBuf, MoFileSize(mo))
 #ifdef _LINUX
     ' Linux / mac で動くコンパイラだけ: そのまま実行できるようにする

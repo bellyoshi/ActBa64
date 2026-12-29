@@ -1,0 +1,207 @@
+' ===================================================
+'  MachoSign - ad-hoc の署名（-mac-arm64）
+'   Apple シリコンは、署名の無い arm64 の実行形式を動かさない。証明書の要らない ad-hoc の署名
+'   （ファイルを 4 KB ごとに SHA-256 で控えた CodeDirectory が 1 つ）を付ける。リンカー（ld）が付けるものと同じ形
+'   数はすべてビッグエンディアン
+' ===================================================
+
+Const MO_SIGN_PAGE = 4096
+Const MO_SIGN_CD = 88
+Const MO_SIGN_BLOB = 20
+Const MO_SIGN_IDENT = "actba64"
+
+Dim g_shaK(63) As DWord
+Dim g_shaW(63) As DWord
+Dim g_shaH(7) As DWord
+Dim g_shaReady As Long
+
+Sub ShaPutK(at As Long, hex As String)
+    Dim i As Long, k As Long, v As DWord
+    Dim p As *Byte
+    p = StrPtr(hex)
+    For i = 0 To 7
+        v = 0
+        For k = 0 To 7
+            v = (v << 4) Or LxHexNib(p[i * 8 + k])
+        Next
+        g_shaK(at + i) = v
+    Next
+End Sub
+
+Sub ShaInitK()
+    If g_shaReady <> 0 Then Exit Sub
+    g_shaReady = 1
+    ShaPutK(0, "428A2F9871374491B5C0FBCFE9B5DBA53956C25B59F111F1923F82A4AB1C5ED5")
+    ShaPutK(8, "D807AA9812835B01243185BE550C7DC372BE5D7480DEB1FE9BDC06A7C19BF174")
+    ShaPutK(16, "E49B69C1EFBE47860FC19DC6240CA1CC2DE92C6F4A7484AA5CB0A9DC76F988DA")
+    ShaPutK(24, "983E5152A831C66DB00327C8BF597FC7C6E00BF3D5A7914706CA635114292967")
+    ShaPutK(32, "27B70A852E1B21384D2C6DFC53380D13650A7354766A0ABB81C2C92E92722C85")
+    ShaPutK(40, "A2BFE8A1A81A664BC24B8B70C76C51A3D192E819D6990624F40E3585106AA070")
+    ShaPutK(48, "19A4C1161E376C082748774C34B0BCB5391C0CB34ED8AA4A5B9CCA4F682E6FF3")
+    ShaPutK(56, "748F82EE78A5636F84C878148CC7020890BEFFFAA4506CEBBEF9A3F7C67178F2")
+End Sub
+
+Sub ShaInitH()
+    g_shaH(0) = &H6A09E667
+    g_shaH(1) = &HBB67AE85
+    g_shaH(2) = &H3C6EF372
+    g_shaH(3) = &HA54FF53A
+    g_shaH(4) = &H510E527F
+    g_shaH(5) = &H9B05688C
+    g_shaH(6) = &H1F83D9AB
+    g_shaH(7) = &H5BE0CD19
+End Sub
+
+Function ShaGet32(p As *Byte, at As Long) As DWord
+    Dim v As DWord
+    v = p[at]
+    v = (v << 8) Or p[at + 1]
+    v = (v << 8) Or p[at + 2]
+    ShaGet32 = (v << 8) Or p[at + 3]
+End Function
+
+Sub ShaSchedule(p As *Byte)
+    Dim i As Long, x As DWord, y As DWord, a As DWord, b As DWord
+    For i = 0 To 15
+        g_shaW(i) = ShaGet32(p, i * 4)
+    Next
+    For i = 16 To 63
+        x = g_shaW(i - 15)
+        y = g_shaW(i - 2)
+        a = ((x >> 7) Or (x << 25)) Xor ((x >> 18) Or (x << 14)) Xor (x >> 3)
+        b = ((y >> 17) Or (y << 15)) Xor ((y >> 19) Or (y << 13)) Xor (y >> 10)
+        g_shaW(i) = g_shaW(i - 16) + a + g_shaW(i - 7) + b
+    Next
+End Sub
+
+' 64 バイトを 1 つ
+Sub ShaBlock(p As *Byte)
+    Dim a As DWord, b As DWord, c As DWord, d As DWord, e As DWord, f As DWord, g As DWord, h As DWord
+    Dim t1 As DWord, t2 As DWord, i As Long
+    ShaSchedule(p)
+    a = g_shaH(0) : b = g_shaH(1) : c = g_shaH(2) : d = g_shaH(3)
+    e = g_shaH(4) : f = g_shaH(5) : g = g_shaH(6) : h = g_shaH(7)
+    For i = 0 To 63
+        t1 = ((e >> 6) Or (e << 26)) Xor ((e >> 11) Or (e << 21)) Xor ((e >> 25) Or (e << 7))
+        t1 = t1 + h + (g Xor (e And (f Xor g))) + g_shaK(i) + g_shaW(i)
+        t2 = ((a >> 2) Or (a << 30)) Xor ((a >> 13) Or (a << 19)) Xor ((a >> 22) Or (a << 10))
+        t2 = t2 + ((a And b) Or (c And (a Or b)))
+        h = g : g = f : f = e : e = d + t1
+        d = c : c = b : b = a : a = t1 + t2
+    Next
+    g_shaH(0) = g_shaH(0) + a : g_shaH(1) = g_shaH(1) + b
+    g_shaH(2) = g_shaH(2) + c : g_shaH(3) = g_shaH(3) + d
+    g_shaH(4) = g_shaH(4) + e : g_shaH(5) = g_shaH(5) + f
+    g_shaH(6) = g_shaH(6) + g : g_shaH(7) = g_shaH(7) + h
+End Sub
+
+' 終わりの詰め物（&H80、0、長さのビット数）
+Sub ShaTail(p As *Byte, n As Long)
+    Dim last(127) As Byte
+    Dim r As Long, m As Long, i As Long
+    r = n And 63
+    m = 64
+    If r >= 56 Then m = 128
+    For i = 0 To 127
+        last(i) = 0
+    Next
+    For i = 0 To r - 1
+        last(i) = p[n - r + i]
+    Next
+    last(r) = &H80
+    MoBe32At(VarPtr(last(0)), m - 4, n * 8)
+    ShaBlock(VarPtr(last(0)))
+    If m = 128 Then ShaBlock(VarPtr(last(64)))
+End Sub
+
+' p から n バイト（256 MB 未満）の SHA-256 を cb へ足す
+Sub ShaEmit(cb As *CodeBuffer, p As *Byte, n As Long)
+    Dim i As Long
+    ShaInitK()
+    ShaInitH()
+    For i = 0 To (n \ 64) - 1
+        ShaBlock(VarPtr(p[i * 64]))
+    Next
+    ShaTail(p, n)
+    For i = 0 To 7
+        MoBe32(cb, g_shaH(i))
+    Next
+End Sub
+
+Sub MoBe32At(p As *Byte, at As Long, v As DWord)
+    p[at] = (v >> 24) As Byte
+    p[at + 1] = ((v >> 16) And 255) As Byte
+    p[at + 2] = ((v >> 8) And 255) As Byte
+    p[at + 3] = (v And 255) As Byte
+End Sub
+
+Sub MoBe32(cb As *CodeBuffer, v As DWord)
+    If cb->size + 4 > cb->capacity Then Exit Sub
+    MoBe32At(cb->buf, cb->size, v)
+    cb->size = cb->size + 4
+End Sub
+
+Sub MoBe64(cb As *CodeBuffer, v As DWord)
+    MoBe32(cb, 0)
+    MoBe32(cb, v)
+End Sub
+
+Function MoSignPages(limit As DWord) As Long
+    MoSignPages = AlignUp(limit, MO_SIGN_PAGE) \ MO_SIGN_PAGE
+End Function
+
+Function MoSignHashOff() As Long
+    MoSignHashOff = MO_SIGN_CD + Len(MO_SIGN_IDENT) + 1
+End Function
+
+' 署名の大きさ（limit は署名の手前までのファイルの大きさ）
+Function MoSignSize(limit As DWord) As DWord
+    MoSignSize = MO_SIGN_BLOB + MoSignHashOff() + 32 * MoSignPages(limit)
+End Function
+
+' SuperBlob と CodeDirectory の頭。flags は adhoc + linker-signed
+Sub MoSignHead(cb As *CodeBuffer, limit As DWord, textSize As DWord)
+    MoBe32(cb, &HFADE0CC0)
+    MoBe32(cb, MoSignSize(limit))
+    MoBe32(cb, 1)
+    MoBe32(cb, 0)
+    MoBe32(cb, MO_SIGN_BLOB)
+    MoBe32(cb, &HFADE0C02)
+    MoBe32(cb, MoSignSize(limit) - MO_SIGN_BLOB)
+    MoBe32(cb, &H20400)
+    MoBe32(cb, &H20002)
+    MoBe32(cb, MoSignHashOff())
+    MoBe32(cb, MO_SIGN_CD)
+    MoBe32(cb, 0)
+    MoBe32(cb, MoSignPages(limit))
+    MoBe32(cb, limit)
+    ' ハッシュの大きさ 32、種類 2（SHA-256）、2^12 バイトごと
+    MoBe32(cb, &H2002000C)
+    MoBe64(cb, 0)
+    MoBe64(cb, 0)
+    MoBe64(cb, 0)
+    ' __TEXT の範囲と、主プログラムの印
+    MoBe64(cb, 0)
+    MoBe64(cb, textSize)
+    MoBe64(cb, 1)
+End Sub
+
+' image の limit バイト目から後ろに署名を書く（場所は取ってある）
+Sub MoSign(image As *Byte, limit As DWord, textSize As DWord)
+    Dim cb As CodeBuffer
+    Dim ident As String
+    Dim at As Long, n As Long
+    ident = MO_SIGN_IDENT
+    cb.buf = image
+    cb.size = limit
+    cb.capacity = limit + MoSignSize(limit)
+    MoSignHead(VarPtr(cb), limit, textSize)
+    MoPutStr(VarPtr(cb), StrPtr(ident))
+    at = 0
+    While at < (limit As Long)
+        n = (limit As Long) - at
+        If n > MO_SIGN_PAGE Then n = MO_SIGN_PAGE
+        ShaEmit(VarPtr(cb), VarPtr(image[at]), n)
+        at = at + n
+    Wend
+End Sub

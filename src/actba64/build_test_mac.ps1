@@ -2,6 +2,7 @@
 #
 #   .\build_test_mac.ps1 -Out <フォルダー>           # bin\stage1\actba64.exe（既定）
 #   .\build_test_mac.ps1 stage2 -Out <フォルダー>
+#   .\build_test_mac.ps1 -Arch arm64 -Out <フォルダー>   # -mac-arm64
 #
 # <Out>\os      … test\linux\*.abp と test\mac\*.abp。1 本でもコンパイルできなければ終了コード 1
 # <Out>\common  … 共通のテスト test\*.abp。次のものは作らない:
@@ -15,10 +16,13 @@ param(
     [ValidateSet("stage1", "stage2")]
     [string]$Stage = "stage1",
     [string]$Out = (Join-Path $PSScriptRoot "bin\test_mac"),
+    [ValidateSet("x64", "arm64")]
+    [string]$Arch = "x64",
     [int]$Jobs = 4
 )
 
 $ErrorActionPreference = "Continue"
+$MacOpt = if ($Arch -eq "arm64") { "-mac-arm64" } else { "-mac" }
 $Root = $PSScriptRoot
 $Compiler = Join-Path $Root "bin\$Stage\actba64.exe"
 # Linux の .so（libX11 など）を使う
@@ -66,7 +70,7 @@ foreach ($f in (Get-ChildItem -LiteralPath (Join-Path $Root "test") -Filter "*.a
 $results = $work | ForEach-Object -ThrottleLimit $Jobs -Parallel {
     $w = $_
     $exe = Join-Path $w.Dir $w.Base
-    $ccArgs = @($w.Src, "-mac") + $w.Meta.Options + @("-o", $exe)
+    $ccArgs = @($w.Src, $using:MacOpt) + $w.Meta.Options + @("-o", $exe)
     $log = & $using:Compiler @ccArgs 2>&1
     $state = "ok"
     if ($LASTEXITCODE -ne 0) { $state = "fail" }
@@ -89,7 +93,7 @@ foreach ($r in ($results | Sort-Object Base)) {
     }
 }
 [System.IO.File]::WriteAllText((Join-Path $cmDir "list"), $list, $utf8)
-Write-Host ("-mac: os {0}, common {1}, windows only {2}, failed to compile {3}" -f
+Write-Host ("$MacOpt`: os {0}, common {1}, windows only {2}, failed to compile {3}" -f
     @($results | Where-Object { -not $_.Common -and $_.State -eq "ok" }).Count,
     @($results | Where-Object { $_.Common -and $_.State -eq "ok" }).Count,
     @($results | Where-Object { $_.State -eq "winonly" }).Count, $bad)

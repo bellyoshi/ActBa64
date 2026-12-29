@@ -1,7 +1,10 @@
 #!/bin/bash
 # run_test_mac.sh - -mac で作った test/linux/*.abp を mac で動かし、期待と比べる
 #
-#   bash run_test_mac.sh 実行ファイルのフォルダー
+#   bash run_test_mac.sh 実行ファイルのフォルダー [arm64]
+#
+# arm64 は -mac-arm64 で作ったもの。動かす前に、全部の署名を codesign で確かめる
+#（CI の mac は SIP が無効で、署名が壊れていても動いてしまうため）
 #
 # フォルダーの os/ は出力と終了コード、common/ は終了コード（256 で割った余り）を見る。
 # 最後に N88 のキー入力を端末（pty）の中で確かめる（run_pty.py）。
@@ -10,6 +13,7 @@
 # Linux の .so を使うテストは対象外（build_test_mac.ps1 が作らない）。
 root=$(cd "$(dirname "$0")" && pwd)
 bin=$(cd "$1" && pwd)
+arch=${2:-x64}
 sum=${GITHUB_STEP_SUMMARY:-/dev/null}
 work=$(mktemp -d)
 pass=0
@@ -21,7 +25,21 @@ export LC_ALL=C
 meta() { tr -d '\r' < "$2" | sed -n "s/^' $1: *//p"; }
 
 echo "macOS $(sw_vers -productVersion) $(uname -m)"
-printf '### -mac: macOS %s %s\n\n' "$(sw_vers -productVersion)" "$(uname -m)" >> "$sum"
+printf '### -mac %s: macOS %s %s\n\n' "$arch" "$(sw_vers -productVersion)" "$(uname -m)" >> "$sum"
+# ---- 署名 ----
+if [ "$arch" = arm64 ]; then
+    n=0
+    for f in "$bin"/os/* "$bin"/common/*; do
+        case $f in *.in|*/list) continue;; esac
+        n=$((n + 1))
+        codesign --verify --strict "$f" 2>> "$work/sign" || fail=$((fail + 1))
+        [ "$(lipo -archs "$f")" = arm64 ] || { fail=$((fail + 1)); echo "$f: not arm64" >> "$work/sign"; }
+    done
+    echo "codesign: $n files, $fail bad"
+    head -20 "$work/sign"
+    echo "codesign: $n files, $fail bad" >> "$sum"
+fi
+
 cd "$bin/os" || exit 2
 for exe in *; do
     tests="$root/test/linux"
