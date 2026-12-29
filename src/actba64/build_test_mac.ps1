@@ -31,7 +31,7 @@ $OsSkip = @("lx_dynlib")
 # 窓を開くもの。<Out>\gui へ
 $GuiTests = @("lx_forms", "lx_forms_ctl", "lx_n88_x11", "mc_event")
 # 画面を撮るサンプル。<Out>\shots へ
-$Shots = @{ forms = "samples\forms\project1.abp"; n88_shapes = "samples\n88_shapes.abp"; badon = "samples\badon\badon.abp" }
+$Shots = @{ forms = "samples\forms\project1.abp"; n88_shapes = "samples\n88_shapes.abp"; badon = "samples\badon\badon.abp"; forms_ctl = "test\mac\shots\forms_ctl.abp"; n88_text = "test\mac\shots\n88_text.abp" }
 # Windows 版の N88 / Forms の中の名前を使う
 $CommonSkip = @("t_forms_openfile", "t_n88_input_ask", "t_n88_input_q", "t_n88_input_utf16", "t_n88_key_input")
 . (Join-Path $Root "run_test_meta.ps1")
