@@ -4,7 +4,7 @@ AI に ActBa64 のプログラムを書かせるときに、最初に読ませ�
 
 `basic` の例はどれもそのままコンパイルでき、すぐ下の「出力」はその実行結果です。
 
-この版は v0.3.9 の次の版に合わせています。`AndAlso` / `OrElse`、`bool.sbp`、`kstr.sbp`、`-bounds`、`-stack` は v0.3.9 以前には無く、ActiveBasic 4 にもありません。AB4 でもコンパイルするソースでは使わないでください。
+この版は v0.4.0 に合わせています。`AndAlso` / `OrElse`、`bool.sbp`、`kstr.sbp`、`-bounds`、`-stack` は v0.3.9 以前には無く、ActiveBasic 4 にもありません。AB4 でもコンパイルするソースでは使わないでください。
 
 ## 1. ビルド
 
