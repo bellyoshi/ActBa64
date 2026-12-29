@@ -1,0 +1,169 @@
+' ===================================================
+'  MachoLink - -mac の __LINKEDIT（dyld が読む表）
+'   rebase : IAT のスロット（関数の絶対アドレス）を、読み込んだ位置のずれだけ直す
+'   bind   : .dylib の関数の番地を GOT（LinuxDyn と同じく ILT の項）へ書く
+'   シンボル表と文字列表（動かすのには要らないが、otool / nm で見える）
+'  IAT と ILT はどちらも .idata（MO_SEG_DATA 番目のセグメント）にある
+' ===================================================
+
+Const MO_SEG_DATA = 3
+Const MO_LIBSYSTEM = "libSystem.B.dylib"
+
+Type MachoLink
+    bindOff As DWord
+    symOff As DWord
+    strOff As DWord
+    size As DWord
+    symN As Long
+End Type
+
+Dim g_moStr As DWord
+
+' ".dylib" で終わる名前なら 1
+Function MacIsDylib(name As *Byte) As Long
+    Dim n As Long
+    Dim q As *Byte
+    MacIsDylib = 0
+    n = IbStrLen(name)
+    If n < 7 Then Exit Function
+    PtrAddTo(name, n - 6, q)
+    If ByteStrEq(".dylib", q) Then MacIsDylib = 1
+End Function
+
+Sub MoUleb(cb As *CodeBuffer, v As DWord)
+    Dim t As DWord
+    t = v
+    While t >= 128
+        EmitByte(cb, ((t And 127) Or 128) As Byte)
+        t = t \ 128
+    Wend
+    EmitByte(cb, t As Byte)
+End Sub
+
+' 文字列と終わりの NUL
+Sub MoPutStr(cb As *CodeBuffer, s As *Byte)
+    Dim i As Long
+    i = 0
+    While s[i] <> 0
+        EmitByte(cb, s[i])
+        i = i + 1
+    Wend
+    EmitByte(cb, 0)
+End Sub
+
+Sub MoAlign(cb As *CodeBuffer, a As Long)
+    While (cb->size Mod a) <> 0
+        EmitByte(cb, 0)
+    Wend
+End Sub
+
+' libSystem は使わなくても 1 番目に入れる（LC_MAIN に要る）
+Function MoIsLibSystem(i As Long) As Long
+    MoIsLibSystem = 0
+    If ByteStrEq(MO_LIBSYSTEM, LxDllName(i)) Then MoIsLibSystem = 1
+End Function
+
+' i 番目の DLL が何番目の LC_LOAD_DYLIB か（1 から）
+Function MoOrdinal(i As Long) As Long
+    Dim k As Long, n As Long
+    MoOrdinal = 1
+    If MoIsLibSystem(i) <> 0 Then Exit Function
+    n = 2
+    For k = 0 To i - 1
+        If LxDllIsSo(k) <> 0 And MoIsLibSystem(k) = 0 Then n = n + 1
+    Next
+    MoOrdinal = n
+End Function
+
+' op（セグメントと位置を決める命令）の後ろに .idata の中の位置
+Sub MoPutAt(cb As *CodeBuffer, op As Long, rva As DWord, idataRva As DWord)
+    Dim t As DWord
+    t = rva
+    t = t - idataRva
+    EmitByte(cb, (op + MO_SEG_DATA) As Byte)
+    MoUleb(cb, t)
+End Sub
+
+Sub MoRebaseAll(cb As *CodeBuffer, builder As *ImportBuilder, idataRva As DWord)
+    Dim i As Long, j As Long, fc As *Long
+    fc = g_ibFuncCount
+    EmitByte(cb, &H11)
+    For i = 0 To builder->dllCount - 1
+        For j = 0 To fc[i] - 1
+            MoPutAt(cb, &H20, g_ibFuncIatRva[IbFuncSlot(builder, i, j)], idataRva)
+            EmitByte(cb, &H51)
+        Next
+    Next
+    EmitByte(cb, 0)
+End Sub
+
+Sub MoBindDll(cb As *CodeBuffer, builder As *ImportBuilder, i As Long, idataRva As DWord)
+    Dim j As Long, fc As *Long
+    fc = g_ibFuncCount
+    EmitByte(cb, &H20)
+    MoUleb(cb, MoOrdinal(i))
+    For j = 0 To fc[i] - 1
+        EmitByte(cb, &H40)
+        EmitByte(cb, &H5F)
+        MoPutStr(cb, LxSoSymName(builder, IbFuncSlot(builder, i, j)))
+        MoPutAt(cb, &H70, LxGotRva(i, j), idataRva)
+        EmitByte(cb, &H90)
+    Next
+End Sub
+
+Sub MoBindAll(cb As *CodeBuffer, builder As *ImportBuilder, idataRva As DWord)
+    Dim i As Long
+    EmitByte(cb, &H51)
+    For i = 0 To builder->dllCount - 1
+        If LxDllIsSo(i) <> 0 Then MoBindDll(cb, builder, i, idataRva)
+    Next
+    EmitByte(cb, 0)
+End Sub
+
+' nlist_64: 未定義の外部シンボル。n_desc の上位 8 ビットが dylib の番号
+Sub MoPutSym(cb As *CodeBuffer, ord As Long, name As *Byte)
+    EmitDword(cb, g_moStr)
+    EmitDword(cb, ord * &H1000000 + 1)
+    EmitDword(cb, 0)
+    EmitDword(cb, 0)
+    g_moStr = g_moStr + IbStrLen(name) + 2
+End Sub
+
+Sub MoPutName(cb As *CodeBuffer, name As *Byte)
+    EmitByte(cb, &H5F)
+    MoPutStr(cb, name)
+End Sub
+
+' strs = 0 ならシンボル表、1 なら文字列表。戻り値はシンボルの数
+Function MoSymAll(cb As *CodeBuffer, builder As *ImportBuilder, strs As Long) As Long
+    Dim i As Long, j As Long, n As Long, fc As *Long
+    fc = g_ibFuncCount
+    n = 0
+    For i = 0 To builder->dllCount - 1
+        If LxDllIsSo(i) <> 0 Then
+            For j = 0 To fc[i] - 1
+                If strs = 0 Then MoPutSym(cb, MoOrdinal(i), LxSoSymName(builder, IbFuncSlot(builder, i, j)))
+                If strs <> 0 Then MoPutName(cb, LxSoSymName(builder, IbFuncSlot(builder, i, j)))
+                n = n + 1
+            Next
+        End If
+    Next
+    MoSymAll = n
+End Function
+
+' cb は __LINKEDIT 全体（0 で埋めてある）
+Sub MoBuildLink(cb As *CodeBuffer, lk As *MachoLink, builder As *ImportBuilder, idataRva As DWord)
+    MoRebaseAll(cb, builder, idataRva)
+    MoAlign(cb, 8)
+    lk->bindOff = cb->size
+    MoBindAll(cb, builder, idataRva)
+    MoAlign(cb, 8)
+    lk->symOff = cb->size
+    g_moStr = 1
+    lk->symN = MoSymAll(cb, builder, 0)
+    lk->strOff = cb->size
+    EmitByte(cb, 0)
+    MoSymAll(cb, builder, 1)
+    MoAlign(cb, 16)
+    lk->size = cb->size
+End Sub

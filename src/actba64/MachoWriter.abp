@@ -1,0 +1,288 @@
+' ===================================================
+'  MachoWriter - -mac: .text / .data / .idata を PE と同じ RVA で Mach-O（x86-64）に置く
+'   アドレスは MO_BASE（&H1_0000_0000）+ RVA。配置は ELF と同じ ElfLayout を使う
+'   __PAGEZERO / __TEXT（ヘッダと .text）/ __BSS（.data。ファイルに持たない）/ __DATA（.idata）/ __LINKEDIT
+'   libSystem を動的リンクし、入口は LC_MAIN（MacStub の _start）。x86-64 なので署名は付けない
+' ===================================================
+
+Const MO_PAGE = &H1000
+Const MO_CMDS_AT = 32
+Const MO_LINK_FIXED = 4096
+Const MO_LINK_PER = 200
+
+Type MachoOut
+    lay As ElfLayout
+    lk As MachoLink
+    linkRva As DWord
+    linkOff As DWord
+    cmds As Long
+End Type
+
+Sub MoMeasure(mo As *MachoOut)
+    Dim t As DWord
+    t = mo->lay.idataRva
+    t = t + mo->lay.idataVirt
+    mo->linkRva = t
+    mo->linkOff = AlignUp(ElfIdataEnd(VarPtr(mo->lay)), MO_PAGE)
+End Sub
+
+Function MoFileSize(mo As *MachoOut) As DWord
+    Dim t As DWord
+    t = mo->linkOff
+    t = t + mo->lk.size
+    MoFileSize = t
+End Function
+
+' 16 バイトの名前
+Sub MoName16(cb As *CodeBuffer, name As String)
+    Dim i As Long
+    Dim p As *Byte
+    p = StrPtr(name)
+    For i = 0 To 15
+        If i < Len(name) Then EmitByte(cb, p[i]) Else EmitByte(cb, 0)
+    Next
+End Sub
+
+Sub MoQ(cb As *CodeBuffer, v As DWord)
+    EmitDword(cb, v)
+    EmitDword(cb, 0)
+End Sub
+
+Sub MoVa(cb As *CodeBuffer, rva As DWord)
+    EmitDword(cb, rva)
+    EmitDword(cb, 1)
+End Sub
+
+Sub MoCmd(cb As *CodeBuffer, mo As *MachoOut, cmd As DWord, size As Long)
+    EmitDword(cb, cmd)
+    EmitDword(cb, size)
+    mo->cmds = mo->cmds + 1
+End Sub
+
+Sub MoSegTail(cb As *CodeBuffer, prot As Long, nsect As Long)
+    EmitDword(cb, prot)
+    EmitDword(cb, prot)
+    EmitDword(cb, nsect)
+    EmitDword(cb, 0)
+End Sub
+
+' 番地 0 から MO_BASE まで（触ると落ちる）
+Sub MoPageZero(cb As *CodeBuffer, mo As *MachoOut)
+    MoCmd(cb, mo, &H19, 72)
+    MoName16(cb, "__PAGEZERO")
+    MoQ(cb, 0)
+    MoVa(cb, 0)
+    MoQ(cb, 0)
+    MoQ(cb, 0)
+    MoSegTail(cb, 0, 0)
+End Sub
+
+Sub MoSeg(cb As *CodeBuffer, mo As *MachoOut, name As String, rva As DWord, vsize As DWord, off As DWord, fsize As DWord, prot As Long, nsect As Long)
+    MoCmd(cb, mo, &H19, 72 + 80 * nsect)
+    MoName16(cb, name)
+    MoVa(cb, rva)
+    MoQ(cb, AlignUp(vsize, MO_PAGE))
+    MoQ(cb, off)
+    MoQ(cb, fsize)
+    MoSegTail(cb, prot, nsect)
+End Sub
+
+Sub MoSect(cb As *CodeBuffer, name As String, seg As String, rva As DWord, size As DWord, off As DWord, flags As DWord)
+    MoName16(cb, name)
+    MoName16(cb, seg)
+    MoVa(cb, rva)
+    MoQ(cb, size)
+    EmitDword(cb, off)
+    EmitDword(cb, 4)
+    MoQ(cb, 0)
+    EmitDword(cb, flags)
+    EmitDword(cb, 0)
+    MoQ(cb, 0)
+End Sub
+
+Sub MoSegText(cb As *CodeBuffer, mo As *MachoOut)
+    Dim n As DWord
+    n = AlignUp(mo->lay.textEnd, MO_PAGE)
+    MoSeg(cb, mo, "__TEXT", 0, n, 0, n, 5, 1)
+    MoSect(cb, "__text", "__TEXT", TEXT_RVA, mo->lay.textEnd - TEXT_RVA, TEXT_RVA, &H80000400)
+End Sub
+
+Sub MoSegData(cb As *CodeBuffer, mo As *MachoOut)
+    Dim off As DWord
+    off = ElfIdataOff(VarPtr(mo->lay))
+    MoSeg(cb, mo, "__BSS", mo->lay.dataRva, mo->lay.dataVirt, 0, 0, 3, 1)
+    MoSect(cb, "__bss", "__BSS", mo->lay.dataRva, mo->lay.dataVirt, 0, 1)
+    MoSeg(cb, mo, "__DATA", mo->lay.idataRva, mo->lay.idataVirt, off, mo->linkOff - off, 3, 1)
+    MoSect(cb, "__data", "__DATA", mo->lay.idataRva, mo->lay.idataSize, off, 0)
+    MoSeg(cb, mo, "__LINKEDIT", mo->linkRva, mo->lk.size, mo->linkOff, mo->lk.size, 1, 0)
+End Sub
+
+' LC_DYLD_INFO_ONLY: rebase と bind だけ
+Sub MoDyldInfo(cb As *CodeBuffer, mo As *MachoOut)
+    MoCmd(cb, mo, &H80000022, 48)
+    EmitDword(cb, mo->linkOff)
+    EmitDword(cb, mo->lk.bindOff)
+    EmitDword(cb, mo->linkOff + mo->lk.bindOff)
+    EmitDword(cb, mo->lk.symOff - mo->lk.bindOff)
+    MoZeros(cb, 6)
+End Sub
+
+Sub MoZeros(cb As *CodeBuffer, n As Long)
+    Dim i As Long
+    For i = 1 To n
+        EmitDword(cb, 0)
+    Next
+End Sub
+
+' LC_SYMTAB と LC_DYSYMTAB（全部が未定義のシンボル）
+Sub MoSymtab(cb As *CodeBuffer, mo As *MachoOut)
+    MoCmd(cb, mo, 2, 24)
+    EmitDword(cb, mo->linkOff + mo->lk.symOff)
+    EmitDword(cb, mo->lk.symN)
+    EmitDword(cb, mo->linkOff + mo->lk.strOff)
+    EmitDword(cb, mo->lk.size - mo->lk.strOff)
+    MoCmd(cb, mo, &HB, 80)
+    MoZeros(cb, 5)
+    EmitDword(cb, mo->lk.symN)
+    MoZeros(cb, 12)
+End Sub
+
+' LC_LOAD_DYLINKER
+Sub MoDylinker(cb As *CodeBuffer, mo As *MachoOut)
+    Dim s As String
+    s = "/usr/lib/dyld"
+    MoCmd(cb, mo, &HE, 32)
+    EmitDword(cb, 12)
+    MoPutStr(cb, StrPtr(s))
+    MoAlign(cb, 8)
+End Sub
+
+' LC_UUID: コードから決まる値（同じソースなら同じ exe になる）
+Sub MoUuid(cb As *CodeBuffer, mo As *MachoOut, code As *Byte, n As Long)
+    Dim i As Long, k As Long
+    Dim h As DWord
+    MoCmd(cb, mo, &H1B, 24)
+    h = &H811C9DC5
+    For k = 0 To 3
+        For i = k To n - 1 Step 4
+            h = (h Xor code[i]) * &H01000193
+        Next
+        EmitDword(cb, h)
+    Next
+End Sub
+
+' LC_BUILD_VERSION（macOS 11.0 から）と LC_MAIN
+Sub MoEntry(cb As *CodeBuffer, mo As *MachoOut)
+    MoCmd(cb, mo, &H32, 24)
+    EmitDword(cb, 1)
+    EmitDword(cb, &HB0000)
+    EmitDword(cb, &HB0000)
+    EmitDword(cb, 0)
+    MoCmd(cb, mo, &H80000028, 24)
+    MoQ(cb, mo->lay.entryRva)
+    MoQ(cb, 0)
+End Sub
+
+' LC_LOAD_DYLIB。/ の無い名前は /usr/lib の下とみなす
+Sub MoDylib(cb As *CodeBuffer, mo As *MachoOut, name As String)
+    Dim path As String
+    path = name
+    If InStr(1, name, "/") = 0 Then path = "/usr/lib/" + name
+    MoCmd(cb, mo, &HC, AlignUp(24 + Len(path) + 1, 8))
+    EmitDword(cb, 24)
+    EmitDword(cb, 2)
+    EmitDword(cb, &H10000)
+    EmitDword(cb, &H10000)
+    MoPutStr(cb, StrPtr(path))
+    MoAlign(cb, 8)
+End Sub
+
+Sub MoDylibs(cb As *CodeBuffer, mo As *MachoOut, builder As *ImportBuilder)
+    Dim i As Long
+    MoDylib(cb, mo, MO_LIBSYSTEM)
+    For i = 0 To builder->dllCount - 1
+        If LxDllIsSo(i) <> 0 And MoIsLibSystem(i) = 0 Then MoDylib(cb, mo, MakeStr(LxDllName(i)))
+    Next
+End Sub
+
+' mach_header_64。flags は NOUNDEFS | DYLDLINK | TWOLEVEL | PIE
+Sub MoHead(cb As *CodeBuffer)
+    EmitDword(cb, &HFEEDFACF)
+    EmitDword(cb, &H01000007)
+    EmitDword(cb, 3)
+    EmitDword(cb, 2)
+    EmitDword(cb, 0)
+    EmitDword(cb, 0)
+    EmitDword(cb, &H200085)
+    EmitDword(cb, 0)
+End Sub
+
+' 戻り値 0 : ヘッダが TEXT_RVA までに入らない（.dylib が多すぎる）
+Function MoPutHeaders(outBuf As *Byte, mo As *MachoOut, builder As *ImportBuilder, code As *Byte, n As Long) As Long
+    Dim cb As CodeBuffer
+    cb.buf = outBuf
+    cb.capacity = TEXT_RVA
+    cb.size = 0
+    mo->cmds = 0
+    MoHead(VarPtr(cb))
+    MoPageZero(VarPtr(cb), mo)
+    MoSegText(VarPtr(cb), mo)
+    MoSegData(VarPtr(cb), mo)
+    MoDyldInfo(VarPtr(cb), mo)
+    MoSymtab(VarPtr(cb), mo)
+    MoDylinker(VarPtr(cb), mo)
+    MoUuid(VarPtr(cb), mo, code, n)
+    MoEntry(VarPtr(cb), mo)
+    MoDylibs(VarPtr(cb), mo, builder)
+    PutDword(outBuf, 16, mo->cmds)
+    PutDword(outBuf, 20, cb.size - MO_CMDS_AT)
+    MoPutHeaders = 1
+    If cb.size + 16 > TEXT_RVA Then MoPutHeaders = 0
+End Function
+
+' __LINKEDIT を作る（buf は呼んだ側が free する）。戻り値 0 : メモリ不足
+Function MoMakeLink(cb As *CodeBuffer, mo As *MachoOut, builder As *ImportBuilder) As Long
+    Dim i As Long, n As Long, fc As *Long
+    MoMakeLink = 0
+    fc = g_ibFuncCount
+    n = 0
+    For i = 0 To builder->dllCount - 1
+        n = n + fc[i]
+    Next
+    cb->size = 0
+    cb->capacity = MO_LINK_FIXED + n * MO_LINK_PER
+    cb->buf = calloc(cb->capacity)
+    If cb->buf = NULL Then Exit Function
+    MoBuildLink(cb, VarPtr(mo->lk), builder, mo->lay.idataRva)
+    MoMakeLink = 1
+End Function
+
+Function MoFlush(outPath As *Byte, outBuf As *Byte, mo As *MachoOut, lk As *Byte, code As *Byte, n As Long, idataBuf As *Byte) As Long
+    MemCopyAt(outBuf, TEXT_RVA, code, n)
+    MemCopyAt(outBuf, ElfIdataOff(VarPtr(mo->lay)), idataBuf, mo->lay.idataSize)
+    MemCopyAt(outBuf, mo->linkOff, lk, mo->lk.size)
+    MoFlush = WriteAll(outPath, outBuf, MoFileSize(mo))
+#ifdef _LINUX
+    ' Linux / mac で動くコンパイラだけ: そのまま実行できるようにする
+    If MoFlush Then LxMakeExec(outPath)
+#endif
+End Function
+
+' 戻り値 0 : 書けない
+Function WriteMacho64(outPath As *Byte, code As *Byte, n As Long, globSize As Long, idataBuf As *Byte, idataSize As DWord, builder As *ImportBuilder) As Long
+    Dim mo As MachoOut
+    Dim cb As CodeBuffer
+    Dim outBuf As *Byte
+    WriteMacho64 = 0
+    ElfMakeLayout(n, globSize, idataSize, VarPtr(mo.lay))
+    MoMeasure(VarPtr(mo))
+    If MoMakeLink(VarPtr(cb), VarPtr(mo), builder) = 0 Then Exit Function
+    outBuf = calloc(MoFileSize(VarPtr(mo)))
+    If outBuf <> NULL Then
+        If MoPutHeaders(outBuf, VarPtr(mo), builder, code, n) <> 0 Then
+            WriteMacho64 = MoFlush(outPath, outBuf, VarPtr(mo), cb.buf, code, n, idataBuf)
+        End If
+        free(outBuf)
+    End If
+    free(cb.buf)
+End Function
