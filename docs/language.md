@@ -706,7 +706,37 @@ s(r)
 
 - ソース相対パスのファイル全体を PE `.rsrc` に **RCDATA（型 10）ID=1** として埋め込む
 - 実行時: `FindResourceA(GetModuleHandleA(0), MAKEINTRESOURCE(1), MAKEINTRESOURCE(10))`
-- `#resource "file.rc"` は `actba64.exe` の隣にある `rc.exe`（`src/rc/rc.pj`）を起動する。対応するのは `#define 名前 数値`、`ICON` 文、`BITMAP` 文（RT_BITMAP。`.bmp` の先頭 14 バイトを除いて埋め込む）。ID の名前は `.rc` と同じフォルダの `resource.sbp` の `Const 名前=数値` からも引く（ActiveBasic の RAD ツールが出す形）。MENU / DIALOG / VERSIONINFO は未
+- `#resource "file.rc"` は `actba64.exe` の隣にある `rc.exe`（`src/rc/rc.pj`）を起動する。対応するのは `#define 名前 数値`（10 進か `0x`）、`ICON` 文、`BITMAP` 文（RT_BITMAP。`.bmp` の先頭 14 バイトを除いて埋め込む）、`VERSIONINFO` 文（下）。ID の名前は `.rc` と同じフォルダの `resource.sbp` の `Const 名前=数値` からも引く（ActiveBasic の RAD ツールが出す形）。MENU / DIALOG は未
+- `VERSIONINFO` 文は、exe のプロパティの「詳細」に出るバージョン情報（RT_VERSION）を入れる。`.rc` は UTF-8 で書く
+
+```
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 1,2,0,0
+PRODUCTVERSION 1,2,0,0
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "041104b0"
+        BEGIN
+            VALUE "FileDescription", "サンプルのプログラム"
+            VALUE "FileVersion", "1.2.0.0"
+            VALUE "ProductName", "Sample"
+            VALUE "ProductVersion", "1.2.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x411, 1200
+    END
+END
+```
+
+  - ID は 1（`VS_VERSION_INFO`）だけで、1 つの `.rc` に 1 つ。`FILEVERSION` などの行は省ける（0 になる）。`BEGIN` / `END` は `{` / `}` でもよい
+  - `#include <windows.h>` は書けないが、次の名前はそのまま使える: `VS_VERSION_INFO`、`VS_FFI_FILEFLAGSMASK`、`VS_FF_DEBUG` / `PRERELEASE` / `PATCHED` / `PRIVATEBUILD` / `SPECIALBUILD`、`VOS_UNKNOWN`、`VOS_NT`、`VOS__WINDOWS32`、`VOS_NT_WINDOWS32`、`VFT_UNKNOWN`、`VFT_APP`、`VFT_DLL`、`VFT2_UNKNOWN`。ほかは数か `#define` で書く。`|` でつなげられる
+  - `VALUE` の値は、文字列 1 つ（並べた `"a" "b"` はつながる）か、`,` で区切った数（2 バイトずつ。`L` を付けると 4 バイト）。文字列の中の `"` は `""`、ほかに `\\` `\n` `\r` `\t` `\0` が使える
 - `.pj` の `#RESOURCE=` は当面無視
 
 ### 5.3 メモリ
@@ -1195,7 +1225,7 @@ actba64 samples\dllcall\dllcall\dllcall.pj
 - ActiveBasic 全互換、イベント駆動。`Class` は [§3.3](#33-class)（`Inherits` はフィールドと vtable。`Virtual` 呼び出しは vtable（COM と、中身のある `Virtual` / `Override`）。`Super` / `New` / `Delete` は対応）
 - `Single` の四則演算は Double で計算して Single に戻す（`Print` は `StrS$` で有効 6 桁）。`Double` の演算・`Math.abp`・小数リテラル・N88 `CIRCLE` 角度、配列要素、UDT フィールド、`Print` の自動変換は IEEE Double（64bit と `-actba32`）
 - ネスト手続き
-- `#resource` の MENU / DIALOG / VERSIONINFO（ICON / BITMAP 文は隣の `rc.exe`。ファイル全体の RCDATA 埋め込みは対応）
+- `#resource` の MENU / DIALOG（ICON / BITMAP / VERSIONINFO 文は隣の `rc.exe`。ファイル全体の RCDATA 埋め込みは対応）
 - 高度な最適化
 
 ---
