@@ -14,6 +14,9 @@
   - 64bit で、`HWND` などポインタ幅の `ByRef` の仮引数へ `Long` の配列の要素や `Type` のメンバを渡すと、隣まで書かれるので警告します（AB4 は 32bit なので問題ない書き方です）。
   - N88-BASIC のソースと `-pAB2` は今までどおり調べません。`ByVal` を付けて番地を渡す書き方も今までどおりです。
 - `As` の無い `Dim` に、AB4.24 と同じく `"a" 型が指定されていません` の警告を出すようにしました。`Dim a, b As Long` の `a` は `Long` ではなく `Double` です。動きは変わりません。
+- `#include <kstr.sbp>` を足しました。文字単位の `KLen` / `KLeft$` / `KRight$` / `KMid$` / `KInStr` を使えます（`KLen("日本語")` は 3）。`Len` / `Left$` / `Mid$` は今までどおりバイト単位です。`KLen` / `KMid$` は前から `-pAB2` にあったもので、`-pAB2` では残りの 3 つも `#include` なしで使えます。
+- `-pAB2` のとき `_PAB2` を定義するようにしました。
+- `known.md` に落とし穴の一覧を足しました。
 - `#include <bool.sbp>` を足しました。`true`（-1）・`false`（0）・`boolean` を使えます。`true` を返す関数は `If Not F() Then` と書けます。
 - `AndAlso` / `OrElse` を足しました（AB4.24 には無い、ActBa64 だけの演算子）。左だけで答えが決まれば右を計算しないので、`If p <> 0 AndAlso f(p) Then` は `p` が 0 でも落ちません。`And` / `Or` の動きは今までどおりです。ProjectEditor の入力補完にも出ます。
 - 標準ヘッダーと同じ名前の `Type` を書き直したとき、大きさが 2 つ分になっていたのを直しました。
