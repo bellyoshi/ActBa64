@@ -4,6 +4,7 @@
 #   .\ci.ps1                            # bin\stage0 の actba64.exe をそのまま使う
 #
 # 手順:
+#   0. ツール群のソースが AB4 で使えない書き方をしていないこと（tools\ab4_check.py）
 #   1. stage0 -> stage1 -> stage2（build.ps1 -SkipCompare）
 #   2. stage2 で自分をビルドした stage3 が stage2 とバイト単位で一致すること（自己ホストの固定点）
 #      CI の stage0 はリリースの actba64.exe で、ソースより古いことがあるため、stage1 と stage2 は比べない
@@ -37,6 +38,11 @@ if ($Bootstrap -ne "") {
     $stage0 = Join-Path $Bin "stage0"
     New-Item -ItemType Directory -Force -Path $stage0 | Out-Null
     Copy-Item -LiteralPath $Bootstrap -Destination (Join-Path $stage0 "actba64.exe") -Force
+}
+
+Invoke-Step "AB4 compatibility of the tool sources" {
+    & python (Join-Path $Root "tools\test_ab4_check.py")
+    if ($LASTEXITCODE -eq 0) { & python (Join-Path $Root "tools\ab4_check.py") actba64 projecteditor }
 }
 
 Invoke-Step "build stage0 -> stage1 -> stage2" {

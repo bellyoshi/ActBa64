@@ -3,11 +3,12 @@
 #   .\check.ps1              # unit（src\unittest\rununittest.ps1）
 #   .\check.ps1 unit       # + src\dbgtest\rundbgtest.ps1（デバッガーのユニットテスト）
 #   .\check.ps1 integration  # src\actba64\run_test2.ps1（既定 stage1・64bit）+ run_test_linux.ps1 + run_selfhost_linux.ps1（WSL）
+#   .\check.ps1 ab4          # tools\ab4_check.py（ツール群のソースが AB4 で使えない書き方をしていないか。unit でも回す）
 #   .\check.ps1 docs         # check-links.ps1（.md / .mdc の相対リンクと #見出し）
 
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("unit", "integration", "docs")]
+    [ValidateSet("unit", "integration", "docs", "ab4")]
     [string]$Kind = "unit"
 )
 
@@ -18,6 +19,25 @@ if ($Kind -eq "docs") {
     Write-Host "=== check docs ==="
     & (Join-Path $Root "check-links.ps1")
     exit $LASTEXITCODE
+}
+
+# AB4 で使えない書き方を調べる。rc は今ある指摘（docs/build.md）を直すまで unit では調べない
+if ($Kind -eq "ab4" -or $Kind -eq "unit") {
+    Write-Host "=== check ab4 ==="
+    if (Get-Command python -ErrorAction SilentlyContinue) {
+        & python (Join-Path $Root "tools\test_ab4_check.py")
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $targets = @()
+        if ($Kind -eq "unit") { $targets = @("actba64", "projecteditor") }
+        & python (Join-Path $Root "tools\ab4_check.py") @targets
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    } elseif ($Kind -eq "ab4") {
+        Write-Host "python not found"
+        exit 2
+    } else {
+        Write-Host "SKIP: python not found"
+    }
+    if ($Kind -eq "ab4") { exit 0 }
 }
 
 if ($Kind -eq "unit") {

@@ -119,7 +119,7 @@ actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-sjis] [-
 
 リポジトリ根の `check.ps1` が入口である。
 
-- **git commit の前**は必ず `.\check.ps1 unit`（引数なしも同じ。`src/unittest` と `src/dbgtest`）。ドキュメントを変えたら `.\check.ps1 docs`（相対リンクと見出し）。失敗したらコミットしない。振る舞いを変えたら、コミットしなくてもユニットテストを回す。
+- **git commit の前**は必ず `.\check.ps1 unit`（引数なしも同じ。`src/unittest` と `src/dbgtest`、[AB4 で通るか](#ab4-で通るかを調べる)）。ドキュメントを変えたら `.\check.ps1 docs`（相対リンクと見出し）。失敗したらコミットしない。振る舞いを変えたら、コミットしなくてもユニットテストを回す。
 - **git push の前**は `.\check.ps1 integration`（下の `run_test2.ps1`、既定 stage1。続けて WSL での `run_test_linux.ps1` と `run_selfhost_linux.ps1`）。失敗したら push しない。
 
 ```powershell
@@ -147,6 +147,7 @@ actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-sjis] [-
 
 `.github/workflows/ci.yml` が、`main` への push と pull request のたびに Windows で回す。中身はリポジトリ根の `ci.ps1` で、手元でも同じ手順を回せる。
 
+0. ツール群のソースが AB4 で使えない書き方をしていないかを調べる（[AB4 で通るかを調べる](#ab4-で通るかを調べる)）
 1. stage0 に、リリース（`BOOTSTRAP_TAG`、いまは v0.3.9）の `actba64.exe` を置く。ActiveBasic 4.20 は CI に置けないため
 2. `build.ps1 -SkipCompare` で stage1・stage2 を作る。stage0 がソースより古いと stage1 と stage2 は一致しないことがあるので比べない
 3. stage2 で自分をビルドした stage3 が stage2 とバイト単位で一致すること（自己ホストの固定点）
@@ -155,6 +156,49 @@ actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-sjis] [-
 6. デバッガーのテスト（`src\abdbg\run_test.ps1`。64bit と `-Actba32`）
 
 `-linux` の出力の実行（WSL）は CI では回さない。手元の `.\check.ps1 integration` で確かめる。GC の領域の配置など、コンパイラが出すコードとリリースのコンパイラの食い違いでブートストラップが通らなくなったら、`BOOTSTRAP_TAG` を新しいリリースに上げる（`ci.yml` と `release.yml` の両方）。
+
+### AB4 で通るかを調べる
+
+ツール群のソースは、ActiveBasic 4.20 でビルドできる状態を保つ。`python tools/ab4_check.py` が、AB4 では使えない（ActBa64 だけの）書き方を探す。本物の AB4 でコンパイルする代わりに回す。ActiveBasic は要らない。
+
+```powershell
+.\check.ps1 ab4                             # チェックツールのテストと、下の 3 つの対象
+python tools/ab4_check.py actba64           # 対象を選ぶ（actba64 / rc / projecteditor、または .pj / .abp のパス）
+python tools/ab4_check.py --ab 424          # 4.24 で通ればよいとき（既定は 4.20 と 4.24 の両方）
+python tools/ab4_check.py --rules           # 項目と根拠の一覧
+```
+
+指摘は `ファイル(行): 内容 [項目] (版)`。見つかれば終了コード 1、ファイルが開けないときは 2。`.\check.ps1 unit` と CI も `actba64` と `projecteditor` を調べる（`rc` は、下の指摘が残っているあいだは入れない）。
+
+- **対象**: `actba64.pj`・`rc.pj`・`ProjectEditor.pj` と、それらが使う `src/common`。`abdbg` と `ProjectCmd` は AB4 用の `.idx` が無く、AB4 でビルドする決まりも無いので既定では調べない。テストとサンプルにも使わない
+- **読み方**: `#ifdef` は AB4 と同じに読む（`_ACTBA64`・`_LINUX`・`_WIN64` は未定義）。ActBa64 だけの書き方は `#ifdef _ACTBA64` で囲めば指摘されない。コメントと文字列の中は見ない
+- **名前の一覧**: `tools/ab4_names.txt` は AB4 の標準ヘッダーにある名前。作り直すときは `tools/gen_ab4_names.py`
+
+| 見つけるもの | 項目 |
+|---|---|
+| AB4 の標準ヘッダーにも組み込みにも無い名前（`Lower$`・`StrU_ToLowerChar` など。綴りの違いも）、AB4 に無いヘッダー | `name`・`include` |
+| `AndAlso` / `OrElse` | `andalso` |
+| 手続きと関数ポインタの型の `cdecl` / `stdcall`（`Declare` の `cdecl` は AB4 にもある） | `cdecl` |
+| 中身のある `Virtual`、`Override` | `virtual`・`override` |
+| `Dim x As T = 値`、`String` の `Dim` の初期値、入れ子の `Type` や配列のメンバーの初期値 | `dim-init`・`dim-string`・`nested-init` |
+| 同じ名前の `Const`（値が同じでも）、AB4 の標準ヘッダーにある `Const` / `Type` / `Declare` の定義し直し | `const-dup`・`header-dup` |
+| `.pj` にあって `.idx` に無いファイル、同じファイルの 2 度目の `#include` | `idx`・`include-twice` |
+| Shift_JIS として読むと閉じない UTF-8 の文字列 | `literal` |
+
+オーバーロード・`Enum`・`Continue For`・空白の無い `EndIf` / `SelectCase`・`=>` は、AB4.20 / 4.24 でも通る（実機で確かめた）ので指摘しない。
+
+**見つけられないもの**（型や値、実行の順が要る）:
+
+- `And` / `Or` の短絡を当てにした条件。AB4 はいつも右も計算するので、`If i < n And p[i] = 0 Then` は範囲の外を読む
+- 式の 16bit 化と、定数だけの式の切り詰め（[coding.md §3](./coding.md#3-スタイル既存コードに合わせる)）
+- 実数への `Not` / `And` / `Or`、代入と引数の型の違い（`#strict` の警告も）、足りない引数、ヘッダーの関数と引数の数や型が違う呼び出し
+- `Type` のメンバーの名前と、メソッドの名前（`.` と `->` の後ろ）
+- AB4 の標準ヘッダーにある `Function` / `Sub` と同じ名前の手続き（引数が違えばオーバーロードになる）、手続きの中の二重の `Dim`（ActBa64 もエラーにする）
+- AB4 のコンパイラーが止まる・落ちる書き方（大きいアイコン、`.rc` の `#define` など。[§5](#5-projecteditor)）
+
+未確認（指摘しない）: `Class A : Inherits B` を 1 行に書く形。
+
+今ある指摘（2026-12-29）: `src/rc/RcScan.abp` が、ActBa64 の `Include` にだけある `StrU_IsSpace` と `StrU_ToLowerChar` を使っている。また `rc.abp` は `#SOURCE` のほかのファイルを `#include` していないので、AB4 ではそのままではビルドできない。
 
 ### コンパイル診断（複数エラー）
 
