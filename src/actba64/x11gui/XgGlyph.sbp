@@ -1,0 +1,112 @@
+' XgGlyph.sbp - 字の絵を作って覚えておく
+' 毎回 FreeType で描くと遅いので、（フォントの組, 字）ごとに濃さの絵と送り幅を残す。
+
+Const XG_GLYPH_LAST = 8191
+Const XG_GLYPH_FULL = 6000
+
+Dim xcKey[XG_GLYPH_LAST] As Long        ' 組 * &H200000 + 字の番号 + 1（0 = 空き）
+Dim xcBits[XG_GLYPH_LAST] As VoidPtr    ' 濃さ 0〜255 を w * h
+Dim xcW[XG_GLYPH_LAST] As Long
+Dim xcH[XG_GLYPH_LAST] As Long
+Dim xcX[XG_GLYPH_LAST] As Long          ' 基線の点からのずれ
+Dim xcY[XG_GLYPH_LAST] As Long
+Dim xcAdv[XG_GLYPH_LAST] As Long        ' 送り幅（1/65536 画素）
+Dim xcN As Long
+
+Sub XgGlyphClear()
+    Dim i As Long
+    For i = 0 To XG_GLYPH_LAST
+        If xcBits[i] <> 0 Then free(xcBits[i])
+        xcBits[i] = 0
+        xcKey[i] = 0
+    Next
+    xcN = 0
+End Sub
+
+' 字 cp の場所。無ければ作る
+Function XgGlyph(f As Long, cp As Long) As Long
+    Dim k As Long, i As Long
+    If xcN > XG_GLYPH_FULL Then XgGlyphClear()
+    k = f * &H200000 + cp + 1
+    i = (cp * 31 + f * 977) And XG_GLYPH_LAST
+    While xcKey[i] <> 0 And xcKey[i] <> k
+        i = (i + 1) And XG_GLYPH_LAST
+    Wend
+    XgGlyph = i
+    If xcKey[i] = 0 Then XgGlyphMake(i, k, f, cp)
+End Function
+
+Sub XgGlyphMake(i As Long, k As Long, f As Long, cp As Long)
+    xcKey[i] = k
+    xcN = xcN + 1
+    xcW[i] = 0
+    xcH[i] = 0
+    xcAdv[i] = xfPx[f] * 32768
+    If xfFace[f] <> 0 Then XgGlyphLoad(i, f, cp)
+End Sub
+
+' 輪郭を読み（縦だけ軽く整える）、灰色の濃さで描く。FT_FaceRec の glyph は +152
+Sub XgGlyphLoad(i As Long, f As Long, cp As Long)
+    Dim g As VoidPtr
+    If Xg_FT_LoadChar(xfFace[f], cp, &H10000) <> 0 Then Exit Sub
+    g = LxGetQ(xfFace[f], 152)
+    If xfFake[f] <> 0 Then Xg_FT_Embolden(g)
+    xcAdv[i] = XgL(g, 112)              ' linearHoriAdvance
+    If Xg_FT_Render(g, 0) = 0 Then XgGlyphCopy(i, g)
+End Sub
+
+' FT_GlyphSlotRec: bitmap.rows +152、width +156、pitch +160、buffer +168、
+' pixel_mode +178、bitmap_left +192、bitmap_top +196
+Sub XgGlyphCopy(i As Long, g As VoidPtr)
+    Dim y As Long, w As Long, h As Long
+    w = XgL(g, 156)
+    h = XgL(g, 152)
+    If w <= 0 Or h <= 0 Or (XgL(g, 176) >> 16 And 255) <> 2 Then Exit Sub
+    xcBits[i] = calloc(w * h)
+    XgGlyphSize(i, w, h, XgL(g, 192), XgL(g, 196))
+    For y = 0 To h - 1
+        Xg_memcpy(XgAt(xcBits[i], y * w), XgAt(LxGetQ(g, 168), y * XgL(g, 160)), w)
+    Next
+End Sub
+
+Sub XgGlyphSize(i As Long, w As Long, h As Long, x As Long, y As Long)
+    xcW[i] = w
+    xcH[i] = h
+    xcX[i] = x
+    xcY[i] = -y
+End Sub
+
+' 字 i を、基線の点 (x, y) に色 c で重ねる
+Sub XgGlyphDraw(i As Long, x As Long, y As Long, c As DWord)
+    Dim j As Long, j1 As Long, j2 As Long, l As Long, r As Long, gx As Long, gy As Long
+    gx = x + xcX[i]
+    gy = y + xcY[i]
+    j1 = XgMax(0, xtT - gy)
+    j2 = XgMin(xcH[i], xtB - gy) - 1
+    l = XgMax(0, xtL - gx)
+    r = XgMin(xcW[i], xtR - gx) - 1
+    For j = j1 To j2
+        XgGlyphRow(XgAt(XgRow(gy + j), gx * 4) As *DWord, XgAt(xcBits[i], j * xcW[i]) As *Byte, l, r, c)
+    Next
+End Sub
+
+Sub XgGlyphRow(d As *DWord, s As *Byte, l As Long, r As Long, c As DWord)
+    Dim k As Long, a As Long
+    For k = l To r
+        a = s[k]
+        If a = 255 Then
+            d[k] = c
+        ElseIf a > 0 Then
+            d[k] = XgBlend(d[k], c, a)
+        End If
+    Next
+End Sub
+
+' 色 d に色 c を濃さ a（0〜255）で重ねる。赤と青は 1 度に計算する
+Function XgBlend(d As DWord, c As DWord, a As Long) As DWord
+    Dim k As DWord, rb As DWord, g As DWord
+    k = a + (a >> 7)
+    rb = ((d And &HFF00FF) * (256 - k) + (c And &HFF00FF) * k) >> 8
+    g = ((d And &HFF00) * (256 - k) + (c And &HFF00) * k) >> 8
+    XgBlend = (rb And &HFF00FF) Or (g And &HFF00)
+End Function

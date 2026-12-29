@@ -98,14 +98,14 @@ b.abp
 ### 1.5 CLI
 
 ```text
-actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-sjis] [-pN88] [-pAB2] [-o <out>]
+actba64 <src.abp|.pj> [-actba32] [-linux] [-mac] [-mac-arm64] [-js] [-wasm] [-X] [-debug] [-sjis] [-pN88] [-pAB2] [-o <out>]
 ```
 
 `-o` は `.abp` では必須。`.pj` に `#OUTPUT_RELEASE` があれば省略でき、そのパスは `.pj` のあるディレクトリ基準になる。`-o` を付けたときはそちらが優先。`-actba32` は引数のどこでも可。省略時は PE32+。`-pN88` は N88-BASIC のソースとして読む（[§1.7](#pn88)。`.pj` には効かない）。`-pAB2` は ActiveBasic 2.62 のソースとして読む（[§1.8](#pab2)）。`-X` は使っていない（どこからも呼ばれない）関数・メソッドを exe に入れない。そこからしか呼ばない API も取り込まない。`AddressOf` で取った関数と `Virtual` の Override は残る。`-linux` では付けなくても常にこうなる。`-linux` は x86-64 Linux の ELF、`-js` は JavaScript、`-wasm` は WebAssembly を埋め込んだ JavaScript を出す（[build.md](./build.md)）。`-debug` は `_DEBUG` を定義し、デバッグ情報 `.abdbg` を書く（[debugger.md](./debugger.md)）。`-sjis` は内部の文字列を Shift_JIS にし、無印の API を A 版にする（[unicode-api.md](./unicode-api.md#sjis)。`-linux` / `-js` とは使えない）。
 
 EXE のエントリは結合後ソースのトップレベル文です。終了は `ExitProcess(n)` または `End`（終了コード 0）。  
 DLL（`#MODULETYPE=1`）の入口は `DllMain` です（[§8.4](#84-dll-を出力する)）。  
-`#n88basic` 時の `End` は窓を出して閉じるまで待つ（actba64）。
+`#n88basic` 時も `End` は窓を待たずに終わり、窓も閉じる（AB 4.24 と同じ）。ソースの最後まで来たときは、窓が閉じられるまで待つ。
 
 ### 1.6 N88BASIC モード
 
@@ -210,7 +210,7 @@ actba64 a.abp -pN88 -o a.exe
 - 未対応: `WHILE` などのほかの制御文、配列の暗黙宣言
 - **`-linux`**（`-pN88` / `#N88BASIC` とも）では X11 の窓（640x480）に出す（`Include\N88BASIC\n88x11.abp`。`libX11.so.6` を呼ぶので ELF は動的リンク）。X につながらなければ（`DISPLAY` が無いなど）端末へ出す（`n88tty.abp`）
   - 窓: 文字も `LINE` / `CIRCLE` / `PSET` / `PAINT` も Windows と同じ窓に描く。描いた絵は窓と同じ大きさの Pixmap に持つので、隠れても X サーバーが描き直す
-  - 窓: 窓へは 16ms に 1 回まで写す。`INKEY$` / `INPUT` / `INPUT$` / `SLEEP` / 終わりでは必ず写す。閉じるボタンもこのときに受けて、プログラムを終える。終わり（`END` / 最後の行）では閉じるまで待つ
+  - 窓: 窓へは 16ms に 1 回まで写す。`INKEY$` / `INPUT` / `INPUT$` / `SLEEP` / 終わりでは必ず写す。閉じるボタンもこのときに受けて、プログラムを終える。最後の行まで来たら閉じるまで待つ（`END` は待たずに終わる）
   - 窓: 文字は X のコアフォント（`8x16`、無ければ `fixed`）で、ASCII だけ。それ以外の文字は `?` になる（日本語は未対応）
   - 窓: `INKEY$` の矢印キーは N88 のコード（→ 28、← 29、↑ 30、↓ 31）。Enter は 13
   - 端末: `PRINT` / `INPUT` / `INKEY$` / `INPUT$` / `LOCATE` / `COLOR` / `CLS` が使える。標準出力が端末なら、始めに画面を消し、`LOCATE` / `CLS` / `COLOR` を ANSI エスケープで出す。端末でなければ文字だけを書く（`LOCATE` は位置を覚えるだけ）
@@ -377,7 +377,7 @@ End Sub
 
 - `ByRef` 対応。呼び出し側の `ByVal` は無視してよい。構造体引数は `ByRef` 必須（`ByVal` と指定なしはエラー）。フィールド代入は呼び出し元に残る
 - 戻り値は `Function名 = 式`
-- `Function F(a As Long)(ByRef e As Long) As Long` のように、同じ行で続く 2 つ目の括弧は省略できる引数。呼び出しで省いた引数は 0、`ByRef` なら `VarPtr(e)` が 0。2 つ目の括弧がなくても、`Sub` / `Function` を引数を省いて呼ぶと残りは 0（Declare の API は対象外）
+- `Function F(a As Long)(ByRef e As Long) As Long` のように、同じ行で続く 2 つ目の括弧は省略できる引数。呼び出しで省いた引数は 0、`ByRef` なら `VarPtr(e)` が 0。1 つ目の括弧の引数は省けず、足りなければ AB 4.24 と同じく `"F" のパラメータ指定が間違っています` のエラー（`Declare`・メソッド・コンストラクタ・`Dim` した変数の関数ポインタも。N88-BASIC のソースと `-pAB2` では調べず、足りない分は 0）
 - 仮引数より多い実引数を渡すと、AB 4.24 と同じく `"F" のパラメータ指定が間違っています` のエラー。`Sub` / `Function`・`Declare`・メソッド・コンストラクタ・`Dim` した変数の関数ポインタを調べる。後ろに `...` のある宣言と、仮引数の数が分からない呼び出し（本体の無い `Virtual`、`Type` のメンバと仮引数の関数ポインタ、仮引数の無い関数ポインタ）は調べない
 - 同じ綴り・同じ引数の `Sub` / `Function` はコンパイルエラー（`Foo` と `foo` は別）。同じ綴りの変数（仮引数・戻り値の変数とも）を手続きの中で 2 度 `Dim` してもエラー。`If` やループの中の `Dim` も手続き全体で 1 つ
 - `Exit Sub` / `Exit Function`。空白なしの `ExitSub` / `ExitFunction` も同じ
@@ -490,7 +490,7 @@ x = On
 ```
 左辺 = 式
 Let 左辺 = 式                 ' 省略可。`=` 代入と同じ
-Name(引数...)                    ' Call キーワード不要（可なら無視）
+Name(引数...)                    ' Call は付けない（Call Name(...) はエラー）
 
 If 式 Then
     ...
@@ -563,7 +563,7 @@ ExitProcess(式)
 | `Select Case` | ○（式を求めるのは 1 回だけ。`Case` は上から順に比べる） |
 | `While` / `Wend` | ○ |
 | `For ... To ... [Step] Next` | ○（負の Step 可。`Next` の後ろは変数名・式・文字列リテラルも含め行末まで読み飛ばす。AB 4.20 と同じ） |
-| `Do ... Loop` | ○（`While` / `Until` を先頭または末尾に可） |
+| `Do ... Loop` | ○（`While` / `Until` は `Loop` の後ろだけ。`Do While` / `Do Until` はエラー） |
 | `With ... End With` | ○（ネスト可） |
 | `Exit Do` / `Exit While` / `Exit For` | ○ |
 | `Continue For` / `Continue While` / `Continue Do` | ○（ループ先頭へ） |
@@ -601,7 +601,7 @@ ExitProcess(式)
 
 ### 5.1 演算子
 
-優先順位（高い順）: `^` → 単項 `-` → `As` キャスト → `* / \` → `Mod` → `+ - &` → `<< >>` → 関係 → `Not` → `And` → `Or` → `Xor`。  
+優先順位（高い順）: `^` → 単項 `-` → `As` キャスト → `* / \` → `Mod` → `+ - &` → `<< >>` → 関係 → `Not` → `And` / `AndAlso` → `Or` / `OrElse` → `Xor`。  
 `Mod` は AB 4.24 と同じく `* / \` より弱く、`+ -` より強い（`10 Mod 3 * 2` は `10 Mod 6` で 4、`1 + 7 Mod 4` は 4）。  
 `As` は AB 4.24 と同じく直前の項だけに掛かります（`0.5 * 3.5 As Long` は 1.5、`-12 As Byte` は 244、`2 ^ 9 As Byte` は 0、`Not 1.5 As Long` は -2）。式全体に掛けるときは括弧で囲みます（`(a + b) As Long`）。`Const` の式も同じです。  
 `* / \` どうし、および `+ -` どうしは同優先で左から右へ評価。関係演算の値は真=`-1` / 偽=`0`。
@@ -621,6 +621,7 @@ ExitProcess(式)
 | `<<` / `>>`（`>>` は符号付き。左が `DWord` の式・`-actba32` の `WPARAM` なら符号なし。`Double` / `Single` は両辺とも 32bit の整数に切り捨ててからシフトし、結果は `Long`） | ○ |
 | `^`（累乗。`Double` は `pow`、それ以外は非負の整数累乗） | ○ |
 | `expr As Type`（キャスト） | ○（String へ/からは不可。`As Byte` / `As Word` を切り詰める所は表の下） |
+| `AndAlso` / `OrElse` | ○（ActBa64 だけ。`AndAlso` は左が 0 なら、`OrElse` は左が 0 でなければ、右を計算しない。値は真 -1 / 偽 0 で、`2 AndAlso 1` は真。`If p <> 0 AndAlso f(p) Then` のように、右で `p` を読む条件に使う。`Const` の式には書けない） |
 | `+= -= *= /= \= <<= >>=` / `Mod=` `And=` `Or=` `Xor=` | ○ |
 | `++` / `--` | ○ |
 
@@ -798,7 +799,7 @@ SetByte(p, n) / SetWord(p, n) / SetDWord(p, n) / SetSingle(p, sng) / SetDouble(p
 
 ### 7.4 Math（IEEE Double）
 
-角度はラジアン（`Double`）。`Sin` / `Cos` はマクローリン展開。円周率は `MathPi()`、ネイピア数は `MathE()`（`Const` は整数と文字列だけで、`Double` は持てないため Function）。
+角度はラジアン（`Double`）。`Sin` / `Cos` はマクローリン展開。円周率は `MathPi()`、ネイピア数は `MathE()`（定数ではなく Function なので `()` を付ける）。
 
 ```
 Dim hpi As Double

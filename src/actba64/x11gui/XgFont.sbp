@@ -1,0 +1,183 @@
+' XgFont.sbp - フォントを探して開く（fontconfig と FreeType）
+' CreateFont の 1 組（大きさ・太さ・名前）ごとに 1 つの face を持ち、同じ組は使い回す。
+
+Const XG_FONT_LAST = 31
+
+Dim xfPx[XG_FONT_LAST] As Long          ' 字の大きさ
+Dim xfWeight[XG_FONT_LAST] As Long
+Dim xfName[XG_FONT_LAST] As String
+Dim xfFace[XG_FONT_LAST] As VoidPtr     ' FT_Face（開けなければ 0）
+Dim xfFake[XG_FONT_LAST] As Long        ' 1 = 太字のフォントが無いので、輪郭を太らせる
+Dim xfAsc[XG_FONT_LAST] As Long         ' 上端から基線まで
+Dim xfHigh[XG_FONT_LAST] As Long        ' 1 行の高さ
+Dim xfN As Long
+Dim xfLib As VoidPtr
+Dim xfWarned As Long
+
+' 日本語の字のあるゴシック。頼まれた名前が無いとき、この順に探す
+Function XgFontList() As String
+    XgFontList = "Meiryo UI,Meiryo,Noto Sans CJK JP,Noto Sans JP,Source Han Sans JP,IPAexGothic,IPAPGothic,TakaoPGothic,VL PGothic,BIZ UDPGothic"
+End Function
+
+' 組の番号。無ければ作る（いっぱいなら最後のものを使う）
+Function XgFontSlot(px As Long, weight As Long, name As String) As Long
+    Dim i As Long, n As Long
+    n = xfN - 1
+    For i = 0 To n
+        XgFontSlot = i
+        If xfPx[i] = px And xfWeight[i] = weight And xfName[i] = name Then Exit Function
+    Next
+    If xfN > XG_FONT_LAST Then Exit Function
+    XgFontSlot = xfN
+    xfN = xfN + 1
+    XgFontOpen(xfN - 1, px, weight, name)
+End Function
+
+Sub XgFontOpen(i As Long, px As Long, weight As Long, name As String)
+    xfPx[i] = px
+    xfWeight[i] = weight
+    xfName[i] = name
+    xfAsc[i] = px
+    xfHigh[i] = px + px \ 4
+    If xfLib = 0 Then
+        If Xg_FT_Init(VarPtr(xfLib)) <> 0 Then Exit Sub
+    End If
+    xfFace[i] = XgFaceFind(name, weight)
+    If xfFace[i] <> 0 Then XgFaceSetup(i)
+End Sub
+
+' == 探す ==
+
+Function XgFaceOpen(path As *Byte, index As Long) As VoidPtr
+    Dim face As VoidPtr
+    face = 0
+    XgFaceOpen = 0
+    If Xg_FT_NewFace(xfLib, path, index, VarPtr(face)) = 0 Then XgFaceOpen = face
+End Function
+
+' 「あ」の字があるか
+Function XgFaceJa(face As VoidPtr) As Long
+    XgFaceJa = 0
+    If face = 0 Then Exit Function
+    If Xg_FT_CharIndex(face, &H3042) <> 0 Then XgFaceJa = 1
+End Function
+
+Function XgFaceFind(name As String, weight As Long) As VoidPtr
+    Dim s As String, win As VoidPtr
+    s = XgFontList()
+    If Len(name) > 0 Then s = XgFcEscape(name) + "," + s
+    s = s + ":lang=ja"
+    If weight >= 550 Then s = s + ":bold"
+    XgFaceFind = XgFaceMatch(s)
+    If XgFaceJa(XgFaceFind) <> 0 Then Exit Function
+    win = XgFaceWsl(weight)
+    If win <> 0 Then XgFaceFind = win Else XgFontWarn()
+End Function
+
+' fontconfig の書き方で特別な字（- : , \ =）の前に \ を付ける
+Function XgFcEscape(name As String) As String
+    Dim i As Long, n As Long, c As Long
+    XgFcEscape = ""
+    n = Len(name) - 1
+    For i = 0 To n
+        c = name[i]
+        If c = &H2D Or c = &H3A Or c = &H2C Or c = &H5C Or c = &H3D Then XgFcEscape = XgFcEscape + Chr$(&H5C)
+        XgFcEscape = XgFcEscape + Chr$(c)
+    Next
+End Function
+
+' fontconfig がいちばん合うと言ったフォント
+Function XgFaceMatch(s As String) As VoidPtr
+    Dim pat As VoidPtr, m As VoidPtr, res As VoidPtr
+    XgFaceMatch = 0
+    pat = Xg_FcNameParse(StrPtr(s))
+    If pat = 0 Then Exit Function
+    Xg_FcSubstitute(0, pat, 0)
+    Xg_FcDefault(pat)
+    m = Xg_FcMatch(0, pat, VarPtr(res))
+    If m <> 0 Then XgFaceMatch = XgFaceOfPattern(m)
+    If m <> 0 Then Xg_FcDestroy(m)
+    Xg_FcDestroy(pat)
+End Function
+
+Function XgFaceOfPattern(m As VoidPtr) As VoidPtr
+    Dim path As VoidPtr, index As VoidPtr
+    path = 0
+    index = 0
+    XgFaceOfPattern = 0
+    If Xg_FcGetString(m, "file", 0, VarPtr(path)) <> 0 Then Exit Function
+    Xg_FcGetInteger(m, "index", 0, VarPtr(index))
+    XgFaceOfPattern = XgFaceOpen(path As *Byte, index As Long)
+End Function
+
+' WSL では Windows のメイリオを使える（2 番目の字体が Meiryo UI）
+Function XgFaceWsl(weight As Long) As VoidPtr
+    Dim s As String
+    s = "/mnt/c/Windows/Fonts/meiryo.ttc"
+    If weight >= 550 Then s = "/mnt/c/Windows/Fonts/meiryob.ttc"
+    XgFaceWsl = XgFaceOpen(StrPtr(s), 2)
+End Function
+
+Sub XgFontWarn()
+    If xfWarned <> 0 Then Exit Sub
+    xfWarned = 1
+    XgWarn("日本語のフォントが見つかりません。fonts-noto-cjk か fonts-ipafont などを入れてください")
+End Sub
+
+' == 大きさを決める ==
+
+' FT_FaceRec: style_flags +24、units_per_EM +136、ascender +138、height +142（short）
+Sub XgFaceSetup(i As Long)
+    Dim f As VoidPtr, px As Long
+    f = xfFace[i]
+    px = xfPx[i]
+    If xfWeight[i] >= 550 And (XgL(f, 24) And 2) = 0 Then xfFake[i] = 1
+    Xg_FT_SetSize(f, px * 64, px * 64, 0, 0)
+    xfAsc[i] = XgFaceUnits(f, 138, px)
+    xfHigh[i] = XgFaceUnits(f, 142, px)
+    If xfName[i] = "Meiryo UI" Then XgFaceMeiryo(i)
+End Sub
+
+' フォントの単位で書いてある寸法（2 バイト）を画素に
+Function XgFaceUnits(f As VoidPtr, off As Long, px As Long) As Long
+    Dim em As Long, v As Long
+    em = XgL(f, 136) And &HFFFF
+    v = XgL(f, off) And &HFFFF
+    XgFaceUnits = px
+    If em > 0 Then XgFaceUnits = (v * px + em \ 2) \ em
+End Function
+
+' Meiryo UI を頼まれたのにほかの字体なら、横に縮めて幅を合わせる。寸法は webgui\gdi.js と同じ
+' （Windows の GDI で測った、大きさ 1 あたりの値の 1000 倍）
+Sub XgFaceMeiryo(i As Long)
+    Dim want As Long, w As Long, px As Long
+    px = xfPx[i]
+    xfAsc[i] = (px * 106 + 50) \ 100
+    xfHigh[i] = (px * 127 + 50) \ 100
+    want = 12569
+    If xfWeight[i] >= 550 Then want = 13127
+    w = XgTextRun(i, "投げ槍を拾えばまた投げられる。") \ px * 1000 \ 65536
+    If w * 99 <= want * 100 Then Exit Sub
+    Xg_FT_SetSize(xfFace[i], px * 64 * want \ w, px * 64, 0, 0)
+    XgGlyphClear()
+End Sub
+
+' == API ==
+
+' h < 0 は字の大きさ、h > 0 は 1 行の高さ、0 は既定
+Function XgFontPx(h As Long) As Long
+    XgFontPx = -h
+    If h > 0 Then XgFontPx = XgMax(1, h * 100 \ 127)
+    If h = 0 Then XgFontPx = 16
+End Function
+
+' 斜体・下線・横の大きさは見ない
+Function Lx_CreateFontW(ByVal h As Long, ByVal w As Long, ByVal esc As Long, ByVal ori As Long, ByVal weight As Long, ByVal italic As DWord, ByVal under As DWord, ByVal strike As DWord, ByVal charset As DWord, ByVal outPrec As DWord, ByVal clip As DWord, ByVal quality As DWord, ByVal pitch As DWord, ByVal face As *Word) As VoidPtr
+    Lx_CreateFontW = XgHandle(XgNew(XGK_FONT, 0, XgFontSlot(XgFontPx(h), weight, XgWide(face, -1))))
+End Function
+
+' DC に選んであるフォントの組の番号
+Function XgFontOfDc(d As Long) As Long
+    If xgdFont[d] < 0 Then xgdFont[d] = XgStockIdx(13)
+    XgFontOfDc = xgW[xgdFont[d]]
+End Function

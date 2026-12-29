@@ -42,6 +42,7 @@ CallBack.wbpとMakeWindow.wbpをProjectEditorが書き換えます。これら�
 
 | 文書 | 内容 |
 |---|---|
+| [ai-cheatsheet.md](./ai-cheatsheet.md) | AI にプログラムを書かせるときに最初に読ませる 1 枚（ひな形、書きがちな誤りと正しい形、組み込み関数。例はすべてコンパイルして確認） |
 | [language.md](./language.md) | 言語仕様（ソース・構文・型・IEEE Double・ファイル I/O・標準ライブラリ、32/64 ターゲット） |
 | [PE+32.md](./PE+32.md) | PE32+（64bit）と PE32（32bit、`-actba32`）の出力 |
 | [string-gc.md](./string-gc.md) | String GC（ハイブリッドマーク掃き出しの設計・BSS レイアウト・セーフポイント） |
@@ -66,6 +67,7 @@ CallBack.wbpとMakeWindow.wbpをProjectEditorが書き換えます。これら�
 | [book/ActiveBasic.md](./book/ActiveBasic.md) | ActiveBasic の来歴と入手先 |
 | [book/ActiveBasicで作られたソフト.md](./book/ActiveBasicで作られたソフト.md) | ActiveBasic 製ソフトのリンク集 |
 | [playground](../src/actba64/playground/README.md) | ブラウザーの中でコンパイルして動かすページ（`-js` / `-wasm`）の作り方 |
+| [x11gui](../src/actba64/x11gui/README.md) | 窓のプログラム（`samples/badon`）を Linux の X11 で動かす部品（`-linux`）の使い方 |
 | [notes/abassembler-const-limit.md](./notes/abassembler-const-limit.md) | abassembler の `too many Const` 失敗と対処の記録 |
 
 ## ソース側の関連文書

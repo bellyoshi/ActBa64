@@ -2,6 +2,9 @@
 
 ## 未リリース（v0.3.9 からの変更点）
 
+- `.\check.ps1 ab4`（`tools/ab4_check.py`）を足しました。コンパイラー・`rc`・ProjectEditor のソースが、AB4.20 / 4.24 で使えない書き方をしていないかを、AB4 を使わずに調べます。
+- 引数の無い `Function F()` の中の `F()` が、自分を呼ばずに戻り値の変数の値になっていたのを直しました。AB4.24 と同じく再帰します。戻り値の変数を読むときは、括弧を付けずに `F` と書いてください。
+- `src/actba64/x11gui`: 窓のプログラムを Linux（`-linux`）の X11 で動かすための部品を足しました。`samples/badon` が Linux で動きます。今は `samples/badon` で使う API だけに対応しています。
 - CI のブートストラップのコンパイラを v0.3.9 に上げました。
 - **互換性が変わります**: 名前の大文字と小文字を、AB4.24 と同じく区別するようにしました。定義と違う綴りで書いた関数・`Const`・`Declare`・メンバー・ライブラリの関数（`ABS(x)`、`LEFT$(s, 1)`、`Instr(...)` など）はエラーになります。定義の綴りに直してください。
   - 命令（`Print`、`Dim` など）、`Len`・`VarPtr`・`SizeOf`・`AddressOf`・`Fix`・`GetByte` など、基本型、`Type` / `Class` の名前は、今までどおり区別しません。N88-BASIC のソースと `-pAB2` も今までどおりです。
@@ -9,12 +12,18 @@
   - `Function PageCount()` の中で書いた `PageCount = pageCount` が、フィールド `pageCount` を読まずに 0 を返していたのを直しました。
 - **互換性が変わります**: 同じ綴りの二重定義を、AB4.24 と同じくエラーにするようにしました。変数（`If` やループの中の `Dim` も手続き全体で 1 つ）、フィールド、フィールドとメソッド、`Type` / `Class`、`Declare`、`Const` と同じ名前の大域変数が対象です。前は黙って通り、型や要素数の違う 2 つ目の `Dim` は 1 つ目のまま使われていました。
   - 値が同じ `Const` は、今までどおり通します。標準ヘッダーにある `Type` / `Declare` を自分のソースで書き直すのも通します。
+- `AndAlso` / `OrElse` を足しました（AB4.24 には無い、ActBa64 だけの演算子）。左だけで答えが決まれば右を計算しないので、`If p <> 0 AndAlso f(p) Then` は `p` が 0 でも落ちません。`And` / `Or` の動きは今までどおりです。ProjectEditor の入力補完にも出ます。
 - 標準ヘッダーと同じ名前の `Type` を書き直したとき、大きさが 2 つ分になっていたのを直しました。
+- **互換性が変わります**: 引数が足りない呼び出しを、AB4.24 と同じく `"G" のパラメータ指定が間違っています` のエラーにしました（`Sub` / `Function`・`Declare`・メソッド・コンストラクタ・関数ポインタの変数）。前は足りない分を 0 にして黙って通し、`InStr("abc", "b")` はでたらめな数を返していました。
+  - `Function F(a)(b)` の 2 つ目の括弧の引数は、今までどおり省けます。N88-BASIC のソースと `-pAB2` も今までどおりです。
+  - 仮引数のあるコンストラクタしかないクラスを `Dim c As C` と書くのもエラーです。`Dim c As C(0)` のように渡してください。
+
 
 ## v0.3.9（v0.3.8 からの変更点）
 
 WebAssembly の出力（`-wasm`）を足し、大きなプロジェクトをコンパイルできるようにし、`pdfium.dll` の同梱をやめる更新です。
 
+- `src/actba64/x11gui`: 窓のプログラムを Linux（`-linux`）の X11 で動かすための部品を足しました。`samples/badon` が Linux で動きます。今は `samples/badon` で使う API だけに対応しています。
 - `samples/viewerby2nd` に入れていた `pdfium.dll` の同梱をやめました。ビルドしたビューアーを動かすには、同じフォルダの `get_pdfium.ps1` を 1 回実行してください（決めた版をダウンロードし、SHA-256 を確かめて置きます）。無いと起動しません。以前同梱していた PDFium のライセンスは [licenses/pdfium](../licenses/pdfium/README.md) に置きました。
 - `samples/viewerby2nd` にランチャー（`launcher.abp`）を足しました。`viewerby2nd.exe` と `pdfium.dll` がそろっていれば、窓を出さずにビューアーを起動します。`pdfium.dll` が無いときだけ窓を出し、ボタンから `get_pdfium.ps1` でダウンロードして、置けたらそのまま起動します。引数で渡したファイルはビューアーで開きます。
 - DirectX11対応アプリケーションのひな形（`templates\directx\main.abp`）を書き直しました。`InitProc` / `QuitProc` / `InputActionProc` / `RenderProc` の名前と呼ばれる順は同じです。準備に失敗したときの終了コードは 1 になります（前は 0）。
