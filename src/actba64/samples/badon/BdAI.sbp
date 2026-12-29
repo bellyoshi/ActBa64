@@ -35,10 +35,10 @@ Function BaNextUnit(s As Long) As Long
 	BaNextUnit = r
 End Function
 
-' この部隊の動き方。ブリトン軍はステージごとの方針に従う
+' この部隊の動き方。ブリトン軍は、援軍や友軍のほかはステージごとの方針に従う
 Function BaMode(u As Long) As Long
 	BaMode = uAi[u]
-	If uSide[u] = SD_BRITON Then BaMode = stBriAi
+	If uSide[u] = SD_BRITON And BuFreeWill(u) = 0 Then BaMode = stBriAi
 End Function
 
 ' 待っている部隊が動き出すか
@@ -58,6 +58,10 @@ Sub BaMakeField(u As Long, md As Long)
 		For i = 0 To stExitN - 1
 			BdFieldSeed(stExit[i])
 		Next
+	ElseIf md = AI_FOLLOW Then
+		i = StRearCell()
+		If i < 0 Then i = uCell[u]
+		BdFieldSeed(i)
 	ElseIf md = AI_GOTO Or md = AI_FLEE Then
 		BdFieldSeed(uGoal[u])
 	ElseIf BaSeedSpears(u) = 0 Then
@@ -128,6 +132,8 @@ Function BaCellScore(u As Long, c As Long, md As Long) As Long
 		p = p + n * 9
 		If n > 0 And uJav[u] = 0 Then p = p + 40
 	End If
+	' 矢の尽きた弓兵は、村へ寄る
+	If BtBow(uType[u]) <> 0 And uJav[u] <= 0 And bdTerr[c] = TR_VILLAGE Then p = p + 60
 	' 盾は並ぶ。盾のない兵は敵の隣を避ける
 	n = BuFoeNextTo(uSide[u], c)
 	If BuFootShield(u) <> 0 Then
@@ -155,7 +161,7 @@ Function BaGoalScore(u As Long, c As Long, md As Long) As Long
 			If c <> uCell[u] Then p = -500
 		Case AI_GOTO
 			p = f * -5
-		Case AI_FLEE
+		Case AI_FLEE, AI_FOLLOW
 			p = f * -12
 		Case Else
 			p = f * -4
@@ -239,17 +245,17 @@ Sub BaTryCell(u As Long, c As Long, md As Long)
 	If md <> AI_FLEE Then
 		have = uJav[u]
 		If BtSpear(uType[u]) <> 0 Then have = have + BuPickable(u, c)
-		If have > 0 Then
+		If have > 0 Or BuSword(u) <> 0 Then
 			If BtCast(uType[u]) <> 0 Then
 				BaFindCast(u, c)
 				BaFindHeal(u, c)
-			Else
+			ElseIf have > 0 Then
 				BaFindThrow(u, c)
 			End If
 			If BtSpear(uType[u]) <> 0 Then BaPickOne(u, c, have)
 		End If
 		' 丸腰で敵の隣に残るのは避ける
-		If BtSpear(uType[u]) <> 0 And (have = 0 Or (have = 1 And tyThrow >= 0)) Then p = p - BuFoeNextTo(uSide[u], c) * 12
+		If BtSpear(uType[u]) <> 0 And BuSword(u) = 0 And (have = 0 Or (have = 1 And tyThrow >= 0)) Then p = p - BuFoeNextTo(uSide[u], c) * 12
 	End If
 	If tyThrow >= 0 Or tyCast >= 0 Then p = p + tyShotV * 2
 	If tyMelee >= 0 Then p = p + tyMeleeV * 2
@@ -284,7 +290,7 @@ Sub BaPickOne(u As Long, c As Long, have As Long)
 	Dim v As Long, k As Long
 	v = tyThrow
 	k = tyShotV
-	If have = 1 Then k = k - 15             ' 最後の 1 本を投げれば丸腰になる
+	If have = 1 And BuSword(u) = 0 Then k = k - 15             ' 最後の 1 本を投げれば丸腰になる
 	tyThrow = -1
 	tyShotV = 0
 	BaFindMelee(u, c)
@@ -387,11 +393,28 @@ Function BaShotValue(u As Long, c As Long, t As Long) As Long
 	BaShotValue = (BaShotOn(u, c, bdUnitAt[t]) * p + stray) \ 100
 End Function
 
+' 損害 d の矢を n 本射る値打ち。全部当たらないと倒せないなら、上乗せは少しだけ
+Function BaVolleyValue(v As Long, d As Long, n As Long) As Long
+	Dim k As Long
+	k = BdMin(d * n, uHp[v]) * BaWorth(v) \ 100
+	If d >= uHp[v] Then
+		k = k + 30
+	ElseIf d * n >= uHp[v] Then
+		k = k + 10
+	End If
+	BaVolleyValue = k
+End Function
+
 ' v に当たったときの値打ち
 Function BaShotOn(u As Long, c As Long, v As Long) As Long
 	Dim k As Long
 	BaShotOn = 0
-	k = BaHitValue(v, BuMissileDmg(u, c, v), uHp[v])
+	k = BuMissileDmg(u, c, v)
+	If BtBow(uType[u]) = 0 Then
+		k = BaHitValue(v, k, uHp[v])
+	Else
+		k = BaVolleyValue(v, BuShotPart(u, k, 1), BuShots(u))
+	End If
 	If uSide[v] = uSide[u] Then
 		BaShotOn = k * -2
 	ElseIf BuKnown(uSide[u], v) <> 0 Then
@@ -409,6 +432,7 @@ Sub BaFindMelee(u As Long, c As Long)
 				left = uHp[v]
 				d = BuMeleeDmg(u, c, v, ran)
 				k = BaHitValue(v, d, left) - BaBack(u, c, v, left - d)
+				If BuSword(u) <> 0 Then k = k + BaSweepValue(u, c, uCell[v], ran)
 				If k > tyMeleeV Then
 					tyMeleeV = k
 					tyMelee = v
@@ -417,6 +441,23 @@ Sub BaFindMelee(u As Long, c As Long)
 		End If
 	Next
 End Sub
+
+' 神剣で、マス t の左右も斬る値打ち。味方を斬る分は大きく引く
+Function BaSweepValue(u As Long, c As Long, t As Long, ran As Long) As Long
+	Dim i As Long, v As Long, k As Long
+	k = 0
+	For i = 0 To 1
+		v = BuSweepAt(u, c, t, i)
+		If v >= 0 Then
+			If uSide[v] = uSide[u] Then
+				k = k - BaHitValue(v, BuSweepDmg(u, c, v, ran), uHp[v]) * 2
+			ElseIf BuKnown(uSide[u], v) <> 0 Then
+				k = k + BaHitValue(v, BuSweepDmg(u, c, v, ran), uHp[v])
+			End If
+		End If
+	Next
+	BaSweepValue = k
+End Function
 
 ' マス c から中心 t へ術を使う値打ち。味方を焼くと大きく引く
 Function BaCastValue(u As Long, c As Long, t As Long) As Long
