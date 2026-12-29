@@ -13,6 +13,7 @@ import tempfile
 import unittest
 
 import ab4_check
+import ab4_slim
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NAMES = ab4_check.Names()
@@ -209,6 +210,26 @@ class TestExitCode(Case):
         self.assertRegex(out, r'bad\.abp\(2\): "MathPi" は AB4 に無い名前 \[name\] \(AB4\.20 / AB4\.24\)')
         self.assertEqual(self.run_tool(self.write('ok.abp', '#console\nPrint 1\n'))[0], 0)
         self.assertEqual(self.run_tool(os.path.join(self.tmp.name, 'none.abp'))[0], 2)
+
+
+class TestSlim(Case):
+    def test_drops_blank_and_comment_lines_only(self):
+        text = b"' a\r\n\r\n  ' b\r\nPrint \"x\"  ' c\r\n\t\r\n#ifdef Z\r\n#endif\r\n"
+        self.assertEqual(ab4_slim.slim(text), b"Print \"x\"  ' c\r\n#ifdef Z\r\n#endif\r\n")
+
+    def test_keeps_lines_after_continuation(self):
+        text = b"i = 1 +_\n\n' a _\n' b\nPrint i\n"
+        self.assertEqual(ab4_slim.slim(text), b"i = 1 +_\n\nPrint i\n")
+
+    def test_count_follows_includes_once(self):
+        self.write('b.abp', "' b\nPrint 1\n")
+        self.write('a.idx', '#include "b.abp"\n#include "B.abp"\n')
+        self.assertEqual(ab4_slim.count(self.write('a.abp', '#console\n\n#include "a.idx"\n')), 5)
+
+    def test_judge(self):
+        self.assertEqual(ab4_slim.judge(50000, 60000)[0], 0)
+        self.assertRegex(ab4_slim.judge(59000, 60000)[1], '^warning: ')
+        self.assertEqual(ab4_slim.judge(60001, 60000)[0], 1)
 
 
 if __name__ == '__main__':

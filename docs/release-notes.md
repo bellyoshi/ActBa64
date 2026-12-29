@@ -3,6 +3,7 @@
 ## 未リリース（v0.3.9 からの変更点）
 
 - `.\check.ps1 ab4`（`tools/ab4_check.py`）を足しました。コンパイラー・`rc`・ProjectEditor のソースが、AB4.20 / 4.24 で使えない書き方をしていないかを、AB4 を使わずに調べます。
+- `tools/ab4_slim.py` を足しました。コンパイラーのソースが AB4 の行数の上限（標準ヘッダーを含めて約 65,536 行）を超えたので、AB4 でビルドするときは、空行とコメントだけの行を除いた写しを作って使います。
 - `src/actba64/webgui`: 窓のプログラムを、ブラウザーで開ける HTML にするスクリプトを足しました。今は `samples/badon` で使う API だけに対応しています。
 - `-js`: `FindFirstFile`（`*` と `?` は使えません）・`FileTimeToLocalFileTime`・`FileTimeToSystemTime`・`GetModuleHandle` を使えるようにしました。
 - 引数の無い `Function F()` の中の `F()` が、自分を呼ばずに戻り値の変数の値になっていたのを直しました。AB4.24 と同じく再帰します。戻り値の変数を読むときは、括弧を付けずに `F` と書いてください。

@@ -3,7 +3,8 @@
 #   .\check.ps1              # unit（src\unittest\rununittest.ps1）
 #   .\check.ps1 unit       # + src\dbgtest\rundbgtest.ps1（デバッガーのユニットテスト）
 #   .\check.ps1 integration  # src\actba64\run_test2.ps1（既定 stage1・64bit）+ run_test_linux.ps1 + run_selfhost_linux.ps1（WSL）
-#   .\check.ps1 ab4          # tools\ab4_check.py（ツール群のソースが AB4 で使えない書き方をしていないか。unit でも回す）
+#   .\check.ps1 ab4          # tools\ab4_check.py（ツール群のソースが AB4 で使えない書き方をしていないか）と
+#                            # tools\ab4_slim.py --check（AB4 の行数の上限に収まるか）。unit でも回す
 #   .\check.ps1 docs         # check-links.ps1（.md / .mdc の相対リンクと #見出し）
 
 param(
@@ -28,6 +29,8 @@ if ($Kind -eq "ab4" -or $Kind -eq "unit") {
         & python (Join-Path $Root "tools\test_ab4_check.py")
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         & python (Join-Path $Root "tools\ab4_check.py")
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & python (Join-Path $Root "tools\ab4_slim.py") --check
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     } elseif ($Kind -eq "ab4") {
         Write-Host "python not found"
