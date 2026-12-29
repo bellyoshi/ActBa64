@@ -98,7 +98,7 @@ b.abp
 ### 1.5 CLI
 
 ```text
-actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-sjis] [-pN88] [-pAB2] [-o <out>]
+actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-bounds] [-sjis] [-pN88] [-pAB2] [-o <out>]
 ```
 
 `-o` は `.abp` では必須。`.pj` に `#OUTPUT_RELEASE` があれば省略でき、そのパスは `.pj` のあるディレクトリ基準になる。`-o` を付けたときはそちらが優先。`-actba32` は引数のどこでも可。省略時は PE32+。`-pN88` は N88-BASIC のソースとして読む（[§1.7](#pn88)。`.pj` には効かない）。`-pAB2` は ActiveBasic 2.62 のソースとして読む（[§1.8](#pab2)）。`-X` は使っていない（どこからも呼ばれない）関数・メソッドを exe に入れない。そこからしか呼ばない API も取り込まない。`AddressOf` で取った関数と `Virtual` の Override は残る。`-linux` では付けなくても常にこうなる。`-linux` は x86-64 Linux の ELF、`-js` は JavaScript、`-wasm` は WebAssembly を埋め込んだ JavaScript を出す（[build.md](./build.md)）。`-debug` は `_DEBUG` を定義し、デバッグ情報 `.abdbg` を書く（[debugger.md](./debugger.md)）。`-sjis` は内部の文字列を Shift_JIS にし、無印の API を A 版にする（[unicode-api.md](./unicode-api.md#sjis)。`-linux` / `-js` とは使えない）。
@@ -300,6 +300,15 @@ flat = i0 * L1 * L2 + i1 * L2 + i2   ' Dim a(N, M, L) の a(i0, i1, i2)
 
 3 次元以上も同じで、k 番目の刻みはそれより後ろの長さの積。添字は括弧・角括弧とも可。個数はその配列の次元数と同じ（違えば `bad array index count`。多次元配列の平坦な添字 `a(k)` も ActiveBasic と同じくエラー）。要素数は各長さの積。  
 境界は `Dim` のときに決まり、実行中には変えない。`ReDim` は Visual Basic の機能で、ActiveBasic 4.20 にも ActBa64 にも無い。
+
+範囲の外の添字は、ふだんは調べない（隣の変数を読み書きする）。**`-bounds`** を付けてコンパイルすると実行時に調べ、`a.abp(4): 配列 'a' の添字が範囲（0～2）の外です: 7` のように出して終了コード 1 で終わる。出す先は標準エラー出力で、それが無い窓のプログラムではメッセージボックス。
+
+- 調べるもの: `Dim` した配列（多次元は次元ごと）と、`Type` / `Class` のメンバの配列
+- 調べないもの: ポインタの添字（`p[i]`）、`ByRef` の仮引数の配列、文字列の `s[i]`、ActBa64 の `Include` の中。大きさが分からないか、標準のソースだから
+- 大きさ 2 以上で宣言し、実際にはその後ろまで使うメンバの配列（可変長の構造体）も、範囲の外として止まる
+- 使えるのは、すべての出力形式。`_BOUNDS` を定義する
+
+回帰: `test/t_bounds_*.abp`。
 
 回帰: `test/t_arr2d_rw.abp`、`test/t_arr2d_const.abp`、`test/t_arr3d_rw.abp`、`test/t_arr_layout.abp`、`test/t_err_arr_flat.abp`。サンプル: `samples/reversi.abp`。
 
@@ -562,7 +571,7 @@ ExitProcess(式)
 | `If` / `ElseIf` / 単行 If | ○ |
 | `Select Case` | ○（式を求めるのは 1 回だけ。`Case` は上から順に比べる） |
 | `While` / `Wend` | ○ |
-| `For ... To ... [Step] Next` | ○（負の Step 可。`Next` の後ろは変数名・式・文字列リテラルも含め行末まで読み飛ばす。AB 4.20 と同じ） |
+| `For ... To ... [Step] Next` | ○（負の Step 可。`Next` の後ろは変数名・式・文字列リテラルも含め、`:` か行末まで読み飛ばす。AB 3.10 / 4.20 / 4.24 と同じ。`For i` を `Next k` で閉じると、ActBa64 だけの警告を出す） |
 | `Do ... Loop` | ○（`While` / `Until` を先頭または末尾に可） |
 | `With ... End With` | ○（ネスト可） |
 | `Exit Do` / `Exit While` / `Exit For` | ○ |
@@ -1016,7 +1025,7 @@ pMouse->GetState(VarPtr(ms))                  ' DIMOUSESTATE の lX / lY（カ�
 - `#define 名前` はその名前を定義する（置換テキストは持たない）。無効な分岐の中では定義しない
 - `#ifdef` / `#ifndef` / `#else` / `#endif`。ネストできる（深さ 32）。`.abp` 単体、`.pj` の各ソース、`#include` のどれでも有効。指令行と無効な行は空行として残り、行番号はソースと一致する
 - 名前の比較は大小文字を無視する
-- 自動定義は **`_AB_VER4`** と **`_ACTBA64`**。64bit のときだけ **`_WIN64`**。**`_INT64`**（Int64 / QWord を 64bit として読むコンパイラ）は `-actba32` でも定義する。**`_DEBUG` は自動定義しない**。`-debug` を付けたときだけ定義する（AB4 のデバッグ実行で `#IFDEF _DEBUG` の部分が入るのに合わせるため。`-debug` はデバッグ情報 `.abdbg` も書く。[debugger.md](./debugger.md)）。**`_PAB2`** は `-pAB2` を付けたときだけ定義する。**`_SJIS`** は `-sjis` を付けたときだけ定義する（内部の文字列が Shift_JIS、無印の API が A 版。[unicode-api.md](./unicode-api.md#sjis)）
+- 自動定義は **`_AB_VER4`** と **`_ACTBA64`**。64bit のときだけ **`_WIN64`**。**`_INT64`**（Int64 / QWord を 64bit として読むコンパイラ）は `-actba32` でも定義する。**`_DEBUG` は自動定義しない**。`-debug` を付けたときだけ定義する（AB4 のデバッグ実行で `#IFDEF _DEBUG` の部分が入るのに合わせるため。`-debug` はデバッグ情報 `.abdbg` も書く。[debugger.md](./debugger.md)）。**`_BOUNDS`** は `-bounds` を付けたときだけ定義する。**`_PAB2`** は `-pAB2` を付けたときだけ定義する。**`_SJIS`** は `-sjis` を付けたときだけ定義する（内部の文字列が Shift_JIS、無印の API が A 版。[unicode-api.md](./unicode-api.md#sjis)）
 
 ---
 
