@@ -1,0 +1,107 @@
+' XgSound.sbp - PlaySound（SND_MEMORY の WAV だけ）
+' 初めて鳴らす音はサーバーへ預け、次からは名前で鳴らす。Windows と違い、前の音は止めずに重ねる。
+
+Const XS_LAST = 63
+
+Dim xsWav[XS_LAST] As VoidPtr           ' 預けた WAV の場所と中身のしるし
+Dim xsSum[XS_LAST] As Long
+Dim xsCount As Long
+
+' 中身のしるし（同じ場所に別の音を作り直したときに気づくため）
+Function XsSum(p As *Byte, n As Long) As Long
+    Dim i As Long, v As Long
+    v = n
+    For i = 0 To n - 1
+        v = ((v And &H3FFFFFF) * 31 + p[i]) And &H7FFFFFFF
+    Next
+    XsSum = v
+End Function
+
+' 預けた番号。無ければ預ける。だめなら -1
+Function XsFind(wav As *Byte) As Long
+    Dim i As Long, sum As Long, n As Long
+    sum = XsSum(wav, XgL(wav, 4) + 8)
+    n = xsCount - 1
+    For i = 0 To n
+        XsFind = i
+        If xsWav[i] = wav And xsSum[i] = sum Then Exit Function
+    Next
+    XsFind = -1
+    If xsCount > XS_LAST Then Exit Function
+    If XsUpload(wav, xsCount) = 0 Then Exit Function
+    xsWav[xsCount] = wav
+    xsSum[xsCount] = sum
+    XsFind = xsCount
+    xsCount = xsCount + 1
+End Function
+
+' 4 文字の名前 id の塊の頭（名前と長さの 8 バイト）の位置。無ければ -1
+Function XsChunk(wav As VoidPtr, id As Long) As Long
+    Dim at As Long, size As Long
+    XsChunk = -1
+    size = XgL(wav, 4) + 8
+    at = 12
+    While at + 8 <= size
+        If XgL(wav, at) = id Then XsChunk = at : Exit Function
+        If XgL(wav, at + 4) < 0 Then Exit Function
+        at = at + 8 + ((XgL(wav, at + 4) + 1) And Not 1)
+    Wend
+End Function
+
+' CREATE_UPLOAD_STREAM 15 → 波形 → FINISH_UPLOAD_STREAM 17。うまくいけば 1
+Function XsUpload(wav As VoidPtr, k As Long) As Long
+    Dim f As Long, d As Long, ch As Long
+    XsUpload = 0
+    f = XsChunk(wav, &H20746D66)        ' fmt
+    d = XsChunk(wav, &H61746164)        ' data
+    If f < 0 Or d < 0 Then Exit Function
+    XpBegin(15)
+    XpStr("actba" + Str$(k))
+    XsFormat(XgAt(wav, f + 8))
+    XpL(XgL(wav, d + 4))
+    XpEnd()
+    If XpReply() = 0 Then Exit Function
+    ch = XpNumAt(VarPtr(xpIn[0]), 11)
+    XpSend(ch, XgAt(wav, d + 8), XgL(wav, d + 4))
+    XpBegin(17)
+    XpL(ch)
+    XpEnd()
+    XsUpload = XpReply()
+End Function
+
+' WAVEFORMAT（チャンネル数 +2、速さ +4、ビット数 +14）→ 形（8 ビット = 0、16 ビット = 3）と並び
+Sub XsFormat(f As VoidPtr)
+    Dim n As Long, i As Long
+    n = XgL(f, 0) >> 16 And 255
+    XpByte(&H61)
+    If (XgL(f, 12) >> 16 And &HFFFF) = 16 Then XpByte(3) Else XpByte(0)
+    XpByte(n)
+    XpNum(XgL(f, 4))
+    XpByte(&H6D)
+    XpByte(n)
+    For i = 1 To n
+        If n = 1 Then XpByte(0) Else XpByte(i)
+    Next
+End Sub
+
+' PLAY_SAMPLE 18。返事は待たない。出口は既定（-1 と空の名前）、大きさはそのまま
+Sub XsPlay(k As Long)
+    XpBegin(18)
+    XpL(-1)
+    XpByte(&H4E)
+    XpL(&H10000)
+    XpStr("actba" + Str$(k))
+    XpEnd()
+End Sub
+
+Function Lx_PlaySoundA(ByVal wav As *Byte, ByVal inst As VoidPtr, ByVal flags As DWord) As Long
+    Dim k As Long
+    Lx_PlaySoundA = 0
+    If wav = 0 Or (flags And 4) = 0 Then Exit Function
+    If XpOpen() = 0 Then Exit Function
+    XpDrain()
+    k = XsFind(wav)
+    If k < 0 Then Exit Function
+    XsPlay(k)
+    Lx_PlaySoundA = 1
+End Function
