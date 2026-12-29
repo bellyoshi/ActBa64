@@ -3,6 +3,8 @@
 '
 ' 今できることを 1 つだけ選んで、盤の上の欄に出し、押す所に印を付ける。
 ' 言われたとおりにやれば済み（TcDid）になり、次へ進む。従わなくても遊べる。
+' 第 1 戦は槍がないので、拾うのが先で、最後の 1 本を投げさせない（BdTeachArm.sbp）。
+' 話すのはカイ。
 ' ============================================================
 
 Const TC_SELECT = 0             ' 隊を選ぶ
@@ -18,28 +20,82 @@ Const TC_GIVE = 9
 Const TC_WALL = 10              ' 盾の壁（読むだけ）
 Const TC_FACE = 11              ' 向き（読むだけ。Q / E で回しても済み）
 Const TC_SEEK = 12              ' 敵を探す
-Const TC_LAST = 12
-Const TC_FIN = 13               ' 終わりの挨拶
+Const TC_FLAG = 13              ' 敵の旗持ち（読むだけ）
+Const TC_KEEP = 14              ' 最後の 1 本は投げない（読むだけ）
+Const TC_LAST = 14
+Const TC_FIN = 15               ' 終わりの挨拶
+Const TC_ARM = 17               ' 槍のない隊に拾わせる（何度でも出し、数には入れない）
+Const TC_HINT = 16              ' 敵が見えないあいだ、いる方角を言う（数には入れない）
 Const TC_NONE = -1
 
-Const TC_X = 140
+Const TC_X = 90
 Const TC_Y = 48
-Const TC_W = 680
-Const TC_H = 82
+Const TC_W = 780
+Const TC_H = 100
+Const TC_FACE_PX = 84           ' カイの顔の大きさ
+Const TC_TX = 104               ' 文の左の余白（顔のぶん）
 Const TC_MARKS = 7
 
 Dim tcDone[TC_LAST] As Long
 Dim tcMoves As Long             ' 人が動かした回数
 Dim tcOkT As Double             ' 「できた！」を出す残りの秒
 Dim tcOkK As Long
+Dim tcShotR As Long             ' 投げた・射た結果。TS_*
 Dim tcOn As Long                ' 1 = 今、欄を出している
 
 ' 今の項目の中身（TcFind が入れる）
 Dim tcMark[TC_MARKS] As Long    ' 印を付けるマス
 Dim tcMarkN As Long
 Dim tcBtn As Long               ' 囲むボタン（0 = なし）
+Dim tcBoss As Long              ' 1 = 旗持ちの印を指す
 Dim tcA As String
 Dim tcB As String
+
+' 敵のいる方角の案内。1 度言ったら黙り、HINT_GAP ターンたっても敵が見えなければ、また言う
+Const HINT_GAP = 3
+Dim tcHintT As Long             ' 最後に言ったターン
+Dim tcHintN As Long             ' 言った回数
+Dim tcHintMv As Long            ' 言ったときの tcMoves。1 隊動かしたら引っ込める
+Dim tcFightT As Long            ' 最後に戦闘のあったターン（敵が仕掛けたものも）
+
+' 戦いの初め
+Sub TcHintReset()
+	tcHintT = 0
+	tcHintN = 0
+	tcHintMv = 0
+	tcFightT = 0
+End Sub
+
+Sub TcFought()
+	tcFightT = stTurn
+End Sub
+
+' 今、方角を言うか
+Function TcHintDue() As Long
+	TcHintDue = 0
+	If stTurn < 2 Or stBossU < 0 Or VwSeenFoes() > 0 Then Exit Function
+	If tcHintN = 0 Then
+		TcHintDue = 1
+	ElseIf tcHintT = stTurn Then
+		If tcHintMv = tcMoves Then TcHintDue = 1
+	ElseIf stTurn - tcHintT >= HINT_GAP And tcFightT < stTurn - 1 Then
+		TcHintDue = 1
+	End If
+End Function
+
+' 欄に出した
+Sub TcHintSaid()
+	If tcHintN > 0 And tcHintT = stTurn Then Exit Sub
+	tcHintT = stTurn
+	tcHintN = tcHintN + 1
+	tcHintMv = tcMoves
+End Sub
+
+' 2 度目からの言い方か
+Function TcHintAgain() As Long
+	TcHintAgain = 0
+	If tcHintN >= 2 Or (tcHintN = 1 And tcHintT <> stTurn) Then TcHintAgain = 1
+End Function
 
 Sub TcReset()
 	Dim i As Long
@@ -48,12 +104,13 @@ Sub TcReset()
 	Next
 	tcMoves = 0
 	tcOkT = 0
+	tcCampOk = 0
 	stTeachOff = 0
 End Sub
 
 Function TcActive() As Long
 	TcActive = 0
-	If stNo = 1 And stTeachOff = 0 And gmMode = MD_BATTLE Then TcActive = 1
+	If stNo = 1 And stTeachOff <> 1 And gmMode = MD_BATTLE Then TcActive = 1
 End Function
 
 ' 項目 k をやった
@@ -64,11 +121,50 @@ Sub TcDid(k As Long)
 	tcOkT = 1.1
 End Sub
 
+' 人がターンを終えた。動かさない隊を残したのも承知の上なので、もう言わない
+Sub TcEnded()
+	If TcActive() <> 0 Then tcDone[TC_OTHERS] = 1
+	TcDid(TC_END)
+End Sub
+
+Const TS_MISS = 0
+Const TS_HIT = 1
+Const TS_MATE = 2               ' 味方に当たった
+Const TS_SELF = 3               ' 自分に落ちた
+
+' 人が投げた・射たものが落ちる。当たる前に呼ぶ（落ちるマスはもう決まっている）
+Sub TcShot(a As Long)
+	Dim i As Long, v As Long, k As Long
+	k = TC_THROW
+	If BtBow(uType[a]) <> 0 Then k = TC_BOW
+	If TcActive() = 0 Or tcDone[k] <> 0 Then Exit Sub
+	tcShotR = TS_MISS
+	For i = 0 To shN - 1
+		v = bdUnitAt[shCell[i]]
+		If v = a Then
+			tcShotR = TS_SELF
+		ElseIf v >= 0 Then
+			If uSide[v] = uSide[a] Then tcShotR = BdMax(tcShotR, TS_MATE) Else tcShotR = BdMax(tcShotR, TS_HIT)
+		End If
+	Next
+	TcDid(k)
+	If tcShotR <> TS_HIT Then tcOkT = 2         ' ほめるのでなければ、読む間を長く
+End Sub
+
+' 当たらなかったときの、カイの言葉
+Function TcShotText(k As Long) As String
+	Dim s As String
+	s = "外れたか。気にするな、槍はまた拾えばいい。"
+	If k = TC_BOW Then s = "外れたか。気にするな、矢はまだある。"
+	If tcShotR = TS_MATE Then s = "おい、味方に当たったぞ！　次は離れた敵を狙え。"
+	If tcShotR = TS_SELF Then s = "おい、自分に落としてどうする！"
+	TcShotText = s
+End Function
+
 ' 人が 1 隊を動かした
 Sub TcMoved()
 	TcDid(TC_MOVE)
 	tcMoves = tcMoves + 1
-	If tcMoves >= 3 Then TcDid(TC_OTHERS)
 End Sub
 
 Function TcTitle(k As Long) As String
@@ -99,16 +195,52 @@ Function TcTitle(k As Long) As String
 			s = "盾の向き"
 		Case TC_SEEK
 			s = "敵を探す"
+		Case TC_FLAG
+			s = "敵の旗持ち"
+		Case TC_HINT
+			s = "敵のいる所"
+		Case TC_KEEP
+			s = "最後の 1 本"
+		Case TC_ARM
+			s = "槍のない隊"
 		Case TC_FIN
 			s = "手ほどきは終わり"
 	End Select
 	TcTitle = s
 End Function
 
+' 項目 k をやったときの、カイのほめ言葉
+Function TcPraise(k As Long) As String
+	Dim s As String
+	s = "できたな。"
+	Select Case k
+		Case TC_MOVE
+			s = "その調子だ。"
+		Case TC_OTHERS
+			s = "よし、みな動いたな。"
+		Case TC_END
+			s = "よくできたな。さあ、敵の番だ。"
+		Case TC_PICK
+			s = "よし、拾ったな。槍は宝だぞ。"
+		Case TC_THROW
+			s = "いい腕だ。"
+		Case TC_BOW
+			s = "よく狙ったな。"
+		Case TC_MELEE
+			s = "いい踏み込みだ！"
+		Case TC_GIVE
+			s = "気が利くな。助かる。"
+		Case TC_FACE
+			s = "そうだ、それでいい。"
+	End Select
+	If (k = TC_THROW Or k = TC_BOW) And tcShotR <> TS_HIT Then s = TcShotText(k)
+	TcPraise = s
+End Function
+
 ' 読むだけの項目か（「わかった」で済む）
 Function TcIsNote(k As Long) As Long
 	TcIsNote = 0
-	If k = TC_BACK Or k = TC_WALL Or k = TC_FACE Or k = TC_FIN Then TcIsNote = 1
+	If k = TC_BACK Or k = TC_WALL Or k = TC_FACE Or k = TC_FLAG Or k = TC_KEEP Or k = TC_HINT Or k = TC_FIN Then TcIsNote = 1
 End Function
 
 Function TcCount() As Long
@@ -143,6 +275,8 @@ Function TcHasTarget(k As Long, u As Long) As Long
 	Dim v As Long
 	TcHasTarget = 0
 	If GmCanPick(u) = 0 Then Exit Function
+	' 最後の 1 本を投げるようにはすすめない
+	If k = TC_THROW And uJav[u] < 2 Then Exit Function
 	For v = 0 To BU_LAST
 		If TcCanHit(k, u, v) <> 0 Then
 			TcHasTarget = 1
@@ -175,7 +309,7 @@ Function TcFindHit(k As Long) As Long
 	TcFindHit = 1
 	If u <> gvSel Then
 		TcAddMark(uCell[u])
-		tcA = "敵に届く隊がいる。印の付いた" + BuName(u) + "を押して選ぼう。"
+		tcA = "敵に届く隊がいるぞ。印の付いた" + BuName(u) + "を押して選べ。"
 		tcB = ""
 		Exit Function
 	End If
@@ -184,50 +318,18 @@ Function TcFindHit(k As Long) As Long
 	Next
 	Select Case k
 		Case TC_THROW
-			tcA = "印の付いた敵を押すと、投げ槍を投げる。届くのは 2〜4 マス先。"
-			tcB = "外れて隣に落ちることもある。味方のそばの敵は避けよう。"
+			tcA = "印の付いた敵を押せば、投げ槍が飛ぶ。届くのは 2〜4 マス先だ。"
+			tcB = "隣にそれることもある。味方のそばの敵は狙うな。俺に当てるなよ。"
 		Case TC_BOW
-			tcA = "弓兵は 6 マス先まで届く。印の付いた敵を押すと、3 本射る。"
-			tcB = "矢は別々にそれる。隣の敵を狙うと、自分に落ちることもある。"
+			tcA = "弓兵なら 6 マス先まで届く。印の付いた敵を押せば、3 本射る。"
+			tcB = "矢は 1 本ずつそれる。隣の敵を狙うと、自分に落ちることもあるぞ。"
 		Case Else
-			tcA = "隣の敵を押すと斬り込む。敵も反撃してくる。"
-			tcB = "押す前に、右の欄で損害と反撃の見込みを見よう。側面と背後が狙い目。"
+			tcA = "隣の敵を押せば斬り込む。もちろん、向こうも反撃してくる。"
+			tcB = "押す前に、右の欄で損害と反撃の見込みを見ろ。狙うなら横か背中だ。"
 	End Select
 End Function
 
 ' ---- 槍
-
-Function TcFindPick() As Long
-	Dim c As Long, u As Long
-	TcFindPick = 0
-	tcA = "槍の落ちているマスで止まると、拾える。敵も同じように拾う。"
-	tcB = "槍が 1 本もない隊は、斬り込みも反撃もできない。"
-	If gvSel >= 0 Then
-		If BtSpear(uType[gvSel]) <> 0 Then
-			For c = 0 To BD_LAST
-				If gvShow[c] <> 0 And bdVis[c] <> 0 And dropJav[c] > 0 Then
-					If BuPickable(gvSel, c) > 0 Then TcAddMark(c)
-				End If
-			Next
-		End If
-		If tcMarkN > 0 Then TcFindPick = 1
-		Exit Function
-	End If
-	For u = 0 To BU_LAST
-		If GmIsFresh(u) <> 0 And BtSpear(uType[u]) <> 0 And tcMarkN = 0 Then
-			If uJav[u] < BuMaxAmmo(u) Then
-				For c = 0 To BD_LAST
-					If dropJav[c] > 0 And bdVis[c] <> 0 And tcMarkN = 0 Then
-						If BdDist(c, uCell[u]) <= 4 Then TcAddMark(uCell[u])
-					End If
-				Next
-			End If
-		End If
-	Next
-	If tcMarkN = 0 Then Exit Function
-	tcA = "槍を拾える隊がいる。印の付いた隊を押して選ぼう。"
-	TcFindPick = 1
-End Function
 
 Function TcFindGive() As Long
 	Dim u As Long, r As Long
@@ -243,14 +345,90 @@ Function TcFindGive() As Long
 	tcA = "散兵は、2 マス先までの味方に槍を配れる。"
 	If gvSel >= 0 Then
 		If BuShareTarget(gvSel) >= 0 Then
-			tcB = "右の「槍を配る」（G）を押そう。配ると、その隊の手番は終わる。"
+			tcB = "右の「槍を配る」（G）を押せ。配ると、その隊の手番は終わりだ。"
 			tcBtn = BT_SHARE
 			Exit Function
 		End If
 	End If
-	tcB = "槍の減った味方がそばにいる。印の付いた散兵を押して選ぼう。"
+	tcB = "槍の減った味方がそばにいる。印の付いた散兵を押して選べ。"
 	TcAddMark(uCell[r])
 End Function
+
+' ---- 敵のいる所
+
+' 盤の上での、右へ dx・下へ dy の方角
+Function TcDirName(dx As Long, dy As Long) As String
+	Dim s As String
+	s = ""
+	If Abs(dy) * 2 > Abs(dx) Then
+		If dy < 0 Then s = "北" Else s = "南"
+	End If
+	If Abs(dx) * 2 > Abs(dy) Then
+		If dx < 0 Then s = s + "西" Else s = s + "東"
+	End If
+	TcDirName = s
+End Function
+
+' 旗の印が、味方から見てどちらにあるか。人に見えている印だけから言う
+Function TcWhere(e As String) As String
+	Dim c As Long, u As Long, n As Long, d As Long, x As Long, y As Long, s As String
+	TcWhere = ""
+	c = StBossShown()
+	If c < 0 Then Exit Function
+	d = 999
+	For u = 0 To BU_LAST
+		If BuMate(u, SD_BRITON) <> 0 Then
+			n = n + 1
+			x = x + HxX(uCell[u])
+			y = y + HxY(uCell[u])
+			d = BdMin(d, BdDist(c, uCell[u]))
+		End If
+	Next
+	If n = 0 Then Exit Function
+	s = TcDirName(HxX(c) - x \ n, HxY(c) - y \ n)
+	If d <= BOSS_ERR + 3 Then
+		TcWhere = "敵は" + s + "の近くにいるみたい" + e
+	ElseIf d <= 14 Then
+		TcWhere = "敵はまだ" + s + "にいるみたい" + e
+	Else
+		TcWhere = "敵はまだ" + s + "の遠くにいるみたい" + e
+	End If
+End Function
+
+Sub TcFlagText()
+	If BuSeen(stBossU) <> 0 Then
+		tcA = "紫の旗が立っている敵が旗持ちだ。霧に隠れても、およその場所は分かる。"
+	Else
+		tcA = "紫の「旗持ち？」のあたりに敵の旗持ちがいる。ほかの敵は印に出んぞ。"
+	End If
+	tcB = "霧の中では " + BdNum(BOSS_ERR) + " マスほどずれる。倒しても、別の隊が旗を継ぐ。"
+End Sub
+
+' 残りの隊も動かす。まだの隊に印を付け、選んだら置き所を言う
+Sub TcOthersText()
+	Dim u As Long
+	If gvSel >= 0 Then
+		If GmIsFresh(gvSel) <> 0 Then
+			tcA = "青く光ったマスを押して動かせ。動かさないなら、右の「待つ」だ。"
+			tcB = "1 隊だけ先へ出すな。並んで進め。"
+			Select Case uType[gvSel]
+				Case UT_ARTHUR
+					tcB = "アーサーが倒れたら負けだ。盾を持つ隊の後ろに置け。"
+				Case UT_ARCHER
+					tcB = "弓兵は遠くから射る。盾を持つ隊の後ろがいい。"
+				Case UT_SKIRM
+					tcB = "散兵は足が速く、遠くまで見える。だが、打たれ弱いぞ。"
+			End Select
+			Exit Sub
+		End If
+	End If
+	For u = 0 To BU_LAST
+		If GmIsFresh(u) <> 0 Then TcAddMark(uCell[u])
+	Next
+	tcA = "動けるのは、1 ターンに 1 隊 1 回ずつだ。印の付いた隊も動かせ。"
+	tcB = "「次の部隊」（Tab）を押せば、まだ動いていない隊を順に選べる。"
+	tcBtn = BT_PICK
+End Sub
 
 ' ---- 今の項目
 
@@ -275,6 +453,7 @@ Function TcFind(k As Long) As Long
 	TcFind = 0
 	tcMarkN = 0
 	tcBtn = 0
+	tcBoss = 0
 	tcA = ""
 	tcB = ""
 	If k <= TC_LAST Then
@@ -284,50 +463,67 @@ Function TcFind(k As Long) As Long
 	Select Case k
 		Case TC_SELECT
 			r = 1
-			tcA = "赤い兵が自分の隊。印の付いたカイを押してみよう。"
-			tcB = "選んだ隊には黄色い枠が付き、行けるマスが青く光る。"
+			tcA = "赤い兵が俺たちの隊だ。まずは俺を押してみろ。印の付いている男だ。"
+			tcB = "選んだ隊には黄色い枠が付いて、行けるマスが青く光る。"
 			TcAddMark(TcCaiCell())
 		Case TC_MOVE
 			r = 1
-			tcA = "青く光ったマスを押すと、そこへ動く。敵は東（右）にいる。"
-			If gvSel < 0 Then tcA = "隊を押して選び、青く光ったマスを押すと、そこへ動く。"
-			tcB = "動いたあとでも、右クリックで元に戻せる。"
+			tcA = "青く光ったマスを押せば、そこへ動く。敵は東、右のほうだ。"
+			If gvSel < 0 Then tcA = "隊を押して選んで、青く光ったマスを押せ。そこへ動く。"
+			tcB = "気が変わったら右クリックだ。動く前に戻れる。"
+			If TcFindArm() <> 0 Then tcB = "気が変わったら右クリックで戻れる。まずは槍だ、急げ。"
 		Case TC_OTHERS
 			If GmReadyCount() > 0 Then r = 1
-			tcA = "動けるのは、1 ターンに 1 隊 1 回ずつ。残りの隊も動かそう。"
-			tcB = "「次の部隊」（Tab）を押すと、まだ動いていない隊を順に選べる。"
-			tcBtn = BT_PICK
+			TcOthersText()
 		Case TC_END
 			r = 1
-			tcA = "動かし終えたら、「ターン終了」（Enter）を押そう。敵の番になる。"
-			tcB = "攻めた隊は、そのターンはもう動けない。先に動いて、それから攻める。"
+			tcA = "動かし終えたら「ターン終了」（Enter）を押せ。敵の番になる。"
+			tcB = "攻めた隊は、そのターンはもう動けん。先に動いて、それから攻めろ。"
 			tcBtn = BT_END
-		Case TC_PICK
-			r = TcFindPick()
+		Case TC_PICK, TC_ARM
+			r = TcFindArm()
+		Case TC_KEEP
+			r = tcDone[TC_PICK]
+			tcA = "最後の 1 本は投げるな。手ぶらでは斬り込みも反撃もできん。"
+			tcB = "1 本なら、隣まで寄って斬り込め。投げるのは 2 本目からだ。"
 		Case TC_THROW, TC_BOW, TC_MELEE
 			r = TcFindHit(k)
 		Case TC_BACK
 			r = tcDone[TC_THROW]
-			tcA = "投げた槍は敵の足元に落ちる。そのままだと拾われて、投げ返される。"
-			tcB = "敵を倒すか、斬り込んで押し下げて、槍を取り返そう。"
+			tcA = "投げた槍は敵の足元に落ちる。放っておくと、拾って投げ返されるぞ。"
+			tcB = "敵を倒すか、斬り込んで押し下げて、槍を取り返せ。"
 		Case TC_GIVE
 			r = TcFindGive()
 		Case TC_WALL
 			If stTurn >= 2 Then r = 1
-			tcA = "盾を持つ隊が同じ向きで隣に並ぶと、盾の壁になり、守りが固くなる。"
-			tcB = "明るく太い辺がその印。1 隊だけ先へ出さず、並べて進めよう。"
+			tcA = "盾を持つ隊が同じ向きで隣に並ぶと、盾の壁になる。守りが固くなるぞ。"
+			tcB = "明るく太い辺がその印だ。1 隊だけ先へ出すな。並んで進め。"
 		Case TC_FACE
 			r = TcFoeNear()
-			tcA = "盾が効くのは、太い辺のある正面と、その左右だけ。横と後ろは弱い。"
-			tcB = "隊を選んで Q / E を押すと、向きを変えられる。"
+			tcA = "盾が効くのは、太い辺のある正面とその左右だけだ。背中は守れん。"
+			tcB = "隊を選んで Q / E を押せば、向きを変えられる。"
 		Case TC_SEEK
-			If stTurn >= 2 And VwSeenFoes() = 0 Then r = 1
-			tcA = "暗いマスは霧で見えない。旗の印のあたりに敵の旗持ちがいる。"
-			tcB = "遠くまで見えるアーサーか散兵で探りながら、みなで東へ進もう。"
+				r = TcHintDue()
+			tcBoss = r
+			tcA = TcWhere("だ。") + "暗いマスは霧で見えん。"
+			tcB = "アーサーか散兵なら遠くまで見える。探りながら、みなで進め。"
+		Case TC_FLAG
+			If stTurn >= 2 And stBossU >= 0 Then r = 1
+			tcBoss = r
+			If r <> 0 Then TcFlagText()
+		Case TC_HINT
+				r = TcHintDue()
+			tcBoss = r
+			tcA = TcWhere("だ。") + "紫の旗の印を目指せ。"
+			tcB = "左下の地図なら、紫の枠の中のどこかだ。押せば、そこが見られる。"
+			If TcHintAgain() <> 0 Then
+				tcA = "おやおや、迷子になっていないか？　" + TcWhere("だぞ。")
+				tcB = "旗を目指して進め。"
+			End If
 		Case TC_FIN
 			If TcCount() > TC_LAST Then r = 1
-			tcA = "これでひととおりだ。敵をすべて倒せば勝ち。"
-			tcB = "忘れたら、右下の「遊び方」を開こう。"
+			tcA = "これでひととおりだ。敵をすべて倒せば勝ちだぞ。"
+			tcB = "忘れたら、右下の「遊び方」を開け。"
 	End Select
 	TcFind = r
 End Function
@@ -345,11 +541,19 @@ End Function
 Function TcNow() As Long
 	Dim i As Long, k As Long, s As String
 	TcNow = TC_NONE
+	If stTeachOff = 2 Then
+		If TcFind(TC_ARM) <> 0 Then
+			TcNow = TC_ARM
+			Exit Function
+		End If
+		If TcFind(TC_HINT) <> 0 Then TcNow = TC_HINT
+		Exit Function
+	End If
 	' 項目の番号を 2 桁ずつ、出す順に並べる
-	s = "0006080507090401020310111213"
-	For i = 0 To 13
+	s = "000114060807090504170203131210111516"
+	For i = 0 To Len(s) \ 2 - 1
 		k = Val(Mid$(s, i * 2 + 1, 2))
-		If k <> TC_END Or tcDone[TC_OTHERS] <> 0 Or GmReadyCount() = 0 Then
+		If k <> TC_END Or GmReadyCount() = 0 Then        ' まだの隊がいるうちは、終わりをすすめない
 			If TcFind(k) <> 0 Then
 				TcNow = k
 				Exit Function
@@ -360,18 +564,27 @@ End Function
 
 Sub TcTick(dt As Double)
 	If tcOkT > 0 Then tcOkT = tcOkT - dt
+	If tcHintN > 0 And TcHintDue() = 0 Then tcDone[TC_SEEK] = 1
 	If TcActive() = 0 Then Exit Sub
 	If gvSel >= 0 Then TcDid(TC_SELECT)
+	If tcDone[TC_MOVE] <> 0 And stPhase = SD_BRITON And GmIdle() <> 0 Then
+		If GmReadyCount() = 0 Then TcDid(TC_OTHERS)
+	End If
 	If VwSeenFoes() > 0 And tcDone[TC_SEEK] = 0 Then tcDone[TC_SEEK] = 1
 End Sub
 
 ' 「わかった」
 Sub TcAgree()
 	Dim k As Long
+	If TcCampOn() <> 0 Then tcCampOk = 1
 	If TcActive() = 0 Or GmIdle() = 0 Then Exit Sub
 	k = TcNow()
-	If k = TC_FIN Then stTeachOff = 1
+	If k = TC_FIN Then stTeachOff = 2
 	If k = TC_NONE Or k = TC_FIN Then Exit Sub
+	If k = TC_HINT Then
+		tcHintMv = -1
+		Exit Sub
+	End If
 	If TcIsNote(k) <> 0 Then tcDone[k] = 1
 End Sub
 
@@ -394,6 +607,37 @@ Sub TcFrameButton(id As Long)
 	Next
 End Sub
 
+' 旗持ちの印を指す。盤の外なら、左下の地図を囲む
+Sub TcPointBoss()
+	Dim c As Long, k As Long
+	c = StBossShown()
+	If c < 0 Then Exit Sub
+	If HxOn(c) <> 0 Then
+		TcArrow(c)
+		Exit Sub
+	End If
+	k = 4 + Int((Sin(gvTime * 6) + 1) * 1.5)
+	GfFrame(gfBack, MN_X - k, MN_Y - k, MN_W + k * 2, MN_H + k * 2, 3, &H60FF60)
+End Sub
+
+Dim tcFaceDC As HDC             ' カイの顔。1 度だけ描いて、縮めて使い回す
+Dim tcFaceBmp As HBITMAP
+
+Sub TcFaceAt(x As Long, y As Long, w As Long)
+	Dim old As HDC
+	If tcFaceBmp = 0 Then
+		tcFaceDC = CreateCompatibleDC(gfBack)
+		tcFaceBmp = CreateCompatibleBitmap(gfBack, 120, 120)
+		SelectObject(tcFaceDC, tcFaceBmp)
+		old = gfBack
+		gfBack = tcFaceDC
+		GfFace(PN_CAI, 0, 0)
+		gfBack = old
+	End If
+	SetStretchBltMode(gfBack, 4)            ' HALFTONE
+	StretchBlt(gfBack, x, y, w, w, tcFaceDC, 0, 0, 120, 120, SRCCOPY)
+End Sub
+
 Function TcInBox(x As Long, y As Long) As Long
 	TcInBox = 0
 	If tcOn = 0 Then Exit Function
@@ -401,7 +645,7 @@ Function TcInBox(x As Long, y As Long) As Long
 End Function
 
 Sub TcDraw()
-	Dim k As Long, i As Long
+	Dim k As Long, i As Long, x As Long, c As Long
 	tcOn = 0
 	If TcActive() = 0 Or gvAuto <> 0 Or tkN > 0 Or gvBig <> 0 Then Exit Sub
 	k = TC_NONE
@@ -413,17 +657,27 @@ Sub TcDraw()
 			TcArrow(tcMark[i])
 		Next
 		If tcBtn > 0 Then TcFrameButton(tcBtn)
+		If tcBoss <> 0 Then TcPointBoss()
+		If k = TC_SEEK Or k = TC_HINT Then TcHintSaid()
 	End If
 	tcOn = 1
 	GfPanel(TC_X, TC_Y, TC_W, TC_H)
+	TcFaceAt(TC_X + 8, TC_Y + 8, TC_FACE_PX)
+	x = TC_X + TC_TX
 	If k = TC_NONE Then
-		GfTextMid(gfF20, TC_X + TC_W \ 2, TC_Y + 28, "できた！　" + TcTitle(tcOkK), CO_GREEN)
+		c = CO_GREEN
+		If (tcOkK = TC_THROW Or tcOkK = TC_BOW) And tcShotR <> TS_HIT Then c = CO_GOLD
+		GfText(gfF20, x, TC_Y + 28, TcPraise(tcOkK), c)
+		GfText(gfF16, x, TC_Y + 62, TcTitle(tcOkK), CO_DIM)
 		Exit Sub
 	End If
-	GfText(gfF16, TC_X + 14, TC_Y + 8, "手ほどき " + BdNum(TcCount()) + "/" + BdNum(TC_LAST + 1), CO_DIM)
-	GfText(gfF16, TC_X + 124, TC_Y + 8, TcTitle(k), CO_GOLD)
-	GfText(gfF16, TC_X + 14, TC_Y + 31, tcA, CO_TEXT)
-	GfText(gfF16, TC_X + 14, TC_Y + 53, tcB, CO_TEXT)
-	BnAdd(BT_NOTEACH, TC_X + TC_W - 100, TC_Y + 7, 90, 24, "もう出さない", 1)
-	If TcIsNote(k) <> 0 Then BnAdd(BT_AGREE, TC_X + TC_W - 100, TC_Y + 48, 90, 26, "わかった", 1)
+	GfText(gfF16, x, TC_Y + 10, "カイの手ほどき " + BdNum(TcCount()) + "/" + BdNum(TC_LAST + 1), CO_DIM)
+	GfText(gfF16, x + 172, TC_Y + 10, TcTitle(k), CO_GOLD)
+	GfText(gfF16, x, TC_Y + 38, tcA, CO_TEXT)
+	GfText(gfF16, x, TC_Y + 64, tcB, CO_TEXT)
+	BnAdd(BT_NOTEACH, TC_X + TC_W - 100, TC_Y + 8, 90, 24, "もう出さない", 1)
+	If TcIsNote(k) <> 0 Then
+		BnAdd(BT_AGREE, TC_X + TC_W - 104, TC_Y + 60, 90, 28, "わかった", 1)
+		TcFrameButton(BT_AGREE)
+	End If
 End Sub
