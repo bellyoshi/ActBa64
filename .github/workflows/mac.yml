@@ -1,0 +1,83 @@
+name: mac
+
+# -mac の出力を mac で動かす。mac 対応のブランチに push したときだけ動く
+on:
+  push:
+    branches: [mac-m0, mac-port]
+
+permissions:
+  contents: read
+
+# 新しい push が来たら、待っている古い実行は取り消す（mac の機械は少ない）
+concurrency:
+  group: mac-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      BOOTSTRAP_TAG: v0.3.9
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download bootstrap compiler
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "bootstrap"
+          gh release download $env:BOOTSTRAP_TAG -R $env:GITHUB_REPOSITORY -p "*.zip" -D $dir
+          Get-ChildItem -LiteralPath $dir -Filter *.zip | ForEach-Object { Expand-Archive -LiteralPath $_.FullName -DestinationPath $dir }
+          $exe = Get-ChildItem -LiteralPath $dir -Recurse -Filter actba64.exe | Select-Object -First 1
+          New-Item -ItemType Directory -Force -Path src\actba64\bin\stage0 | Out-Null
+          Copy-Item -LiteralPath $exe.FullName -Destination src\actba64\bin\stage0\actba64.exe
+      - name: Build compiler (stage1)
+        shell: pwsh
+        run: .\src\actba64\build.ps1 -Stage1Only
+      - name: Compile tests with -mac
+        shell: pwsh
+        run: |
+          .\src\actba64\build_test_mac.ps1 stage1 -Out mac_bin\x64
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\src\actba64\build_test_mac.ps1 stage1 -Arch arm64 -Out mac_bin\arm64
+      - name: Build compiler and rc with -mac
+        shell: pwsh
+        run: |
+          .\src\actba64\build_selfhost_mac.ps1 stage1 -Out mac_bin\x64\selfhost
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\src\actba64\build_selfhost_mac.ps1 stage1 -Arch arm64 -Out mac_bin\arm64\selfhost
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac_bin
+          path: mac_bin
+
+  run:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-15 / macos-26 は Apple シリコン（x64 は Rosetta 2 で動く）
+        os: [macos-15-intel, macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: mac_bin
+          path: mac_bin
+      - name: Run tests
+        run: |
+          chmod -R +x mac_bin
+          bash src/actba64/run_test_mac.sh mac_bin/x64
+      - name: Self-host
+        if: always()
+        run: bash src/actba64/run_selfhost_mac.sh mac_bin/x64/selfhost
+      # Apple シリコンだけ: Rosetta 2 を使わない arm64 の実行形式
+      - name: Run tests (arm64)
+        if: always() && matrix.os != 'macos-15-intel'
+        run: bash src/actba64/run_test_mac.sh mac_bin/arm64 arm64
+      - name: Self-host (arm64)
+        if: always() && matrix.os != 'macos-15-intel'
+        run: bash src/actba64/run_selfhost_mac.sh mac_bin/arm64/selfhost arm64

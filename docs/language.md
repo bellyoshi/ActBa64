@@ -35,7 +35,7 @@ ActiveBasic 互換の **サブセット** 仕様です。完全互換ではあ�
 - 整数: 十進 / `&H` 十六進
 - 小数リテラル: `1.5` / `1.12345` など（符号・小数点付き十進）。字句テキストを保持し、**AST 上で IEEE 754 Double ビット**（`num`=下位32 / `left`=上位32）に変換する。指数（`1.5e10` / `2.5E-3` / `1E+3`）も Double。`4294967295` を超える十進の整数リテラル（`4294967296` など）は `9223372036854775807` まで Int64、`18446744073709551615` まで QWord、それより大きいものは Double として読む（`4294967295` までは従来どおり 32bit のビット列で、`2147483648` 以上を Double へ入れるときは符号なしで読む。`-actba32` も同じ）。整数のリテラルだけの `-x`・`x + y`・`x - y`・`x * y` は 64bit で計算してから 1 つのリテラルにする（`-3000000000` と `3000000000 * 2` は Int64 のリテラル、`2147483647 + 1` は 32bit の `2147483648`。`-2147483648`〜`-1` になるものは 32bit の式のまま）。`Const` の名前を含む式は畳まない（`-BIG` は 32bit で符号を反転する）。9〜16 桁の `&H` も Int64。コード生成は 64bit が `movabs rax, imm64`、`-actba32` は `edx:eax`
 - 文字列リテラル: `"..."`（`""` で `"`）。`Ex"..."` はエスケープが効く（AB 4.20 と同じ）: `\\` `\0` `\n` `\r` `\t` `\q`（`"`）`\xhh`（16 進 2 桁の文字コード。1 桁なら 1 桁、無ければ `x`）。`\"` も `"`
-- 識別子の大小文字: **変数名は区別する**（AB 4.20 同様。`Foo` と `foo` は別）。関数・`Declare`・`Const` は綴りどおりのものを先に探し、無ければ区別せずに探す。型・フィールド・メソッド名は区別しない（[different.md](./different.md) の「名前の大文字小文字」）。メソッドの中では、同じ綴りの仮引数と、手前で `Dim` したローカル変数がメンバより先（メンバは `This.名前`）。組み込みの `TRUE` / `FALSE` は綴りどおりだけ。**言語キーワード**（`If` / `Then` / `Dim` 等）と **組み込みランタイム名**（`FillMemory` / `malloc` 等）は大小無視
+- 識別子の大小文字: AB 4.24 と同じく、**変数・メンバー・関数・`Declare`・`Const`・`TypeDef`・`#define` の名前は区別する**（`Foo` と `foo` は別。定義と違う綴りはエラー）。**言語キーワード**（`If` / `Then` / `Dim` 等）、`Len` / `VarPtr` / `SizeOf` / `AddressOf` / `Fix` / `GetByte` など命令の扱いの名前、基本型、`Type` / `Class` の名前は区別しない（[different.md](./different.md) の「名前の大文字小文字」）。メソッドの中では、同じ綴りの仮引数と、手前で `Dim` したローカル変数がメンバより先（メンバは `This.名前`）
 - 未定義の名前はコンパイルエラー。メッセージは `"名前" is not a valid identifier`（`actba_lang_ja.csv` があれば AB 4.20 と同じ `"名前" 無効な識別子です。`。[build.md](./build.md#メッセージの言語)）
 - 空白を挟まない `SelectCase` / `EndSelect` / `EndIf` / `EndSub` / `EndFunction` / `ExitFunction` / `ExitSub` は、間に空白を入れた形と同じ
 - 文の区切りは改行。同一行の `:` 連結可（`a = 1: b = 2`）。単行 `If ... Then` では、同じ行の `:` で続く文と `Else` はその `If` の一部です
@@ -98,7 +98,7 @@ b.abp
 ### 1.5 CLI
 
 ```text
-actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-sjis] [-pN88] [-pAB2] [-o <out>]
+actba64 <src.abp|.pj> [-actba32] [-linux] [-mac] [-mac-arm64] [-js] [-wasm] [-X] [-debug] [-sjis] [-pN88] [-pAB2] [-o <out>]
 ```
 
 `-o` は `.abp` では必須。`.pj` に `#OUTPUT_RELEASE` があれば省略でき、そのパスは `.pj` のあるディレクトリ基準になる。`-o` を付けたときはそちらが優先。`-actba32` は引数のどこでも可。省略時は PE32+。`-pN88` は N88-BASIC のソースとして読む（[§1.7](#pn88)。`.pj` には効かない）。`-pAB2` は ActiveBasic 2.62 のソースとして読む（[§1.8](#pab2)）。`-X` は使っていない（どこからも呼ばれない）関数・メソッドを exe に入れない。そこからしか呼ばない API も取り込まない。`AddressOf` で取った関数と `Virtual` の Override は残る。`-linux` では付けなくても常にこうなる。`-linux` は x86-64 Linux の ELF、`-js` は JavaScript、`-wasm` は WebAssembly を埋め込んだ JavaScript を出す（[build.md](./build.md)）。`-debug` は `_DEBUG` を定義し、デバッグ情報 `.abdbg` を書く（[debugger.md](./debugger.md)）。`-sjis` は内部の文字列を Shift_JIS にし、無印の API を A 版にする（[unicode-api.md](./unicode-api.md#sjis)。`-linux` / `-js` とは使えない）。
@@ -377,9 +377,9 @@ End Sub
 
 - `ByRef` 対応。呼び出し側の `ByVal` は無視してよい。構造体引数は `ByRef` 必須（`ByVal` と指定なしはエラー）。フィールド代入は呼び出し元に残る
 - 戻り値は `Function名 = 式`
-- `Function F(a As Long)(ByRef e As Long) As Long` のように、同じ行で続く 2 つ目の括弧は省略できる引数。呼び出しで省いた引数は 0、`ByRef` なら `VarPtr(e)` が 0。2 つ目の括弧がなくても、`Sub` / `Function` を引数を省いて呼ぶと残りは 0（Declare の API は対象外）
+- `Function F(a As Long)(ByRef e As Long) As Long` のように、同じ行で続く 2 つ目の括弧は省略できる引数。呼び出しで省いた引数は 0、`ByRef` なら `VarPtr(e)` が 0。1 つ目の括弧の引数は省けず、足りなければ AB 4.24 と同じく `"F" のパラメータ指定が間違っています` のエラー（`Declare`・メソッド・コンストラクタ・`Dim` した変数の関数ポインタも。N88-BASIC のソースと `-pAB2` では調べず、足りない分は 0）
 - 仮引数より多い実引数を渡すと、AB 4.24 と同じく `"F" のパラメータ指定が間違っています` のエラー。`Sub` / `Function`・`Declare`・メソッド・コンストラクタ・`Dim` した変数の関数ポインタを調べる。後ろに `...` のある宣言と、仮引数の数が分からない呼び出し（本体の無い `Virtual`、`Type` のメンバと仮引数の関数ポインタ、仮引数の無い関数ポインタ）は調べない
-- 同じ名前の `Sub` / `Function` はコンパイルエラー（大小は区別しない）
+- 同じ綴り・同じ引数の `Sub` / `Function` はコンパイルエラー（`Foo` と `foo` は別）。同じ綴りの変数（仮引数・戻り値の変数とも）を手続きの中で 2 度 `Dim` してもエラー。`If` やループの中の `Dim` も手続き全体で 1 つ
 - `Exit Sub` / `Exit Function`。空白なしの `ExitSub` / `ExitFunction` も同じ
 - ネストした `Sub`/`Function` は不可
 - `Declare Function|Sub ... Lib "dll" [Alias "..."]` 可（IAT。任意 DLL・自作可。拡張子省略時は `.dll`。詳細は [§8](#8-winapi--iat)）
@@ -601,7 +601,7 @@ ExitProcess(式)
 
 ### 5.1 演算子
 
-優先順位（高い順）: `^` → 単項 `-` → `As` キャスト → `* / \` → `Mod` → `+ - &` → `<< >>` → 関係 → `Not` → `And` → `Or` → `Xor`。  
+優先順位（高い順）: `^` → 単項 `-` → `As` キャスト → `* / \` → `Mod` → `+ - &` → `<< >>` → 関係 → `Not` → `And` / `AndAlso` → `Or` / `OrElse` → `Xor`。  
 `Mod` は AB 4.24 と同じく `* / \` より弱く、`+ -` より強い（`10 Mod 3 * 2` は `10 Mod 6` で 4、`1 + 7 Mod 4` は 4）。  
 `As` は AB 4.24 と同じく直前の項だけに掛かります（`0.5 * 3.5 As Long` は 1.5、`-12 As Byte` は 244、`2 ^ 9 As Byte` は 0、`Not 1.5 As Long` は -2）。式全体に掛けるときは括弧で囲みます（`(a + b) As Long`）。`Const` の式も同じです。  
 `* / \` どうし、および `+ -` どうしは同優先で左から右へ評価。関係演算の値は真=`-1` / 偽=`0`。
@@ -621,6 +621,7 @@ ExitProcess(式)
 | `<<` / `>>`（`>>` は符号付き。左が `DWord` の式・`-actba32` の `WPARAM` なら符号なし。`Double` / `Single` は両辺とも 32bit の整数に切り捨ててからシフトし、結果は `Long`） | ○ |
 | `^`（累乗。`Double` は `pow`、それ以外は非負の整数累乗） | ○ |
 | `expr As Type`（キャスト） | ○（String へ/からは不可。`As Byte` / `As Word` を切り詰める所は表の下） |
+| `AndAlso` / `OrElse` | ○（ActBa64 だけ。`AndAlso` は左が 0 なら、`OrElse` は左が 0 でなければ、右を計算しない。値は真 -1 / 偽 0 で、`2 AndAlso 1` は真。`If p <> 0 AndAlso f(p) Then` のように、右で `p` を読む条件に使う。`Const` の式には書けない） |
 | `+= -= *= /= \= <<= >>=` / `Mod=` `And=` `Or=` `Xor=` | ○ |
 | `++` / `--` | ○ |
 
