@@ -105,7 +105,7 @@ actba64 <src.abp|.pj> [-actba32] [-linux] [-mac] [-mac-arm64] [-js] [-wasm] [-X]
 
 EXE のエントリは結合後ソースのトップレベル文です。終了は `ExitProcess(n)` または `End`（終了コード 0）。  
 DLL（`#MODULETYPE=1`）の入口は `DllMain` です（[§8.4](#84-dll-を出力する)）。  
-`#n88basic` 時の `End` は窓を出して閉じるまで待つ（actba64）。
+`#n88basic` 時も `End` は窓を待たずに終わり、窓も閉じる（AB 4.24 と同じ）。ソースの最後まで来たときは、窓が閉じられるまで待つ。
 
 ### 1.6 N88BASIC モード
 
@@ -210,7 +210,7 @@ actba64 a.abp -pN88 -o a.exe
 - 未対応: `WHILE` などのほかの制御文、配列の暗黙宣言
 - **`-linux`**（`-pN88` / `#N88BASIC` とも）では X11 の窓（640x480）に出す（`Include\N88BASIC\n88x11.abp`。`libX11.so.6` を呼ぶので ELF は動的リンク）。X につながらなければ（`DISPLAY` が無いなど）端末へ出す（`n88tty.abp`）
   - 窓: 文字も `LINE` / `CIRCLE` / `PSET` / `PAINT` も Windows と同じ窓に描く。描いた絵は窓と同じ大きさの Pixmap に持つので、隠れても X サーバーが描き直す
-  - 窓: 窓へは 16ms に 1 回まで写す。`INKEY$` / `INPUT` / `INPUT$` / `SLEEP` / 終わりでは必ず写す。閉じるボタンもこのときに受けて、プログラムを終える。終わり（`END` / 最後の行）では閉じるまで待つ
+  - 窓: 窓へは 16ms に 1 回まで写す。`INKEY$` / `INPUT` / `INPUT$` / `SLEEP` / 終わりでは必ず写す。閉じるボタンもこのときに受けて、プログラムを終える。最後の行まで来たら閉じるまで待つ（`END` は待たずに終わる）
   - 窓: 文字は X のコアフォント（`8x16`、無ければ `fixed`）で、ASCII だけ。それ以外の文字は `?` になる（日本語は未対応）
   - 窓: `INKEY$` の矢印キーは N88 のコード（→ 28、← 29、↑ 30、↓ 31）。Enter は 13
   - 端末: `PRINT` / `INPUT` / `INKEY$` / `INPUT$` / `LOCATE` / `COLOR` / `CLS` が使える。標準出力が端末なら、始めに画面を消し、`LOCATE` / `CLS` / `COLOR` を ANSI エスケープで出す。端末でなければ文字だけを書く（`LOCATE` は位置を覚えるだけ）
@@ -499,7 +499,7 @@ x = On
 ```
 左辺 = 式
 Let 左辺 = 式                 ' 省略可。`=` 代入と同じ
-Name(引数...)                    ' Call キーワード不要（可なら無視）
+Name(引数...)                    ' Call は付けない（Call Name(...) はエラー）
 
 If 式 Then
     ...
@@ -572,7 +572,7 @@ ExitProcess(式)
 | `Select Case` | ○（式を求めるのは 1 回だけ。`Case` は上から順に比べる） |
 | `While` / `Wend` | ○ |
 | `For ... To ... [Step] Next` | ○（負の Step 可。`Next` の後ろは変数名・式・文字列リテラルも含め、`:` か行末まで読み飛ばす。AB 3.10 / 4.20 / 4.24 と同じ。`For i` を `Next k` で閉じると、ActBa64 だけの警告を出す） |
-| `Do ... Loop` | ○（`While` / `Until` を先頭または末尾に可） |
+| `Do ... Loop` | ○（`While` / `Until` は `Loop` の後ろだけ。`Do While` / `Do Until` はエラー） |
 | `With ... End With` | ○（ネスト可） |
 | `Exit Do` / `Exit While` / `Exit For` | ○ |
 | `Continue For` / `Continue While` / `Continue Do` | ○（ループ先頭へ） |
@@ -809,7 +809,7 @@ SetByte(p, n) / SetWord(p, n) / SetDWord(p, n) / SetSingle(p, sng) / SetDouble(p
 
 ### 7.4 Math（IEEE Double）
 
-角度はラジアン（`Double`）。`Sin` / `Cos` はマクローリン展開。円周率は `MathPi()`、ネイピア数は `MathE()`（`Const` は整数と文字列だけで、`Double` は持てないため Function）。
+角度はラジアン（`Double`）。`Sin` / `Cos` はマクローリン展開。円周率は `MathPi()`、ネイピア数は `MathE()`（定数ではなく Function なので `()` を付ける）。
 
 ```
 Dim hpi As Double
