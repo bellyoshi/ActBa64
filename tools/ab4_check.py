@@ -40,6 +40,8 @@ RULES = {
     'cdecl': ('手続きと関数ポインタの型の cdecl / stdcall', '実機 4.20 / 4.24（cdecl）。stdcall は AB4 の書式に無い'),
     'virtual': ('中身のある Virtual', '実機 4.20 / 4.24'),
     'override': ('Override', '実機 4.24、4.20 の BasicHelp に無い'),
+    'strptr': ('StrPtr に渡した文字列リテラル（AB4 の StrPtr は ByRef の String を取る）', '実機 4.20（WasmEmit.abp の例）、AB4 の string.sbp'),
+    'reserved': ('AB4 の予約語 Def を名前に使う', '実機 4.20（PathEnc.sbp の仮引数の例）'),
     'dim-init': ('Dim x As T = 値（AB4 は Dim x = 値 As T）', '実機 4.20 / 4.24'),
     'dim-string': ('String の Dim の初期値（AB4 では空になる）', '実機 4.24、docs/known.md。4.20 は未確認'),
     'nested-init': ('入れ子の Type や配列のメンバーの初期値', '実機 4.24、docs/language.md。4.20 は未確認'),
@@ -62,7 +64,7 @@ WORDS = set('''
     setbyte setword setdword setqword setsingle setdouble
 '''.split())
 EXACT = {'TRUE', 'FALSE', 'VoidPtr'}
-REPORTED = {'andalso', 'orelse', 'override', 'cdecl', 'stdcall'}     # ほかの項目で指摘する
+REPORTED = {'def', 'andalso', 'orelse', 'override', 'cdecl', 'stdcall'}     # ほかの項目で指摘する
 
 
 class Names:
@@ -202,6 +204,10 @@ class Checker:
         for i, t in enumerate(st):
             if low(st, i) in ('andalso', 'orelse') and low(st, i - 1) not in ('.', '->'):
                 self.at('andalso', t, '演算子 %s' % t.text)
+            if low(st, i) == 'def' and low(st, i - 1) not in ('.', '->'):
+                self.at('reserved', t, '"%s" は AB4 の予約語' % t.text)
+            if t.kind == 'str' and low(st, i - 1) == '(' and low(st, i - 2) == 'strptr' and low(st, i + 1) == ')':
+                self.at('strptr', t, 'StrPtr("%s") は AB4 では使えない' % t.text)
 
     def check_head(self, st, role):
         head = proc_head(st) if role in ('proc', 'virtual') else None

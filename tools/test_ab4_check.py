@@ -60,6 +60,7 @@ End Function
 Dim v = 3 As Long
 Dim tbl[1] = [[0, 1], [2, 3]] As PT
 Dim one = [0, 1] As PT
+Dim s1 As String
 Dim i As Long, p As *PT, md As Modes
 #ifdef _ACTBA64
 If i = 0 AndAlso Lower$("A") = "a" Then i = 1
@@ -79,7 +80,8 @@ MessageBox(0,
 )
 i = v +_
     p->y
-print lstrlen("x"), TRUE, HIWORD(i), GetTickCount()
+s1 = "a"
+print lstrlen("x"), StrPtr(s1)[0], TRUE, HIWORD(i), GetTickCount()
 '''
 
 # (項目, 違反の行, 前に置く行)
@@ -95,6 +97,9 @@ BAD = [
     ('cdecl', 'Sub F stdcall()\nEnd Sub', ''),
     ('cdecl', 'TypeDef PF = *Function cdecl(a As Long) As Long', ''),
     ('cdecl', 'Dim pf As *Sub cdecl(a As Long)', ''),
+    ('strptr', 'Print MakeStr(StrPtr("main"))', ''),
+    ('reserved', 'Declare Function FA Lib "kernel32" (ByVal def As VoidPtr) As Long', ''),
+    ('reserved', 'Dim Def As Long', ''),
     ('dim-init', 'Dim c As Integer = 4', ''),
     ('dim-string', 'Dim s = "a" As String', ''),
     ('dim-string', 'Dim s$ = "a"', ''),

@@ -183,9 +183,12 @@ python tools/ab4_check.py --rules           # 項目と根拠の一覧
 | `Dim x As T = 値`、`String` の `Dim` の初期値、入れ子の `Type` や配列のメンバーの初期値 | `dim-init`・`dim-string`・`nested-init` |
 | 同じ名前の `Const`（値が同じでも）、AB4 の標準ヘッダーにある `Const` / `Type` / `Declare` の定義し直し | `const-dup`・`header-dup` |
 | `.pj` にあって `.idx` に無いファイル、同じファイルの 2 度目の `#include` | `idx`・`include-twice` |
+| `StrPtr("文字列リテラル")`（AB4 の `StrPtr` は `ByRef` の `String` を取る。`*Byte` の仮引数にはリテラルをそのまま渡す）、AB4 の予約語 `Def` を名前に使う | `strptr`・`reserved` |
 | Shift_JIS として読むと閉じない UTF-8 の文字列 | `literal` |
 
 オーバーロード・`Enum`・`Continue For`・空白の無い `EndIf` / `SelectCase`・`=>` は、AB4.20 / 4.24 でも通る（実機で確かめた）ので指摘しない。
+
+2026-12-30 に、この 3 つの対象を AB4.20 と 4.24 の実機でビルドし、エラーも警告も無いことを確かめた。チェックは知っている書き方だけを探すので、大きく変えたあとは実機でも確かめる。`BasicCompiler.exe <ソースの絶対パス> <出力>` で動く（相対パスで渡すと、`..\common` の `#include` で落ちる。同時に 2 つ動かすと止まる）。
 
 **見つけられないもの**（型や値、実行の順が要る）:
 
