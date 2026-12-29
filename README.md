@@ -18,7 +18,7 @@ ActBa64 is an unofficial project and is not affiliated with Discoversoft, the de
 - **Self-hosting.** The compiler builds itself, and the stage 1 and stage 2 binaries are byte-identical. The Linux build of the compiler also reproduces itself and emits the same PE files as the Windows build.
 - **Windows GUI programs.** Win32 API declarations, window classes, menus, dialogs, common dialogs and common controls work. Strings are UTF-8 internally and are converted to UTF-16 at the API boundary, so Japanese text shows correctly. Shift-JIS sources are still accepted.
 - **Language.** Classes (`New` / `Delete`, inheritance, `Super`, `Virtual`, `Private` / `Protected`), `Type`, `Enum`, function pointers, `Const` macros, IEEE Double math, file I/O (`Open`, `Input #`, `Print #`, `Field`, `Get #`, `Put #`), `Print Using`, conditional compilation, and more.
-- **DLLs and resources.** Build DLLs with `#MODULETYPE=1` and `Function Export`. Embed icons and bitmaps from a `.rc` file with `#resource`, compiled by the bundled `rc.exe`.
+- **DLLs and resources.** Build DLLs with `#MODULETYPE=1` and `Function Export`. Embed icons, bitmaps and version information from a `.rc` file with `#resource`, compiled by the bundled `rc.exe`.
 - **N88-BASIC.** `#N88BASIC` gives a 640x480 graphics window (`LINE`, `CIRCLE`, `PSET`, `COLOR`, `LOCATE`, `INKEY$`). `-pN88` reads classic N88-BASIC source with optional line numbers and no `Dim`.
 - **Linux without libc.** `-linux` writes a static ELF that talks to the kernel directly: console, files, heap, time, command line and child processes. A `Declare` whose `Lib` is a `.so` turns the output into a dynamically linked ELF, so you can call libc or libm.
 - **DirectX 11** through COM vtables (DirectX 9 is not supported). See the samples under `src/actba64/samples/dx*`.
@@ -160,7 +160,7 @@ The documentation is written in Japanese and is also published at [docs.actba64.
 
 ## Status
 
-ActBa64 is under active development. Notable gaps today: DirectX 9, `On Error` / `Resume`, and `MENU` / `DIALOG` / `VERSIONINFO` in `.rc` files. Under `-linux`, only APIs that have a Linux implementation in `Include\linux` work; the compiler warns about the others.
+ActBa64 is under active development. Notable gaps today: DirectX 9, `On Error` / `Resume`, and `MENU` / `DIALOG` in `.rc` files. Under `-linux`, only APIs that have a Linux implementation in `Include\linux` work; the compiler warns about the others.
 
 ## License
 

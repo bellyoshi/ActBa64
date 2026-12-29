@@ -38,7 +38,7 @@
 
 ### P2 — リソース・Win32
 
-- **`#resource` の MENU / DIALOG / VERSIONINFO**: `LoadMenu` などで使う型付きリソース。ICON / BITMAP は `src/rc` の `rc.exe` で済み
+- **`#resource` の MENU / DIALOG**: `LoadMenu` などで使う型付きリソース。ICON / BITMAP / VERSIONINFO は `src/rc` の `rc.exe` で済み
 - **Win32 `api_*.sbp` 増分**: 需要に応じ `Declare` / idx 追加（4.20 は 382 関数超。主要 API は `default.idx` + `Declare`）
 
 ### P2 — DirectX（4.20 の D3D9 + `dx_*.sbp` を D3D11 で段階的に）
@@ -104,7 +104,7 @@ Windows ARM64・`.obj` / `.lib`・Android / iOS・RISC-V は後回し（未定�
 AB 4.24 の BasicHelp.chm の目次と付属 Include（`basic\function.sbp` / `command.sbp` / `prompt.sbp`、`memory.sbp`、`system\string.sbp`）にある命令・関数を、小さなプログラムで ActBa64 と AB 4.24 の BasicCompiler の両方にかけた結果。
 
 - **通ったもの**: `Abs` `Atn` `Cos` `Exp` `Fix` `Int` `Log` `Rnd` / `Randomize` `Sgn` `Sin` `Sqr` `Tan`、`CDbl` `CInt` `CSng` `CDWord`、`HIBYTE` `LOBYTE` `HIWORD` `LOWORD` `MAKELONG` `MAKEWORD`、`Space$` `String$` `InStr` `Val`（`&H` `&O` 指数）`Hex$` `Oct$`、`_splitpath`、`malloc` `calloc` `realloc` `free`、`memcmp`、`GetBasicColor`、`pow` `ipow` `ldexp` `rand` `srand`、`Set*` / `Get*`、`Print Using`、`Write`、`Dim` の初期値、多次元配列、`With`、`Enum`、`TypeDef`、`Private`。BasicHelp の Win32API の章の 449 項目は、ヘルプ側の綴り違いと MCI の定数を除き、すべて Include にある
-- **ActBa64 に無いもの**: 上の P2 の DirectX 高レベル部品・`Field` の変数割り当て形・`#resource` の MENU / DIALOG / VERSIONINFO・RAD の残り
+- **ActBa64 に無いもの**: 上の P2 の DirectX 高レベル部品・`Field` の変数割り当て形・`#resource` の MENU / DIALOG・RAD の残り
 - **AB 4.24 にも無かったもの**: 上の「意図的に対応しない」に入れた
 
 ## AB 5.0 の言語機能
