@@ -1,0 +1,412 @@
+' MxEvent - NSEvent を X11 の XEvent（192 バイト、x86-64 の並び）にして列に入れる
+' 日本語の入力（IME）は無い。Cmd は Ctrl と同じに見せる（Cmd+Q と Cmd+W だけは窓を閉じる）
+
+Const MX_EV_SIZE = 192
+Const MX_EV_MAX = 256
+Dim g_mxQ As VoidPtr
+Dim g_mxQHead As Long
+Dim g_mxQN As Long
+Dim g_mxKeyWin As VoidPtr       ' キーを受けている窓（MxSurf）
+Dim g_mxMods As Long            ' 今の Shift / Ctrl / Alt（X の state）
+Dim g_mxBtns As Long            ' 押しているボタン（X の state）
+Dim g_mxWheel As Double
+
+Function MxEvInit() As Long
+    If g_mxQ = 0 Then g_mxQ = calloc(MX_EV_SIZE * MX_EV_MAX)
+    MxEvInit = 0
+    If g_mxQ <> 0 Then MxEvInit = 1
+End Function
+
+Function MxSlot(i As Long) As VoidPtr
+    MxSlot = MxAt(g_mxQ, ((g_mxQHead + i) Mod MX_EV_MAX) * MX_EV_SIZE)
+End Function
+
+' 列の後ろに種類 t・窓 s のイベントを 1 つ足す（中身は 0）。いっぱいなら最後のものを使い回す
+Function MxPush(s As *MxSurf, t As Long) As VoidPtr
+    Dim e As VoidPtr
+    If g_mxQN < MX_EV_MAX Then g_mxQN = g_mxQN + 1
+    e = MxSlot(g_mxQN - 1)
+    FillMemory(e, MX_EV_SIZE, 0)
+    MxSetL(e, 0, t)
+    LxSetQ(e, 24, g_mxDpy)
+    LxSetQ(e, 32, s)
+    MxPush = e
+End Function
+
+' 壊した窓あてのものを捨てる（種類 0 にする）
+Sub MxForget(s As VoidPtr)
+    Dim i As Long
+    For i = 0 To g_mxQN - 1
+        If LxGetQ(MxSlot(i), 32) = s Then MxSetL(MxSlot(i), 0, 0)
+    Next
+    If g_mxKeyWin = s Then g_mxKeyWin = 0
+End Sub
+
+' ClientMessage 33: message_type +40、format +48、data +56
+Sub MxPushClose(s As *MxSurf)
+    Dim e As VoidPtr
+    e = MxPush(s, 33)
+    LxSetQ(e, 40, MxAtom("WM_PROTOCOLS"))
+    MxSetL(e, 48, 32)
+    LxSetQ(e, 56, MxAtom("WM_DELETE_WINDOW"))
+End Sub
+
+' Expose 12: width +48、height +52
+Sub MxPushExpose(s As *MxSurf)
+    Dim e As VoidPtr
+    If (s->mask And &H8000) = 0 Then Exit Sub
+    e = MxPush(s, 12)
+    MxSetL(e, 48, s->w)
+    MxSetL(e, 52, s->h)
+End Sub
+
+' ==== X の関数 ====
+
+Function Lx_XPending(ByVal d As VoidPtr) As Long
+    While MxPump(0) <> 0
+        If g_mxQN > MX_EV_MAX \ 2 Then Exit While
+    Wend
+    Lx_XPending = g_mxQN
+End Function
+
+Function Lx_XPeekEvent(ByVal d As VoidPtr, ByVal ev As VoidPtr) As Long
+    While g_mxQN = 0
+        MxPump(-1)
+    Wend
+    MxMove(ev, MxSlot(0), MX_EV_SIZE)
+    Lx_XPeekEvent = 1
+End Function
+
+Function Lx_XNextEvent(ByVal d As VoidPtr, ByVal ev As VoidPtr) As Long
+    Lx_XPeekEvent(d, ev)
+    g_mxQHead = (g_mxQHead + 1) Mod MX_EV_MAX
+    g_mxQN = g_mxQN - 1
+    Lx_XNextEvent = 0
+End Function
+
+Function Lx_XSendEvent(ByVal d As VoidPtr, ByVal w As VoidPtr, ByVal prop As Long, ByVal mask As VoidPtr, ByVal ev As VoidPtr) As Long
+    Dim e As VoidPtr
+    e = MxPush(w, 0)
+    MxMove(e, ev, MX_EV_SIZE)
+    MxSetL(e, 16, 1)
+    LxSetQ(e, 24, g_mxDpy)
+    Lx_XSendEvent = 1
+End Function
+
+' poll の代わり。ms まで（負ならいつまでも）イベントを待つ。来ていれば 1
+Function MxWait(ms As Long) As Long
+    MxWait = 1
+    If g_mxQN > 0 Then Exit Function
+    MxPump(ms)
+    If g_mxQN = 0 Then MxWait = 0
+End Function
+
+' ==== NSEvent ====
+
+Function MxUntil(ms As Long) As VoidPtr
+    Dim t As Double
+    If ms < 0 Then
+        MxUntil = MxMsg(MxCls("NSDate"), "distantFuture")
+    ElseIf ms = 0 Then
+        MxUntil = MxMsg(MxCls("NSDate"), "distantPast")
+    Else
+        t = ms
+        MxUntil = MxSendD(MxCls("NSDate"), MxSel("dateWithTimeIntervalSinceNow:"), t / 1000)
+    End If
+End Function
+
+' NSEvent を ms まで待って 1 つ扱う。来なければ 0
+Function MxPump(ms As Long) As Long
+    Dim pool As VoidPtr, ev As VoidPtr, all As VoidPtr
+    MxPump = 0
+    pool = MxPoolPush()
+    all = -1
+    ev = MxSend(g_mxApp, MxSel("nextEventMatchingMask:untilDate:inMode:dequeue:"), all, MxUntil(ms), MxText("kCFRunLoopDefaultMode"), 1)
+    If ev <> 0 Then
+        MxHandle(ev)
+        MxPump = 1
+    End If
+    MxWatch()
+    MxPoolPop(pool)
+End Function
+
+' NSEventType: 1/2 左、3/4 右、25/26 ほかのボタン、5〜7・27 動き、10/11 キー、12 Shift など、22 ホイール
+Sub MxHandle(ev As VoidPtr)
+    Dim t As Long, s As *MxSurf
+    t = MxMsg(ev, "type") As Long
+    s = MxFind(MxMsg(ev, "window"))
+    If s <> 0 Then
+        Select Case t
+            Case 1, 3, 25
+                MxButton(s, ev, t, 4)
+            Case 2, 4, 26
+                MxButton(s, ev, t, 5)
+            Case 5, 6, 7, 27
+                If (s->mask And &H40) <> 0 Then MxMouse(s, ev, 6)
+            Case 10, 11
+                If MxKey(s, ev, t) <> 0 Then Exit Sub
+            Case 12
+                MxFlags(s, ev)
+            Case 22
+                MxScroll(s, ev)
+        End Select
+    End If
+    MxMsg1(g_mxApp, "sendEvent:", ev)
+End Sub
+
+' X の state: Shift 1、CapsLock 2、Ctrl（と Cmd）4、Alt 8、ボタン &H100〜
+Function MxModOf(ev As VoidPtr) As Long
+    Dim f As Long
+    f = MxMsg(ev, "modifierFlags") As Long
+    MxModOf = 0
+    If (f And &H20000) <> 0 Then MxModOf = MxModOf Or 1
+    If (f And &H10000) <> 0 Then MxModOf = MxModOf Or 2
+    If (f And &H140000) <> 0 Then MxModOf = MxModOf Or 4
+    If (f And &H80000) <> 0 Then MxModOf = MxModOf Or 8
+End Function
+
+Function MxState() As Long
+    MxState = g_mxMods Or g_mxBtns
+End Function
+
+' ==== マウス ====
+
+' x +64、y +68、画面の x +72、y +76、state +80
+Function MxMouse(s As *MxSurf, ev As VoidPtr, t As Long) As VoidPtr
+    Dim e As VoidPtr, pt(1) As Double, x As Long, y As Long, rx As Long, ry As Long
+    MxGet(ev, "locationInWindow", VarPtr(pt(0)))
+    MxPoint(s, VarPtr(pt(0)), x, y, rx, ry)
+    g_mxMods = MxModOf(ev)
+    e = MxPush(s, t)
+    MxSetL(e, 64, x)
+    MxSetL(e, 68, y)
+    MxSetL(e, 72, rx)
+    MxSetL(e, 76, ry)
+    MxSetL(e, 80, MxState())
+    MxMouse = e
+End Function
+
+' 窓の中（見出しでない所）なら 1
+Function MxInside(s As *MxSurf, ev As VoidPtr) As Long
+    Dim pt(1) As Double
+    MxInside = 0
+    MxGet(ev, "locationInWindow", VarPtr(pt(0)))
+    If pt(0) >= 0 And pt(1) >= 0 And pt(0) < s->w And pt(1) < s->h Then MxInside = 1
+End Function
+
+' xt = 4 押した、5 離した。button +84（1 左、2 中、3 右）。見出しで押したものは送らない
+Sub MxButton(s As *MxSurf, ev As VoidPtr, t As Long, xt As Long)
+    Dim b As Long, bit As Long
+    b = 1
+    If t = 3 Or t = 4 Then b = 3
+    If t >= 25 Then b = 2
+    bit = &H80 << b
+    If xt = 4 And MxInside(s, ev) = 0 Then Exit Sub
+    If xt = 5 And (g_mxBtns And bit) = 0 Then Exit Sub
+    If (s->mask And ((xt - 3) * 4)) <> 0 Then MxSetL(MxMouse(s, ev, xt), 84, b)
+    If xt = 4 Then g_mxBtns = g_mxBtns Or bit Else g_mxBtns = g_mxBtns And Not bit
+End Sub
+
+' ホイールは、4 番（上）か 5 番（下）のボタンを押して離したことにする
+Sub MxScroll(s As *MxSurf, ev As VoidPtr)
+    Dim d As Double, b As Long, i As Long
+    If (s->mask And 4) = 0 Then Exit Sub
+    d = MxSendRetD(ev, MxSel("scrollingDeltaY"))
+    ' トラックパッドは画素の数で来る。40 画素を 1 目盛りにする
+    If MxBool(ev, "hasPreciseScrollingDeltas") <> 0 Then d = d / 40
+    g_mxWheel = g_mxWheel + d
+    For i = 1 To 10
+        If Abs(g_mxWheel) < 1 Then Exit For
+        b = 4
+        If g_mxWheel < 0 Then b = 5
+        MxSetL(MxMouse(s, ev, 4), 84, b)
+        MxSetL(MxMouse(s, ev, 5), 84, b)
+        If b = 4 Then g_mxWheel = g_mxWheel - 1 Else g_mxWheel = g_mxWheel + 1
+    Next
+End Sub
+
+' ==== キー ====
+' XKeyEvent（96 バイト）の後ろに自分用の印を置く: +100 Shift なしの KeySym、+104 KeySym、+108 文字のバイト数、+112 文字（UTF-8）
+
+' キーの番号（keyCode）→ KeySym。文字のキーなら 0
+Function MxKeySym(k As Long) As Long
+    MxKeySym = MxKeyMove(k)
+    If k = 36 Then MxKeySym = &HFF0D
+    If k = 48 Then MxKeySym = &HFF09
+    If k = 51 Then MxKeySym = &HFF08
+    If k = 53 Then MxKeySym = &HFF1B
+    If k = 76 Then MxKeySym = &HFF8D
+    If k = 117 Then MxKeySym = &HFFFF
+    If MxKeySym = 0 Then MxKeySym = MxKeyFunc(k)
+End Function
+
+' 矢印・Home / End / PageUp / PageDown
+Function MxKeyMove(k As Long) As Long
+    MxKeyMove = 0
+    If k = 123 Then MxKeyMove = &HFF51
+    If k = 126 Then MxKeyMove = &HFF52
+    If k = 124 Then MxKeyMove = &HFF53
+    If k = 125 Then MxKeyMove = &HFF54
+    If k = 115 Then MxKeyMove = &HFF50
+    If k = 119 Then MxKeyMove = &HFF57
+    If k = 116 Then MxKeyMove = &HFF55
+    If k = 121 Then MxKeyMove = &HFF56
+End Function
+
+' F1〜F12
+Function MxKeyFunc(k As Long) As Long
+    Dim i As Long, s As String
+    s = "122120099118096097098100101109103111"
+    MxKeyFunc = 0
+    For i = 0 To 11
+        If Val(Mid$(s, i * 3 + 1, 3)) = k Then MxKeyFunc = &HFFBE + i
+    Next
+End Function
+
+' NSString の最初の字の KeySym（ASCII と Latin-1 はそのまま、ほかは &H1000000 + 番号）。無ければ 0
+Function MxCharSym(s As VoidPtr) As Long
+    Dim c As Long
+    MxCharSym = 0
+    If MxMsg(s, "length") = 0 Then Exit Function
+    c = (MxMsg1(s, "characterAtIndex:", 0) As Long) And &HFFFF
+    If c >= &HE000 And c < &HF900 Then Exit Function
+    MxCharSym = c
+    If c > 255 Then MxCharSym = &H1000000 + c
+End Function
+
+' 扱ったら 1（NSApp に渡すと警告音が鳴るので渡さない）。Cmd+Q / Cmd+W は 0（メニューへ渡す）
+Function MxKey(s As *MxSurf, ev As VoidPtr, t As Long) As Long
+    Dim base1 As Long, cmd As Long
+    g_mxMods = MxModOf(ev)
+    base1 = MxCharSym(MxMsg1(ev, "charactersByApplyingModifiers:", 0))
+    cmd = (MxMsg(ev, "modifierFlags") As Long) And &H100000
+    MxKey = 0
+    If cmd <> 0 And (base1 = &H71 Or base1 = &H77) Then Exit Function
+    MxKey = 1
+    If t = 10 And (s->mask And 1) <> 0 Then MxPushKey(s, ev, 2, base1, cmd)
+    If t = 11 And (s->mask And 2) <> 0 Then MxPushKey(s, ev, 3, base1, cmd)
+End Function
+
+Sub MxPushKey(s As *MxSurf, ev As VoidPtr, xt As Long, base1 As Long, cmd As Long)
+    Dim e As VoidPtr, k As Long, sym As Long
+    k = (MxMsg(ev, "keyCode") As Long) And &HFFFF
+    e = MxPush(s, xt)
+    MxSetL(e, 80, MxState())
+    MxSetL(e, 84, k + 8)
+    sym = MxKeySym(k)
+    If sym <> 0 Then
+        MxSetL(e, 100, sym)
+        MxSetL(e, 104, sym)
+        MxKeyByte(e, sym)
+        Exit Sub
+    End If
+    MxSetL(e, 100, base1)
+    MxSetL(e, 104, MxCharSym(MxMsg(ev, "charactersIgnoringModifiers")))
+    MxKeyText(e, MxMsg(MxMsg(ev, "characters"), "UTF8String") As *Byte, cmd)
+End Sub
+
+' Enter などの 1 バイト（X の XLookupString と同じ）
+Sub MxKeyByte(e As VoidPtr, sym As Long)
+    Dim p As *Byte, c As Long
+    c = 0
+    If sym = &HFF0D Or sym = &HFF8D Then c = 13
+    If sym = &HFF08 Then c = 8
+    If sym = &HFF09 Then c = 9
+    If sym = &HFF1B Then c = 27
+    If sym = &HFFFF Then c = 127
+    If c = 0 Then Exit Sub
+    p = MxAt(e, 112) As *Byte
+    p[0] = c As Byte
+    MxSetL(e, 108, 1)
+End Sub
+
+' 打った字。Cmd のときは Ctrl と同じ制御文字にする
+Sub MxKeyText(e As VoidPtr, s As *Byte, cmd As Long)
+    Dim p As *Byte, n As Long
+    If s = 0 Then Exit Sub
+    p = MxAt(e, 112) As *Byte
+    n = MxMin(Lx_lstrlenA(s), 32)
+    MxMove(p, s, n)
+    If cmd <> 0 And n = 1 And p[0] >= &H40 Then p[0] = (p[0] And 31) As Byte
+    MxSetL(e, 108, n)
+End Sub
+
+' Shift / Ctrl / Alt だけを押した・離した
+Sub MxFlags(s As *MxSurf, ev As VoidPtr)
+    Dim old As Long
+    old = g_mxMods
+    g_mxMods = MxModOf(ev)
+    MxFlagKey(s, old, 1, &HFFE1)
+    MxFlagKey(s, old, 4, &HFFE3)
+    MxFlagKey(s, old, 8, &HFFE9)
+End Sub
+
+Sub MxFlagKey(s As *MxSurf, old As Long, bit As Long, sym As Long)
+    Dim e As VoidPtr, xt As Long
+    If ((old Xor g_mxMods) And bit) = 0 Then Exit Sub
+    xt = 3
+    If (g_mxMods And bit) <> 0 Then xt = 2
+    If (s->mask And (xt - 1)) = 0 Then Exit Sub
+    e = MxPush(s, xt)
+    MxSetL(e, 80, MxState())
+    MxSetL(e, 100, sym)
+    MxSetL(e, 104, sym)
+End Sub
+
+Function Lx_XLookupString(ByVal ev As VoidPtr, ByVal buf As VoidPtr, ByVal n As Long, ByVal sym As VoidPtr, ByVal status As VoidPtr) As Long
+    Dim k As Long
+    k = MxMin(n, MxL(ev, 108))
+    If buf <> 0 And k > 0 Then MxMove(buf, MxAt(ev, 112), k)
+    If sym <> 0 Then LxSetQ(sym, 0, MxL(ev, 104))
+    Lx_XLookupString = k
+End Function
+
+Function Lx_XLookupKeysym(ByVal ev As VoidPtr, ByVal index As Long) As VoidPtr
+    Lx_XLookupKeysym = MxL(ev, 100)
+    If index <> 0 Then Lx_XLookupKeysym = MxL(ev, 104)
+End Function
+
+' ==== 見張る（大きさとフォーカスは、変わったことを毎回比べて見つける） ====
+
+Sub MxWatch()
+    Dim s As *MxSurf
+    s = g_mxWins As *MxSurf
+    While s <> 0
+        If s->mapped <> 0 Then MxWatchSize(s)
+        s = s->nxt As *MxSurf
+    Wend
+    MxWatchKey(MxFind(MxMsg(g_mxApp, "keyWindow")) As VoidPtr)
+End Sub
+
+' ConfigureNotify 22: width +56、height +60
+Sub MxWatchSize(s As *MxSurf)
+    Dim r(3) As Double, w As Long, h As Long, e As VoidPtr
+    r(2) = s->w
+    r(3) = s->h
+    MxGet(s->view, "frame", VarPtr(r(0)))
+    w = r(2) As Long
+    h = r(3) As Long
+    If w = s->w And h = s->h Then Exit Sub
+    If MxSurfSize(s, w, h, s->back) = 0 Then Exit Sub
+    If (s->mask And &H20000) <> 0 Then
+        e = MxPush(s, 22)
+        MxSetL(e, 56, w)
+        MxSetL(e, 60, h)
+    End If
+    MxClear(s)
+    MxPushExpose(s)
+End Sub
+
+' FocusIn 9 / FocusOut 10
+Sub MxWatchKey(now As VoidPtr)
+    Dim old As VoidPtr
+    old = g_mxKeyWin
+    If now = old Then Exit Sub
+    g_mxKeyWin = now
+    If old <> 0 Then MxPushFocus(old As *MxSurf, 10)
+    If now <> 0 Then MxPushFocus(now As *MxSurf, 9)
+End Sub
+
+Sub MxPushFocus(s As *MxSurf, t As Long)
+    If (s->mask And &H200000) <> 0 Then MxPush(s, t)
+End Sub

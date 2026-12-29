@@ -1,6 +1,6 @@
 # 窓のプログラムを Linux で動かす
 
-`actba64 -linux` の窓のプログラムに、窓・描画・入力・音の代わりを足して、X11 で動かします。今は [samples/badon](../samples/badon/badon.abp) を動かすための分だけがあります。
+`actba64 -linux` の窓のプログラムに、窓・描画・入力・音の代わりを足して、X11 で動かします。`-mac` / `-mac-arm64` でも同じものが動きます（X11 の関数は `Include\mac` が Cocoa で作ります。`_LINUX` は `-mac` でも定義されます）。今は [samples/badon](../samples/badon/badon.abp) を動かすための分だけがあります。
 
 ## 使い方
 

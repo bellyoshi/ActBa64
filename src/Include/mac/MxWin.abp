@@ -1,0 +1,399 @@
+' MxWin - 窓（NSWindow）。中身は MxSurf の画素で、変わるたびに CALayer の contents にする
+' （drawRect を使わないので、プログラムが計算で回っていても前の絵が残る）
+' 画面の無い所（ssh など）と、環境変数 DISPLAY が空のとき（DISPLAY= ./prog）は開かない。
+
+Dim g_mxDpy As VoidPtr          ' 開いていれば 1
+Dim g_mxApp As VoidPtr
+Dim g_mxDelegate As VoidPtr
+Dim g_mxRgb As VoidPtr
+Dim g_mxWins As VoidPtr         ' 窓の列（MxSurf）
+Dim g_mxActive As Long          ' 1 度でも前に出したら 1
+
+' ==== 始める ====
+
+Function MxCanOpen() As Long
+    Dim p As *Byte, dic As VoidPtr
+    MxCanOpen = 0
+    p = MxGetenv("DISPLAY") As *Byte
+    If p <> 0 Then
+        If p[0] = 0 Then Exit Function
+    End If
+    dic = MxSession()
+    If dic = 0 Then Exit Function
+    MxCFRelease(dic)
+    MxCanOpen = 1
+End Function
+
+Function Lx_XOpenDisplay(ByVal name As VoidPtr) As VoidPtr
+    Dim pool As VoidPtr
+    Lx_XOpenDisplay = g_mxDpy
+    If g_mxDpy <> 0 Then Exit Function
+    If MxCanOpen() = 0 Then Exit Function
+    If MxEvInit() = 0 Then Exit Function
+    MxAppLoad()
+    pool = MxPoolPush()
+    g_mxApp = MxMsg(MxCls("NSApplication"), "sharedApplication")
+    MxMsg1(g_mxApp, "setActivationPolicy:", 0)
+    MxMenu()
+    MxMsg(g_mxApp, "finishLaunching")
+    MxMakeDelegate()
+    g_mxRgb = MxRgbSpace()
+    MxPoolPop(pool)
+    g_macXWait = AddressOf(MxWait)
+    g_mxDpy = 1
+    Lx_XOpenDisplay = 1
+End Function
+
+' メニューは「終了」（Cmd+Q）と「閉じる」（Cmd+W）だけ。どちらも閉じるボタンと同じ
+Sub MxMenu()
+    Dim bar As VoidPtr, item As VoidPtr, menu As VoidPtr
+    bar = MxMsg(MxMsg(MxCls("NSMenu"), "alloc"), "init")
+    item = MxMsg(MxMsg(MxCls("NSMenuItem"), "alloc"), "init")
+    menu = MxMsg(MxMsg(MxCls("NSMenu"), "alloc"), "init")
+    MxMenuItem(menu, "閉じる", "w")
+    MxMenuItem(menu, "終了", "q")
+    MxMsg1(item, "setSubmenu:", menu)
+    MxMsg1(bar, "addItem:", item)
+    MxMsg1(g_mxApp, "setMainMenu:", bar)
+End Sub
+
+Sub MxMenuItem(menu As VoidPtr, title As String, key As String)
+    MxSend(menu, MxSel("addItemWithTitle:action:keyEquivalent:"), MxText(title), MxSel("performClose:"), MxText(key), 0)
+End Sub
+
+' 閉じるボタンを受けるクラス
+Sub MxMakeDelegate()
+    Dim klass As VoidPtr
+    klass = MxNewClass(MxCls("NSObject"), "ActBaWindowDelegate", 0)
+    If klass = 0 Then Exit Sub
+    MxAddMethod(klass, MxSel("windowShouldClose:"), AddressOf(MxShouldClose), "c@:@")
+    MxRegClass(klass)
+    g_mxDelegate = MxMsg(MxMsg(klass, "alloc"), "init")
+End Sub
+
+' 窓は閉じずに WM_DELETE_WINDOW を送る（閉じるかはプログラムが決める）
+Function MxShouldClose(ByVal me1 As VoidPtr, ByVal cmd As VoidPtr, ByVal sender As VoidPtr) As Long
+    Dim s As *MxSurf
+    MxShouldClose = 0
+    s = MxFind(sender)
+    If s <> 0 Then MxPushClose(s)
+End Function
+
+Function Lx_XCloseDisplay(ByVal d As VoidPtr) As Long
+    Lx_XCloseDisplay = 0
+End Function
+
+' ==== 決まった答えを返すもの ====
+
+Function Lx_XDefaultScreen(ByVal d As VoidPtr) As Long
+    Lx_XDefaultScreen = 0
+End Function
+
+Function Lx_XDefaultDepth(ByVal d As VoidPtr, ByVal scr As Long) As Long
+    Lx_XDefaultDepth = 24
+End Function
+
+Function Lx_XDefaultVisual(ByVal d As VoidPtr, ByVal scr As Long) As VoidPtr
+    Lx_XDefaultVisual = 1
+End Function
+
+Function Lx_XRootWindow(ByVal d As VoidPtr, ByVal scr As Long) As VoidPtr
+    Lx_XRootWindow = 1
+End Function
+
+' poll に渡す番号（MacSysPoll が見分ける）
+Function Lx_XConnectionNumber(ByVal d As VoidPtr) As Long
+    Lx_XConnectionNumber = MAC_X_FD
+End Function
+
+' 描いたときに写しているので、することは無い
+Function Lx_XFlush(ByVal d As VoidPtr) As Long
+    Lx_XFlush = 1
+End Function
+
+' 画面の大きさ（wide = 1 なら幅）
+Function MxScreen(wide As Long) As Long
+    Dim r(3) As Double, pool As VoidPtr
+    pool = MxPoolPush()
+    MxGet(MxMsg(MxCls("NSScreen"), "mainScreen"), "frame", VarPtr(r(0)))
+    MxPoolPop(pool)
+    MxScreen = r(3) As Long
+    If wide <> 0 Then MxScreen = r(2) As Long
+End Function
+
+Function Lx_XDisplayWidth(ByVal d As VoidPtr, ByVal scr As Long) As Long
+    Lx_XDisplayWidth = MxScreen(1)
+End Function
+
+Function Lx_XDisplayHeight(ByVal d As VoidPtr, ByVal scr As Long) As Long
+    Lx_XDisplayHeight = MxScreen(0)
+End Function
+
+' ==== Atom（番号 = 100 + 表の位置） ====
+
+Const MX_ATOM_MAX = 64
+Const MX_ATOM_LEN = 64
+Dim g_mxAtoms As VoidPtr
+Dim g_mxAtomN As Long
+
+Function Lx_XInternAtom(ByVal d As VoidPtr, ByVal name As *Byte, ByVal only As Long) As VoidPtr
+    Dim i As Long
+    Lx_XInternAtom = 0
+    If g_mxAtoms = 0 Then g_mxAtoms = calloc(MX_ATOM_MAX * MX_ATOM_LEN)
+    If g_mxAtoms = 0 Or Lx_lstrlenA(name) >= MX_ATOM_LEN Then Exit Function
+    For i = 0 To g_mxAtomN - 1
+        If Lx_lstrcmpA(MxAt(g_mxAtoms, i * MX_ATOM_LEN) As *Byte, name) = 0 Then
+            Lx_XInternAtom = 100 + i
+            Exit Function
+        End If
+    Next
+    If only <> 0 Or g_mxAtomN >= MX_ATOM_MAX Then Exit Function
+    Lx_lstrcpyA(MxAt(g_mxAtoms, g_mxAtomN * MX_ATOM_LEN) As *Byte, name)
+    Lx_XInternAtom = 100 + g_mxAtomN
+    g_mxAtomN = g_mxAtomN + 1
+End Function
+
+Function MxAtom(name As String) As VoidPtr
+    MxAtom = Lx_XInternAtom(0, StrPtr(name), 0)
+End Function
+
+' ==== 窓 ====
+
+' NSWindow → MxSurf。無ければ 0
+Function MxFind(ns As VoidPtr) As *MxSurf
+    Dim s As *MxSurf
+    MxFind = 0
+    If ns = 0 Then Exit Function
+    s = g_mxWins As *MxSurf
+    While s <> 0
+        If s->ns = ns Then MxFind = s
+        s = s->nxt As *MxSurf
+    Wend
+End Function
+
+Function Lx_XCreateSimpleWindow(ByVal d As VoidPtr, ByVal parent As VoidPtr, ByVal x As Long, ByVal y As Long, ByVal w As Long, ByVal h As Long, ByVal bw As Long, ByVal border As VoidPtr, ByVal back As VoidPtr) As VoidPtr
+    Dim s As *MxSurf, pool As VoidPtr
+    Lx_XCreateSimpleWindow = 0
+    s = MxSurfNew(w, h, (back As DWord) And &HFFFFFF)
+    If s = 0 Then Exit Function
+    s->back = (back As DWord) And &HFFFFFF
+    s->x = x
+    s->y = y
+    pool = MxPoolPush()
+    MxMakeNs(s)
+    MxPoolPop(pool)
+    s->nxt = g_mxWins
+    g_mxWins = s
+    Lx_XCreateSimpleWindow = s
+End Function
+
+' style 15 = 見出し・閉じる・しまう・大きさを変える
+Sub MxMakeNs(s As *MxSurf)
+    Dim ns As VoidPtr
+    ns = MxMsg(MxCls("NSWindow"), "alloc")
+#ifdef _ARM64
+    ns = MxSendRect(ns, MxSel("initWithContentRect:styleMask:backing:defer:"), 0, 0, s->w, s->h, 15, 2, 0)
+#else
+    ns = MxSendRect(ns, MxSel("initWithContentRect:styleMask:backing:defer:"), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, s->w, s->h, 15, 2, 0)
+#endif
+    s->ns = ns
+    MxMsg1(ns, "setReleasedWhenClosed:", 0)
+    MxMsg1(ns, "setAcceptsMouseMovedEvents:", 1)
+    MxMsg1(ns, "setDelegate:", g_mxDelegate)
+    s->view = MxMsg(ns, "contentView")
+    s->layer = MxMsg(MxMsg(MxCls("CALayer"), "alloc"), "init")
+    ' Retina では点をそのまま大きくする
+    MxMsg1(s->layer, "setMagnificationFilter:", MxText("nearest"))
+    MxMsg1(s->view, "setLayer:", s->layer)
+    MxMsg1(s->view, "setWantsLayer:", 1)
+End Sub
+
+' 画素を窓へ（Pixmap なら何もしない）
+Sub MxShow(s As *MxSurf)
+    Dim ctx As VoidPtr, img As VoidPtr, pool As VoidPtr, tr As VoidPtr
+    If s->ns = 0 Then Exit Sub
+    ctx = MxCtxNew(s->buf, s->w, s->h, 8, s->w * 4, g_mxRgb, &H2006)   ' XRGB、リトルエンディアン
+    If ctx = 0 Then Exit Sub
+    img = MxCtxImage(ctx)
+    MxCtxFree(ctx)
+    pool = MxPoolPush()
+    tr = MxCls("CATransaction")
+    MxMsg(tr, "begin")
+    MxMsg1(tr, "setDisableActions:", 1)
+    MxMsg1(s->layer, "setContents:", img)
+    MxMsg(tr, "commit")
+    MxMsg(tr, "flush")
+    MxPoolPop(pool)
+    MxImageFree(img)
+End Sub
+
+Function Lx_XMapWindow(ByVal d As VoidPtr, ByVal s As *MxSurf) As Long
+    Dim pool As VoidPtr
+    Lx_XMapWindow = 1
+    pool = MxPoolPush()
+    If s->mapped = 0 Then MxPlace(s)
+    s->mapped = 1
+    MxClear(s)
+    If s->parent <> 0 Then MxSend(s->parent, MxSel("addChildWindow:ordered:"), s->ns, 1, 0, 0)
+    MxMsg1(s->ns, "makeKeyAndOrderFront:", 0)
+    If g_mxActive = 0 Then MxMsg1(g_mxApp, "activateIgnoringOtherApps:", 1)
+    g_mxActive = 1
+    MxPoolPop(pool)
+    MxPushExpose(s)
+End Function
+
+' 場所と、大きさを変えられるか。場所を頼まれていなければ（USPosition 1 / PPosition 4）真ん中
+Sub MxPlace(s As *MxSurf)
+    If s->fixed <> 0 Then MxMsg1(s->ns, "setStyleMask:", 7)
+    If (s->hint And 5) <> 0 Then
+        MxSendDD(s->ns, MxSel("setFrameTopLeftPoint:"), s->x, MxScreen(0) - s->y)
+    Else
+        MxMsg(s->ns, "center")
+    End If
+End Sub
+
+Function Lx_XDestroyWindow(ByVal d As VoidPtr, ByVal s As *MxSurf) As Long
+    Dim pool As VoidPtr
+    Lx_XDestroyWindow = 1
+    If s = 0 Then Exit Function
+    MxUnlink(s)
+    pool = MxPoolPush()
+    If s->parent <> 0 Then MxMsg1(s->parent, "removeChildWindow:", s->ns)
+    MxMsg1(s->ns, "setDelegate:", 0)
+    MxMsg1(s->ns, "orderOut:", 0)
+    MxMsg(s->ns, "close")
+    MxMsg(s->layer, "release")
+    MxMsg(s->ns, "release")
+    MxPoolPop(pool)
+    free(s->buf)
+    free(s)
+End Function
+
+Sub MxUnlink(s As *MxSurf)
+    Dim p As *MxSurf
+    MxForget(s)
+    If g_mxWins = (s As VoidPtr) Then
+        g_mxWins = s->nxt
+        Exit Sub
+    End If
+    p = g_mxWins As *MxSurf
+    While p <> 0
+        If p->nxt = (s As VoidPtr) Then p->nxt = s->nxt
+        p = p->nxt As *MxSurf
+    Wend
+End Sub
+
+' 背景（色か Pixmap）で塗り直して写す
+Sub MxClear(s As *MxSurf)
+    Dim pm As *MxSurf, y As Long
+    If s->backPm = 0 Then
+        MxFill(s->buf, s->back, s->w * s->h)
+    Else
+        pm = s->backPm As *MxSurf
+        For y = 0 To MxMin(s->h, pm->h) - 1
+            MxMove(MxRow(s, y), MxRow(pm, y), MxMin(s->w, pm->w) * 4)
+        Next
+    End If
+    MxShow(s)
+End Sub
+
+Function Lx_XClearWindow(ByVal d As VoidPtr, ByVal s As *MxSurf) As Long
+    MxClear(s)
+    Lx_XClearWindow = 1
+End Function
+
+Function Lx_XSetWindowBackgroundPixmap(ByVal d As VoidPtr, ByVal s As *MxSurf, ByVal pm As VoidPtr) As Long
+    s->backPm = pm
+    Lx_XSetWindowBackgroundPixmap = 1
+End Function
+
+' ==== 見出し・大きさの決まり ====
+
+Sub MxTitle(s As *MxSurf, name As *Byte)
+    Dim pool As VoidPtr
+    pool = MxPoolPush()
+    MxMsg1(s->ns, "setTitle:", MxStr(name))
+    MxPoolPop(pool)
+End Sub
+
+Function Lx_XStoreName(ByVal d As VoidPtr, ByVal s As *MxSurf, ByVal name As *Byte) As Long
+    MxTitle(s, name)
+    Lx_XStoreName = 1
+End Function
+
+' 名前の写しを out へ（XFree する）
+Function Lx_XFetchName(ByVal d As VoidPtr, ByVal s As *MxSurf, ByVal out As VoidPtr) As Long
+    Dim pool As VoidPtr
+    pool = MxPoolPush()
+    LxSetQ(out, 0, MxDup(MxMsg(MxMsg(s->ns, "title"), "UTF8String") As *Byte))
+    MxPoolPop(pool)
+    Lx_XFetchName = 1
+End Function
+
+' _NET_WM_NAME（UTF-8 の見出し）だけを見る
+Function Lx_XChangeProperty(ByVal d As VoidPtr, ByVal s As *MxSurf, ByVal prop As VoidPtr, ByVal typ As VoidPtr, ByVal fmt As Long, ByVal mode As Long, ByVal data As VoidPtr, ByVal n As Long) As Long
+    Dim t As VoidPtr
+    Lx_XChangeProperty = 1
+    If prop <> MxAtom("_NET_WM_NAME") Or n < 0 Then Exit Function
+    t = calloc(n + 1)
+    If t = 0 Then Exit Function
+    MxMove(t, data, n)
+    MxTitle(s, t As *Byte)
+    free(t)
+End Function
+
+' 閉じるボタンは、頼まれなくても ClientMessage にする
+Function Lx_XSetWMProtocols(ByVal d As VoidPtr, ByVal s As VoidPtr, ByVal atoms As VoidPtr, ByVal n As Long) As Long
+    Lx_XSetWMProtocols = 1
+End Function
+
+' XSizeHints: flags +0、min +24 / +28、max +32 / +36。最小 = 最大なら大きさを変えられない窓
+Function Lx_XSetWMNormalHints(ByVal d As VoidPtr, ByVal s As *MxSurf, ByVal h As VoidPtr) As Long
+    Lx_XSetWMNormalHints = 1
+    s->hint = MxL(h, 0)
+    If (s->hint And 48) <> 48 Then Exit Function
+    If MxL(h, 24) = MxL(h, 32) And MxL(h, 28) = MxL(h, 36) Then s->fixed = 1
+End Function
+
+' 親の上に出す（写す XMapWindow のとき）
+Function Lx_XSetTransientForHint(ByVal d As VoidPtr, ByVal s As *MxSurf, ByVal parent As *MxSurf) As Long
+    s->parent = parent->ns
+    Lx_XSetTransientForHint = 1
+End Function
+
+Function Lx_XSelectInput(ByVal d As VoidPtr, ByVal s As *MxSurf, ByVal mask As VoidPtr) As Long
+    s->mask = mask As Long
+    Lx_XSelectInput = 1
+End Function
+
+Function Lx_XkbSetDetectableAutoRepeat(ByVal d As VoidPtr, ByVal yes As Long, ByVal sup As VoidPtr) As Long
+    Lx_XkbSetDetectableAutoRepeat = 1
+End Function
+
+' ==== マウスの位置 ====
+
+' 窓の中の点 pt（左下から）→ 窓の座標 (x, y) と画面の座標 (rx, ry)（どちらも左上から）
+Sub MxPoint(s As *MxSurf, pt As *Double, ByRef x As Long, ByRef y As Long, ByRef rx As Long, ByRef ry As Long)
+    Dim f(3) As Double
+    x = MxFloor(pt[0]) As Long
+    y = s->h - 1 - (MxFloor(pt[1]) As Long)
+    MxGet(s->ns, "frame", VarPtr(f(0)))
+    rx = x + (f(0) As Long)
+    ry = MxScreen(0) - 1 - (MxFloor(pt[1] + f(1)) As Long)
+End Sub
+
+Function Lx_XQueryPointer(ByVal d As VoidPtr, ByVal s As *MxSurf, ByVal root As VoidPtr, ByVal child As VoidPtr, ByVal px As *Long, ByVal py As *Long, ByVal wx As *Long, ByVal wy As *Long, ByVal mask As *Long) As Long
+    Dim pt(1) As Double, x As Long, y As Long, rx As Long, ry As Long, pool As VoidPtr
+    pool = MxPoolPush()
+    MxGet(s->ns, "mouseLocationOutsideOfEventStream", VarPtr(pt(0)))
+    MxPoint(s, VarPtr(pt(0)), x, y, rx, ry)
+    MxPoolPop(pool)
+    LxSetQ(root, 0, 1)
+    LxSetQ(child, 0, 0)
+    px[0] = rx
+    py[0] = ry
+    wx[0] = x
+    wy[0] = y
+    mask[0] = MxState()
+    Lx_XQueryPointer = 1
+End Function
