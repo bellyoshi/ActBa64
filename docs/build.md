@@ -147,7 +147,7 @@ actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-sjis] [-
 
 `.github/workflows/ci.yml` が、`main` への push と pull request のたびに Windows で回す。中身はリポジトリ根の `ci.ps1` で、手元でも同じ手順を回せる。
 
-1. stage0 に、リリース（`BOOTSTRAP_TAG`、いまは v0.1.9）の `actba64.exe` を置く。ActiveBasic 4.20 は CI に置けないため
+1. stage0 に、リリース（`BOOTSTRAP_TAG`、いまは v0.3.9）の `actba64.exe` を置く。ActiveBasic 4.20 は CI に置けないため
 2. `build.ps1 -SkipCompare` で stage1・stage2 を作る。stage0 がソースより古いと stage1 と stage2 は一致しないことがあるので比べない
 3. stage2 で自分をビルドした stage3 が stage2 とバイト単位で一致すること（自己ホストの固定点）
 4. stage2 で `rc.exe`・ProjectEditor・ProjectCmd・`abdbg.exe` を作り `release\` に揃える（`release_build.ps1 -SkipSelfHost`。ProjectEditor を起動するテストがある）

@@ -66,6 +66,4 @@ Const false = 0
 
 ### 識別子の大小区別（AB 4.20 同様）
 
-組み込みの `TRUE` / `FALSE` は定義どおりの綴りで参照する（`TRUE` ≠ `True` ≠ `true`）。**言語キーワード**、**組み込みランタイム**（`FillMemory` / `memcpy` / `malloc` 等）は大小無視。Win32 API は `api.idx` の Declare 名（および Alias の裸名）と一致させる。
-
-ActBa64 は、型・フィールド・メソッド名を大小無視で、関数・`Declare`・ソースの `Const` を完全一致のあと大小無視で探す（AB 4.20 より緩い。[different.md](./different.md) の「名前の大文字小文字」）。AB4 と両方で使うソースでは、定義どおりの綴りで書く。
+ActBa64 も AB 4.24 と同じく、ソースで付けた名前とライブラリの名前を綴りどおりにだけ探す（`TRUE` ≠ `True` ≠ `true`、`Abs` ≠ `ABS`）。区別しないのは命令・基本型・`Type` / `Class` の名前など。くわしくは [different.md](./different.md) の「名前の大文字小文字」（回帰: `test/t_name_case.abp`・`test/t_err_name_case.abp`）。
