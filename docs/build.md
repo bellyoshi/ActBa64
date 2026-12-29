@@ -30,6 +30,8 @@ ActiveBasic 4.20 で `actba64.pj` をビルドし、`bin\stage0\actba64.exe` に
 
 現行ソースは `AlignUp`、`PeCalcLayout`、`CgSnapRva`、`CgAbs32Add`、`PeRelocRva` を DWord の段階代入にしてある。**stage0 を作り直すときはこのツリーで** AB4.20 ビルドすること。`build.ps1` は不正 PE を検知して stage3 等へフォールバックする。
 
+**AB4 で作った stage0 では `-mac` / `-mac-arm64` を使えない。** 全部入れると AB4 が扱える手続きの量を超えて落ちる（`0xC0000005`）ので、`actba64.idx` は AB4 のときだけ、Mac 用の 7 ファイルの代わりに `Ab4NoMac.abp` を読む。stage1 からは使える。Mac 用のファイルから新しい名前をほかのファイルで使うときは、`Ab4NoMac.abp` にも足す。
+
 ---
 
 ## 2. actba64 自己ホスト
