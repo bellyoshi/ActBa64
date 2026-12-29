@@ -86,7 +86,7 @@ cd src\actba64
 使い方:
 
 ```text
-actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-sjis] [-pN88] [-pAB2] [-o <out>]
+actba64 <src.abp|.pj> [-actba32] [-linux] [-mac] [-js] [-wasm] [-X] [-debug] [-sjis] [-pN88] [-pAB2] [-o <out>]
 ```
 
 `-pN88` は N88-BASIC のソースを読む（行番号は省略可）（[language.md §1.7](./language.md#pn88)）。`-pAB2` は ActiveBasic 2.62 のソースを読む（`ParserAB2*` と `Include\AB2`）（[language.md §1.8](./language.md#pab2)）。`-X` は呼ばれない関数を消して exe を小さくする（下の「呼ばれない関数を消す」と同じ解析を Windows の出力にも使う。Hello World は 157KB → 10KB）。PE の `.data`（大域変数）は中身が全部 0 なので、ファイルには持たない（BSS。`IMAGE_SCN_CNT_UNINITIALIZED_DATA`、ローダーが 0 で埋める）。
@@ -255,6 +255,17 @@ Linux の上で `release_build.sh` を動かすと、`release-linux/` に `actba
 - 作業場所は `src/actba64/bin/lx/stage0..3`。ブートストラップは stage0 へ写し、今の `src/Include` を隣に置く（古い Include で stage1 を作らないため）
 
 ---
+
+### macOS（`-mac`、作りかけ）
+
+`actba64 src.abp -mac -o out` は x86-64 の Mach-O を出す。Windows で作ったファイルには実行の印が付かないので、mac で `chmod +x out` してから動かす。Apple シリコンの Mac では Rosetta 2 が要る（arm64 はまだ出せない）。
+
+- `-linux` と同じ仕組みを使う。`TyIsLinux()` も 1 になり、`_LINUX` と `_MAC` の両方が定義される。違う所だけ `TyIsMac()` / `#ifdef _MAC` で分ける
+- **API の代役**は `Include\linux` の `Lx_<API名>` をそのまま使う。その下の `Lx_Syscall` だけが `Include\mac\MacSys.abp` の BASIC の関数で、Linux の番号と引数を `libSystem` の関数に写す（macOS のシステムコールの番号は互換が保証されないため）
+- **取り込み**: Lib が `xxx.dylib` の Declare は動的リンクで呼ぶ（`/` の無い名前は `/usr/lib` の下）。踏み台は `LinuxThunk` と同じ。`.so` の Declare は未対応 API として扱う
+- **書き出し**（`MachoWriter` / `MachoLink`）: RVA は PE と同じで、`&H1_0000_0000` に置く。IAT のスロットは rebase、`.dylib` の関数は bind で dyld が埋める。入口は `LC_MAIN`（`MacStub`）
+- 窓（`Forms` と N88 の画面）は未対応
+- **テスト**: `build_test_mac.ps1` が `test\linux\*.abp` を `-mac` で作り、mac の上で `run_test_mac.sh` が動かす。`mac-port` ブランチに push すると GitHub Actions（`mac.yml`）が両方を回す
 
 ## 3. リリース一式（`release\`）
 

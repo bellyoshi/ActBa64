@@ -14,6 +14,9 @@ work=$(mktemp -d)
 pass=0
 fail=0
 
+# UTF-8 の途中を不正な文字とみなさないように
+export LC_ALL=C
+
 meta() { tr -d '\r' < "$2" | sed -n "s/^' $1: *//p"; }
 
 echo "macOS $(sw_vers -productVersion) $(uname -m)"
@@ -29,6 +32,8 @@ for exe in *; do
     echo "${envs}perl -e 'alarm 10; exec @ARGV' ./$exe $(meta Args "$src")" > "$work/run"
     sh "$work/run" < "$work/in" > "$work/out" 2> "$work/err"
     code=$?
+    # mac の /tmp は /private/tmp の別名
+    grep -q '^/private/tmp/' "$work/out" && sed -i '' 's#^/private/tmp/#/tmp/#' "$work/out"
     why=
     [ "$code" = "${expect:-0}" ] || why="exit=$code expect=${expect:-0}"
     if [ -z "$why" ] && [ -f "$tests/$exe.out.txt" ]; then
