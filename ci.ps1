@@ -42,7 +42,7 @@ if ($Bootstrap -ne "") {
 
 Invoke-Step "AB4 compatibility of the tool sources" {
     & python (Join-Path $Root "tools\test_ab4_check.py")
-    if ($LASTEXITCODE -eq 0) { & python (Join-Path $Root "tools\ab4_check.py") actba64 projecteditor }
+    if ($LASTEXITCODE -eq 0) { & python (Join-Path $Root "tools\ab4_check.py") }
 }
 
 Invoke-Step "build stage0 -> stage1 -> stage2" {

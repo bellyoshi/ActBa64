@@ -21,15 +21,13 @@ if ($Kind -eq "docs") {
     exit $LASTEXITCODE
 }
 
-# AB4 で使えない書き方を調べる。rc は今ある指摘（docs/build.md）を直すまで unit では調べない
+# AB4 で使えない書き方を調べる
 if ($Kind -eq "ab4" -or $Kind -eq "unit") {
     Write-Host "=== check ab4 ==="
     if (Get-Command python -ErrorAction SilentlyContinue) {
         & python (Join-Path $Root "tools\test_ab4_check.py")
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        $targets = @()
-        if ($Kind -eq "unit") { $targets = @("actba64", "projecteditor") }
-        & python (Join-Path $Root "tools\ab4_check.py") @targets
+        & python (Join-Path $Root "tools\ab4_check.py")
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     } elseif ($Kind -eq "ab4") {
         Write-Host "python not found"

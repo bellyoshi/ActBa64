@@ -168,7 +168,7 @@ python tools/ab4_check.py --ab 424          # 4.24 で通ればよいとき（�
 python tools/ab4_check.py --rules           # 項目と根拠の一覧
 ```
 
-指摘は `ファイル(行): 内容 [項目] (版)`。見つかれば終了コード 1、ファイルが開けないときは 2。`.\check.ps1 unit` と CI も `actba64` と `projecteditor` を調べる（`rc` は、下の指摘が残っているあいだは入れない）。
+指摘は `ファイル(行): 内容 [項目] (版)`。見つかれば終了コード 1、ファイルが開けないときは 2。`.\check.ps1 unit` と CI も、同じ 3 つを調べる。
 
 - **対象**: `actba64.pj`・`rc.pj`・`ProjectEditor.pj` と、それらが使う `src/common`。`abdbg` と `ProjectCmd` は AB4 用の `.idx` が無く、AB4 でビルドする決まりも無いので既定では調べない。テストとサンプルにも使わない
 - **読み方**: `#ifdef` は AB4 と同じに読む（`_ACTBA64`・`_LINUX`・`_WIN64` は未定義）。ActBa64 だけの書き方は `#ifdef _ACTBA64` で囲めば指摘されない。コメントと文字列の中は見ない
@@ -198,7 +198,7 @@ python tools/ab4_check.py --rules           # 項目と根拠の一覧
 
 未確認（指摘しない）: `Class A : Inherits B` を 1 行に書く形。
 
-今ある指摘（2026-12-29）: `src/rc/RcScan.abp` が、ActBa64 の `Include` にだけある `StrU_IsSpace` と `StrU_ToLowerChar` を使っている。また `rc.abp` は `#SOURCE` のほかのファイルを `#include` していないので、AB4 ではそのままではビルドできない。
+`rc.abp` は `#SOURCE` のほかのファイルを `#include` していないので、指摘が無くても AB4 ではそのままではビルドできない（チェックは `#SOURCE` をつないで読む）。
 
 ### コンパイル診断（複数エラー）
 
