@@ -1,0 +1,474 @@
+' ===================================================
+'  CodeGenA64 - IR → arm64 の機械語（-mac-arm64）
+'   命令の意味は x64（CodeGen / Emitter）と同じにする。違いやすい所:
+'    - フラグを作るのは比較（CMP / TEST / DEC / UCOMISD）だけ。jcc は必ずその後に来る（-wasm と同じ前提）
+'    - Double の比較は、NaN のとき x64 の ucomisd と同じフラグ（ZF = CF = 1）にする
+'    - Double → 整数で入りきらない数は、x64 と同じ最小の負の数（arm64 そのままだと端の数で止まる）
+'    - 0 で割ると止まる（arm64 そのままだと 0 になる）
+' ===================================================
+
+' IR の引数レジスターの番号（x64）→ arm64
+Function A64ArgReg(r As Long) As Long
+    A64ArgReg = r
+    If r = 8 Then A64ArgReg = 3
+    If r = 9 Then A64ArgReg = 4
+End Function
+
+' eax = eax op ecx（32 ビット、上位は 0）
+Function A64TryAlu32(cb As *CodeBuffer, op As *IrOp) As Long
+    Dim o As Long
+    o = op->op
+    A64TryAlu32 = 1
+    If o = OP_ADD_EAX_ECX Then A64R3(cb, &H0B000000, 0, 0, 1) : Exit Function
+    If o = OP_SUB_EAX_ECX Then A64R3(cb, &H4B000000, 0, 0, 1) : Exit Function
+    If o = OP_IMUL_EAX_ECX Then A64R3(cb, &H1B007C00, 0, 0, 1) : Exit Function
+    If o = OP_IMUL_EAX_EDX Then A64R3(cb, &H1B007C00, 0, 0, 2) : Exit Function
+    If o = OP_AND_EAX_ECX Then A64R3(cb, &H0A000000, 0, 0, 1) : Exit Function
+    If o = OP_OR_EAX_ECX Then A64R3(cb, &H2A000000, 0, 0, 1) : Exit Function
+    If o = OP_XOR_EAX_ECX Then A64R3(cb, &H4A000000, 0, 0, 1) : Exit Function
+    If o = OP_NEG_EAX Then A64R3(cb, &H4B000000, 0, A64_ZR, 0) : Exit Function
+    If o = OP_NOT_EAX Then A64R3(cb, &H2A200000, 0, A64_ZR, 0) : Exit Function
+    If o = OP_SHL_EAX_CL Then A64R3(cb, &H1AC02000, 0, 0, 1) : Exit Function
+    If o = OP_SHR_EAX_CL Then A64R3(cb, &H1AC02400, 0, 0, 1) : Exit Function
+    If o = OP_SAR_EAX_CL Then A64R3(cb, &H1AC02800, 0, 0, 1) : Exit Function
+    If o = OP_SHL_ECX_3 Then A64R2(cb, &H531D7000, 1, 1) : Exit Function
+    If o = OP_SHL_ECX_2 Then A64R2(cb, &H531E7400, 1, 1) : Exit Function
+    A64TryAlu32 = 0
+End Function
+
+' rax = rax op rcx（64 ビット）
+Function A64TryAlu64(cb As *CodeBuffer, op As *IrOp) As Long
+    Dim o As Long
+    o = op->op
+    A64TryAlu64 = 1
+    If o = OP_ADD_RAX_RCX Then A64R3(cb, &H8B000000, 0, 0, 1) : Exit Function
+    If o = OP_SUB_RAX_RCX Then A64R3(cb, &HCB000000, 0, 0, 1) : Exit Function
+    If o = OP_IMUL_RAX_RCX Then A64R3(cb, &H9B007C00, 0, 0, 1) : Exit Function
+    If o = OP_AND_RAX_RCX Then A64R3(cb, &H8A000000, 0, 0, 1) : Exit Function
+    If o = OP_OR_RAX_RCX Then A64R3(cb, &HAA000000, 0, 0, 1) : Exit Function
+    If o = OP_XOR_RAX_RCX Then A64R3(cb, &HCA000000, 0, 0, 1) : Exit Function
+    If o = OP_NEG_RAX Then A64R3(cb, &HCB000000, 0, A64_ZR, 0) : Exit Function
+    If o = OP_NOT_RAX Then A64R3(cb, &HAA200000, 0, A64_ZR, 0) : Exit Function
+    If o = OP_SHL_RAX_CL Then A64R3(cb, &H9AC02000, 0, 0, 1) : Exit Function
+    If o = OP_SHR_RAX_CL Then A64R3(cb, &H9AC02400, 0, 0, 1) : Exit Function
+    If o = OP_SAR_RAX_CL Then A64R3(cb, &H9AC02800, 0, 0, 1) : Exit Function
+    If o = OP_ADD_RAX_IMM Then A64AddImm(cb, 0, 0, op->arg1) : Exit Function
+    A64TryAlu64 = 0
+End Function
+
+' cbnz xn/wn, +8 / brk #0
+Sub A64ZeroTrap(cb As *CodeBuffer, op As DWord)
+    A64R2(cb, op, 1, 2)
+    EmitDword(cb, &HD4200000)
+End Sub
+
+' x9 = 商、rdx = rax - 商 * rcx、rax = 商。x64 = 1 なら 64 ビット
+Sub A64DivRem(cb As *CodeBuffer, div1 As DWord, wide As Long)
+    Dim z As DWord, ms As DWord
+    z = &H35000000
+    ms = &H1B008000
+    If wide <> 0 Then
+        z = &HB5000000
+        ms = &H9B008000
+    End If
+    A64ZeroTrap(cb, z)
+    A64R3(cb, div1, 9, 0, 1)
+    ' msub x2, x9, x1, x0
+    A64R3(cb, ms, 2, 9, 1)
+    A64MovX(cb, 0, 9)
+End Sub
+
+' edx:eax を ecx で（符号なし）: x0 = edx << 32 | eax にして 64 ビットで割る
+Sub A64DivU32(cb As *CodeBuffer)
+    A64MovW(cb, 0, 0)
+    A64MovW(cb, 1, 1)
+    ' orr x0, x0, x2, lsl #32
+    EmitDword(cb, &HAA028000)
+    A64DivRem(cb, &H9AC00800, 1)
+    A64MovW(cb, 0, 0)
+End Sub
+
+Function A64TryDiv(cb As *CodeBuffer, op As *IrOp) As Long
+    A64TryDiv = 1
+    If op->op = OP_IDIV_ECX Then A64DivRem(cb, &H1AC00C00, 0) : Exit Function
+    If op->op = OP_DIV_ECX Then A64DivU32(cb) : Exit Function
+    If op->op = OP_IDIV_RCX Then A64DivRem(cb, &H9AC00C00, 1) : Exit Function
+    If op->op = OP_DIV_RCX Then A64DivRem(cb, &H9AC00800, 1) : Exit Function
+    A64TryDiv = 0
+End Function
+
+' fmov d0, rcx（左）/ fmov d1, rax（右）/ fcmp d0, d1。NaN なら Z = 1、C = 0 にする
+Sub A64Ucomisd(cb As *CodeBuffer)
+    A64R2(cb, &H9E670000, 0, 1)
+    A64R2(cb, &H9E670000, 1, 0)
+    A64R3(cb, &H1E602000, 0, 0, 1)
+    ' b.vc +8 / ccmp wzr, #0, #4, vc
+    EmitDword(cb, &H54000047)
+    EmitDword(cb, &H7A407BE4)
+End Sub
+
+Function A64TryCmp(cb As *CodeBuffer, op As *IrOp) As Long
+    Dim o As Long
+    o = op->op
+    A64TryCmp = 1
+    If o = OP_CMP_ECX_EAX Then A64R3(cb, &H6B000000, A64_ZR, 1, 0) : Exit Function
+    If o = OP_CMP_RCX_RAX Then A64R3(cb, &HEB000000, A64_ZR, 1, 0) : Exit Function
+    If o = OP_CMP_R8_RAX Then A64R3(cb, &HEB000000, A64_ZR, 3, 0) : Exit Function
+    If o = OP_TEST_EAX Then A64R2(cb, &H71000000, A64_ZR, 0) : Exit Function
+    If o = OP_TEST_ECX Then A64R2(cb, &H71000000, A64_ZR, 1) : Exit Function
+    If o = OP_TEST_RAX Then A64R2(cb, &HF1000000, A64_ZR, 0) : Exit Function
+    If o = OP_DEC_ECX Then A64R2(cb, &H71000400, 1, 1) : Exit Function
+    If o = OP_UCOMISD Then A64Ucomisd(cb) : Exit Function
+    A64TryCmp = 0
+End Function
+
+' rax = rcx op rax（Double）
+Sub A64ArithSd(cb As *CodeBuffer, op As DWord)
+    A64R2(cb, &H9E670000, 0, 1)
+    A64R2(cb, &H9E670000, 1, 0)
+    A64R3(cb, op, 0, 0, 1)
+    A64R2(cb, &H9E660000, 0, 0)
+End Sub
+
+Function A64TryArithSd(cb As *CodeBuffer, op As *IrOp) As Long
+    Dim o As Long
+    o = op->op
+    A64TryArithSd = 1
+    If o = OP_ADD_SD Then A64ArithSd(cb, &H1E602800) : Exit Function
+    If o = OP_SUB_SD Then A64ArithSd(cb, &H1E603800) : Exit Function
+    If o = OP_MUL_SD Then A64ArithSd(cb, &H1E600800) : Exit Function
+    If o = OP_DIV_SD Then A64ArithSd(cb, &H1E601800) : Exit Function
+    A64TryArithSd = 0
+    If o <> OP_NEG_SD Then Exit Function
+    ' 0.0 - x
+    A64R2(cb, &H9E670000, 1, 0)
+    A64R2(cb, &H9E670000, 0, A64_ZR)
+    A64R3(cb, &H1E603800, 0, 0, 1)
+    A64R2(cb, &H9E660000, 0, 0)
+    A64TryArithSd = 1
+End Function
+
+' cv: 整数レジスター → d0。d0 → rax
+Sub A64IntToSd(cb As *CodeBuffer, cv As DWord)
+    A64R2(cb, cv, 0, 0)
+    A64R2(cb, &H9E660000, 0, 0)
+End Sub
+
+Function A64TryToSd(cb As *CodeBuffer, op As *IrOp) As Long
+    Dim o As Long
+    o = op->op
+    A64TryToSd = 1
+    If o = OP_CVT_I32_TO_SD Then A64IntToSd(cb, &H1E620000) : Exit Function
+    If o = OP_CVT_U32_TO_SD Then A64IntToSd(cb, &H1E630000) : Exit Function
+    If o = OP_CVT_I64_TO_SD Then A64IntToSd(cb, &H9E620000) : Exit Function
+    If o = OP_CVT_U64_TO_SD Then A64IntToSd(cb, &H9E630000) : Exit Function
+    A64TryToSd = 0
+    If o = OP_CVT_I32_TO_SS Then
+        A64R2(cb, &H1E220000, 0, 0)
+        A64R2(cb, &H1E260000, 0, 0)
+        A64TryToSd = 1
+    ElseIf o = OP_CVT_SS_TO_SD Then
+        A64R2(cb, &H1E270000, 0, 0)
+        A64R2(cb, &H1E22C000, 0, 0)
+        A64R2(cb, &H9E660000, 0, 0)
+        A64TryToSd = 1
+    End If
+End Function
+
+' Double → Long。x9 = 64 ビットで切り捨てたもの。32 ビットに入り、NaN でなければそれ、違えば &H80000000
+Sub A64SdToI32(cb As *CodeBuffer)
+    A64R2(cb, &H9E670000, 0, 0)
+    A64R2(cb, &H9E780000, 9, 0)
+    A64ImmW(cb, 10, &H80000000)
+    A64R2(cb, &H93407C00, 11, 9)
+    A64R3(cb, &H1E602000, 0, 0, 0)
+    ' ccmp x9, x11, #0, vc / csel w0, w9, w10, eq
+    EmitDword(cb, &HFA4B7120)
+    EmitDword(cb, &H1A8A0120)
+End Sub
+
+' d1 = 2^63 にして d0 と比べる。d0 は rax、x9 = 符号付きで切り捨てたもの
+Sub A64CmpTwo63(cb As *CodeBuffer)
+    A64R2(cb, &H9E670000, 0, 0)
+    A64R2(cb, &H9E780000, 9, 0)
+    A64Imm64(cb, 10, 0, &H43E00000)
+    A64R2(cb, &H9E670000, 1, 10)
+    A64R3(cb, &H1E602000, 0, 0, 1)
+End Sub
+
+' Double → Int64。2^63 より小さければ x9、違えば（NaN も）-2^63
+Sub A64SdToI64(cb As *CodeBuffer)
+    A64CmpTwo63(cb)
+    A64Imm64(cb, 10, 0, &H80000000)
+    ' csel x0, x9, x10, mi
+    EmitDword(cb, &H9A8A4120)
+End Sub
+
+' Double → QWord。2^63 以上なら符号なしで切り捨てたもの、違えば x9
+Sub A64SdToU64(cb As *CodeBuffer)
+    A64CmpTwo63(cb)
+    A64R2(cb, &H9E790000, 10, 0)
+    ' csel x0, x10, x9, ge
+    EmitDword(cb, &H9A89A140)
+End Sub
+
+Function A64TryFromSd(cb As *CodeBuffer, op As *IrOp) As Long
+    Dim o As Long
+    o = op->op
+    A64TryFromSd = 1
+    If o = OP_CVT_SD_TO_I32 Then A64SdToI32(cb) : Exit Function
+    If o = OP_CVT_SD_TO_I64 Then A64SdToI64(cb) : Exit Function
+    If o = OP_CVT_SD_TO_U64 Then A64SdToU64(cb) : Exit Function
+    A64TryFromSd = 0
+    If o <> OP_CVT_SD_TO_SS Then Exit Function
+    A64R2(cb, &H9E670000, 0, 0)
+    A64R2(cb, &H1E624000, 0, 0)
+    A64R2(cb, &H1E260000, 0, 0)
+    A64TryFromSd = 1
+End Function
+
+' レジスターの間の写し
+Function A64TryMov(cb As *CodeBuffer, op As *IrOp) As Long
+    Dim o As Long
+    o = op->op
+    A64TryMov = 1
+    If o = OP_MOV_ECX_EAX Then A64MovW(cb, 1, 0) : Exit Function
+    If o = OP_MOV_EDX_EAX Then A64MovW(cb, 2, 0) : Exit Function
+    If o = OP_MOV_EAX_EDX Then A64MovW(cb, 0, 2) : Exit Function
+    If o = OP_MOV_RCX_RAX Then A64MovX(cb, 1, 0) : Exit Function
+    If o = OP_MOV_RDX_RAX Then A64MovX(cb, 2, 0) : Exit Function
+    If o = OP_MOV_R8_RAX Then A64MovX(cb, 3, 0) : Exit Function
+    If o = OP_MOV_R9_RAX Then A64MovX(cb, 4, 0) : Exit Function
+    If o = OP_MOV_RAX_R8 Then A64MovX(cb, 0, 3) : Exit Function
+    If o = OP_MOV_RAX_RDX Then A64MovX(cb, 0, 2) : Exit Function
+    If o = OP_MOV_R8_RSP Then A64MovX(cb, 3, A64_SP) : Exit Function
+    If o = OP_MOVSXD_RAX_EAX Then A64R2(cb, &H93407C00, 0, 0) : Exit Function
+    If o = OP_MOVSXD_RCX_ECX Then A64R2(cb, &H93407C00, 1, 1) : Exit Function
+    If o = OP_MOVSX_EAX_AX Then A64R2(cb, &H13003C00, 0, 0) : Exit Function
+    If o = OP_MOVQ_RAX_XMM0 Then A64R2(cb, &H9E660000, 0, 0) : Exit Function
+    If o = OP_MOVD_EAX_XMM0 Then A64R2(cb, &H1E260000, 0, 0) : Exit Function
+    A64TryMov = 0
+    If o <> OP_XCHG_RAX_RCX Then Exit Function
+    A64MovX(cb, 9, 0)
+    A64MovX(cb, 0, 1)
+    A64MovX(cb, 1, 9)
+    A64TryMov = 1
+End Function
+
+' 即値
+Function A64TryImm(cb As *CodeBuffer, op As *IrOp) As Long
+    Dim o As Long
+    o = op->op
+    A64TryImm = 1
+    If o = OP_XOR_EAX Then A64ImmW(cb, 0, 0) : Exit Function
+    If o = OP_XOR_ECX Then A64ImmW(cb, 1, 0) : Exit Function
+    If o = OP_XOR_EDX Then A64ImmW(cb, 2, 0) : Exit Function
+    If o = OP_XOR_R9D Then A64ImmW(cb, 4, 0) : Exit Function
+    If o = OP_MOV_EAX_IMM Then A64ImmW(cb, 0, op->arg1) : Exit Function
+    If o = OP_MOV_ECX Then A64ImmW(cb, 1, op->arg1) : Exit Function
+    If o = OP_MOV_EDX_IMM Then A64ImmW(cb, 2, op->arg1) : Exit Function
+    If o = OP_MOV_RAX_IMM64 Then A64Imm64(cb, 0, op->arg1, op->arg2) : Exit Function
+    If o = OP_ARG_IMM Then A64ImmW(cb, A64ArgReg(op->arg2), op->arg1) : Exit Function
+    If o = OP_ARG_ZERO Then A64ImmW(cb, A64ArgReg(op->arg2), 0) : Exit Function
+    A64TryImm = 0
+    If o <> OP_AND_EAX_IMM Then Exit Function
+    A64ImmW(cb, 9, op->arg1)
+    A64R3(cb, &H0A000000, 0, 0, 9)
+    A64TryImm = 1
+End Function
+
+' [rax] の読み書き
+Function A64TryMem(cb As *CodeBuffer, op As *IrOp) As Long
+    Dim o As Long
+    o = op->op
+    A64TryMem = 1
+    If o = OP_LOADZX_BYTE_RAX Or o = OP_MOVZX_EAX_BYTE Then A64R2(cb, &H39400000, 0, 0) : Exit Function
+    If o = OP_LOADZX_WORD_RAX Then A64R2(cb, &H79400000, 0, 0) : Exit Function
+    If o = OP_LOAD_DWORD_RAX Then A64R2(cb, &HB9400000, 0, 0) : Exit Function
+    If o = OP_LOAD_QWORD_RAX Or o = OP_LOAD_PTR Then A64R2(cb, &HF9400000, 0, 0) : Exit Function
+    If o = OP_STORE_BYTE_RAX_CL Then A64R2(cb, &H39000000, 1, 0) : Exit Function
+    If o = OP_STORE_WORD_RAX_CX Then A64R2(cb, &H79000000, 1, 0) : Exit Function
+    If o = OP_STORE_DWORD_RAX_ECX Then A64R2(cb, &HB9000000, 1, 0) : Exit Function
+    If o = OP_STORE_QWORD_RAX_RCX Or o = OP_STORE_PTR Then A64R2(cb, &HF9000000, 1, 0) : Exit Function
+    A64TryMem = 0
+End Function
+
+' [rbp + disp] の読み書き
+Function A64TryLocal(cb As *CodeBuffer, op As *IrOp) As Long
+    Dim o As Long
+    o = op->op
+    A64TryLocal = 1
+    If o = OP_LOAD_LOCAL Then A64LdrX(cb, 0, A64_FP, op->arg1) : Exit Function
+    If o = OP_ARG_LOCAL Then A64LdrX(cb, A64ArgReg(op->arg2), A64_FP, op->arg1) : Exit Function
+    If o = OP_STORE_LOCAL Then A64StrX(cb, 0, A64_FP, op->arg1) : Exit Function
+    If o = OP_STORE_LOCAL_ECX Then A64StrX(cb, 1, A64_FP, op->arg1) : Exit Function
+    If o = OP_STORE_LOCAL_EDX Then A64StrX(cb, 2, A64_FP, op->arg1) : Exit Function
+    If o = OP_STORE_LOCAL_R8 Then A64StrX(cb, 3, A64_FP, op->arg1) : Exit Function
+    If o = OP_STORE_LOCAL_R9 Then A64StrX(cb, 4, A64_FP, op->arg1) : Exit Function
+    If o = OP_LEA_LOCAL Then A64AddImm(cb, 0, A64_FP, op->arg1) : Exit Function
+    A64TryLocal = 0
+    If o <> OP_INC_LOCAL Then Exit Function
+    ' ldur w9 / add w9, w9, #1 / stur w9
+    A64Mem(cb, &HB8400000, 9, A64_FP, op->arg1)
+    EmitDword(cb, &H11000529)
+    A64Mem(cb, &HB8000000, 9, A64_FP, op->arg1)
+    A64TryLocal = 1
+End Function
+
+' push / pop と [rsp + n]
+Function A64TryStack(cb As *CodeBuffer, op As *IrOp) As Long
+    Dim o As Long, n As Long
+    o = op->op
+    n = op->arg1
+    A64TryStack = 1
+    If o = OP_PUSH_RAX Then A64Push(cb, 0) : Exit Function
+    If o = OP_POP_RAX Then A64Pop(cb, 0) : Exit Function
+    If o = OP_POP_RCX Then A64Pop(cb, 1) : Exit Function
+    If o = OP_POP_RDX Then A64Pop(cb, 2) : Exit Function
+    If o = OP_POP_R8 Then A64Pop(cb, 3) : Exit Function
+    If o = OP_SUB_RSP Then A64AddImm(cb, A64_SP, A64_SP, -n) : Exit Function
+    If o = OP_ADD_RSP Then A64AddImm(cb, A64_SP, A64_SP, n) : Exit Function
+    If o = OP_STORE_RSP_RAX Then A64StrX(cb, 0, A64_SP, n) : Exit Function
+    If o = OP_LOAD_RSP_RAX Then A64LdrX(cb, 0, A64_SP, n) : Exit Function
+    If o = OP_ARG_RSP Then A64LdrX(cb, A64ArgReg(op->arg2), A64_SP, n) : Exit Function
+    If o = OP_ADD_R8_IMM Then A64AddImm(cb, 3, 3, n) : Exit Function
+    A64TryStack = 0
+End Function
+
+' コード・文字列・大域変数の番地
+Function A64TryLea(cb As *CodeBuffer, op As *IrOp, builder As *ImportBuilder, dataRva As DWord) As Long
+    Dim o As Long
+    o = op->op
+    A64TryLea = 1
+    If o = OP_LEA_RAX_STR Then A64LeaRva(cb, 0, IbGetStringRva(builder, op->strId)) : Exit Function
+    If o = OP_LEA_RDX_STR Then A64LeaRva(cb, 2, IbGetStringRva(builder, op->strId)) : Exit Function
+    If o = OP_LEA_R8_STR Then A64LeaRva(cb, 3, IbGetStringRva(builder, op->strId)) : Exit Function
+    If o = OP_LEA_RAX_GLOB Then A64LeaRva(cb, 0, dataRva + op->arg1) : Exit Function
+    If o = OP_LEA_RAX_LAB Then
+        CgPushFix(cb->size, op->arg1, IR_FIX_A64_PAGE)
+        A64LeaRva(cb, 0, 0)
+        Exit Function
+    End If
+    A64TryLea = 0
+    If o <> OP_MOV_RAX_GS8 Then Exit Function
+    A64LeaRva(cb, 0, g_lxStackRva)
+    A64LdrX(cb, 0, 0, 0)
+    A64TryLea = 1
+End Function
+
+' jcc の条件（違えば -1）
+Function A64Cond(o As Long) As Long
+    A64Cond = -1
+    If o = OP_JZ Or o = OP_JE Then A64Cond = A64_EQ
+    If o = OP_JNZ Or o = OP_JNE Then A64Cond = A64_NE
+    If o = OP_JL Then A64Cond = A64_LT
+    If o = OP_JLE Then A64Cond = A64_LE
+    If o = OP_JG Then A64Cond = A64_GT
+    If o = OP_JGE Then A64Cond = A64_GE
+    If o = OP_JB Then A64Cond = A64_LO
+    If o = OP_JAE Then A64Cond = A64_HS
+    If o = OP_JBE Then A64Cond = A64_LS
+    If o = OP_JA Then A64Cond = A64_HI
+End Function
+
+Function A64TryJump(cb As *CodeBuffer, op As *IrOp) As Long
+    Dim c As Long
+    A64TryJump = 1
+    If op->op = OP_LABEL Then
+        If CgEnsureLabIdx(op->arg1) Then g_cgLabOff[op->arg1] = cb->size
+        Exit Function
+    End If
+    If op->op = OP_JMP Then
+        CgPushFix(cb->size, op->arg1, IR_FIX_A64_B26)
+        EmitDword(cb, &H14000000)
+        Exit Function
+    End If
+    c = A64Cond(op->op)
+    If c >= 0 Then
+        CgPushFix(cb->size, op->arg1, IR_FIX_A64_B19)
+        EmitDword(cb, &H54000000 Or c)
+        Exit Function
+    End If
+    A64TryJump = 0
+End Function
+
+' push rbp / mov rbp, rsp / sub rsp, frame。mac のスタックは先に全部使えるので、ページを触っておく必要は無い
+Sub A64Enter(cb As *CodeBuffer, frame As Long)
+    A64Push(cb, A64_FP)
+    A64MovX(cb, A64_FP, A64_SP)
+    If frame <> 0 Then A64AddImm(cb, A64_SP, A64_SP, -frame)
+End Sub
+
+' mov rsp, rbp / ldp x29, x30, [x28], #16 / ret
+Sub A64Leave(cb As *CodeBuffer)
+    A64MovX(cb, A64_SP, A64_FP)
+    EmitDword(cb, &HA8C17B9D)
+    EmitDword(cb, &HD65F03C0)
+End Sub
+
+Function A64TryCall(list As *IrList, cb As *CodeBuffer, builder As *ImportBuilder, i As Long) As Long
+    Dim op As *IrOp, ops As *IrOp
+    Dim dll(SYM_NAME_LEN - 1) As Byte
+    Dim api(SYM_NAME_LEN - 1) As Byte
+    ops = list->ops
+    op = VarPtr(ops[i])
+    A64TryCall = 1
+    If op->op = OP_ENTER Then A64Enter(cb, op->arg1) : Exit Function
+    If op->op = OP_LEAVE Then A64Leave(cb) : Exit Function
+    If op->op = OP_RET Then A64Ret(cb) : Exit Function
+    If op->op = OP_CALL_RAX Then A64Call(cb, &HD63F0000) : Exit Function
+    If op->op = OP_CALL_LAB Then CgPushFix(A64Call(cb, &H94000000), op->arg1, IR_FIX_A64_B26) : Exit Function
+    If op->op = OP_A64_CB_IN Then A64CbIn(cb) : Exit Function
+    If op->op = OP_A64_CB_OUT Then A64CbOut(cb) : Exit Function
+    A64TryCall = 0
+    If op->op <> OP_CALL_API Then Exit Function
+    If Not IrResolveApiNames(list, i, VarPtr(dll), VarPtr(api)) Then Exit Function
+    A64LeaRva(cb, A64_TMP, IbGetIatRva(builder, VarPtr(dll), VarPtr(api)))
+    A64LdrX(cb, A64_TMP, A64_TMP, 0)
+    A64Call(cb, &HD63F0200)
+    A64TryCall = 1
+End Function
+
+Sub A64EmitOp(list As *IrList, cb As *CodeBuffer, builder As *ImportBuilder, i As Long, dataRva As DWord)
+    Dim op As *IrOp, ops As *IrOp
+    ops = list->ops
+    op = VarPtr(ops[i])
+    If op->op = OP_NOP Or LxPrIsMark(op->op) <> 0 Then Exit Sub
+    If A64TryStack(cb, op) <> 0 Then Exit Sub
+    If A64TryLocal(cb, op) <> 0 Then Exit Sub
+    If A64TryImm(cb, op) <> 0 Then Exit Sub
+    If A64TryMov(cb, op) <> 0 Then Exit Sub
+    If A64TryMem(cb, op) <> 0 Then Exit Sub
+    If A64TryJump(cb, op) <> 0 Then Exit Sub
+    If A64TryLea(cb, op, builder, dataRva) <> 0 Then Exit Sub
+    If A64TryCall(list, cb, builder, i) <> 0 Then Exit Sub
+    If A64TryCmp(cb, op) <> 0 Then Exit Sub
+    If A64TryAlu32(cb, op) <> 0 Then Exit Sub
+    If A64TryAlu64(cb, op) <> 0 Then Exit Sub
+    If A64TryDiv(cb, op) <> 0 Then Exit Sub
+    If A64TryArithSd(cb, op) <> 0 Then Exit Sub
+    If A64TryToSd(cb, op) <> 0 Then Exit Sub
+    If A64TryFromSd(cb, op) <> 0 Then Exit Sub
+    ' 写し方の無い命令があれば、黙って壊れた物を出さずに止める
+    Print "error: " + Tr1$(1198, "internal error: no arm64 code for IR op {0}", Str$(op->op))
+    g_a64Bad = g_a64Bad + 1
+End Sub
+
+Dim g_a64Bad As Long
+
+' 戻り値 false : 写せない命令がある / 条件分岐が届かない
+Function IrEmitCodeA64(list As *IrList, cb As *CodeBuffer, builder As *ImportBuilder, dataRva As DWord) As boolean
+    Dim i As Long
+    IrEmitCodeA64 = false
+    g_a64Bad = 0
+    g_a64Far = 0
+    If Not CgInitFixups() Then Exit Function
+    LxSetData(dataRva)
+    For i = 0 To list->count - 1
+        A64EmitOp(list, cb, builder, i, dataRva)
+    Next
+    LxEmitStubs(cb, builder)
+    CgApplyFixups(cb)
+    If g_a64Far <> 0 Then Print "error: " + Tr$(1199, "a procedure is too large for arm64 (more than 1 MB of code)")
+    IrEmitCodeA64 = (g_a64Bad = 0 And g_a64Far = 0)
+End Function

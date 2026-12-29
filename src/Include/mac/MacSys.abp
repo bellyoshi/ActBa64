@@ -1,0 +1,295 @@
+' MacSys - Linux のシステムコールの番号を受けて、macOS の libSystem の関数を呼ぶ
+' macOS のシステムコールの番号は版で変わりうるので直には呼ばない。
+' 番号と引数、戻り値（失敗は -errno）、struct stat の並びは Linux x86-64 のもの。ここで mac の形と相互に直す。
+' errno の値そのものは mac のもの（呼ぶ側は負かどうかだけを見る）。
+
+Declare Function MacErrno Lib "libSystem.B.dylib" Alias "__error" () As *Long
+Declare Function MacRead Lib "libSystem.B.dylib" Alias "read" (ByVal fd As Long, ByVal buf As VoidPtr, ByVal n As VoidPtr) As VoidPtr
+Declare Function MacWrite Lib "libSystem.B.dylib" Alias "write" (ByVal fd As Long, ByVal buf As VoidPtr, ByVal n As VoidPtr) As VoidPtr
+Declare Function MacOpen Lib "libSystem.B.dylib" Alias "open" (ByVal path As VoidPtr, ByVal flags As Long, ByVal mode As Long) As Long
+Declare Function MacClose Lib "libSystem.B.dylib" Alias "close" (ByVal fd As Long) As Long
+' x86-64 だけは、今の struct stat の関数に別の名前が付いている
+#ifdef _ARM64
+Declare Function MacStat Lib "libSystem.B.dylib" Alias "stat" (ByVal path As VoidPtr, ByVal st As VoidPtr) As Long
+Declare Function MacFstat Lib "libSystem.B.dylib" Alias "fstat" (ByVal fd As Long, ByVal st As VoidPtr) As Long
+#else
+Declare Function MacStat Lib "libSystem.B.dylib" Alias "stat$INODE64" (ByVal path As VoidPtr, ByVal st As VoidPtr) As Long
+Declare Function MacFstat Lib "libSystem.B.dylib" Alias "fstat$INODE64" (ByVal fd As Long, ByVal st As VoidPtr) As Long
+#endif
+Declare Function MacLseek Lib "libSystem.B.dylib" Alias "lseek" (ByVal fd As Long, ByVal off As VoidPtr, ByVal whence As Long) As VoidPtr
+Declare Function MacMmap Lib "libSystem.B.dylib" Alias "mmap" (ByVal at As VoidPtr, ByVal n As VoidPtr, ByVal prot As Long, ByVal flags As Long, ByVal fd As Long, ByVal off As VoidPtr) As VoidPtr
+Declare Function MacMunmap Lib "libSystem.B.dylib" Alias "munmap" (ByVal at As VoidPtr, ByVal n As VoidPtr) As Long
+Declare Function MacAccess Lib "libSystem.B.dylib" Alias "access" (ByVal path As VoidPtr, ByVal mode As Long) As Long
+Declare Function MacPipe Lib "libSystem.B.dylib" Alias "pipe" (ByVal fds As VoidPtr) As Long
+Declare Function MacDup2 Lib "libSystem.B.dylib" Alias "dup2" (ByVal a As Long, ByVal b As Long) As Long
+Declare Function MacPoll Lib "libSystem.B.dylib" Alias "poll" (ByVal fds As VoidPtr, ByVal n As Long, ByVal ms As Long) As Long
+Declare Function MacTcgetattr Lib "libSystem.B.dylib" Alias "tcgetattr" (ByVal fd As Long, ByVal t As VoidPtr) As Long
+Declare Function MacTcsetattr Lib "libSystem.B.dylib" Alias "tcsetattr" (ByVal fd As Long, ByVal act As Long, ByVal t As VoidPtr) As Long
+Declare Function MacNanosleep Lib "libSystem.B.dylib" Alias "nanosleep" (ByVal ts As VoidPtr, ByVal rest As VoidPtr) As Long
+Declare Function MacFork Lib "libSystem.B.dylib" Alias "fork" () As Long
+Declare Function MacExecve Lib "libSystem.B.dylib" Alias "execve" (ByVal path As VoidPtr, ByVal argv As VoidPtr, ByVal envp As VoidPtr) As Long
+Declare Function MacWait4 Lib "libSystem.B.dylib" Alias "wait4" (ByVal pid As Long, ByVal st As VoidPtr, ByVal opt As Long, ByVal ru As VoidPtr) As Long
+Declare Function MacGetcwd Lib "libSystem.B.dylib" Alias "getcwd" (ByVal buf As VoidPtr, ByVal n As VoidPtr) As VoidPtr
+Declare Function MacChdir Lib "libSystem.B.dylib" Alias "chdir" (ByVal path As VoidPtr) As Long
+Declare Function MacMkdir Lib "libSystem.B.dylib" Alias "mkdir" (ByVal path As VoidPtr, ByVal mode As Long) As Long
+Declare Function MacRmdir Lib "libSystem.B.dylib" Alias "rmdir" (ByVal path As VoidPtr) As Long
+Declare Function MacUnlink Lib "libSystem.B.dylib" Alias "unlink" (ByVal path As VoidPtr) As Long
+Declare Function MacChmod Lib "libSystem.B.dylib" Alias "chmod" (ByVal path As VoidPtr, ByVal mode As Long) As Long
+Declare Function MacUmask Lib "libSystem.B.dylib" Alias "umask" (ByVal mode As Long) As Long
+Declare Function MacClockGettime Lib "libSystem.B.dylib" Alias "clock_gettime" (ByVal id As Long, ByVal ts As VoidPtr) As Long
+Declare Sub MacExit Lib "libSystem.B.dylib" Alias "_exit" (ByVal code As Long)
+Declare Function MacExePath Lib "libSystem.B.dylib" Alias "_NSGetExecutablePath" (ByVal buf As VoidPtr, ByVal n As VoidPtr) As Long
+Declare Function MacRealpath Lib "libSystem.B.dylib" Alias "realpath" (ByVal path As VoidPtr, ByVal buf As VoidPtr) As VoidPtr
+
+Const MAC_O_CREAT = &H200
+Const MAC_O_EXCL = &H800
+Const MAC_O_TRUNC = &H400
+Const MAC_MAP_PRIVATE_ANON = &H1002
+Const MAC_CLOCK_MONOTONIC = 6
+Const MAC_ENOSYS = 78
+' LxSys に無い番号（N88BASIC が使う）。pollfd の並びと POLLIN は Linux と同じ
+Const MAC_LX_SYS_POLL = 7
+Const MAC_LX_SYS_IOCTL = 16
+Const MAC_LX_TCGETS = &H5401
+Const MAC_LX_TCSETS = &H5402
+Const MAC_PATH_MAX = 1024
+
+' int を返す関数の戻り値。-1 なら -errno
+Function MacRet(r As Long) As VoidPtr
+    Dim e As *Long
+    MacRet = r
+    If r <> -1 Then Exit Function
+    e = MacErrno()
+    MacRet = -e[0]
+End Function
+
+' ssize_t / off_t / ポインターを返す関数の戻り値。-1 なら -errno
+Function MacRetQ(r As VoidPtr) As VoidPtr
+    Dim w As *Long
+    MacRetQ = r
+    w = VarPtr(r)
+    If w[0] = -1 And w[1] = -1 Then MacRetQ = MacRet(-1)
+End Function
+
+Function MacOpenFlags(f As Long) As Long
+    Dim m As Long
+    m = f And 3
+    If (f And LX_O_CREAT) <> 0 Then m = m Or MAC_O_CREAT
+    If (f And LX_O_EXCL) <> 0 Then m = m Or MAC_O_EXCL
+    If (f And LX_O_TRUNC) <> 0 Then m = m Or MAC_O_TRUNC
+    MacOpenFlags = m
+End Function
+
+' mac の st_mode（+4、2 バイト）と st_size（+96）を、Linux の位置（+24 と +48）へ
+Sub MacStatOut(st As *Byte, dst As *Byte)
+    Dim i As Long
+    For i = 0 To 143
+        dst[i] = 0
+    Next
+    dst[24] = st[4]
+    dst[25] = st[5]
+    LxSetQ(dst, 48, LxGetQ(st, 96))
+End Sub
+
+Function MacSysStat(path As VoidPtr, dst As VoidPtr) As VoidPtr
+    Dim st(255) As Byte
+    MacSysStat = MacRet(MacStat(path, VarPtr(st(0))))
+    MacStatOut(VarPtr(st(0)), dst)
+End Function
+
+Function MacSysFstat(fd As Long, dst As VoidPtr) As VoidPtr
+    Dim st(255) As Byte
+    MacSysFstat = MacRet(MacFstat(fd, VarPtr(st(0))))
+    MacStatOut(VarPtr(st(0)), dst)
+End Function
+
+' Linux と同じく、NUL を含む長さを返す
+Function MacSysGetcwd(buf As VoidPtr, n As VoidPtr) As VoidPtr
+    MacSysGetcwd = MacRet(-1)
+    If MacGetcwd(buf, n) = 0 Then Exit Function
+    MacSysGetcwd = Lx_lstrlenA(buf) + 1
+End Function
+
+Function MacSysClock(id As Long, ts As VoidPtr) As VoidPtr
+    Dim k As Long
+    k = id
+    If id = 1 Then k = MAC_CLOCK_MONOTONIC
+    MacSysClock = MacRet(MacClockGettime(k, ts))
+End Function
+
+Function MacSysMmap(at As VoidPtr, n As VoidPtr, prot As Long) As VoidPtr
+    MacSysMmap = MacRetQ(MacMmap(at, n, prot, MAC_MAP_PRIVATE_ANON, -1, 0))
+End Function
+
+' ---- 端末のモード（N88BASIC の INKEY$ / INPUT$）----
+' struct termios は並びも大きさも違う。使うのは次の 5 つだけなので、それだけを写す（ほかは今の値のまま）
+'            Linux                    mac
+'   ICRNL    c_iflag(+0)  &H100       c_iflag(+0)  &H100
+'   ECHO     c_lflag(+12) 8           c_lflag(+24) 8
+'   ICANON   c_lflag(+12) 2           c_lflag(+24) &H100
+'   VTIME    c_cc(+17) の 5 番         c_cc(+32) の 17 番
+'   VMIN     c_cc(+17) の 6 番         c_cc(+32) の 16 番
+Const MAC_TTY_ICRNL = &H100
+Const MAC_TTY_ECHO = 8
+Const MAC_TTY_ICANON = &H100
+Const MAC_TTY_LX_ICANON = 2
+Const MAC_TTY_LX_SIZE = 36
+
+' v の mask のビットを on（0 か、0 以外）にしたもの
+Function MacBit(v As Long, mask As Long, on1 As Long) As Long
+    MacBit = v - (v And mask)
+    If on1 <> 0 Then MacBit = v Or mask
+End Function
+
+Function MacTtyGet(fd As Long, dst As *Byte) As VoidPtr
+    Dim t(127) As Byte
+    Dim i As Long
+    Dim m As *Long, d As *Long
+    MacTtyGet = MacRet(MacTcgetattr(fd, VarPtr(t(0))))
+    If LxOk(MacTtyGet) = 0 Then Exit Function
+    For i = 0 To MAC_TTY_LX_SIZE - 1
+        dst[i] = 0
+    Next
+    d = dst
+    m = VarPtr(t(0))
+    d[0] = m[0] And MAC_TTY_ICRNL
+    d[3] = m[6] And MAC_TTY_ECHO
+    If (m[6] And MAC_TTY_ICANON) <> 0 Then d[3] = d[3] Or MAC_TTY_LX_ICANON
+    dst[22] = t(49)
+    dst[23] = t(48)
+End Function
+
+Function MacTtySet(fd As Long, src As *Byte) As VoidPtr
+    Dim t(127) As Byte
+    Dim m As *Long, s As *Long
+    MacTtySet = MacRet(MacTcgetattr(fd, VarPtr(t(0))))
+    If LxOk(MacTtySet) = 0 Then Exit Function
+    s = src
+    m = VarPtr(t(0))
+    m[0] = MacBit(m[0], MAC_TTY_ICRNL, s[0] And MAC_TTY_ICRNL)
+    m[6] = MacBit(m[6], MAC_TTY_ECHO, s[3] And MAC_TTY_ECHO)
+    m[6] = MacBit(m[6], MAC_TTY_ICANON, s[3] And MAC_TTY_LX_ICANON)
+    t(49) = src[22]
+    t(48) = src[23]
+    MacTtySet = MacRet(MacTcsetattr(fd, 0, VarPtr(t(0))))
+End Function
+
+Function MacSysIoctl(fd As Long, req As Long, p As VoidPtr) As VoidPtr
+    MacSysIoctl = -MAC_ENOSYS
+    If req = MAC_LX_TCGETS Then MacSysIoctl = MacTtyGet(fd, p)
+    If req = MAC_LX_TCSETS Then MacSysIoctl = MacTtySet(fd, p)
+End Function
+
+' ファイル
+Function MacSysFile(nr As Long, a1 As VoidPtr, a2 As VoidPtr, a3 As VoidPtr) As VoidPtr
+    MacSysFile = -MAC_ENOSYS
+    Select Case nr
+        Case LX_SYS_READ
+            MacSysFile = MacRetQ(MacRead(a1 As Long, a2, a3))
+        Case LX_SYS_WRITE
+            MacSysFile = MacRetQ(MacWrite(a1 As Long, a2, a3))
+        Case LX_SYS_OPEN
+            MacSysFile = MacRet(MacOpen(a1, MacOpenFlags(a2 As Long), a3 As Long))
+        Case LX_SYS_CLOSE
+            MacSysFile = MacRet(MacClose(a1 As Long))
+        Case LX_SYS_STAT
+            MacSysFile = MacSysStat(a1, a2)
+        Case LX_SYS_FSTAT
+            MacSysFile = MacSysFstat(a1 As Long, a2)
+        Case LX_SYS_LSEEK
+            MacSysFile = MacRetQ(MacLseek(a1 As Long, a2, a3 As Long))
+    End Select
+End Function
+
+' パスを取るもの
+Function MacSysPath(nr As Long, a1 As VoidPtr, a2 As VoidPtr) As VoidPtr
+    MacSysPath = -MAC_ENOSYS
+    Select Case nr
+        Case LX_SYS_ACCESS
+            MacSysPath = MacRet(MacAccess(a1, a2 As Long))
+        Case LX_SYS_GETCWD
+            MacSysPath = MacSysGetcwd(a1, a2)
+        Case LX_SYS_CHDIR
+            MacSysPath = MacRet(MacChdir(a1))
+        Case LX_SYS_MKDIR
+            MacSysPath = MacRet(MacMkdir(a1, a2 As Long))
+        Case LX_SYS_RMDIR
+            MacSysPath = MacRet(MacRmdir(a1))
+        Case LX_SYS_UNLINK
+            MacSysPath = MacRet(MacUnlink(a1))
+        Case LX_SYS_CHMOD
+            MacSysPath = MacRet(MacChmod(a1, a2 As Long))
+        Case LX_SYS_UMASK
+            MacSysPath = MacRet(MacUmask(a1 As Long))
+    End Select
+End Function
+
+' プロセス
+Function MacSysProc(nr As Long, a1 As VoidPtr, a2 As VoidPtr, a3 As VoidPtr) As VoidPtr
+    MacSysProc = -MAC_ENOSYS
+    Select Case nr
+        Case LX_SYS_PIPE
+            MacSysProc = MacRet(MacPipe(a1))
+        Case LX_SYS_DUP2
+            MacSysProc = MacRet(MacDup2(a1 As Long, a2 As Long))
+        Case LX_SYS_FORK
+            MacSysProc = MacRet(MacFork())
+        Case LX_SYS_EXECVE
+            MacSysProc = MacRet(MacExecve(a1, a2, a3))
+        Case LX_SYS_WAIT4
+            MacSysProc = MacRet(MacWait4(a1 As Long, a2, a3 As Long, 0))
+        Case LX_SYS_EXIT_GROUP
+            MacExit(a1 As Long)
+    End Select
+End Function
+
+' メモリと時計
+Function MacSysMisc(nr As Long, a1 As VoidPtr, a2 As VoidPtr, a3 As VoidPtr) As VoidPtr
+    MacSysMisc = -MAC_ENOSYS
+    Select Case nr
+        Case LX_SYS_MMAP
+            MacSysMisc = MacSysMmap(a1, a2, a3 As Long)
+        Case LX_SYS_MUNMAP
+            MacSysMisc = MacRet(MacMunmap(a1, a2))
+        Case LX_SYS_NANOSLEEP
+            MacSysMisc = MacRet(MacNanosleep(a1, a2))
+        Case MAC_LX_SYS_IOCTL
+            MacSysMisc = MacSysIoctl(a1 As Long, a2 As Long, a3)
+        Case MAC_LX_SYS_POLL
+            MacSysMisc = MacRet(MacPoll(a1, a2 As Long, a3 As Long))
+        Case LX_SYS_CLOCK_GETTIME
+            MacSysMisc = MacSysClock(a1 As Long, a2)
+    End Select
+End Function
+
+' mmap は無名のページだけ（a4..a6 は見ない）
+Function Lx_Syscall(ByVal nr As VoidPtr, ByVal a1 As VoidPtr, ByVal a2 As VoidPtr, ByVal a3 As VoidPtr, ByVal a4 As VoidPtr, ByVal a5 As VoidPtr, ByVal a6 As VoidPtr) As VoidPtr
+    Dim n As Long
+    n = nr As Long
+    Select Case n
+        Case LX_SYS_READ, LX_SYS_WRITE, LX_SYS_OPEN, LX_SYS_CLOSE, LX_SYS_STAT, LX_SYS_FSTAT, LX_SYS_LSEEK
+            Lx_Syscall = MacSysFile(n, a1, a2, a3)
+        Case LX_SYS_MMAP, LX_SYS_MUNMAP, LX_SYS_NANOSLEEP, LX_SYS_CLOCK_GETTIME, MAC_LX_SYS_POLL, MAC_LX_SYS_IOCTL
+            Lx_Syscall = MacSysMisc(n, a1, a2, a3)
+        Case LX_SYS_PIPE, LX_SYS_DUP2, LX_SYS_FORK, LX_SYS_EXECVE, LX_SYS_WAIT4, LX_SYS_EXIT_GROUP
+            Lx_Syscall = MacSysProc(n, a1, a2, a3)
+        Case Else
+            Lx_Syscall = MacSysPath(n, a1, a2)
+    End Select
+End Function
+
+' 実行ファイルの絶対パス。戻り値は書いたバイト数（NUL を除く）。入らなければ 0
+Function Lx_GetModuleFileNameA(ByVal hmod As VoidPtr, ByVal buf As *Byte, ByVal n As DWord) As DWord
+    Dim raw(MAC_PATH_MAX) As Byte
+    Dim full(MAC_PATH_MAX) As Byte
+    Dim size As DWord
+    Dim k As DWord
+    Lx_GetModuleFileNameA = 0
+    size = MAC_PATH_MAX
+    If MacExePath(VarPtr(raw(0)), VarPtr(size)) <> 0 Then Exit Function
+    If MacRealpath(VarPtr(raw(0)), VarPtr(full(0))) = 0 Then Exit Function
+    k = Lx_lstrlenA(VarPtr(full(0)))
+    If k + 1 > n Then Exit Function
+    Lx_lstrcpyA(buf, VarPtr(full(0)))
+    Lx_GetModuleFileNameA = k
+End Function
