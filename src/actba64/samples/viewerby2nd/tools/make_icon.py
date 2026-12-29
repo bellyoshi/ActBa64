@@ -33,8 +33,22 @@ def main():
     pics[-1].save(os.path.join(ROOT, "viewerby2nd.ico"), sizes=[(n, n) for n in sizes], append_images=pics[:-1])
     out = os.path.join(ROOT, "store", "assets")
     os.makedirs(out, exist_ok=True)
-    for name, n in (("StoreLogo", 50), ("Square44x44Logo", 44), ("Square150x150Logo", 150), ("ListingLogo300", 300)):
-        draw(n).save(os.path.join(out, name + ".png"))
+    draw(300).save(os.path.join(out, "ListingLogo300.png"))
+    # MSIX のロゴ。拡大率ごとの絵と、タスクバーに出す背景なしの絵（makepri が選べる名前にする）
+    for name, n in (("StoreLogo", 50), ("Square44x44Logo", 44), ("Square150x150Logo", 150)):
+        for scale in (100, 200, 400):
+            logo(n * scale // 100, 0.66 if n == 150 else 1.0).save(os.path.join(out, "%s.scale-%d.png" % (name, scale)))
+    for n in (16, 24, 32, 48, 256):
+        for form in ("", "_altform-unplated", "_altform-lightunplated"):
+            draw(n).save(os.path.join(out, "Square44x44Logo.targetsize-%d%s.png" % (n, form)))
+
+
+def logo(n, part):
+    """n x n の真ん中に、part の割合の大きさで絵を置く（タイルは余白を取る）"""
+    im = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+    m = round(n * part)
+    im.paste(draw(m), ((n - m) // 2, (n - m) // 2))
+    return im
 
 
 main()

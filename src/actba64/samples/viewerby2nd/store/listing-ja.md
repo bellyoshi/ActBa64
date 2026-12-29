@@ -34,3 +34,14 @@ This is a Win32 desktop application (native x64 executable) packaged as MSIX. It
 - [ ] プライバシーポリシーの URL（privacy.md を公開する）
 - [ ] 年齢区分の回答
 - [ ] アプリ名の予約
+- [ ] 予約した名前の「製品 ID」の値で、MSIX を作り直す（`make_msix.ps1 -Identity ... -Publisher ... -PublisherName ...`）
+
+## 審査前の検査（App Certification Kit）
+
+管理者の PowerShell で、`make_msix.ps1` の layout を `Add-AppxPackage -Register` で入れてから:
+
+    & "${env:ProgramFiles(x86)}\Windows Kits\10\App Certification Kit\appcert.exe" test -packagefullname (Get-AppxPackage ViewerBy2nd.LocalTest).PackageFullName -reportoutputpath C:\Temp\wack.xml
+
+2026-12-29 の v2.1.0 は総合で合格。任意の「ブロック済みの実行可能ファイル」だけ不合格だった。
+ActBa64 の標準ライブラリーが持つ CreateProcess / ShellExecute の参照（ビューアーは使わない）と、
+pdfium.dll の中の "reg" / "cdb" という並びが拾われたもの。
