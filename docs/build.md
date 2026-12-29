@@ -264,8 +264,8 @@ Linux の上で `release_build.sh` を動かすと、`release-linux/` に `actba
 - **API の代役**は `Include\linux` の `Lx_<API名>` をそのまま使う。その下の `Lx_Syscall` だけが `Include\mac\MacSys.abp` の BASIC の関数で、Linux の番号と引数を `libSystem` の関数に写す（macOS のシステムコールの番号は互換が保証されないため）
 - **取り込み**: Lib が `xxx.dylib` の Declare は動的リンクで呼ぶ（`/` の無い名前は `/usr/lib` の下）。踏み台は `LinuxThunk` と同じ。`.so` の Declare は未対応 API として扱う
 - **書き出し**（`MachoWriter` / `MachoLink`）: RVA は PE と同じで、`&H1_0000_0000` に置く。IAT のスロットは rebase、`.dylib` の関数は bind で dyld が埋める。入口は `LC_MAIN`（`MacStub`）
-- 窓（`Forms` と N88 の画面）は未対応
-- **テスト**: `build_test_mac.ps1` が `test\linux\*.abp` を `-mac` で作り、mac の上で `run_test_mac.sh` が動かす。`mac-port` ブランチに push すると GitHub Actions（`mac.yml`）が両方を回す
+- 窓（`Forms` と N88 の画面）は未対応。N88 は端末で動く（`INKEY$` / `INPUT$` の端末のモードは `MacSysIoctl` が Linux の `termios` の形に写す）
+- **テスト**: `build_test_mac.ps1` が `test\linux`・`test\mac` と共通の `test\*.abp` を `-mac` で作り（窓を使うもの、Windows だけの API を呼ぶもの、`-sjis` は除く）、mac の上で `run_test_mac.sh` が動かす。`run_pty.py` は端末の中で動かしてキー入力を確かめる。`mac-port` ブランチに push すると GitHub Actions（`mac.yml`）が両方を回す
 
 ## 3. リリース一式（`release\`）
 

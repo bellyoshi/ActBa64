@@ -3,12 +3,13 @@
 #
 #   bash run_test_mac.sh 実行ファイルのフォルダー
 #
+# フォルダーの os/ は出力と終了コード、common/ は終了コード（256 で割った余り）を見る。
+# 最後に N88 のキー入力を端末（pty）の中で確かめる（run_pty.py）。
 # 実行ファイルは Windows で作っておく（build_test_mac.ps1）。コンパイラーはまだ mac で動かさない。
 # メタと期待する出力は run_test_linux.ps1 と同じ（Expect / Args / Stdin / Env、.out.txt / .stderr.txt）。
 # Linux の .so を使うテストは対象外（build_test_mac.ps1 が作らない）。
 root=$(cd "$(dirname "$0")" && pwd)
 bin=$(cd "$1" && pwd)
-tests="$root/test/linux"
 sum=${GITHUB_STEP_SUMMARY:-/dev/null}
 work=$(mktemp -d)
 pass=0
@@ -21,8 +22,10 @@ meta() { tr -d '\r' < "$2" | sed -n "s/^' $1: *//p"; }
 
 echo "macOS $(sw_vers -productVersion) $(uname -m)"
 printf '### -mac: macOS %s %s\n\n' "$(sw_vers -productVersion)" "$(uname -m)" >> "$sum"
-cd "$bin" || exit 2
+cd "$bin/os" || exit 2
 for exe in *; do
+    tests="$root/test/linux"
+    [ -f "$tests/$exe.abp" ] || tests="$root/test/mac"
     src="$tests/$exe.abp"
     [ -f "$src" ] || continue
     expect=$(meta Expect "$src")
@@ -53,6 +56,36 @@ for exe in *; do
         echo "  stderr:"; head -c 1500 "$work/err"
     fi
 done
+if python3 "$root/run_pty.py" ./lx_n88_input; then
+    pass=$((pass + 1))
+else
+    fail=$((fail + 1))
+    echo "- pty" >> "$sum"
+fi
+
+# ---- 共通のテスト ----
+one() {
+    perl -e 'alarm 20; exec @ARGV' "./$1" < "$1.in" > "$work/$1.o" 2> "$work/$1.e"
+    c=$?
+    if [ "$c" = $(($2 & 255)) ]; then
+        echo "[PASS] $1"
+    else
+        echo "[FAIL] $1 exit=$c expect=$(($2 & 255)) $(head -c 300 "$work/$1.e" | tr '\n' ' ')"
+    fi
+}
+export -f one
+export work
+cd "$bin/common" || exit 2
+mkdir -p bin/test_out
+xargs -P 4 -n 2 bash -c 'one "$0" "$1"' < list > "$work/common" 2> /dev/null
+grep -v '^\[PASS\]' "$work/common"
+grep '^\[FAIL\]' "$work/common" | sed 's/^\[FAIL\]/-/' >> "$sum"
+p=$(grep -c '^\[PASS\]' "$work/common")
+n=$(wc -l < list | tr -d ' ')
+echo "common: $p of $n passed"
+pass=$((pass + p))
+fail=$((fail + n - p))
+
 echo "Summary: $pass passed, $fail failed"
 echo "$pass passed, $fail failed" >> "$sum"
 [ "$fail" = 0 ] && [ "$pass" -gt 0 ]
