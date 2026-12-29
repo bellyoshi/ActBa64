@@ -123,7 +123,7 @@ actba64 <src.abp|.pj> [-actba32] [-linux] [-mac] [-mac-arm64] [-js] [-wasm] [-X]
 
 リポジトリ根の `check.ps1` が入口である。
 
-- **git commit の前**は必ず `.\check.ps1 unit`（引数なしも同じ。`src/unittest` と `src/dbgtest`）。ドキュメントを変えたら `.\check.ps1 docs`（相対リンクと見出し）。失敗したらコミットしない。振る舞いを変えたら、コミットしなくてもユニットテストを回す。
+- **git commit の前**は必ず `.\check.ps1 unit`（引数なしも同じ。`src/unittest` と `src/dbgtest`、[AB4 で通るか](#ab4-で通るかを調べる)）。ドキュメントを変えたら `.\check.ps1 docs`（相対リンクと見出し）。失敗したらコミットしない。振る舞いを変えたら、コミットしなくてもユニットテストを回す。
 - **git push の前**は `.\check.ps1 integration`（下の `run_test2.ps1`、既定 stage1。続けて WSL での `run_test_linux.ps1` と `run_selfhost_linux.ps1`）。失敗したら push しない。
 
 ```powershell
@@ -151,6 +151,7 @@ actba64 <src.abp|.pj> [-actba32] [-linux] [-mac] [-mac-arm64] [-js] [-wasm] [-X]
 
 `.github/workflows/ci.yml` が、`main` への push と pull request のたびに Windows で回す。中身はリポジトリ根の `ci.ps1` で、手元でも同じ手順を回せる。
 
+0. ツール群のソースが AB4 で使えない書き方をしていないかを調べる（[AB4 で通るかを調べる](#ab4-で通るかを調べる)）
 1. stage0 に、リリース（`BOOTSTRAP_TAG`、いまは v0.3.9）の `actba64.exe` を置く。ActiveBasic 4.20 は CI に置けないため
 2. `build.ps1 -SkipCompare` で stage1・stage2 を作る。stage0 がソースより古いと stage1 と stage2 は一致しないことがあるので比べない
 3. stage2 で自分をビルドした stage3 が stage2 とバイト単位で一致すること（自己ホストの固定点）
@@ -159,6 +160,79 @@ actba64 <src.abp|.pj> [-actba32] [-linux] [-mac] [-mac-arm64] [-js] [-wasm] [-X]
 6. デバッガーのテスト（`src\abdbg\run_test.ps1`。64bit と `-Actba32`）
 
 `-linux` の出力の実行（WSL）は CI では回さない。手元の `.\check.ps1 integration` で確かめる。GC の領域の配置など、コンパイラが出すコードとリリースのコンパイラの食い違いでブートストラップが通らなくなったら、`BOOTSTRAP_TAG` を新しいリリースに上げる（`ci.yml` と `release.yml` の両方）。
+
+### AB4 で通るかを調べる
+
+ツール群のソースは、ActiveBasic 4.20 でビルドできる状態を保つ。`python tools/ab4_check.py` が、AB4 では使えない（ActBa64 だけの）書き方を探す。本物の AB4 でコンパイルする代わりに回す。ActiveBasic は要らない。
+
+```powershell
+.\check.ps1 ab4                             # チェックツールのテストと、下の 3 つの対象
+python tools/ab4_check.py actba64           # 対象を選ぶ（actba64 / rc / projecteditor、または .pj / .abp のパス）
+python tools/ab4_check.py --ab 424          # 4.24 で通ればよいとき（既定は 4.20 と 4.24 の両方）
+python tools/ab4_check.py --rules           # 項目と根拠の一覧
+```
+
+指摘は `ファイル(行): 内容 [項目] (版)`。見つかれば終了コード 1、ファイルが開けないときは 2。`.\check.ps1 unit` と CI も、同じ 3 つを調べる。
+
+- **対象**: `actba64.pj`・`rc.pj`・`ProjectEditor.pj` と、それらが使う `src/common`。`abdbg` と `ProjectCmd` は AB4 用の `.idx` が無く、AB4 でビルドする決まりも無いので既定では調べない。テストとサンプルにも使わない
+- **読み方**: `#ifdef` は AB4 と同じに読む（`_ACTBA64`・`_LINUX`・`_WIN64` は未定義）。ActBa64 だけの書き方は `#ifdef _ACTBA64` で囲めば指摘されない。コメントと文字列の中は見ない
+- **名前の一覧**: `tools/ab4_names.txt` は AB4 の標準ヘッダーにある名前。作り直すときは `tools/gen_ab4_names.py`
+
+| 見つけるもの | 項目 |
+|---|---|
+| AB4 の標準ヘッダーにも組み込みにも無い名前（`Lower$`・`StrU_ToLowerChar` など。綴りの違いも）、AB4 に無いヘッダー | `name`・`include` |
+| `AndAlso` / `OrElse` | `andalso` |
+| 手続きと関数ポインタの型の `cdecl` / `stdcall`（`Declare` の `cdecl` は AB4 にもある） | `cdecl` |
+| 中身のある `Virtual`、`Override` | `virtual`・`override` |
+| `Dim x As T = 値`、`String` の `Dim` の初期値、入れ子の `Type` や配列のメンバーの初期値 | `dim-init`・`dim-string`・`nested-init` |
+| 同じ名前の `Const`（値が同じでも）、AB4 の標準ヘッダーにある `Const` / `Type` / `Declare` の定義し直し | `const-dup`・`header-dup` |
+| `.pj` にあって `.idx` に無いファイル、同じファイルの 2 度目の `#include` | `idx`・`include-twice` |
+| `StrPtr("文字列リテラル")`（AB4 の `StrPtr` は `ByRef` の `String` を取る。`*Byte` の仮引数にはリテラルをそのまま渡す）、AB4 の予約語 `Def` を名前に使う | `strptr`・`reserved` |
+| Shift_JIS として読むと閉じない UTF-8 の文字列 | `literal` |
+
+オーバーロード・`Enum`・`Continue For`・空白の無い `EndIf` / `SelectCase`・`=>` は、AB4.20 / 4.24 でも通る（実機で確かめた）ので指摘しない。
+
+2026-12-30 に、この 3 つの対象を AB4.20 と 4.24 の実機でビルドし、エラーも警告も無いことを確かめた（コンパイラー本体は[行を減らした写し](#コンパイラー本体は写しをビルドする)）。チェックは知っている書き方だけを探すので、大きく変えたあとは実機でも確かめる。`BasicCompiler.exe <ソースの絶対パス> <出力>` で動く（相対パスで渡すと、`..\common` の `#include` で落ちる。同時に 2 つ動かすと止まる）。
+
+#### コンパイラー本体は写しをビルドする
+
+AB4 は、標準ヘッダー（約 6,000 行）を含めて約 65,536 行を超えるソースで、落ちる（`0xC0000005`）か止まる。空行とコメントの行も数える。コンパイラー本体は `-mac` を足したときにこれを超えたので、空行とコメントだけの行を除いた写しを作り、それを AB4 に渡す。
+
+```powershell
+python tools/ab4_slim.py                    # bin\ab4src\src に写しを作る。元のソースは変えない
+python tools/ab4_slim.py --check            # 減らした後の行数だけを調べる
+```
+
+AB4 には、表示された `bin\ab4src\src\actba64\actba64.abp` を絶対パスで渡す。エラーの行番号は写しのもので、元のソースとはずれる。できたコンパイラーを stage0 にすれば、あとは元のソースをビルドできる。
+
+`.\check.ps1 unit`・`.\check.ps1 ab4` と CI も行数を調べる。減らした後も上限を超えれば失敗し、残りが 2,000 行を切ると警告を出す。ProjectEditor と `rc` は小さいので、写しは要らない。
+
+実機で測った値（2026-12-30。標準ヘッダーを除いた行数）:
+
+| | AB4.24 | AB4.20 |
+|---|---|---|
+| 通った最大 | 59,354 行 | 59,612 行 |
+| `-mac` を足した後の元のソース（約 60,700 行） | 落ちるか止まる | 落ちるか止まる |
+| 写し（約 51,000 行） | エラー 0、警告 0 | エラー 0、警告 0 |
+
+- 効くのは行数で、手続きの数やバイト数ではない。`Const` 850 行や、長い式 400 行（50 KB）を足しても通り、コメントだけ 1,000 行や空行だけ 2,550 行を足すと落ちた。4.24 のほうが早く落ちるのは、標準ヘッダーが約 300 行長いため
+- 4.20 の写し・4.24 の写し・v0.3.9 のどれから始めても、元のソースを 2 回ビルドしたコンパイラーはバイト単位で一致する
+- 上限の近くでなくても AB4 は時々止まる。1 回で決めず、何度か動かして判断する
+- DLL に分ける案は、今は採らない。`-mac` を外に出しても減るのは約 1,600 行、`src/common` と `Utils.abp` の、ポインタと数だけを渡す手続きでは約 550 行で、超えた分（約 1,400 行）に対して余裕ができない。Linux と Mac での自己ホストには Windows の DLL を使えず、DLL にしない版も要る
+- 写しでも足りなくなったら、AB4 のときだけ一部の出力を外す（[todo.md の mini ビルド](./todo.md#p3--保留)）
+
+**見つけられないもの**（型や値、実行の順が要る）:
+
+- `And` / `Or` の短絡を当てにした条件。AB4 はいつも右も計算するので、`If i < n And p[i] = 0 Then` は範囲の外を読む
+- 式の 16bit 化と、定数だけの式の切り詰め（[coding.md §3](./coding.md#3-スタイル既存コードに合わせる)）
+- 実数への `Not` / `And` / `Or`、代入と引数の型の違い（`#strict` の警告も）、足りない引数、ヘッダーの関数と引数の数や型が違う呼び出し
+- `Type` のメンバーの名前と、メソッドの名前（`.` と `->` の後ろ）
+- AB4 の標準ヘッダーにある `Function` / `Sub` と同じ名前の手続き（引数が違えばオーバーロードになる）、手続きの中の二重の `Dim`（ActBa64 もエラーにする）
+- AB4 のコンパイラーが止まる・落ちる書き方（大きいアイコン、`.rc` の `#define` など。[§5](#5-projecteditor)）
+
+未確認（指摘しない）: `Class A : Inherits B` を 1 行に書く形。
+
+`rc.pj` の `#SOURCE` にファイルを足すときは、`actba64.idx` と同じく `rc.idx` にも足す（忘れると `idx` の指摘が出る）。AB4.20 / 4.24 でビルドするときは `rc.abp` を渡す。
 
 ### コンパイル診断（複数エラー）
 
