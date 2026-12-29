@@ -2,9 +2,9 @@
 
 [日本語](README.ja.md) | English
 
-ActBa64 is a self-hosting development environment, written in ActiveBasic, that keeps existing ActiveBasic code running on today's systems and takes it further, to Linux and the browser.
+ActBa64 is a self-hosting development environment, written in ActiveBasic, that keeps existing ActiveBasic code running on today's systems and takes it further, to Linux, the Mac and the browser.
 
-At its core is a compiler for a large subset of the ActiveBasic language (versions 4.20 / 4.24). It writes 64-bit and 32-bit Windows executables, Linux ELF, JavaScript and WebAssembly (the last two for console programs only). An editor, a debugger and a resource compiler come with it, all written in ActiveBasic.
+At its core is a compiler for a large subset of the ActiveBasic language (versions 4.20 / 4.24). It writes 64-bit and 32-bit Windows executables, Linux ELF, macOS Mach-O (work in progress), JavaScript and WebAssembly (the last three for console programs only). An editor, a debugger and a resource compiler come with it, all written in ActiveBasic.
 
 It started as an experiment — "what happens if you build an ActiveBasic look-alike in ActiveBasic?" — and has grown into a self-hosting toolchain that compiles itself, its resource compiler and its own editor.
 
@@ -14,7 +14,7 @@ ActBa64 is an unofficial project and is not affiliated with Discoversoft, the de
 
 ## Features
 
-- **One compiler, several targets.** `actba64.exe` writes a 64-bit Windows PE (PE32+) by default, a 32-bit PE (PE32) with `-actba32`, and an x86-64 Linux ELF with `-linux`. The lexer, parser, AST and IR are shared; only code generation and the file format differ. `-js` and `-wasm` write console programs as JavaScript / WebAssembly.
+- **One compiler, several targets.** `actba64.exe` writes a 64-bit Windows PE (PE32+) by default, a 32-bit PE (PE32) with `-actba32`, and an x86-64 Linux ELF with `-linux`. The lexer, parser, AST and IR are shared; only code generation and the file format differ. `-mac` (x86-64) and `-mac-arm64` (Apple silicon) write a macOS Mach-O (work in progress). `-js` and `-wasm` write console programs as JavaScript / WebAssembly.
 - **Self-hosting.** The compiler builds itself, and the stage 1 and stage 2 binaries are byte-identical. The Linux build of the compiler also reproduces itself and emits the same PE files as the Windows build.
 - **Windows GUI programs.** Win32 API declarations, window classes, menus, dialogs, common dialogs and common controls work. Strings are UTF-8 internally and are converted to UTF-16 at the API boundary, so Japanese text shows correctly. Shift-JIS sources are still accepted.
 - **Language.** Classes (`New` / `Delete`, inheritance, `Super`, `Virtual`, `Private` / `Protected`), `Type`, `Enum`, function pointers, `Const` macros, IEEE Double math, file I/O (`Open`, `Input #`, `Print #`, `Field`, `Get #`, `Put #`), `Print Using`, conditional compilation, and more.
@@ -72,7 +72,7 @@ Or open `ProjectEditor.exe`, type the program and choose Run from the Basic menu
 ### Command line
 
 ```text
-actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-bounds] [-stack <size>] [-sjis] [-pN88] [-pAB2] [-o <out>]
+actba64 <src.abp|.pj> [-actba32] [-linux] [-mac] [-mac-arm64] [-js] [-wasm] [-X] [-debug] [-bounds] [-stack <size>] [-sjis] [-pN88] [-pAB2] [-o <out>]
 ```
 
 | Option | Meaning |
@@ -80,6 +80,8 @@ actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-bounds] 
 | `-o <out>` | Output path. Required for a `.abp`; optional for a `.pj` that has `#OUTPUT_RELEASE` (relative to the `.pj`) |
 | `-actba32` | 32-bit PE instead of 64-bit |
 | `-linux` | x86-64 Linux ELF |
+| `-mac` | x86-64 macOS Mach-O (work in progress; needs Rosetta 2 on Apple silicon) |
+| `-mac-arm64` | arm64 macOS Mach-O for Apple silicon (work in progress) |
 | `-js` | JavaScript (console programs only; run it with Node or in the [playground](src/actba64/playground/README.md)) |
 | `-wasm` | Same kind of `.js` file as `-js`, with the code as embedded WebAssembly (faster) |
 | `-X` | Leave out functions and methods that are never called, and the APIs only they use (Hello World 64-bit: 157 KB → 10 KB). `-linux` always does this |
