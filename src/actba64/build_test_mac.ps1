@@ -5,6 +5,7 @@
 #   .\build_test_mac.ps1 -Arch arm64 -Out <フォルダー>   # -mac-arm64
 #
 # <Out>\os      … test\linux\*.abp と test\mac\*.abp。1 本でもコンパイルできなければ終了コード 1
+# <Out>\gui     … そのうち窓を開くもの。<Out>\shots … 画面を撮るサンプル（run_gui_mac.sh が動かす）
 # <Out>\common  … 共通のテスト test\*.abp。次のものは作らない:
 #                  窓を使う / コンパイルの失敗を確かめる / Prebuild が要る / .pj の一部 / -sjis / -debug（.abdbg は Windows だけ）、
 #                  Windows だけの API を呼ぶ（"has no macOS version" の警告が出る）
@@ -25,15 +26,21 @@ $ErrorActionPreference = "Continue"
 $MacOpt = if ($Arch -eq "arm64") { "-mac-arm64" } else { "-mac" }
 $Root = $PSScriptRoot
 $Compiler = Join-Path $Root "bin\$Stage\actba64.exe"
-# Linux の .so（libX11 など）を使う
-$OsSkip = @("lx_dynlib", "lx_so_ret_cb", "lx_forms", "lx_forms_ctl", "lx_n88_x11")
+# glibc の rand の値を見る（mac 版は mc_dylib）
+$OsSkip = @("lx_dynlib")
+# 窓を開くもの。<Out>\gui へ
+$GuiTests = @("lx_forms", "lx_forms_ctl", "lx_n88_x11", "mc_event")
+# 画面を撮るサンプル。<Out>\shots へ
+$Shots = @{ forms = "samples\forms\project1.abp"; n88_shapes = "samples\n88_shapes.abp"; badon = "samples\badon\badon.abp" }
 # Windows 版の N88 / Forms の中の名前を使う
 $CommonSkip = @("t_forms_openfile", "t_n88_input_ask", "t_n88_input_q", "t_n88_input_utf16", "t_n88_key_input")
 . (Join-Path $Root "run_test_meta.ps1")
 
 $osDir = Join-Path $Out "os"
 $cmDir = Join-Path $Out "common"
-foreach ($d in @($osDir, $cmDir)) {
+$guiDir = Join-Path $Out "gui"
+$shotDir = Join-Path $Out "shots"
+foreach ($d in @($osDir, $cmDir, $guiDir, $shotDir)) {
     if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $d | Out-Null
 }
@@ -59,12 +66,18 @@ $work = @()
 foreach ($dir in @("test\linux", "test\mac")) {
     foreach ($f in (Get-ChildItem -LiteralPath (Join-Path $Root $dir) -Filter "*.abp" -File)) {
         if ($OsSkip -contains $f.BaseName) { continue }
-        $work += @{ Src = $f.FullName; Base = $f.BaseName; Dir = $osDir; Common = $false; Meta = (Get-Meta $f.FullName) }
+        $to = if ($GuiTests -contains $f.BaseName) { $guiDir } else { $osDir }
+        $work += @{ Src = $f.FullName; Base = $f.BaseName; Dir = $to; Common = $false; Meta = (Get-Meta $f.FullName) }
     }
 }
 foreach ($f in (Get-ChildItem -LiteralPath (Join-Path $Root "test") -Filter "*.abp" -File)) {
     $m = Get-Meta $f.FullName
     if (Test-Common $m $f.Name) { $work += @{ Src = $f.FullName; Base = $f.BaseName; Dir = $cmDir; Common = $true; Meta = $m } }
+}
+
+foreach ($k in $Shots.Keys) {
+    $src = Join-Path $Root $Shots[$k]
+    $work += @{ Src = $src; Base = $k; Dir = $shotDir; Common = $false; Meta = (Get-Meta $src) }
 }
 
 $results = $work | ForEach-Object -ThrottleLimit $Jobs -Parallel {
