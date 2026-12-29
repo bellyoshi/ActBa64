@@ -18,7 +18,7 @@ ActBa64 は非公式のプロジェクトであり、ActiveBasic の開発元で
 - **セルフホスト。** コンパイラは自分自身をコンパイルし、stage1 と stage2 はバイト単位で一致します。Linux 版のコンパイラも自分自身を再現し、Windows 版と同じ PE を出します。
 - **Windows の GUI プログラム。** Win32 API の宣言、ウィンドウクラス、メニュー、ダイアログ、コモンダイアログ、コモンコントロールが使えます。文字列は内部で UTF-8 とし、API に渡すところで UTF-16 に変えるので、日本語が文字化けしません。Shift-JIS のソースもそのまま読めます。
 - **言語機能。** クラス（`New` / `Delete`、継承、`Super`、`Virtual`、`Private` / `Protected`）、`Type`、`Enum`、関数ポインタ、`Const` マクロ、IEEE Double の数学関数、ファイル I/O（`Open`、`Input #`、`Print #`、`Field`、`Get #`、`Put #`）、`Print Using`、条件付きコンパイルなど。
-- **DLL とリソース。** `#MODULETYPE=1` と `Function Export` で DLL を作れます。`#resource` で `.rc` のアイコンとビットマップを埋め込めます（同梱の `rc.exe` が処理します）。
+- **DLL とリソース。** `#MODULETYPE=1` と `Function Export` で DLL を作れます。`#resource` で `.rc` のアイコン・ビットマップ・バージョン情報を埋め込めます（同梱の `rc.exe` が処理します）。
 - **N88-BASIC。** `#N88BASIC` で 640x480 のグラフィック窓（`LINE`、`CIRCLE`、`PSET`、`COLOR`、`LOCATE`、`INKEY$`）が使えます。`-pN88` を付けると、行番号付き・`Dim` なしの昔ながらの N88-BASIC のソースを読みます。
 - **libc を使わない Linux 版。** `-linux` はカーネルを直接呼ぶ静的 ELF を出します。コンソール、ファイル、ヒープ、時刻、コマンドライン、子プロセスが使えます。`Lib` に `.so` を書いた `Declare` があると動的リンクの ELF になり、libc や libm を呼べます。
 - **DirectX 11。** COM の vtable 経由で呼びます（DirectX 9 は非対応）。サンプルは `src/actba64/samples/dx*` にあります。
@@ -150,7 +150,7 @@ cd src\actba64
 
 ## 現状
 
-開発中です。主にまだ無いもの: DirectX 9、`On Error` / `Resume`、`.rc` の `MENU` / `DIALOG` / `VERSIONINFO`。`-linux` では `Include\linux` に Linux 版がある API だけが動き、それ以外はコンパイル時に警告します。
+開発中です。主にまだ無いもの: DirectX 9、`On Error` / `Resume`、`.rc` の `MENU` / `DIALOG`。`-linux` では `Include\linux` に Linux 版がある API だけが動き、それ以外はコンパイル時に警告します。
 
 ## ライセンス
 
