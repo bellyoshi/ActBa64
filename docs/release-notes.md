@@ -3,7 +3,9 @@
 ## 未リリース（v0.3.9 からの変更点）
 
 - `src/actba64/webgui`: 窓のプログラムを、ブラウザーで開ける HTML にするスクリプトを足しました。今は `samples/badon` で使う API だけに対応しています。
-- `-js`: `FindFirstFile`（`*` と `?` は使えません）・`FileTimeToLocalFileTime`・`FileTimeToSystemTime`・`GetModuleHandle` を使えるようにしました。
+- プレイグラウンドで窓のプログラムを動かせるようにし、サンプルに `samples/badon` を足しました。ゲームの記録はブラウザーに残ります。使える API は `webgui` と同じです。
+- プレイグラウンドで、`#include` で読むファイルを足したり直したりできるようにしました。
+- `-js`: `FindFirstFile`（`*` と `?` は使えません）・`FileTimeToLocalFileTime`・`FileTimeToSystemTime`・`GetModuleHandle`・`GetFullPathName` を使えるようにしました。
 - 引数の無い `Function F()` の中の `F()` が、自分を呼ばずに戻り値の変数の値になっていたのを直しました。AB4.24 と同じく再帰します。戻り値の変数を読むときは、括弧を付けずに `F` と書いてください。
 - `src/actba64/x11gui`: 窓のプログラムを Linux（`-linux`）の X11 で動かすための部品を足しました。`samples/badon` が Linux で動きます。今は `samples/badon` で使う API だけに対応しています。
 - CI のブートストラップのコンパイラを v0.3.9 に上げました。

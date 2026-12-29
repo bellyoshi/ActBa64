@@ -11,6 +11,7 @@ var pending = [], pendingSize = 0, lastPost = 0;
 var stdinRest = new Uint8Array(0);
 var keys = '';
 var exitCode = 0;
+var sources = [];    // コンパイルするソース（vfs の名前）
 var SCREEN = { cols: 120, rows: 30 };   // Cls / Locate の画面。page.js の ROWS と合わせる
 
 function flush() {
@@ -154,7 +155,8 @@ onmessage = function (ev) {
     Object.keys(m.files).forEach(function (k) { vfs[norm('C:/actba64/' + k)] = new TextEncoder().encode(m.files[k]); });
     postMessage({ type: 'ready' });
   } else if (m.type === 'compile') {
-    vfs[norm('main.abp')] = new TextEncoder().encode(m.source);
+    sources.forEach(function (k) { delete vfs[k]; });   // 前のサンプルのファイルを #include できてしまわないように
+    sources = Object.keys(m.files).map(function (f) { vfs[norm(f)] = new TextEncoder().encode(m.files[f]); return norm(f); });
     delete vfs[norm('main.js')];
     argv = ['main.abp', '-js', '-X', '-o', 'main.js'];
     r = runMain();
