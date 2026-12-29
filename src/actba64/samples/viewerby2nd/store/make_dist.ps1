@@ -32,6 +32,13 @@ New-Item -ItemType Directory -Force -Path (Join-Path $OutDir "pdfium-licenses") 
 & $Compiler (Join-Path $sample "project1.abp") -o (Join-Path $OutDir "viewerby2nd.exe")
 if ($LASTEXITCODE -ne 0) { Write-Host "ビルドに失敗しました"; exit 1 }
 
+# 版の番号は 3 か所にある。食い違っていたら止める
+$version = [regex]::Match((Get-Content -Raw -Encoding UTF8 (Join-Path $sample "Version.sbp")), 'APP_VERSION = "([\d.]+)"').Groups[1].Value + ".0"
+$info = (Get-Item -LiteralPath (Join-Path $OutDir "viewerby2nd.exe")).VersionInfo
+$manifest = [xml](Get-Content -Raw -Encoding UTF8 (Join-Path $sample "viewerby2nd.exe.manifest"))
+$found = @($info.FileVersion, $info.ProductVersion, $info.FileVersionRaw.ToString(), $info.ProductVersionRaw.ToString(), $manifest.assembly.assemblyIdentity.version)
+if (@($found | Where-Object { $_ -ne $version }).Count -gt 0) { Write-Host "版が Version.sbp（$version）と違います: $($found -join ' / ')"; exit 1 }
+
 Copy-Item -LiteralPath $pdfium -Destination $OutDir -Force
 Copy-Item -LiteralPath (Join-Path $sample "viewerby2nd.exe.manifest") -Destination $OutDir -Force
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot "README.txt") -Destination $OutDir -Force
