@@ -1,0 +1,160 @@
+' XgObj.sbp - GDI オブジェクトの表（ビットマップ・ブラシ・ペン・フォント・リージョン・DC）
+' ハンドルは XG_BASE + 番号。画素は 32bpp（0x00RRGGBB）で、1 行は幅 * 4 バイト。
+
+Const XG_BASE = &H10000
+Const XG_LAST = 4095
+
+Const XGK_FREE = 0
+Const XGK_BITMAP = 1
+Const XGK_BRUSH = 2
+Const XGK_PEN = 3
+Const XGK_FONT = 4
+Const XGK_REGION = 5
+Const XGK_DC = 6
+
+Dim xgKind[XG_LAST] As Long
+Dim xgStock[XG_LAST] As Long    ' 1 = DeleteObject で消さない
+Dim xgCol[XG_LAST] As Long      ' ブラシ・ペンの画素の色（-1 = 描かない）
+Dim xgW[XG_LAST] As Long        ' ビットマップの幅、ペンの太さ、フォントの番号、リージョンの左
+Dim xgH[XG_LAST] As Long        ' ビットマップの高さ、リージョンの上
+Dim xgR[XG_LAST] As Long        ' リージョンの右と下
+Dim xgB[XG_LAST] As Long
+Dim xgPix[XG_LAST] As VoidPtr   ' ビットマップの画素
+Dim xgHint As Long              ' 空きを探し始める番号
+
+Dim xgStockAt[31] As Long       ' GetStockObject の番号 → 表の番号 + 1
+Dim xgStockBmp As Long          ' 作りたての DC に入っているビットマップ + 1
+
+' COLORREF（0x00BBGGRR）→ 画素（0x00RRGGBB）
+Function XgPixel(c As DWord) As Long
+    XgPixel = (((c And &HFF) << 16) Or (c And &HFF00) Or ((c >> 16) And &HFF)) As Long
+End Function
+
+' ハンドル → 番号。違えば -1
+Function XgIdx(h As VoidPtr, kind As Long) As Long
+    Dim i As Long
+    XgIdx = -1
+    i = (h As Long) - XG_BASE
+    If i < 0 Or i > XG_LAST Then Exit Function
+    If xgKind[i] = kind Then XgIdx = i
+End Function
+
+Function XgHandle(i As Long) As VoidPtr
+    XgHandle = 0
+    If i >= 0 Then XgHandle = XG_BASE + i
+End Function
+
+' 空いている番号を取る。無ければ -1
+Function XgNew(kind As Long, col As Long, w As Long) As Long
+    Dim n As Long, i As Long
+    XgNew = -1
+    For n = 0 To XG_LAST
+        i = (xgHint + n) And XG_LAST
+        If xgKind[i] = XGK_FREE Then Exit For
+    Next
+    If n > XG_LAST Then Exit Function
+    XgFillSlot(i, kind, col, w)
+    XgNew = i
+End Function
+
+Sub XgFillSlot(i As Long, kind As Long, col As Long, w As Long)
+    xgHint = i + 1
+    xgKind[i] = kind
+    xgStock[i] = 0
+    xgCol[i] = col
+    xgW[i] = w
+    xgPix[i] = 0
+End Sub
+
+Function XgNewBitmap(w As Long, h As Long) As Long
+    Dim i As Long
+    XgNewBitmap = -1
+    If w <= 0 Or h <= 0 Or w > 16384 Or h > 16384 Then Exit Function
+    i = XgNew(XGK_BITMAP, 0, w)
+    If i < 0 Then Exit Function
+    xgH[i] = h
+    xgPix[i] = calloc(w * h * 4)
+    XgNewBitmap = i
+End Function
+
+' == 作る・消す ==
+
+Function Lx_CreateCompatibleBitmap(ByVal hdc As VoidPtr, ByVal w As Long, ByVal h As Long) As VoidPtr
+    Lx_CreateCompatibleBitmap = XgHandle(XgNewBitmap(w, h))
+End Function
+
+Function Lx_CreateSolidBrush(ByVal c As DWord) As VoidPtr
+    Lx_CreateSolidBrush = XgHandle(XgNew(XGK_BRUSH, XgPixel(c), 0))
+End Function
+
+' 実線だけ（点線は実線になる）。5 = PS_NULL
+Function Lx_CreatePen(ByVal style As Long, ByVal w As Long, ByVal c As DWord) As VoidPtr
+    Dim col As Long
+    col = XgPixel(c)
+    If style = 5 Then col = -1
+    Lx_CreatePen = XgHandle(XgNew(XGK_PEN, col, XgMax(1, w)))
+End Function
+
+Function Lx_CreateRectRgn(ByVal l As Long, ByVal t As Long, ByVal r As Long, ByVal b As Long) As VoidPtr
+    Dim i As Long
+    i = XgNew(XGK_REGION, 0, l)
+    Lx_CreateRectRgn = XgHandle(i)
+    If i < 0 Then Exit Function
+    xgH[i] = t
+    xgR[i] = r
+    xgB[i] = b
+End Function
+
+Function Lx_DeleteObject(ByVal h As VoidPtr) As Long
+    Dim i As Long
+    Lx_DeleteObject = 0
+    i = (h As Long) - XG_BASE
+    If i < 0 Or i > XG_LAST Then Exit Function
+    If xgKind[i] = XGK_FREE Then Exit Function
+    Lx_DeleteObject = 1
+    If xgStock[i] = 0 Then XgFree(i)
+End Function
+
+Sub XgFree(i As Long)
+    If xgPix[i] <> 0 Then free(xgPix[i])
+    xgPix[i] = 0
+    xgKind[i] = XGK_FREE
+End Sub
+
+' == 初めからあるもの ==
+
+Function XgKeep(i As Long) As Long
+    If i >= 0 Then xgStock[i] = 1
+    XgKeep = i + 1
+End Function
+
+' 0〜4 白・明るい灰・灰・暗い灰・黒のブラシ、5 なしのブラシ、6〜8 白・黒・なしのペン、ほかはフォント
+Function XgStockMake(n As Long) As Long
+    Dim c As Long
+    If n > 8 Then
+        XgStockMake = XgKeep(XgNew(XGK_FONT, 0, XgFontSlot(16, 400, "")))
+        Exit Function
+    End If
+    c = XgStockColor(n)
+    If n <= 5 Then XgStockMake = XgKeep(XgNew(XGK_BRUSH, c, 0)) Else XgStockMake = XgKeep(XgNew(XGK_PEN, c, 1))
+End Function
+
+Function XgStockColor(n As Long) As Long
+    XgStockColor = -1
+    If n = 0 Or n = 6 Then XgStockColor = &HFFFFFF
+    If n = 1 Then XgStockColor = &HC0C0C0
+    If n = 2 Then XgStockColor = &H808080
+    If n = 3 Then XgStockColor = &H404040
+    If n = 4 Or n = 7 Then XgStockColor = 0
+End Function
+
+' 表の番号
+Function XgStockIdx(n As Long) As Long
+    If xgStockAt[n] = 0 Then xgStockAt[n] = XgStockMake(n)
+    XgStockIdx = xgStockAt[n] - 1
+End Function
+
+Function Lx_GetStockObject(ByVal n As Long) As VoidPtr
+    Lx_GetStockObject = 0
+    If n >= 0 And n <= 17 Then Lx_GetStockObject = XgHandle(XgStockIdx(n))
+End Function

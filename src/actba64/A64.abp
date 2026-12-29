@@ -1,0 +1,202 @@
+' ===================================================
+'  A64 - arm64 の命令の組み立て（-mac-arm64）
+'   x64 のレジスターを次のように決め打ちで写す。IR の命令は x64 のつもりのまま使える
+'     rax → x0   rcx → x1   rdx → x2   r8 → x3   r9 → x4   rbp → x29   rsp → x28
+'     x9〜x11・x16・d0〜d2 は 1 つの命令の中だけの作業用。x18 は macOS が使うので触らない
+'   rsp に本物の sp を使わないのは、sp は 16 の倍数でないとメモリに使えず、8 バイトずつの push が書けないため。
+'   本物の sp は C の関数を呼ぶとき（A64Stub の踏み台）にだけ、x28 の下へ合わせる
+'   呼び出しは x64 と同じく戻り番地を [rsp] に積む（呼ぶ側が積み、OP_RET が降ろす）。だから
+'   引数の位置（[rbp+16] から）も GOSUB も GC のスタックの走査も、x64 と同じになる
+' ===================================================
+
+Const A64_SP = 28
+Const A64_FP = 29
+Const A64_LR = 30
+Const A64_ZR = 31
+Const A64_TMP = 16
+
+' 飛び先の埋め方（IrFixup の kind）。B26: b / bl、B19: b.cond、PAGE: adrp + add
+Const IR_FIX_A64_B26 = 10
+Const IR_FIX_A64_B19 = 11
+Const IR_FIX_A64_PAGE = 12
+
+' 条件（b.cond / csel）
+Const A64_EQ = 0
+Const A64_NE = 1
+Const A64_HS = 2
+Const A64_LO = 3
+Const A64_MI = 4
+Const A64_VC = 7
+Const A64_HI = 8
+Const A64_LS = 9
+Const A64_GE = 10
+Const A64_LT = 11
+Const A64_GT = 12
+Const A64_LE = 13
+
+' op rd, rn, rm
+Sub A64R3(cb As *CodeBuffer, op As DWord, d As Long, n As Long, m As Long)
+    Dim t As DWord
+    t = m * 65536 + n * 32 + d
+    EmitDword(cb, op Or t)
+End Sub
+
+' op rd, rn
+Sub A64R2(cb As *CodeBuffer, op As DWord, d As Long, n As Long)
+    Dim t As DWord
+    t = n * 32 + d
+    EmitDword(cb, op Or t)
+End Sub
+
+Sub A64MovX(cb As *CodeBuffer, d As Long, s As Long)
+    A64R3(cb, &HAA000000, d, A64_ZR, s)
+End Sub
+
+' 32 ビットの写し（上位は 0 になる）
+Sub A64MovW(cb As *CodeBuffer, d As Long, s As Long)
+    A64R3(cb, &H2A000000, d, A64_ZR, s)
+End Sub
+
+' movz / movn / movk。imm は 16 ビット
+Sub A64MovImm16(cb As *CodeBuffer, op As DWord, d As Long, imm As DWord)
+    Dim t As DWord
+    t = (imm And &HFFFF) * 32 + d
+    EmitDword(cb, op Or t)
+End Sub
+
+' wd = v（上位は 0）
+Sub A64ImmW(cb As *CodeBuffer, d As Long, v As DWord)
+    Dim hi As DWord
+    hi = v >> 16
+    If hi = &HFFFF Then
+        A64MovImm16(cb, &H12800000, d, Not v)
+        Exit Sub
+    End If
+    A64MovImm16(cb, &H52800000, d, v)
+    If hi <> 0 Then A64MovImm16(cb, &H72A00000, d, hi)
+End Sub
+
+' xd = v を符号で広げたもの
+Sub A64ImmSx(cb As *CodeBuffer, d As Long, v As Long)
+    Dim u As DWord
+    u = v
+    A64ImmW(cb, d, u)
+    If v < 0 Then A64R2(cb, &H93407C00, d, d)
+End Sub
+
+' xd = hi:lo
+Sub A64Imm64(cb As *CodeBuffer, d As Long, lo As DWord, hi As DWord)
+    A64MovImm16(cb, &HD2800000, d, lo)
+    If (lo >> 16) <> 0 Then A64MovImm16(cb, &HF2A00000, d, lo >> 16)
+    If (hi And &HFFFF) <> 0 Then A64MovImm16(cb, &HF2C00000, d, hi)
+    If (hi >> 16) <> 0 Then A64MovImm16(cb, &HF2E00000, d, hi >> 16)
+End Sub
+
+' add / sub xd, xn, #imm12
+Sub A64AddImm12(cb As *CodeBuffer, d As Long, n As Long, v As Long)
+    Dim op As DWord, t As DWord
+    op = &H91000000
+    t = v
+    If v < 0 Then
+        op = &HD1000000
+        t = -v
+    End If
+    t = t * 1024 + n * 32 + d
+    EmitDword(cb, op Or t)
+End Sub
+
+' xd = xn + v（フラグは変えない。大きい数は x16 を使う）
+Sub A64AddImm(cb As *CodeBuffer, d As Long, n As Long, v As Long)
+    If v > -4096 And v < 4096 Then
+        A64AddImm12(cb, d, n, v)
+        Exit Sub
+    End If
+    A64ImmSx(cb, A64_TMP, v)
+    A64R3(cb, &H8B000000, d, n, A64_TMP)
+End Sub
+
+' [base + off] の読み書き。op は ldur / stur の形（off 9 ビット）。遠ければ x16 に番地を作る
+Sub A64Mem(cb As *CodeBuffer, op As DWord, t As Long, base As Long, off As Long)
+    Dim v As DWord
+    If off < -256 Or off > 255 Then
+        A64AddImm(cb, A64_TMP, base, off)
+        A64R2(cb, op, t, A64_TMP)
+        Exit Sub
+    End If
+    v = (off And &H1FF) * 4096 + base * 32 + t
+    EmitDword(cb, op Or v)
+End Sub
+
+Sub A64LdrX(cb As *CodeBuffer, t As Long, base As Long, off As Long)
+    A64Mem(cb, &HF8400000, t, base, off)
+End Sub
+
+Sub A64StrX(cb As *CodeBuffer, t As Long, base As Long, off As Long)
+    A64Mem(cb, &HF8000000, t, base, off)
+End Sub
+
+' str xt,[x28,#-8]! / ldr xt,[x28],#8
+Sub A64Push(cb As *CodeBuffer, t As Long)
+    A64R2(cb, &HF81F8C00, t, A64_SP)
+End Sub
+
+Sub A64Pop(cb As *CodeBuffer, t As Long)
+    A64R2(cb, &HF8408400, t, A64_SP)
+End Sub
+
+' adrp xd, 目的のページ / add xd, xd, #下位 12 ビット。at はコード内の位置
+Sub A64PutPage(p As *Byte, at As Long, d As Long, target As DWord)
+    Dim pc As DWord, pg As DWord, t As DWord
+    pc = LxOffRva(at)
+    pg = (target >> 12) - (pc >> 12)
+    t = (pg And 3) << 29
+    t = t Or (((pg >> 2) And &H7FFFF) * 32) Or d
+    PutDword(p, at, &H90000000 Or t)
+    t = (target And &HFFF) * 1024 + d * 33
+    PutDword(p, at + 4, &H91000000 Or t)
+End Sub
+
+' xd = RVA target の番地
+Sub A64LeaRva(cb As *CodeBuffer, d As Long, target As DWord)
+    Dim at As Long
+    at = cb->size
+    EmitDword(cb, 0)
+    EmitDword(cb, 0)
+    If cb->size - at = 8 Then A64PutPage(cb->buf, at, d, target)
+End Sub
+
+' 戻り番地（この 3 命令の次）を積んで op（bl / blr）で呼ぶ。戻り値は op の位置
+Function A64Call(cb As *CodeBuffer, op As DWord) As Long
+    EmitDword(cb, &H1000007E)
+    A64Push(cb, A64_LR)
+    A64Call = cb->size
+    EmitDword(cb, op)
+End Function
+
+' 戻り番地を降ろして戻る
+Sub A64Ret(cb As *CodeBuffer)
+    A64Pop(cb, A64_LR)
+    EmitDword(cb, &HD65F03C0)
+End Sub
+
+' ラベルの位置が決まった後で、at の命令の飛び先（コード内の位置 target）を埋める
+Sub A64ApplyFix(cb As *CodeBuffer, at As Long, kind As Long, target As Long)
+    Dim rel As Long, op As DWord, t As DWord
+    Dim q As *DWord
+    If at < 0 Or at + 8 > cb->capacity Then Exit Sub
+    If kind = IR_FIX_A64_PAGE Then
+        A64PutPage(cb->buf, at, 0, LxOffRva(target))
+        Exit Sub
+    End If
+    PtrAddTo(cb->buf, at, q)
+    op = q[0]
+    rel = target - at
+    t = rel
+    t = t >> 2
+    If kind = IR_FIX_A64_B26 Then PutDword(cb->buf, at, op Or (t And &H03FFFFFF)) : Exit Sub
+    If rel >= 1048576 Or rel < -1048576 Then g_a64Far = 1
+    PutDword(cb->buf, at, op Or ((t And &H7FFFF) * 32))
+End Sub
+
+' 条件分岐が届かない（1 つの手続きが 1 MB を超えた）とき 1
+Dim g_a64Far As Long

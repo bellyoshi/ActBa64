@@ -86,7 +86,7 @@ cd src\actba64
 使い方:
 
 ```text
-actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-bounds] [-stack <大きさ>] [-sjis] [-pN88] [-pAB2] [-o <out>]
+actba64 <src.abp|.pj> [-actba32] [-linux] [-mac] [-mac-arm64] [-js] [-wasm] [-X] [-debug] [-bounds] [-stack <大きさ>] [-sjis] [-pN88] [-pAB2] [-o <out>]
 ```
 
 `-pN88` は N88-BASIC のソースを読む（行番号は省略可）（[language.md §1.7](./language.md#pn88)）。`-pAB2` は ActiveBasic 2.62 のソースを読む（`ParserAB2*` と `Include\AB2`）（[language.md §1.8](./language.md#pab2)）。`-X` は呼ばれない関数を消して exe を小さくする（下の「呼ばれない関数を消す」と同じ解析を Windows の出力にも使う。Hello World は 157KB → 10KB）。PE の `.data`（大域変数）は中身が全部 0 なので、ファイルには持たない（BSS。`IMAGE_SCN_CNT_UNINITIALIZED_DATA`、ローダーが 0 で埋める）。
@@ -210,6 +210,7 @@ actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-bounds] 
 - **N88BASIC**（`Include\N88BASIC`）: 窓・GDI・UI スレッドの部分（`n88graph` の描く所、`n88thread` / `n88input` / `n88key` / `n88caret` 全体など）は `#ifndef _LINUX` で外し、`n88tty.abp` が同じ名前の関数（`N88_EnsureWindow` / `N88_PutText` / `N88_Print` / `N88_ReadLine` / `N88_DrawOnBoth` ほか）を持つ。`N88_EnsureWindow` が `n88x11.abp` の `N88X_Open`（XOpenDisplay）を試し、つながれば `g_n88X` で X の版（`N88X_*`。Pixmap に描いて窓の背景にする。PAINT は XGetImage → 自前の塗りつぶし → XPutImage）へ、つながらなければ端末へ。`SLEEP` の待ちは `Include\linux\LxTime` の `g_lxMsgWait` で X の版に差し替える。`LINE` などの本体（座標・`STEP`・LP）は共通のまま。`-pN88` の前置き（`PpN88HeadChunks`）にも `Include\linux` を入れる
 - `MessageBoxA`（`LxConsole`、`MsgBox`）: 窓は出さず「見出し: 本文」を stderr へ 1 行。戻り値は最初のボタン（`IDOK` / `IDABORT` / `IDYES` / `IDRETRY`）
 - `MultiByteToWideChar` / `WideCharToMultiByte`（`LxUnicode`）: コードページは何でも UTF-8 として扱う（Linux に CP932 は無い）
+- 窓のプログラムは、使う API がそろっていれば [x11gui](../src/actba64/x11gui/README.md) を `#include` して X11 で動かせる（今は `samples/badon`）
 - ELF のファイルでは `.idata` を `.text` の直後のページに置く（`.data` の 0 はファイルに持たない）
 - **共有ライブラリ**（`ElfDyn` / `LinuxDyn` / `LinuxThunk`）: `Declare Function strlen Lib "libc.so.6" (s As BytePtr) As Long` のように Lib が `xxx.so` / `xxx.so.N` なら、その ELF は動的リンクになる（`PT_INTERP` = `/lib64/ld-linux-x86-64.so.2`、`PT_DYNAMIC`、`DT_NEEDED`、`R_X86_64_GLOB_DAT`）。ブロブは `.idata` の後ろのページ、GOT はその DLL の ILT（Linux では使わない）。`.so` が無ければ今までどおり静的
   - IAT スロットは取り込みごとの踏み台を指す。踏み台は `[rsp+8+8i]` の引数を SysV 規約に並べ替える（整数 → rdi, rsi, rdx, rcx, r8, r9、ByVal の `Double` / `Single` → xmm0..7、残りはスタック、`al` = xmm の数なので `printf` のような可変長引数も呼べる）。rsi / rdi は踏み台が保存する
@@ -259,6 +260,27 @@ Linux の上で `release_build.sh` を動かすと、`release-linux/` に `actba
 - 作業場所は `src/actba64/bin/lx/stage0..3`。ブートストラップは stage0 へ写し、今の `src/Include` を隣に置く（古い Include で stage1 を作らないため）
 
 ---
+
+### macOS（`-mac` / `-mac-arm64`、作りかけ）
+
+`actba64 src.abp -mac -o out` は x86-64 の Mach-O を出す。Windows で作ったファイルには実行の印が付かないので、mac で `chmod +x out` してから動かす。Apple シリコンの Mac では Rosetta 2 が要る。
+
+`-mac-arm64` は Apple シリコン用の arm64 の Mach-O を出す（Rosetta 2 は要らない）。下に書く仕組みは `-mac` と同じで、`_ARM64` も定義される。違うのは次の 4 つ。
+
+- **コード**（`CodeGenA64` / `A64`）: 同じ IR を arm64 の命令に写す。x64 のレジスターを `rax`→`x0`、`rcx`→`x1`、`rdx`→`x2`、`r8`→`x3`、`r9`→`x4`、`rbp`→`x29`、`rsp`→`x28` に決め打ちする。`sp` は 16 の倍数でないと使えず 8 バイトずつの push が書けないので、`x28` を代わりにする。戻り番地も x64 と同じくスタックに積むので、引数の位置・`GOSUB`・GC の走査は x64 と同じ
+- **C の関数**（`A64Stub`）: 踏み台が `x0`〜`x7` / `d0`〜`d7` と `sp` に並べ替える。Apple の arm64 では可変長引数を全部スタックに置く。`Declare` からは可変長か分からないので、`printf` / `open` などは名前で見分ける（`A64VarFixed`）。表に無い可変長の関数は正しく呼べない
+- **配置**: ページが 16 KB なので、節を `&H4000` ごとに置く（`TySectAlign`）
+- **署名**（`MachoSign`）: Apple シリコンは署名の無い arm64 を動かさないので、証明書の要らない ad-hoc の署名を自分で付ける。Windows で作っても付く。ダウンロードしたファイルを開くときの Gatekeeper の警告は、これでは消えない（Developer ID の署名と公証が要る）
+
+
+- `-linux` と同じ仕組みを使う。`TyIsLinux()` も 1 になり、`_LINUX` と `_MAC` の両方が定義される。違う所だけ `TyIsMac()` / `#ifdef _MAC` で分ける
+- **API の代役**は `Include\linux` の `Lx_<API名>` をそのまま使う。その下の `Lx_Syscall` だけが `Include\mac\MacSys.abp` の BASIC の関数で、Linux の番号と引数を `libSystem` の関数に写す（macOS のシステムコールの番号は互換が保証されないため）
+- **取り込み**: Lib が `xxx.dylib` の Declare は動的リンクで呼ぶ（`/` の無い名前は `/usr/lib` の下）。踏み台は `LinuxThunk` と同じ。`.so` の Declare は未対応 API として扱う
+- **書き出し**（`MachoWriter` / `MachoLink`）: RVA は PE と同じで、`&H1_0000_0000` に置く。IAT のスロットは rebase、`.dylib` の関数は bind で dyld が埋める。入口は `LC_MAIN`（`MacStub`）
+- 窓（`Forms` と N88 の画面）は未対応。N88 は端末で動く（`INKEY$` / `INPUT$` の端末のモードは `MacSysIoctl` が Linux の `termios` の形に写す）
+- **テスト**: `build_test_mac.ps1` が `test\linux`・`test\mac` と共通の `test\*.abp` を `-mac` で作り（窓を使うもの、Windows だけの API を呼ぶもの、`-sjis` は除く）、mac の上で `run_test_mac.sh` が動かす。`run_pty.py` は端末の中で動かしてキー入力を確かめる。`-Arch arm64` で `-mac-arm64` のものを作る（mac の 2 つの `.sh` には 2 番目の引数に `arm64`）。CI の mac は署名が壊れていても動いてしまうので、署名は `codesign --verify --strict` で確かめる。`mac-port` ブランチに push すると GitHub Actions（`mac.yml`）が両方を回す
+- **セルフホスト**: `actba64.pj` と `src\rc\rc.pj` を `-mac` で作れば、mac で動くコンパイラーと rc になる（隣に `Include` を置く）。`build_selfhost_mac.ps1` が Windows でそれと比べる相手を作り、mac の `run_selfhost_mac.sh` が、mac の上で出したもの（`-mac` の自分自身・rc・Windows の PE・Linux の ELF）が Windows で出したものとバイト単位で同じことを確かめる
+- mac 版のコンパイラーが出したファイルには実行の印が付く（`LxMakeExec`）
 
 ## 3. リリース一式（`release\`）
 

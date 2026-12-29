@@ -1,0 +1,142 @@
+' XgMsg.sbp - メッセージの列・タイマー・GetMessage
+
+Const XG_MSG_LAST = 255
+Const XG_TIMER_LAST = 7
+
+Dim xmMsg[XG_MSG_LAST] As DWord         ' 輪にして使う列
+Dim xmWp[XG_MSG_LAST] As VoidPtr
+Dim xmLp[XG_MSG_LAST] As VoidPtr
+Dim xmHead As Long
+Dim xmN As Long
+Dim xmQuit As Long
+Dim xmCode As Long
+Dim xmId[XG_TIMER_LAST] As VoidPtr      ' 0 = 空き
+Dim xmEvery[XG_TIMER_LAST] As Long
+Dim xmDue[XG_TIMER_LAST] As Long
+
+Sub XgPost(msg As DWord, wp As VoidPtr, lp As VoidPtr)
+    Dim i As Long
+    If xmN > XG_MSG_LAST Then Exit Sub
+    i = (xmHead + xmN) And XG_MSG_LAST
+    xmMsg[i] = msg
+    xmWp[i] = wp
+    xmLp[i] = lp
+    xmN = xmN + 1
+End Sub
+
+' MSG: hwnd +0、message +8、wParam +16、lParam +24、time +32
+Sub XgMsgPut(m As VoidPtr, msg As DWord, wp As VoidPtr, lp As VoidPtr)
+    LxSetQ(m, 0, xwWin)
+    LxSetQ(m, 8, msg)
+    LxSetQ(m, 16, wp)
+    LxSetQ(m, 24, lp)
+    XgSetL(m, 32, GetTickCount() As Long)
+End Sub
+
+' == タイマー ==
+
+' id は 0 以外。TIMERPROC は呼ばない（WM_TIMER だけ）
+Function Lx_SetTimer(ByVal h As VoidPtr, ByVal id As VoidPtr, ByVal ms As DWord, ByVal proc As VoidPtr) As VoidPtr
+    Dim i As Long
+    Lx_KillTimer(h, id)
+    Lx_SetTimer = 0
+    For i = 0 To XG_TIMER_LAST
+        If xmId[i] = 0 Then Exit For
+    Next
+    If i > XG_TIMER_LAST Or id = 0 Then Exit Function
+    xmId[i] = id
+    xmEvery[i] = XgMax(10, ms As Long)
+    xmDue[i] = (GetTickCount() As Long) + xmEvery[i]
+    Lx_SetTimer = id
+End Function
+
+Function Lx_KillTimer(ByVal h As VoidPtr, ByVal id As VoidPtr) As Long
+    Dim i As Long
+    Lx_KillTimer = 0
+    For i = 0 To XG_TIMER_LAST
+        If id <> 0 And xmId[i] = id Then
+            xmId[i] = 0
+            Lx_KillTimer = 1
+        End If
+    Next
+End Function
+
+' 次のタイマーまでの時間（無ければ -1）。いちばん早いものの番号を who に入れる
+Function XgTimerWait(ByRef who As Long) As Long
+    Dim i As Long, now As Long, t As Long
+    XgTimerWait = -1
+    now = GetTickCount() As Long
+    For i = 0 To XG_TIMER_LAST
+        If xmId[i] <> 0 Then
+            t = XgMax(0, xmDue[i] - now)
+            If XgTimerWait < 0 Or t < XgTimerWait Then who = i : XgTimerWait = t
+        End If
+    Next
+End Function
+
+' == GetMessage ==
+
+Function Lx_GetMessageW(ByVal m As VoidPtr, ByVal h As VoidPtr, ByVal lo As DWord, ByVal hi As DWord) As Long
+    Do
+        If xwDpy <> 0 Then XgPump()
+        Lx_GetMessageW = XgNextMsg(m)
+        If Lx_GetMessageW >= 0 Then Exit Function
+        XgWait()
+    Loop
+End Function
+
+' 渡すものがあれば 1、終わりなら 0、まだ無ければ -1。順は、列 → 終わり → 描く → タイマー
+Function XgNextMsg(m As VoidPtr) As Long
+    XgNextMsg = 1
+    If xmN > 0 Then
+        XgMsgPut(m, xmMsg[xmHead], xmWp[xmHead], xmLp[xmHead])
+        xmHead = (xmHead + 1) And XG_MSG_LAST
+        xmN = xmN - 1
+    ElseIf xmQuit <> 0 Then
+        XgMsgPut(m, WM_QUIT, xmCode, 0)
+        XgNextMsg = 0
+    ElseIf xwDirty <> 0 Then
+        XgMsgPut(m, WM_PAINT, 0, 0)
+    Else
+        XgNextMsg = XgNextTimer(m)
+    End If
+End Function
+
+Function XgNextTimer(m As VoidPtr) As Long
+    Dim i As Long
+    XgNextTimer = -1
+    If XgTimerWait(i) <> 0 Then Exit Function
+    xmDue[i] = (GetTickCount() As Long) + xmEvery[i]
+    XgMsgPut(m, WM_TIMER, xmId[i], 0)
+    XgNextTimer = 1
+End Function
+
+' X のイベントか次のタイマーまで眠る（poll、番号 7）
+Sub XgWait()
+    Dim pfd[1] As Long, i As Long
+    pfd[0] = -1
+    If xwDpy <> 0 Then pfd[0] = Xg_XConnectionNumber(xwDpy)
+    pfd[1] = 1                  ' POLLIN
+    Lx_Syscall(7, VarPtr(pfd[0]), 1, XgTimerWait(i), 0, 0, 0)
+End Sub
+
+' WM_CHAR は作らない
+Function Lx_TranslateMessage(ByVal m As VoidPtr) As Long
+    Lx_TranslateMessage = 0
+End Function
+
+Function Lx_DispatchMessageW(ByVal m As VoidPtr) As VoidPtr
+    Lx_DispatchMessageW = 0
+    If xwWin <> 0 Then Lx_DispatchMessageW = XgSend(XgL(m, 8), LxGetQ(m, 16), LxGetQ(m, 24))
+End Function
+
+Sub Lx_PostQuitMessage(ByVal code As Long)
+    xmQuit = 1
+    xmCode = code
+End Sub
+
+Function Lx_DefWindowProcW(ByVal h As VoidPtr, ByVal msg As DWord, ByVal wp As VoidPtr, ByVal lp As VoidPtr) As VoidPtr
+    Lx_DefWindowProcW = 0
+    If msg = WM_PAINT Then xwDirty = 0
+    If msg = WM_CLOSE Then Lx_DestroyWindow(h)
+End Function
