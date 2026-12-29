@@ -8,6 +8,7 @@
   x64-static    dyld を使わず、syscall を直接呼ぶ（-linux と同じ作り方が mac で通るか）
   arm64         動的リンク、自前の ad-hoc 署名つき
   arm64-nosign  署名なし（起動を拒まれるはず）
+  arm64-badsign 署名の後で __TEXT の余白を 1 バイト変えた物（ハッシュが合わない）
   arm64-nouuid  LC_UUID なし（新しい dyld が拒むかを見る）
 
 動的リンクの物は、ActBa64 の IAT と同じ形も試す: 起動時に代役の関数のアドレスを
@@ -265,6 +266,9 @@ def main():
         "arm64-nosign": make_dynamic("arm64", "arm64-nosign", False),
         "arm64-nouuid": make_dynamic("arm64", "arm64-nouuid", True, uuid=False),
     }
+    bad = bytearray(make_dynamic("arm64", "arm64-badsign", True))
+    bad[CODE_OFF - 1] ^= 1          # コードと同じセグメントの余白（動作には関係ない）
+    files["arm64-badsign"] = bytes(bad)
     for name, data in files.items():
         path = os.path.join(out, name)
         with open(path, "wb") as f:

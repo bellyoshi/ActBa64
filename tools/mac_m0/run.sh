@@ -9,6 +9,10 @@ arch=$(uname -m)
 bad=0
 
 echo "macOS $(sw_vers -productVersion) $arch"
+# 署名の検査が緩められた mac では「署名なしでも動く」が当てにならない
+csrutil status
+echo "boot-args: $(nvram boot-args 2>&1)"
+spctl --status 2>&1
 printf '### macOS %s %s\n\n| 物 | 出力 | 終了コード |\n|---|---|---|\n' \
     "$(sw_vers -productVersion)" "$arch" >> "$sum"
 
@@ -29,6 +33,7 @@ done
 echo "--- codesign"
 codesign -dvv "$dir/arm64" 2>&1
 codesign --verify --strict -v "$dir/arm64" 2>&1
+codesign --verify --strict -v "$dir/arm64-badsign" 2>&1
 if [ "$bad" = 1 ]; then
     echo "--- otool $must"
     otool -hlv "$dir/$must"
