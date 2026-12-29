@@ -335,6 +335,7 @@ var HOST = typeof HOST_OVERRIDE !== 'undefined' ? HOST_OVERRIDE : typeof require
       try { return fs.statSync(name).isDirectory() ? 16 : 128; } catch (e) { return -1; }
     },
     remove: function (name) { try { fs.unlinkSync(name); return true; } catch (e) { return false; } },
+    mtime: function (name) { try { return Math.floor(fs.statSync(name).mtimeMs); } catch (e) { return 0; } },
     screen: function () { var o = process.stdout; return o.isTTY ? { cols: o.columns, rows: o.rows } : null; },
     exit: function (code) { process.exitCode = code; }
   };
@@ -365,6 +366,7 @@ W.GetModuleFileNameA = function () {
   putBytesZ(buf, s);
   ret32(s.length);
 };
+W.GetModuleHandleA = W.GetModuleHandleW = function () { ret32(cx === 0 ? 0x400000 : 0); };
 W.GetStdHandle = function () { var k = cx; ret32(k === -10 ? 0x10 : k === -11 ? 0x11 : 0x12); };
 W.ExitProcess = function () { HOST.exit(cx); throw EXIT; };
 W.GetLastError = function () { ret32(lastError); };
@@ -565,6 +567,39 @@ W.GetCurrentDirectoryW = function () {
   var n = cx, buf = dx, s = HOST.cwd();
   if (s.length + 1 > n) { ret32(s.length + 1); return; }
   putWZ(buf, s); ret32(s.length);
+};
+// ファイルを名前で探す。1 つのファイル（かフォルダー）だけで、* と ? は使えない
+// 書いた日時は HOST.mtime（1970 年からのミリ秒）。無ければ今
+function findFile(name, putName) {
+  var p = dx, attr, lo, hi, fd;
+  if (/[*?]/.test(name)) throw new Error('actba64 -js: FindFirstFile does not support wildcards: ' + name);
+  attr = HOST.attr(name);
+  if (attr === -1) { lastError = 2; ax = -1; ah = -1; return; }
+  U8.fill(0, p, p + 44);
+  st32(p, attr);
+  lo = fromN((HOST.mtime ? HOST.mtime(name) : Date.now()) + 11644473600000);   // FILETIME は 1601 年から 100 ナノ秒ごと
+  lo = mul64(lo, HI, 10000, 0); hi = HI;
+  [4, 12, 20].forEach(function (at) { st32(p + at, lo); st32(p + at + 4, hi); });
+  fd = attr & 16 ? -1 : HOST.open(name, false);
+  if (fd >= 0) { st32(p + 32, HOST.size(fd)); HOST.close(fd); }
+  putName(p + 44, name.replace(/^.*[\\/]/, ''));
+  ret32(0x900);
+}
+W.FindFirstFileA = function () { findFile(latin1ToStr(cstr(cx)), function (p, s) { putBytesZ(p, strToLatin1(s)); }); };
+W.FindFirstFileW = function () { findFile(wstr(cx), putWZ); };
+W.FindNextFileA = W.FindNextFileW = function () { lastError = 18; ret32(0); };
+W.FindClose = function () { ret32(1); };
+function ftimeMs(p) { return n64(udivmod64(ld32(p), ld32(p + 4), 10000, 0), HI) - 11644473600000; }
+W.FileTimeToLocalFileTime = function () {
+  var ms = ftimeMs(cx), out = dx, lo = fromN(ms - new Date(ms).getTimezoneOffset() * 60000 + 11644473600000);
+  lo = mul64(lo, HI, 10000, 0);
+  st32(out, lo); st32(out + 4, HI); ret32(1);
+};
+W.FileTimeToSystemTime = function () {
+  var d = new Date(ftimeMs(cx)), p = dx;
+  [d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDay(), d.getUTCDate(), d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds()]
+    .forEach(function (v, i) { U8[p + 2 * i] = v; U8[p + 2 * i + 1] = v >> 8; });
+  ret32(1);
 };
 W.lstrlenW = function () { ret32(wstrlen(cx)); };
 W.lstrcpyW = function () { var d = cx, s = dx, n = wstrlen(s); U8.copyWithin(d, s, s + 2 * n + 2); ret32(d); };
