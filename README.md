@@ -44,6 +44,14 @@ Get the latest build from [GitHub Releases](https://github.com/bellyoshi/ActBa64
 | `actba64_jsrt.js` | Runtime library that `-js` and `-wasm` embed in their output |
 | `ProjectEditor_lang_*.csv`, `keywords.txt`, `setting.ini` | UI languages, highlight keywords, settings |
 
+### If a blue SmartScreen window appears
+
+The first time you open the program, Windows may show a blue "Windows protected your PC" window. It appears because the ActBa64 executables are not code-signed yet; it does not mean a virus was found. Choose **More info**, then **Run anyway**. Do this only for files you downloaded yourself from a source you trust, such as the Releases page above.
+
+To avoid the window, right-click the zip **before** extracting it, open **Properties** and tick **Unblock**.
+
+Walkthrough with screenshots (in Japanese): [ActBa64 beginner's course, Vol. 2](https://yoshiby2nd.netlify.app/kame/step02/)
+
 ## Quick start
 
 `hello.abp`:
