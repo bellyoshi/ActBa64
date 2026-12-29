@@ -155,7 +155,6 @@ Delete pc
 
 - 基底のポインタ（`progress As *ProgressCallback`）から呼んでも、子の `Override` へ行きます。基底の ctor の中から呼んでも同じです（[language.md §3.3](./language.md#33-class)）。
 - 子に同じ名前の `Sub` を `Override` 無しで書くと、コンパイルエラーになります。`Override` の付け忘れに気づけます。
-- 引数の名前がフィールドやメソッドと大小違いで同じにならないようにしてください（`step` と `Step` は同じ名前です）。上の例では仮引数を `stepN` にしています。
 - 回帰テスト: `src/actba64/test/t_class_override_cb.abp`
 
 ### AB4 と ActBa64 の両方でビルドしたいとき
