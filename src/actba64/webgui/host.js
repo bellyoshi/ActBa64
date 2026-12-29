@@ -2,10 +2,22 @@
 // ファイルは localStorage に置く。使えないとき（容量や設定）は、ページを閉じるまでメモリーに置く
 'use strict';
 var JSRT_NORUN = true, JSRT_MEM = 256 * 1048576, JSRT_STACK = 16 * 1048576;
-var GUI = { name: 'app', notice: function (s) { console.warn(s); } };
+// 使うページが替えられるもの（playground は、自分のページの側でファイルを預かり、終わりとエラーを受け取る）
+var GUI = {
+  name: 'app',
+  notice: function (s) { console.warn(s); },
+  store: {
+    get: function (k) { return localStorage.getItem(k); },
+    set: function (k, s) { localStorage.setItem(k, s); },
+    remove: function (k) { localStorage.removeItem(k); }
+  },
+  write: function (bytes) { console.log(new TextDecoder().decode(bytes)); },
+  error: function (e) { GUI.notice('エラーで止まりました: ' + (e && e.message || e) + '　ページを読み直してください。'); },
+  quit: function (code) { }
+};
 
 var HOST_OVERRIDE = (function () {
-  var memory = {}, fds = {}, next = 10;
+  var memory = {}, fds = {}, next = 10, exitCode = 0;
   function norm(name) {
     var s = name.replace(/\\/g, '/').toLowerCase(), out = [];
     if (!/^[a-z]:\//.test(s)) s = 'c:/app/' + s.replace(/^\/+/, '');
@@ -16,11 +28,11 @@ var HOST_OVERRIDE = (function () {
   function load(name) {
     var k = norm(name), s = null;
     if (memory[k]) return memory[k];
-    try { s = localStorage.getItem(k); return s === null ? null : JSON.parse(s); } catch (e) { return null; }
+    try { s = GUI.store.get(k); return s === null ? null : JSON.parse(s); } catch (e) { return null; }
   }
   function save(name, data) {
     var k = norm(name), f = { time: Date.now(), data: data };
-    try { localStorage.setItem(k, JSON.stringify(f)); delete memory[k]; } catch (e) {
+    try { GUI.store.set(k, JSON.stringify(f)); delete memory[k]; } catch (e) {
       memory[k] = f;
       GUI.notice('このブラウザーには記録を残せません。ページを閉じると、記録は消えます。');
     }
@@ -29,7 +41,7 @@ var HOST_OVERRIDE = (function () {
     args: function () { return []; },
     exePath: function () { return 'C:\\app\\' + GUI.name + '.exe'; },
     cwd: function () { return 'C:\\app'; },
-    write: function (fd, bytes) { console.log(new TextDecoder().decode(bytes)); },
+    write: function (fd, bytes) { GUI.write(bytes); },
     open: function (name, write, keep) {
       var f = load(name);
       if (!write && !f) return -1;
@@ -64,10 +76,11 @@ var HOST_OVERRIDE = (function () {
     remove: function (name) {
       if (!load(name)) return false;
       delete memory[norm(name)];
-      try { localStorage.removeItem(norm(name)); } catch (e) { /* メモリーの分だけ消えればよい */ }
+      try { GUI.store.remove(norm(name)); } catch (e) { /* メモリーの分だけ消えればよい */ }
       return true;
     },
     screen: function () { return null; },
-    exit: function () { }
+    exit: function (code) { exitCode = code; },
+    exitCode: function () { return exitCode; }
   };
 })();

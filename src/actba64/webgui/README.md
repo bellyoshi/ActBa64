@@ -13,6 +13,8 @@ node webgui/build.mjs bin/web/badon.js
 
 `bin/web/badon.html` ができます。そのままブラウザーで開くか、どこかのサイトに置いてください。特別なヘッダーは要りません。
 
+[プレイグラウンド](../playground/README.md)も、窓のプログラムを動かすのにこのフォルダーの部品を使います。
+
 サイトに置くときは、作る HTML と題名も書けます。
 
 ```
