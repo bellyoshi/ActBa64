@@ -1,14 +1,21 @@
 # リリースノート
 
-## 未リリース（v0.3.8 からの変更点）
+## v0.3.9（v0.3.8 からの変更点）
+
+WebAssembly の出力（`-wasm`）を足し、大きなプロジェクトをコンパイルできるようにし、`pdfium.dll` の同梱をやめる更新です。
 
 - `src/actba64/x11gui`: 窓のプログラムを Linux（`-linux`）の X11 で動かすための部品を足しました。`samples/badon` が Linux で動きます。今は `samples/badon` で使う API だけに対応しています。
 - `samples/viewerby2nd` に入れていた `pdfium.dll` の同梱をやめました。ビルドしたビューアーを動かすには、同じフォルダの `get_pdfium.ps1` を 1 回実行してください（決めた版をダウンロードし、SHA-256 を確かめて置きます）。無いと起動しません。以前同梱していた PDFium のライセンスは [licenses/pdfium](../licenses/pdfium/README.md) に置きました。
+- `samples/viewerby2nd` にランチャー（`launcher.abp`）を足しました。`viewerby2nd.exe` と `pdfium.dll` がそろっていれば、窓を出さずにビューアーを起動します。`pdfium.dll` が無いときだけ窓を出し、ボタンから `get_pdfium.ps1` でダウンロードして、置けたらそのまま起動します。引数で渡したファイルはビューアーで開きます。
 - DirectX11対応アプリケーションのひな形（`templates\directx\main.abp`）を書き直しました。`InitProc` / `QuitProc` / `InputActionProc` / `RenderProc` の名前と呼ばれる順は同じです。準備に失敗したときの終了コードは 1 になります（前は 0）。
 - 「AB4プロジェクト作成」と `ProjectCmd -createPj` が書くコメントを英語にし、役に立つものだけにしました（`.abp`・`MainWnd.sbp`・`.idx`・DirectX11 のひな形・`Callback.wbp`・`MakeWindow.wbp`）。コードは変わりません。
 - 自作プログラムの配布条件（`docs/distribution.md`）を分かりやすく書き直しました。条件は変わりません。
 - リリースの一式に `LICENSE` を入れました。
+- DirectX 11 の `dx_DrawText` が、文字列の中の改行（`\n` と `\r\n`）で次の行へ移るようにしました（AB 4.20 と同じ）。前は 1 行につなげて描いていました。
+- [migrate-ab4.md](./migrate-ab4.md) に、AB 4.20 の DirectX 9 のプロジェクトの移し方と、色を 16 進数で書くと赤と青が入れ替わることを書きました。
 - `-wasm` を足しました。`-js` と同じ `.js` を 1 つ出しますが、コードの部分が WebAssembly になり、計算の多いプログラムが速くなります。使える API は `-js` と同じです。
+- `.pj` の全ソースの合計や、`#include` で読み込むソースの合計が 2 MB を超えるプログラムをコンパイルできるようにしました。決まった上限は無くなり、メモリが足りる大きさまで読めます。前は `cannot load project` や `preprocess failed` のエラーになっていました。
+- ProjectEditor のバージョンを 0.3.9 にしました。
 - プレイグラウンドのコンパイラーを `-wasm` で作るようにしました。「1-hello」のコンパイルは、手元のブラウザーで 1 回目が約 5.4 秒から約 1.0 秒、2 回目からが約 3 秒から約 0.7 秒になりました。`data.js` は約 17 MB から約 6 MB になりました。
 
 ## v0.3.8（v0.3.7 からの変更点）
