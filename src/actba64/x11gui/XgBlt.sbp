@@ -1,0 +1,125 @@
+' XgBlt.sbp - 絵を写す（BitBlt / StretchBlt / TransparentBlt）。SRCCOPY だけ
+
+' 写す元（XgSource が決める）
+Dim xsPix As VoidPtr
+Dim xsW As Long
+Dim xsH As Long
+
+Function XgSource(hdc As VoidPtr) As Long
+    Dim d As Long, b As Long
+    XgSource = 0
+    d = XgIdx(hdc, XGK_DC)
+    If d < 0 Then Exit Function
+    b = xgdBmp[d]
+    xsPix = xgPix[b]
+    xsW = xgW[b]
+    xsH = xgH[b]
+    XgSource = 1
+End Function
+
+Function XgSrcRow(y As Long) As *DWord
+    XgSrcRow = XgAt(xsPix, y * xsW * 4) As *DWord
+End Function
+
+' 描く先と元を決める。できなければ 0
+Function XgBltReady(hdc As VoidPtr, src As VoidPtr, rop As DWord) As Long
+    XgBltReady = 0
+    If rop <> SRCCOPY Then XgWarn("BitBlt / StretchBlt は SRCCOPY だけです")
+    If XgTarget(hdc) < 0 Then Exit Function
+    XgBltReady = XgSource(src)
+End Function
+
+' == 同じ大きさ ==
+
+Function Lx_BitBlt(ByVal hdc As VoidPtr, ByVal x As Long, ByVal y As Long, ByVal w As Long, ByVal h As Long, ByVal src As VoidPtr, ByVal sx As Long, ByVal sy As Long, ByVal rop As DWord) As Long
+    Lx_BitBlt = XgBltReady(hdc, src, rop)
+    If Lx_BitBlt = 0 Then Exit Function
+    ' 元の絵の外は写さない
+    XgNarrow(XgMax(x, x - sx), XgMax(y, y - sy), XgMin(x + w, x - sx + xsW), XgMin(y + h, y - sy + xsH))
+    If xtR > xtL And xtB > xtT Then XgCopyRows(sx - x, sy - y)
+End Function
+
+' 切り抜きの中へ、(ox, oy) ずれた所から。重なっても壊れない順で写す
+Sub XgCopyRows(ox As Long, oy As Long)
+    Dim i As Long, y As Long, n As Long, back As Long
+    n = xtB - xtT
+    back = 0
+    If xsPix = xtPix And oy < 0 Then back = 1
+    For i = 0 To n - 1
+        y = xtT + i
+        If back <> 0 Then y = xtB - 1 - i
+        Xg_memcpy(XgAt(xtPix, (y * xtW + xtL) * 4), XgAt(xsPix, ((y + oy) * xsW + xtL + ox) * 4), (xtR - xtL) * 4)
+    Next
+End Sub
+
+' == 大きさを変える ==
+
+Function Lx_StretchBlt(ByVal hdc As VoidPtr, ByVal x As Long, ByVal y As Long, ByVal w As Long, ByVal h As Long, ByVal src As VoidPtr, ByVal sx As Long, ByVal sy As Long, ByVal sw As Long, ByVal sh As Long, ByVal rop As DWord) As Long
+    Dim avg As Long
+    If w = sw And h = sh Then
+        Lx_StretchBlt = Lx_BitBlt(hdc, x, y, w, h, src, sx, sy, rop)
+        Exit Function
+    End If
+    Lx_StretchBlt = XgBltReady(hdc, src, rop)
+    If Lx_StretchBlt = 0 Then Exit Function
+    avg = 0
+    If xgdStretch[XgIdx(hdc, XGK_DC)] = 4 Then avg = 1
+    XgStretch(x, y, w, h, sx, sy, sw, sh, avg, -1)
+End Function
+
+' key = 透明にする画素の色（-1 = なし）、avg = 1 なら縮めるときに平均する
+Sub XgStretch(x As Long, y As Long, w As Long, h As Long, sx As Long, sy As Long, sw As Long, sh As Long, avg As Long, key As Long)
+    Dim j As Long, y1 As Long
+    If w <= 0 Or h <= 0 Or sx < 0 Or sy < 0 Or sx + sw > xsW Or sy + sh > xsH Then Exit Sub
+    XgNarrow(x, y, x + w, y + h)
+    For j = xtT To xtB - 1
+        y1 = sy + (j - y) * sh \ h
+        If avg = 0 Then
+            XgNearRow(XgRow(j), XgSrcRow(sy + ((j - y) * 2 + 1) * sh \ (h * 2)), x, w, sx, sw, key)
+        Else
+            XgAvgRow(XgRow(j), y1, XgMax(y1 + 1, sy + (j - y + 1) * sh \ h), x, w, sx, sw)
+        End If
+    Next
+End Sub
+
+Sub XgNearRow(d As *DWord, s As *DWord, x As Long, w As Long, sx As Long, sw As Long, key As Long)
+    Dim i As Long, r As Long, c As Long
+    r = xtR - 1
+    For i = xtL To r
+        c = s[sx + ((i - x) * 2 + 1) * sw \ (w * 2)]
+        If c <> key Then d[i] = c
+    Next
+End Sub
+
+' 元の y1 から y2 - 1 行目を平均した 1 行
+Sub XgAvgRow(d As *DWord, y1 As Long, y2 As Long, x As Long, w As Long, sx As Long, sw As Long)
+    Dim i As Long, r As Long, x1 As Long, x2 As Long
+    r = xtR - 1
+    For i = xtL To r
+        x1 = sx + (i - x) * sw \ w
+        x2 = XgMax(x1 + 1, sx + (i - x + 1) * sw \ w)
+        d[i] = XgAverage(x1, y1, x2, y2)
+    Next
+End Sub
+
+' 元の四角の平均の色
+Function XgAverage(x1 As Long, y1 As Long, x2 As Long, y2 As Long) As DWord
+    Dim n As Long, x As Long, y As Long, r As Long, g As Long, b As Long, p As *DWord, c As DWord
+    r = 0 : g = 0 : b = 0
+    For y = y1 To y2 - 1
+        p = XgSrcRow(y)
+        For x = x1 To x2 - 1
+            c = p[x]
+            r = r + ((c >> 16) And 255)
+            g = g + ((c >> 8) And 255)
+            b = b + (c And 255)
+        Next
+    Next
+    n = (x2 - x1) * (y2 - y1)
+    XgAverage = ((r \ n) << 16) Or ((g \ n) << 8) Or (b \ n)
+End Function
+
+Function Lx_TransparentBlt(ByVal hdc As VoidPtr, ByVal x As Long, ByVal y As Long, ByVal w As Long, ByVal h As Long, ByVal src As VoidPtr, ByVal sx As Long, ByVal sy As Long, ByVal sw As Long, ByVal sh As Long, ByVal key As DWord) As Long
+    Lx_TransparentBlt = XgBltReady(hdc, src, SRCCOPY)
+    If Lx_TransparentBlt <> 0 Then XgStretch(x, y, w, h, sx, sy, sw, sh, 0, XgPixel(key))
+End Function
