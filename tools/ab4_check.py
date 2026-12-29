@@ -73,7 +73,7 @@ class Names:
     def __init__(self, path=NAMES):
         self.subs, self.defs, cur = {}, {}, None
         self.vers = {}
-        for ln in read_text(path).split('\n'):
+        for ln in read_text(path).splitlines():
             if ln.startswith('['):
                 cur, vers = self.split(ln[1:-1])
                 self.subs[cur], self.defs[cur], self.vers[cur] = [], [], vers

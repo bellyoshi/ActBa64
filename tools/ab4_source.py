@@ -113,7 +113,11 @@ class Source:
         self.directives = set()
 
     def show(self, path):
-        return os.path.relpath(path, self.root).replace('\\', '/')
+        try:
+            path = os.path.relpath(path, self.root)
+        except ValueError:
+            pass                        # ドライブが違えば絶対パスのまま
+        return path.replace('\\', '/')
 
     def read(self, path):
         path = os.path.abspath(path)

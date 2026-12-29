@@ -212,4 +212,5 @@ class TestExitCode(Case):
 
 
 if __name__ == '__main__':
+    sys.stdout.reconfigure(errors='replace')        # 日本語を出せない CI でも、失敗の内容を最後まで出す
     unittest.main(testRunner=unittest.TextTestRunner(stream=sys.stdout))
