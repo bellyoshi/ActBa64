@@ -86,7 +86,7 @@ cd src\actba64
 使い方:
 
 ```text
-actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-bounds] [-sjis] [-pN88] [-pAB2] [-o <out>]
+actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-bounds] [-stack <大きさ>] [-sjis] [-pN88] [-pAB2] [-o <out>]
 ```
 
 `-pN88` は N88-BASIC のソースを読む（行番号は省略可）（[language.md §1.7](./language.md#pn88)）。`-pAB2` は ActiveBasic 2.62 のソースを読む（`ParserAB2*` と `Include\AB2`）（[language.md §1.8](./language.md#pab2)）。`-X` は呼ばれない関数を消して exe を小さくする（下の「呼ばれない関数を消す」と同じ解析を Windows の出力にも使う。Hello World は 157KB → 10KB）。PE の `.data`（大域変数）は中身が全部 0 なので、ファイルには持たない（BSS。`IMAGE_SCN_CNT_UNINITIALIZED_DATA`、ローダーが 0 で埋める）。
@@ -94,6 +94,8 @@ actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-bounds] 
 `-debug` は `_DEBUG` を定義する（`#IFDEF _DEBUG` の部分を入れる。AB4 でデバッグ実行したときと同じ。[language.md §7.7](./language.md#77-条件付きコンパイル)）。あわせて exe の隣に**デバッグ情報 `.abdbg`**（行の表・手続き・変数）を書く（`-linux` では書かない）。exe の中身は `_DEBUG` の分と `Debug` 文のほかはリリースと同じ。これを読むデバッガー本体が `abdbg.exe`（`src\abdbg`。`release_build.ps1` が `release\` に入れる）で、ProjectEditor の F5 から使う。作りと `.abdbg` の形式は [debugger.md](./debugger.md)。
 
 `-bounds` は、配列の添字を実行時に調べる。範囲の外なら場所を示して終了コード 1 で止まる（[language.md](./language.md) の配列の節）。
+
+`-stack` は、exe のスタックの大きさを変える（VC++ のリンカーの `/STACK` と同じ所に書く）。`-stack 16M`・`-stack 512K`・`-stack 8388608`（バイト）のように、64K〜1024M で書く。既定は 64bit が 8 MB、`-actba32` が 1 MB。`CreateThread` に大きさ 0 を渡して作ったスレッドも、この大きさになる。DLL では、読み込んだ exe のスタックを使うので効かない。Windows の出力だけで、`-linux` / `-js` / `-wasm` とは一緒に使えない。
 
 `-sjis` は、出力するプログラムの内部の文字列を Shift_JIS（CP932）にし、無印の API を AB4.24 と同じく A 版にする。`_SJIS` を定義する。付けなければ文字列は UTF-8 で、無印の API は W 版（今までどおり）。Windows の出力だけで、`-linux` / `-js` / `-wasm` と一緒に使うとエラー。くわしくは [unicode-api.md](./unicode-api.md#sjis)。
 

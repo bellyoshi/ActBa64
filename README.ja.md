@@ -64,7 +64,7 @@ actba64 hello.abp -linux -o hello           # x86-64 Linux ELF
 ### コマンドライン
 
 ```text
-actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-bounds] [-sjis] [-pN88] [-pAB2] [-o <out>]
+actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-bounds] [-stack <大きさ>] [-sjis] [-pN88] [-pAB2] [-o <out>]
 ```
 
 | オプション | 意味 |
@@ -77,6 +77,7 @@ actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-bounds] 
 | `-X` | 呼ばれない関数・メソッドと、そこからしか使わない API を exe に入れない（Hello World 64bit: 157KB → 10KB）。`-linux` では付けなくても常にこうなる |
 | `-debug` | `_DEBUG` を定義し、デバッグ情報 `.abdbg` を書く |
 | `-bounds` | 配列の添字を実行時に調べ、範囲の外ならファイルと行を示して止まる |
+| `-stack <大きさ>` | exe のスタックの大きさ（`16M` など。既定は 8 MB、`-actba32` は 1 MB。Windows の出力だけ） |
 | `-sjis` | 文字列を Shift_JIS にし、無印の API を AB4 と同じく A 版にする（Windows の出力だけ。[文字コードと API](docs/unicode-api.md#sjis)） |
 | `-pN88` | ソースを N88-BASIC として読む |
 | `-pAB2` | ソースを ActiveBasic 2.62 として読む |
