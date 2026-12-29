@@ -1,0 +1,140 @@
+' XgEvent.sbp - X のイベントを WM_* にして列へ入れる
+' XEvent（192 バイト）の位置は x86-64 の Xlib。x +64、y +68、画面の x +72、y +76、state +80、button / keycode +84。
+
+Dim xeEv[191] As Byte
+Dim xeNext[191] As Byte
+Dim xeDown[255] As Byte         ' 押しているキー（仮想キー）
+
+' 来ているイベントを全部、列へ移す（列がいっぱいに近ければ残す）
+Sub XgPump()
+    Dim e As VoidPtr
+    e = VarPtr(xeEv[0])
+    While xmN < XG_MSG_LAST - 8
+        If Xg_XPending(xwDpy) = 0 Then Exit While
+        Xg_XNextEvent(xwDpy, e)
+        XgEvent(e, XgL(e, 0))
+    Wend
+End Sub
+
+Sub XgEvent(e As VoidPtr, t As Long)
+    Select Case t
+        Case 2, 3
+            XgKey(e, t)
+        Case 4, 5
+            XgButton(e, t)
+        Case 6
+            If XgMoreMotion() = 0 Then XgPost(WM_MOUSEMOVE, XgMk(XgL(e, 80)), XgPoint(XgL(e, 64), XgL(e, 68)))
+        Case 9, 10
+            XgFocus(t = 9)
+        Case 12
+            xwDirty = 1
+        Case 33
+            If LxGetQ(e, 56) = xwAtomClose Then XgPost(WM_CLOSE, 0, 0)
+    End Select
+End Sub
+
+' 次も動きなら 1（Windows と同じく、最後の位置だけを渡す）
+Function XgMoreMotion() As Long
+    XgMoreMotion = 0
+    If Xg_XPending(xwDpy) = 0 Then Exit Function
+    Xg_XPeekEvent(xwDpy, VarPtr(xeNext[0]))
+    If XgL(VarPtr(xeNext[0]), 0) = 6 Then XgMoreMotion = 1
+End Function
+
+Sub XgFocus(got As Long)
+    If got <> 0 Then
+        xwFocus = 1
+        XgPost(WM_SETFOCUS, 0, 0)
+    Else
+        xwFocus = 0
+        FillMemory(VarPtr(xeDown[0]), 256, 0)
+        XgPost(WM_KILLFOCUS, 0, 0)
+    End If
+End Sub
+
+' == マウス ==
+
+Function XgPoint(x As Long, y As Long) As VoidPtr
+    XgPoint = ((y And &HFFFF) << 16) Or (x And &HFFFF)
+End Function
+
+' X の state → MK_*（左 1、右 2、Shift 4、Ctrl 8、中 16）
+Function XgMk(st As Long) As Long
+    XgMk = 0
+    If (st And &H100) <> 0 Then XgMk = XgMk Or 1
+    If (st And &H400) <> 0 Then XgMk = XgMk Or 2
+    If (st And 1) <> 0 Then XgMk = XgMk Or 4
+    If (st And 4) <> 0 Then XgMk = XgMk Or 8
+    If (st And &H200) <> 0 Then XgMk = XgMk Or 16
+End Function
+
+' t = 4 押した、5 離した。4 番と 5 番のボタンはホイール
+Sub XgButton(e As VoidPtr, t As Long)
+    Dim b As Long, m As Long, mk As Long, bit As Long
+    b = XgL(e, 84)
+    mk = XgMk(XgL(e, 80))
+    If b = 4 Or b = 5 Then
+        If t = 4 Then XgPost(WM_MOUSEWHEEL, (XgWheelBy(b) << 16) Or mk, XgPoint(XgL(e, 72), XgL(e, 76)))
+        Exit Sub
+    End If
+    m = XgButtonMsg(b, bit)
+    If m = 0 Then Exit Sub
+    If t = 4 Then mk = mk Or bit Else mk = mk And Not bit
+    XgPost(m + t - 4, mk, XgPoint(XgL(e, 64), XgL(e, 68)))
+End Sub
+
+Function XgWheelBy(b As Long) As Long
+    XgWheelBy = 120
+    If b = 5 Then XgWheelBy = -120
+End Function
+
+' 押したときのメッセージ（離したときは + 1）。ほかのボタンは 0
+Function XgButtonMsg(b As Long, ByRef bit As Long) As Long
+    XgButtonMsg = 0
+    If b = 1 Then XgButtonMsg = WM_LBUTTONDOWN : bit = 1
+    If b = 2 Then XgButtonMsg = WM_MBUTTONDOWN : bit = 16
+    If b = 3 Then XgButtonMsg = WM_RBUTTONDOWN : bit = 2
+End Function
+
+' == キー ==
+
+' t = 2 押した、3 離した。押し続けの繰り返しは lParam の 30 ビット目を立てる
+Sub XgKey(e As VoidPtr, t As Long)
+    Dim vk As Long, lp As Long
+    vk = XgVk(Xg_XLookupKeysym(e, 0) As Long)
+    If vk = 0 Then Exit Sub
+    lp = 1
+    If xeDown[vk] <> 0 Then lp = &H40000001
+    If t = 2 Then
+        xeDown[vk] = 1
+        XgPost(WM_KEYDOWN, vk, lp)
+    Else
+        xeDown[vk] = 0
+        XgPost(WM_KEYUP, vk, &HC0000001)
+    End If
+End Sub
+
+' KeySym → 仮想キー。0 は渡さない
+Function XgVk(ks As Long) As Long
+    XgVk = 0
+    If ks >= &H61 And ks <= &H7A Then XgVk = ks - &H20
+    If ks >= &H30 And ks <= &H39 Then XgVk = ks
+    If ks = &H20 Then XgVk = VK_SPACE
+    If ks >= &HFFBE And ks <= &HFFC9 Then XgVk = ks - &HFFBE + VK_F1
+    If ks >= &HFF51 And ks <= &HFF54 Then XgVk = ks - &HFF51 + VK_LEFT
+    If ks >= &HFF96 And ks <= &HFF99 Then XgVk = ks - &HFF96 + VK_LEFT
+    If XgVk = 0 Then XgVk = XgVkEdit(ks)
+End Function
+
+Function XgVkEdit(ks As Long) As Long
+    XgVkEdit = 0
+    If ks = &HFF08 Then XgVkEdit = VK_BACK
+    If ks = &HFF09 Then XgVkEdit = VK_TAB
+    If ks = &HFF0D Or ks = &HFF8D Then XgVkEdit = VK_RETURN
+    If ks = &HFF1B Then XgVkEdit = VK_ESCAPE
+    If ks = &HFFFF Then XgVkEdit = VK_DELETE
+    If ks = &HFF50 Then XgVkEdit = VK_HOME
+    If ks = &HFF57 Then XgVkEdit = VK_END
+    If ks = &HFF55 Then XgVkEdit = VK_PRIOR
+    If ks = &HFF56 Then XgVkEdit = VK_NEXT
+End Function

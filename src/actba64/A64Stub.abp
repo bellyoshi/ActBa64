@@ -1,0 +1,202 @@
+' ===================================================
+'  A64Stub - -mac-arm64 の入口・未対応 API・C の関数との橋渡し（MacStub / LinuxThunk の arm64 版）
+'
+'   C の関数を呼ぶ踏み台: 呼ぶ側は x64 と同じで、[x28] に戻り番地、[x28+8+8i] に引数が全部ある。
+'     整数は x0〜x7、Double / Single は d0〜d7。あふれた分は sp から先へ、型の大きさで詰めて置く（Apple の規約）。
+'     可変長引数（printf など）は、決まった引数の後ろを全部 sp から 8 バイトずつ置く。C の宣言が見えないので、
+'     可変長の関数は名前で見分ける（A64VarFixed）
+'     x28 と x29 は C の側が保存してくれる
+'   コールバック: C からは x0〜x5 に引数が来て、x28 には C の値が入っている。保存して x28 = sp にし、
+'     引数を x64 の形（x1〜x4 と [x28+8i]）に並べ替えて呼ぶ
+' ===================================================
+
+Sub A64Align4(cb As *CodeBuffer)
+    While (cb->size And 3) <> 0
+        EmitByte(cb, 0)
+    Wend
+End Sub
+
+' x16 = 番号、svc #0x80
+Sub A64Svc(cb As *CodeBuffer, nr As Long)
+    A64ImmW(cb, 16, nr)
+    EmitDword(cb, &HD4001001)
+End Sub
+
+' write(2, x1, x2)
+Sub A64WriteErr(cb As *CodeBuffer)
+    A64ImmW(cb, 0, 2)
+    A64Svc(cb, 4)
+End Sub
+
+' 入口: x1 = API 名, x2 = 長さ
+Sub A64EmitFail(cb As *CodeBuffer)
+    g_lxFailOff = cb->size
+    A64MovX(cb, 19, 1)
+    A64MovX(cb, 20, 2)
+    A64LeaRva(cb, 1, LxOffRva(g_lxMsgOff))
+    A64ImmW(cb, 2, 17)
+    A64WriteErr(cb)
+    A64MovX(cb, 1, 19)
+    A64MovX(cb, 2, 20)
+    A64WriteErr(cb)
+    A64LeaRva(cb, 1, LxOffRva(g_lxMsgOff + 17))
+    A64ImmW(cb, 2, 1)
+    A64WriteErr(cb)
+    A64ImmW(cb, 0, 127)
+    A64Svc(cb, 1)
+End Sub
+
+' Lx_StackBase
+Sub A64EmitSp(cb As *CodeBuffer)
+    g_lxSpOff = cb->size
+    A64LeaRva(cb, 0, g_lxStackRva)
+    A64LdrX(cb, 0, 0, 0)
+    A64Ret(cb)
+End Sub
+
+' stp x29,x30,[sp,#-32]! / str x28,[sp,#16] / mov x28,sp
+' [保存先] = x1 - 8（argv の前に argc がある。MacStub と同じ）/ 先頭を呼ぶ / 0 を返す
+Sub A64EmitStart(cb As *CodeBuffer)
+    Dim at As Long
+    g_lxStartOff = cb->size
+    EmitDword(cb, &HA9BE7BFD)
+    EmitDword(cb, &HF9000BFC)
+    EmitDword(cb, &H910003FC)
+    A64LeaRva(cb, 9, g_lxStackRva)
+    A64AddImm(cb, 10, 1, -8)
+    A64StrX(cb, 10, 9, 0)
+    at = A64Call(cb, &H94000000)
+    A64ApplyFix(cb, at, IR_FIX_A64_B26, 0)
+    ' mov sp, x28 / mov w0, #0 / ldr x28,[sp,#16] / ldp x29,x30,[sp],#32 / ret
+    EmitDword(cb, &H9100039F)
+    A64ImmW(cb, 0, 0)
+    EmitDword(cb, &HF9400BFC)
+    EmitDword(cb, &HA8C27BFD)
+    EmitDword(cb, &HD65F03C0)
+End Sub
+
+Sub A64EmitFixed(cb As *CodeBuffer)
+    LxEmitMsg(cb)
+    A64Align4(cb)
+    A64EmitFail(cb)
+    A64EmitSp(cb)
+    A64EmitStart(cb)
+End Sub
+
+' 未対応 API の踏み台
+Sub A64EmitTramp(cb As *CodeBuffer, builder As *ImportBuilder, slot As Long)
+    Dim at As Long
+    g_lxTramp[slot] = cb->size
+    A64LeaRva(cb, 1, LxSlotNameRva(slot))
+    A64ImmW(cb, 2, IbStrLen(LxSlotName(builder, slot)))
+    at = cb->size
+    EmitDword(cb, &H14000000)
+    A64ApplyFix(cb, at, IR_FIX_A64_B26, g_lxFailOff)
+End Sub
+
+' ---- C の関数を呼ぶ ----
+
+Dim g_a64ThInt As Long
+Dim g_a64ThFlt As Long
+Dim g_a64ThStk As Long
+
+' list（"名前 名前 "）に name があれば 1
+Function A64InList(list As String, name As *Byte) As Long
+    A64InList = 0
+    If InStr(1, list, " " + MakeStr(name) + " ") > 0 Then A64InList = 1
+End Function
+
+' 可変長引数の関数なら、決まった引数の数。違えば -1
+Function A64VarFixed(name As *Byte) As Long
+    A64VarFixed = -1
+    If A64InList(" printf scanf wprintf warnx warn ", name) <> 0 Then A64VarFixed = 1
+    If A64InList(" open fcntl ioctl fprintf sprintf sscanf fscanf dprintf syslog sem_open asprintf err errx ", name) <> 0 Then A64VarFixed = 2
+    If A64InList(" snprintf openat swprintf strfmon ", name) <> 0 Then A64VarFixed = 3
+End Function
+
+' ldr xt / dt, [x28 + 8 + 8a]
+Sub A64ThLoad(cb As *CodeBuffer, op As DWord, t As Long, a As Long)
+    A64Mem(cb, op, t, A64_SP, 8 + a * 8)
+End Sub
+
+' スタックへ。size は 4 か 8（自分の大きさに揃えて詰める）
+Sub A64ThStack(cb As *CodeBuffer, a As Long, size As Long, emit As Long)
+    g_a64ThStk = AlignUp(g_a64ThStk, size)
+    If emit <> 0 Then
+        A64ThLoad(cb, &HF8400000, 9, a)
+        If size = 8 Then A64Mem(cb, &HF8000000, 9, A64_ZR, g_a64ThStk)
+        If size = 4 Then A64Mem(cb, &HB8000000, 9, A64_ZR, g_a64ThStk)
+    End If
+    g_a64ThStk = g_a64ThStk + size
+End Sub
+
+Sub A64ThArg(cb As *CodeBuffer, sig As Long, a As Long, emit As Long)
+    If LxSigIsFlt(sig, a) <> 0 Then
+        If g_a64ThFlt >= 8 Then A64ThStack(cb, a, LxSigSize(sig, a), emit) : Exit Sub
+        If emit <> 0 Then A64ThLoad(cb, &HFC400000, g_a64ThFlt, a)
+        g_a64ThFlt = g_a64ThFlt + 1
+        Exit Sub
+    End If
+    If g_a64ThInt >= 8 Then A64ThStack(cb, a, LxSigSize(sig, a), emit) : Exit Sub
+    If emit <> 0 Then A64ThLoad(cb, &HF8400000, g_a64ThInt, a)
+    g_a64ThInt = g_a64ThInt + 1
+End Sub
+
+' emit = 0 なら数えるだけ。戻り値はスタックの大きさ
+Function A64ThArgs(cb As *CodeBuffer, sig As Long, fixedN As Long, emit As Long) As Long
+    Dim a As Long
+    g_a64ThInt = 0
+    g_a64ThFlt = 0
+    g_a64ThStk = 0
+    For a = 0 To LxSigArgs(sig) - 1
+        If fixedN >= 0 And a >= fixedN Then
+            A64ThStack(cb, a, 8, emit)
+        Else
+            A64ThArg(cb, sig, a, emit)
+        End If
+    Next
+    A64ThArgs = AlignUp(g_a64ThStk, 16)
+End Function
+
+Sub A64EmitThunk(cb As *CodeBuffer, builder As *ImportBuilder, i As Long, j As Long)
+    Dim sig As Long, slot As Long, fixedN As Long
+    slot = IbFuncSlot(builder, i, j)
+    g_lxTramp[slot] = cb->size
+    sig = LxFindSoSig(LxSlotName(builder, slot))
+    fixedN = A64VarFixed(LxSoSymName(builder, slot))
+    ' sub x9, x28, #大きさ / and sp, x9, #-16
+    A64AddImm(cb, 9, A64_SP, -A64ThArgs(cb, sig, fixedN, 0))
+    EmitDword(cb, &H927CED3F)
+    A64ThArgs(cb, sig, fixedN, 1)
+    A64LeaRva(cb, A64_TMP, LxGotRva(i, j))
+    A64LdrX(cb, A64_TMP, A64_TMP, 0)
+    EmitDword(cb, &HD63F0200)
+    A64Ret(cb)
+End Sub
+
+' ---- C からのコールバック ----
+
+' sub sp,sp,#96 / stp x28,x29,[sp,#64] / str x30,[sp,#80] / mov x28,sp
+' [x28+8i] = x0〜x5 / x4 = x3, x3 = x2, x2 = x1, x1 = x0
+Sub A64CbIn(cb As *CodeBuffer)
+    Dim k As Long
+    EmitDword(cb, &HD10183FF)
+    EmitDword(cb, &HA90477FC)
+    EmitDword(cb, &HF9002BFE)
+    EmitDword(cb, &H910003FC)
+    For k = 0 To 5
+        A64StrX(cb, k, A64_SP, k * 8)
+    Next
+    For k = 4 To 1 Step -1
+        A64MovX(cb, k, k - 1)
+    Next
+End Sub
+
+' mov sp,x28 / ldr x30,[sp,#80] / ldp x28,x29,[sp,#64] / add sp,sp,#96 / ret
+Sub A64CbOut(cb As *CodeBuffer)
+    EmitDword(cb, &H9100039F)
+    EmitDword(cb, &HF9402BFE)
+    EmitDword(cb, &HA94477FC)
+    EmitDword(cb, &H910183FF)
+    EmitDword(cb, &HD65F03C0)
+End Sub

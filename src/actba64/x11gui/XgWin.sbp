@@ -1,0 +1,193 @@
+' XgWin.sbp - 窓（1 つだけ）と、画面へ写すこと
+' 窓の絵は表のビットマップ（xwBmp）に持ち、EndPaint で XPutImage する。
+' CreateWindowEx の大きさは、枠を含まない中身の大きさとして使う（AdjustWindowRect は何も足さない）。
+
+Dim xwDpy As VoidPtr
+Dim xwScr As Long
+Dim xwWin As VoidPtr            ' X の窓（HWND の値もこれ）
+Dim xwBmp As Long
+Dim xwDc As VoidPtr             ' 窓の HDC
+Dim xwImg As VoidPtr
+Dim xwW As Long
+Dim xwH As Long
+Dim xwDirty As Long             ' 1 = WM_PAINT が要る
+Dim xwFocus As Long
+Dim xwAtomClose As VoidPtr      ' WM_DELETE_WINDOW
+Dim xwRootX As Long             ' 画面の座標 - 窓の座標（GetCursorPos が決める）
+Dim xwRootY As Long
+Dim xwScreenDc As VoidPtr
+Dim xwProc As *Function(h As VoidPtr, msg As DWord, wp As VoidPtr, lp As VoidPtr) As VoidPtr
+
+Function XgSend(msg As DWord, wp As VoidPtr, lp As VoidPtr) As VoidPtr
+    XgSend = 0
+    If xwProc <> 0 Then XgSend = xwProc(xwWin, msg, wp, lp)
+End Function
+
+' == 作る ==
+
+' WNDCLASSEX の lpfnWndProc は +8。カーソル・背景・アイコンは見ない
+Function Lx_RegisterClassExW(ByVal wc As VoidPtr) As Word
+    xwProc = LxGetQ(wc, 8)
+    Lx_RegisterClassExW = 1
+End Function
+
+Function Lx_AdjustWindowRect(ByVal rc As VoidPtr, ByVal style As DWord, ByVal menu As Long) As Long
+    Lx_AdjustWindowRect = 1
+End Function
+
+Function Lx_GetModuleHandleA(ByVal name As VoidPtr) As VoidPtr
+    Lx_GetModuleHandleA = &H400000
+End Function
+
+Function Lx_LoadCursorA(ByVal inst As VoidPtr, ByVal name As VoidPtr) As VoidPtr
+    Lx_LoadCursorA = 1
+End Function
+
+' 開けなければ 0
+Function XgConnect() As Long
+    XgConnect = 1
+    If xwDpy <> 0 Then Exit Function
+    xwDpy = Xg_XOpenDisplay(0)
+    If xwDpy = 0 Then
+        XgConnect = 0
+        XgWarn("X の画面を開けません（DISPLAY を確かめてください）")
+        Exit Function
+    End If
+    xwScr = Xg_XDefaultScreen(xwDpy)
+End Function
+
+Function Lx_CreateWindowExW(ByVal ex As DWord, ByVal cls As VoidPtr, ByVal title As *Word, ByVal style As DWord, ByVal x As Long, ByVal y As Long, ByVal w As Long, ByVal h As Long, ByVal parent As VoidPtr, ByVal menu As VoidPtr, ByVal inst As VoidPtr, ByVal param As VoidPtr) As VoidPtr
+    Lx_CreateWindowExW = 0
+    If xwWin <> 0 Or XgConnect() = 0 Then Exit Function
+    If XgBackMake(w, h) = 0 Then Exit Function
+    xwWin = Xg_XCreateSimpleWindow(xwDpy, Xg_XRootWindow(xwDpy, xwScr), x, y, w, h, 0, 0, 0)
+    XgWinSetup(XgWide(title, -1))
+    Lx_CreateWindowExW = xwWin
+    XgSend(WM_CREATE, 0, 0)
+End Function
+
+' 窓の絵を用意する。深さ 24 / 32 の画面だけ
+Function XgBackMake(w As Long, h As Long) As Long
+    Dim depth As Long
+    XgBackMake = 0
+    depth = Xg_XDefaultDepth(xwDpy, xwScr)
+    If depth < 24 Then XgWarn("24 ビットの色の画面が要ります") : Exit Function
+    xwBmp = XgNewBitmap(w, h)
+    If xwBmp < 0 Then Exit Function
+    xwW = w
+    xwH = h
+    xwDc = XgHandle(XgNewDc(xwBmp))
+    xwImg = Xg_XCreateImage(xwDpy, Xg_XDefaultVisual(xwDpy, xwScr), depth, 2, 0, xgPix[xwBmp], w, h, 32, 0)
+    If xwImg <> 0 Then XgBackMake = 1
+End Function
+
+' 題名・大きさ・閉じるボタン・受け取るイベント
+Sub XgWinSetup(title As String)
+    Dim utf8 As VoidPtr
+    utf8 = Xg_XInternAtom(xwDpy, "UTF8_STRING", 0)
+    Xg_XStoreName(xwDpy, xwWin, StrPtr(title))
+    Xg_XChangeProperty(xwDpy, xwWin, Xg_XInternAtom(xwDpy, "_NET_WM_NAME", 0), utf8, 8, 0, StrPtr(title), Len(title))
+    xwAtomClose = Xg_XInternAtom(xwDpy, "WM_DELETE_WINDOW", 0)
+    Xg_XSetWMProtocols(xwDpy, xwWin, VarPtr(xwAtomClose), 1)
+    XgWinFix()
+    Xg_XkbDetectable(xwDpy, 1, 0)
+    Xg_XSelectInput(xwDpy, xwWin, &H22804F)
+End Sub
+
+' 大きさを変えられない窓にする。XSizeHints: flags +0、min +24 / +28、max +32 / +36
+Sub XgWinFix()
+    Dim hint[79] As Byte, p As VoidPtr
+    p = VarPtr(hint[0])
+    LxSetQ(p, 0, 48)            ' PMinSize | PMaxSize
+    XgSetL(p, 24, xwW)
+    XgSetL(p, 28, xwH)
+    XgSetL(p, 32, xwW)
+    XgSetL(p, 36, xwH)
+    Xg_XSetWMNormalHints(xwDpy, xwWin, p)
+End Sub
+
+Function Lx_ShowWindow(ByVal h As VoidPtr, ByVal cmd As Long) As Long
+    Lx_ShowWindow = 0
+    If xwWin = 0 Then Exit Function
+    Xg_XMapWindow(xwDpy, xwWin)
+    xwDirty = 1
+End Function
+
+Function Lx_DestroyWindow(ByVal h As VoidPtr) As Long
+    Lx_DestroyWindow = 0
+    If xwWin = 0 Then Exit Function
+    XgSend(WM_DESTROY, 0, 0)
+    Xg_XDestroyWindow(xwDpy, xwWin)
+    Xg_XFlush(xwDpy)
+    xwWin = 0
+    Lx_DestroyWindow = 1
+End Function
+
+' == 描く ==
+
+Sub XgPresent()
+    If xwWin = 0 Or xwImg = 0 Then Exit Sub
+    Xg_XPutImage(xwDpy, xwWin, Xg_XDefaultGC(xwDpy, xwScr), xwImg, 0, 0, 0, 0, xwW, xwH)
+    Xg_XFlush(xwDpy)
+End Sub
+
+Function Lx_GetDC(ByVal h As VoidPtr) As VoidPtr
+    If xwScreenDc = 0 Then xwScreenDc = XgHandle(XgNewDc(-1))
+    Lx_GetDC = xwScreenDc
+    If h <> 0 And h = xwWin Then Lx_GetDC = xwDc
+End Function
+
+Function Lx_ReleaseDC(ByVal h As VoidPtr, ByVal hdc As VoidPtr) As Long
+    If h <> 0 Then XgPresent()
+    Lx_ReleaseDC = 1
+End Function
+
+' PAINTSTRUCT: hdc +0、fErase +8、rcPaint +12
+Function Lx_BeginPaint(ByVal h As VoidPtr, ByVal ps As VoidPtr) As VoidPtr
+    xwDirty = 0
+    Lx_BeginPaint = xwDc
+    LxSetQ(ps, 0, xwDc)
+    XgSetL(ps, 8, 0)
+    XgSetL(ps, 12, 0)
+    XgSetL(ps, 16, 0)
+    XgSetL(ps, 20, xwW)
+    XgSetL(ps, 24, xwH)
+End Function
+
+Function Lx_EndPaint(ByVal h As VoidPtr, ByVal ps As VoidPtr) As Long
+    XgPresent()
+    Lx_EndPaint = 1
+End Function
+
+Function Lx_InvalidateRect(ByVal h As VoidPtr, ByVal rc As VoidPtr, ByVal eras As Long) As Long
+    xwDirty = 1
+    Lx_InvalidateRect = 1
+End Function
+
+Function Lx_UpdateWindow(ByVal h As VoidPtr) As Long
+    Lx_UpdateWindow = 1
+    If xwDirty <> 0 Then XgSend(WM_PAINT, 0, 0)
+End Function
+
+' == 位置 ==
+
+Function Lx_GetForegroundWindow() As VoidPtr
+    Lx_GetForegroundWindow = 0
+    If xwFocus <> 0 Then Lx_GetForegroundWindow = xwWin
+End Function
+
+' 画面の座標を返し、ScreenToClient のために窓とのずれを覚える
+Function Lx_GetCursorPos(ByVal p As *Long) As Long
+    Dim root As VoidPtr, child As VoidPtr, wx As Long, wy As Long, mask As Long
+    Lx_GetCursorPos = 0
+    If xwWin = 0 Then Exit Function
+    Lx_GetCursorPos = Xg_XQueryPointer(xwDpy, xwWin, VarPtr(root), VarPtr(child), p, VarPtr(p[1]), VarPtr(wx), VarPtr(wy), VarPtr(mask))
+    xwRootX = p[0] - wx
+    xwRootY = p[1] - wy
+End Function
+
+Function Lx_ScreenToClient(ByVal h As VoidPtr, ByVal p As *Long) As Long
+    p[0] = p[0] - xwRootX
+    p[1] = p[1] - xwRootY
+    Lx_ScreenToClient = 1
+End Function
