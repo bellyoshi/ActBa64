@@ -5,7 +5,7 @@
 #
 # <Out>\os      … test\linux\*.abp と test\mac\*.abp。1 本でもコンパイルできなければ終了コード 1
 # <Out>\common  … 共通のテスト test\*.abp。次のものは作らない:
-#                  窓を使う / コンパイルの失敗を確かめる / Prebuild が要る / .pj の一部 / -sjis、
+#                  窓を使う / コンパイルの失敗を確かめる / Prebuild が要る / .pj の一部 / -sjis / -debug（.abdbg は Windows だけ）、
 #                  Windows だけの API を呼ぶ（"has no macOS version" の警告が出る）
 #                  標準入力は <base>.in、期待する終了コードは common\list（名前 コード）
 # コンパイルできなかった共通のテストは $CommonSkip にあるものだけ許す。
@@ -47,7 +47,7 @@ function Get-PjOwned {
 
 function Test-Common($meta, [string]$name) {
     return $meta.Target -and $meta.Gui -ne 1 -and -not $meta.CompileFail -and -not $meta.Prebuild -and
-        ($meta.Options -notcontains "-sjis") -and ($owned -notcontains $name)
+        ($meta.Options -notcontains "-sjis") -and ($meta.Options -notcontains "-debug") -and ($owned -notcontains $name)
 }
 
 $owned = @(Get-PjOwned)

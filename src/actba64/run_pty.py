@@ -16,6 +16,20 @@ import time
 STEPS = [(b"NAME? ", b"TARO\n"), (b"? ", b"21\n"), (b"TARO 42", b"q"), (b"113", b"ab")]
 
 
+NAMES = ["iflag", "oflag", "cflag", "lflag", "ispeed", "ospeed", "cc"]
+
+
+def mode_diff(a, b):
+    """違う項目。PENDIN は、mac のカーネルが行単位の入力へ戻すときに自分で立てる印なので数えない。"""
+    pendin = getattr(termios, "PENDIN", 0x20000000 if sys.platform == "darwin" else 0)
+    a, b = list(a), list(b)
+    if a[3] != b[3]:
+        print("lflag: %#x -> %#x" % (a[3], b[3]))
+    a[3] &= ~pendin
+    b[3] &= ~pendin
+    return ["%s: %r -> %r" % (n, x, y) for n, x, y in zip(NAMES, a, b) if x != y]
+
+
 def main():
     master, slave = pty.openpty()
     before = termios.tcgetattr(slave)
@@ -46,10 +60,11 @@ def main():
         out += os.read(master, 4096)
     if code is None:
         os.kill(pid, 9)
-    ok = code == 0 and step == len(STEPS) and b"ab" in out[at:] and before == after
-    print("%s pty: exit=%s step=%d/%d restored=%s" % ("[PASS]" if ok else "[FAIL]", code, step, len(STEPS), before == after))
+    diff = mode_diff(before, after)
+    ok = code == 0 and step == len(STEPS) and b"ab" in out[at:] and not diff
+    print("%s pty: exit=%s step=%d/%d restored=%s" % ("[PASS]" if ok else "[FAIL]", code, step, len(STEPS), not diff))
     if not ok:
-        print(repr(out))
+        print(repr(out), diff)
     sys.exit(0 if ok else 1)
 
 
