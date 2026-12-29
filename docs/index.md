@@ -1,6 +1,10 @@
 # ActBa64 ドキュメント
 
-ActBa64 は、ActiveBasic（4.20 / 4.24）の言語の大部分をコンパイルするコンパイラです。ActiveBasic 自身で書かれています。「ActiveBasic で ActiveBasic もどきを作ったらどうなるか？」という実験から始まり、今では自分自身・リソースコンパイラ・専用エディタをすべて自分でコンパイルできるツールチェーンになりました。
+ActBa64 は、ActiveBasic のソース資産を今の環境で動かし、さらに Linux やブラウザーにも広げる、ActiveBasic 製の自己ホスト開発環境です。
+
+中心にあるのは、ActiveBasic（4.20 / 4.24）の言語の大部分をコンパイルするコンパイラです。64bit / 32bit の Windows exe のほか、Linux の ELF、JavaScript、WebAssembly を出力します（JavaScript と WebAssembly はコンソールのプログラムが対象です）。エディタ・デバッガー・リソースコンパイラもそろっていて、どれも ActiveBasic で書かれています。
+
+「ActiveBasic で ActiveBasic もどきを作ったらどうなるか？」という実験から始まり、今では自分自身・リソースコンパイラ・専用エディタをすべて自分でコンパイルできるツールチェーンになりました。
 
 目標は、既存の ActiveBasic のプログラムを **ソースを書き換えずに** コンパイルして動かすことです。ただし本ツールチェインは、ActiveBasicを参考に独自に実装したものであり、完全な互換性は有していません。仕様や挙動が一部異なる場合があります。違いは [ActiveBasic との相違](./different.md) にまとめています。
 

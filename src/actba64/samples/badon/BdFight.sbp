@@ -6,10 +6,15 @@
 
 ' ---- 損害と士気
 
+' 熟練 lv から次へ上がるのに要る経験。上へ行くほど多い（1→2 は 100、8→9 は 205）
+Function BuExpNeed(lv As Long) As Long
+	BuExpNeed = 85 + lv * 15
+End Function
+
 Sub BuGainExp(u As Long, v As Long)
 	uExp[u] = uExp[u] + v
-	If uExp[u] < 100 Or uLv[u] >= 9 Then Exit Sub
-	uExp[u] = uExp[u] - 100
+	If uExp[u] < BuExpNeed(uLv[u]) Or uLv[u] >= 9 Then Exit Sub
+	uExp[u] = uExp[u] - BuExpNeed(uLv[u])
 	uLv[u] = uLv[u] + 1
 	BdFx(uCell[u], FX_LEVEL, uLv[u])
 	If bdSimple = 0 Then BdLogU(u, "の熟練が " + BdNum(uLv[u]) + " になった")
@@ -23,7 +28,6 @@ Sub BuMorale(u As Long, v As Long)
 		Exit Sub
 	End If
 	uRout[u] = 1
-	uBrace[u] = 0
 	BdFx(uCell[u], FX_ROUT, 0)
 	BdLogU(u, "は総崩れになった")
 	BuShake(u, -5)
@@ -96,9 +100,22 @@ End Function
 
 ' ---- 投げる・射る
 
+Dim shCell[2] As Long           ' 放った槍や矢が落ちるマス（BuAim が決める）
+Dim shN As Long                 ' その数。弓は 3 本
+
 ' a が v を狙う。どこへ落ちるかは投げてみるまで分からない
 Sub BuThrow(a As Long, v As Long)
-	BuShoot(a, uCell[v], BuScatter(a, uCell[v]))
+	BuAim(a, uCell[v])
+	BuShoot(a, uCell[v])
+End Sub
+
+' a がマス t を狙って放つ。矢は 1 本ずつ別にそれる（同じマスに落ちることもある）
+Sub BuAim(a As Long, t As Long)
+	Dim i As Long
+	shN = BuShots(a)
+	For i = 0 To shN - 1
+		shCell[i] = BuScatter(a, t)
+	Next
 End Sub
 
 ' a がマス t を狙ったときに、実際に落ちるマスを決める
@@ -118,20 +135,49 @@ Function BuScatter(a As Long, t As Long) As Long
 	If k > 0 Then BuScatter = stray[BdRnd(k)]
 End Function
 
-' a がマス t を狙い、マス vc に落ちた。そこにいる部隊に、敵も味方もなく当たる
-Sub BuShoot(a As Long, t As Long, vc As Long)
-	Dim d As Long, sd As Long, v As Long
-	uBrace[a] = 0
-	uJav[a] = uJav[a] - 1
+' マス c に落ちるのは何本か
+Function BuShotsAt(c As Long) As Long
+	Dim i As Long, k As Long
+	k = 0
+	For i = 0 To shN - 1
+		If shCell[i] = c Then k = k + 1
+	Next
+	BuShotsAt = k
+End Function
+
+' マス t を狙った槍や矢が、shCell のマスに落ちる。同じマスの矢はまとめて数える。
+' 自分に落ちる分は最後（ほかの矢は、もう放ったあと）
+Sub BuShoot(a As Long, t As Long)
+	Dim i As Long, j As Long, k As Long, own As Long, hits As Long
+	uJav[a] = uJav[a] - shN
 	uDir[a] = BdDirTo(uCell[a], t)
 	uDone[a] = DN_FOUGHT
+	own = BuShotsAt(uCell[a])
+	hits = own
+	For i = 0 To shN - 1
+		k = 0
+		For j = 0 To i - 1
+			If shCell[j] = shCell[i] Then k = 1             ' もう数えた
+		Next
+		If k = 0 And shCell[i] <> uCell[a] Then
+			If bdUnitAt[shCell[i]] >= 0 Then
+				hits = hits + 1
+				BuShotHit(a, shCell[i], BuShotsAt(shCell[i]))
+			Else
+				BuShotMissed(a, shCell[i])
+			End If
+		End If
+	Next
+	If own > 0 Then BuShotHit(a, uCell[a], own)
+	If hits = 0 And bdSimple = 0 Then BdLogShot(a, "狙いを外れて地面に落ちた")
+End Sub
+
+' マス vc に n 本落ちた。そこにいる部隊に、敵も味方もなく当たる
+Sub BuShotHit(a As Long, vc As Long, n As Long)
+	Dim d As Long, sd As Long, v As Long, s As String
 	v = bdUnitAt[vc]
-	If v < 0 Then
-		BuShotMissed(a, vc)
-		Exit Sub
-	End If
 	sd = BuSideOf(v, uCell[a])
-	d = BuVary(BuMissileDmg(a, uCell[a], v))
+	d = BuShotPart(a, BuVary(BuMissileDmg(a, uCell[a], v)), n)
 	BdSfx(SE_HIT)
 	If BuAngon(a) <> 0 Then
 		BuAngonLand(v, vc)
@@ -140,12 +186,15 @@ Sub BuShoot(a As Long, t As Long, vc As Long)
 	End If
 	If v = a Then BdFx(vc, FX_SELF, BuSelfWord(a))
 	If bdSimple = 0 Then
+		s = "に "
+		If BtBow(uType[a]) <> 0 Then s = "に " + BdNum(n) + " 本、"
+		s = s + BdNum(d) + " の損害"
 		If v = a Then
-			BdLogShot(a, BuSelfText(BuSelfWord(a), 1) + "自分に " + BdNum(d) + " の損害！")
+			BdLogShot(a, BuSelfText(BuSelfWord(a), 1) + "自分" + s + "！")
 		ElseIf uSide[v] = uSide[a] Then
-			BdLogShot(a, "それて味方の" + BuName(v) + "に " + BdNum(d) + " の損害！")
+			BdLogShot(a, "それて味方の" + BuName(v) + s + "！")
 		Else
-			BdLogShot(a, BuName(v) + "に " + BdNum(d) + " の損害")
+			BdLogShot(a, BuName(v) + s)
 		End If
 	End If
 	BuMorale(v, 0 - BuFear(v, d, sd))
@@ -165,7 +214,6 @@ Sub BuShotMissed(a As Long, c As Long)
 	ElseIf BtSpear(uType[a]) <> 0 Then
 		DropAdd(c, 1, 0)
 	End If
-	If bdSimple = 0 Then BdLogShot(a, "狙いを外れて地面に落ちた")
 End Sub
 
 ' 矢が自分に落ちてきたときのひと言。同じものが続かないように、ターンと残りの矢で選ぶ
@@ -247,7 +295,6 @@ End Sub
 Sub BuCast(a As Long, c As Long)
 	Dim i As Long, n As Long, v As Long, d As Long, hits As Long, own As Long
 	uDone[a] = DN_FOUGHT
-	uBrace[a] = 0
 	uJav[a] = uJav[a] - 1
 	uDir[a] = BdDirTo(uCell[a], c)
 	BdSfx(SE_FIRE)
@@ -259,7 +306,8 @@ Sub BuCast(a As Long, c As Long)
 			BdFx(n, FX_FIRE, 0)
 			v = bdUnitAt[n]
 			If v >= 0 Then
-				d = BuVary(BuCastDmg(a, c, v))
+				d = BuCastDmg(a, c, v)
+				If uType[v] <> UT_WAGON Then d = BuVary(d)
 				hits = hits + 1
 				If uSide[v] = uSide[a] And v <> a Then own = own + 1
 				BuMorale(v, 0 - d - 4)          ' 火の恐ろしさ
@@ -267,17 +315,34 @@ Sub BuCast(a As Long, c As Long)
 			End If
 		End If
 	Next
+	If uSide[a] = SD_BRITON Then BuFireSeen()
 	If bdSimple <> 0 Then Exit Sub
 	BdLogU(a, "の炎が " + BdNum(hits) + " 部隊を包んだ")
 	If BdDist(uCell[a], c) <= 1 Then BdLogU(a, "は自分の炎にも焼かれた！")
 	If own > 0 Then BdLog("味方も " + BdNum(own) + " 部隊が巻き込まれた！")
 End Sub
 
+' 夜の火は遠くからも見える。眠っている敵の騎兵が、みな起きて駆けつける
+Sub BuFireSeen()
+	Dim u As Long, n As Long
+	If bdNight = 0 Then Exit Sub
+	n = 0
+	For u = 0 To BU_LAST
+		If uHp[u] > 0 And uType[u] = UT_RIDER And uAi[u] = AI_SLEEP Then
+			uAi[u] = AI_ADV
+			evScene = uCell[u]
+			n = n + 1
+		End If
+	Next
+	If n = 0 Then Exit Sub
+	evTalk = TALK_FIRE
+	If bdSimple = 0 Then BdLog("火を見て、眠っていた敵の騎兵が飛び起きた！")
+End Sub
+
 ' 癒やし。範囲は炎と同じで、敵も癒える
 Sub BuHeal(a As Long, c As Long)
 	Dim i As Long, n As Long, v As Long, d As Long, own As Long, foe As Long
 	uDone[a] = DN_FOUGHT
-	uBrace[a] = 0
 	uJav[a] = uJav[a] - 1
 	uDir[a] = BdDirTo(uCell[a], c)
 	BdSfx(SE_HEAL)
@@ -324,10 +389,10 @@ End Sub
 ' ---- 白兵
 
 Sub BuFight(a As Long, v As Long)
-	Dim d As Long, r As Long, sd As Long, k As Long
+	Dim d As Long, r As Long, sd As Long, k As Long, t As Long
 	sd = BuSideOf(v, uCell[a])
-	uDir[a] = BdDirTo(uCell[a], uCell[v])
-	uBrace[a] = 0
+	t = uCell[v]
+	uDir[a] = BdDirTo(uCell[a], t)
 	d = BuVary(BuMeleeDmg(a, uCell[a], v, uRan[a]))
 	BdSfx(SE_CLASH)
 	uDone[a] = DN_FOUGHT
@@ -335,6 +400,7 @@ Sub BuFight(a As Long, v As Long)
 	If bdSimple = 0 Then BdLogU(a, BuSideWord(sd) + BuName(v) + "に " + BdNum(d) + " の損害")
 	BuMorale(v, 0 - BuFear(v, d, sd))
 	BuHurt(v, d, a)
+	If BuSword(a) <> 0 Then BuSweep(a, t)
 	If uHp[v] <= 0 Then Exit Sub
 	r = 0
 	If k <> AI_SLEEP And bdAmbush = 0 And BuCanCounter(v, sd) <> 0 Then
@@ -348,6 +414,33 @@ Sub BuFight(a As Long, v As Long)
 	End If
 	If uHp[a] <= 0 Then Exit Sub
 	BuTryPush(a, v, d - r, sd)
+End Sub
+
+' 神剣の一閃。マス t の左右にいる部隊を、敵も味方も斬る。反撃は受けない
+Sub BuSweep(a As Long, t As Long)
+	Dim k As Long, v As Long, d As Long, s As String
+	Dim hit[1] As Long
+	hit[0] = BuSweepAt(a, uCell[a], t, 0)
+	hit[1] = BuSweepAt(a, uCell[a], t, 1)
+	BdFx(t, FX_SLASH, 0)
+	For k = 0 To 1
+		v = hit[k]
+		If v >= 0 Then
+			BdFx(uCell[v], FX_SLASH, 0)
+			d = BuVary(BuSweepDmg(a, uCell[a], v, uRan[a]))
+			s = "のエクスカリバーが"
+			If uSide[v] = uSide[a] Then s = s + "味方の"
+			If bdSimple = 0 Then BdLogU(a, s + BuName(v) + "も斬った。" + BdNum(d) + " の損害")
+			BuMorale(v, 0 - BuFear(v, d, BuSideOf(v, uCell[a])))
+			If uSide[v] = uSide[a] Then
+				BuHurt(v, d, -1)
+				StStrayHit(a, v)
+				ffSword = 1
+			Else
+				BuHurt(v, d, a)
+			End If
+		End If
+	Next
 End Sub
 
 Function BuSideWord(sd As Long) As String
