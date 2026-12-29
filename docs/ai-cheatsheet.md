@@ -107,7 +107,6 @@ total=7
 | `If (a = b) = TRUE Then` | 比較の真は `-1`、`TRUE` は `1` なので偽になる | `If a = b Then` |
 | `Dim x, y As Long` | `x` は `Double` になる（警告） | `Dim x As Long, y As Long` |
 | `Dim s = "abc"` | `s` は `Double` になり、数が入る（警告） | `Dim s As String` としてから代入 |
-| 引数なし関数の中で自分を `F()` と呼ぶ | 再帰せず、戻り値の変数を読む（コンパイラのバグ。修正予定） | 直るまでは、引数を付けるか、ループにする |
 | ループの中の `Dim k As Long` | 前の回の値が残る | `Dim k = 0 As Long`、または `k = 0` |
 | `For i` を `Next k` で閉じる | `i` のループが閉じる（警告） | `Next` か `Next i` |
 | `For i = 1 To n` の中で `n` を変える | 終わりの値を毎回読み直すので、回数が変わる | 別の変数に写してから回す |
