@@ -2,7 +2,11 @@
 
 日本語 | [English](README.md)
 
-ActBa64 は、ActiveBasic（4.20 / 4.24）の言語の大部分をコンパイルするコンパイラです。ActiveBasic 自身で書かれています。「ActiveBasic で ActiveBasic もどきを作ったらどうなるか？」という実験から始まり、今では自分自身・リソースコンパイラ・専用エディタをすべて自分でコンパイルできるツールチェーンになりました。
+ActBa64 は、ActiveBasic のソース資産を今の環境で動かし、さらに Linux やブラウザーにも広げる、ActiveBasic 製の自己ホスト開発環境です。
+
+中心にあるのは、ActiveBasic（4.20 / 4.24）の言語の大部分をコンパイルするコンパイラです。64bit / 32bit の Windows exe のほか、Linux の ELF、JavaScript、WebAssembly を出力します（JavaScript と WebAssembly はコンソールのプログラムが対象です）。エディタ・デバッガー・リソースコンパイラもそろっていて、どれも ActiveBasic で書かれています。
+
+「ActiveBasic で ActiveBasic もどきを作ったらどうなるか？」という実験から始まり、今では自分自身・リソースコンパイラ・専用エディタをすべて自分でコンパイルできるツールチェーンになりました。
 
 目標は、既存の ActiveBasic のプログラムを **ソースを書き換えずに** コンパイルして動かすことです。ただし本ツールチェインは、ActiveBasicを参考に独自に実装したものであり、完全な互換性は有していません。仕様や挙動が一部異なる場合があります。違いは [ActiveBasic との相違](docs/different.md) にまとめています。
 
@@ -10,7 +14,7 @@ ActBa64 は非公式のプロジェクトであり、ActiveBasic の開発元で
 
 ## 特徴
 
-- **1 本のコンパイラで 3 種類の出力。** `actba64.exe` は既定で 64bit の Windows PE（PE32+）を、`-actba32` で 32bit の PE（PE32）を、`-linux` で x86-64 Linux の ELF を出します。字句解析・構文解析・AST・中間表現は共通で、違うのは機械語とファイル形式だけです。
+- **1 本のコンパイラで複数の出力。** `actba64.exe` は既定で 64bit の Windows PE（PE32+）を、`-actba32` で 32bit の PE（PE32）を、`-linux` で x86-64 Linux の ELF を出します。字句解析・構文解析・AST・中間表現は共通で、違うのはコード生成とファイル形式だけです。`-js` と `-wasm` を付けると、コンソールのプログラムを JavaScript / WebAssembly で出します。
 - **セルフホスト。** コンパイラは自分自身をコンパイルし、stage1 と stage2 はバイト単位で一致します。Linux 版のコンパイラも自分自身を再現し、Windows 版と同じ PE を出します。
 - **Windows の GUI プログラム。** Win32 API の宣言、ウィンドウクラス、メニュー、ダイアログ、コモンダイアログ、コモンコントロールが使えます。文字列は内部で UTF-8 とし、API に渡すところで UTF-16 に変えるので、日本語が文字化けしません。Shift-JIS のソースもそのまま読めます。
 - **言語機能。** クラス（`New` / `Delete`、継承、`Super`、`Virtual`、`Private` / `Protected`）、`Type`、`Enum`、関数ポインタ、`Const` マクロ、IEEE Double の数学関数、ファイル I/O（`Open`、`Input #`、`Print #`、`Field`、`Get #`、`Put #`）、`Print Using`、条件付きコンパイルなど。
