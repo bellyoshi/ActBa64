@@ -44,6 +44,14 @@ Get the latest build from [GitHub Releases](https://github.com/bellyoshi/ActBa64
 | `actba64_jsrt.js` | Runtime library that `-js` and `-wasm` embed in their output |
 | `ProjectEditor_lang_*.csv`, `keywords.txt`, `setting.ini` | UI languages, highlight keywords, settings |
 
+### If a blue SmartScreen window appears
+
+The first time you open the program, Windows may show a blue "Windows protected your PC" window. It appears because the ActBa64 executables are not code-signed yet; it does not mean a virus was found. Choose **More info**, then **Run anyway**. Do this only for files you downloaded yourself from a source you trust, such as the Releases page above.
+
+To avoid the window, right-click the zip **before** extracting it, open **Properties** and tick **Unblock**.
+
+Walkthrough with screenshots (in Japanese): [ActBa64 beginner's course, Vol. 2](https://yoshiby2nd.netlify.app/kame/step02/)
+
 ## Quick start
 
 `hello.abp`:
@@ -64,7 +72,7 @@ Or open `ProjectEditor.exe`, type the program and choose Run from the Basic menu
 ### Command line
 
 ```text
-actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-sjis] [-pN88] [-pAB2] [-o <out>]
+actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-bounds] [-stack <size>] [-sjis] [-pN88] [-pAB2] [-o <out>]
 ```
 
 | Option | Meaning |
@@ -76,6 +84,8 @@ actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-sjis] [-
 | `-wasm` | Same kind of `.js` file as `-js`, with the code as embedded WebAssembly (faster) |
 | `-X` | Leave out functions and methods that are never called, and the APIs only they use (Hello World 64-bit: 157 KB → 10 KB). `-linux` always does this |
 | `-debug` | Define `_DEBUG` and write the debug info file `.abdbg` |
+| `-bounds` | Check array indexes at run time; stop with the file and line when one is out of range |
+| `-stack <size>` | Stack size of the `.exe`, such as `16M` (default: 8 MB, or 1 MB with `-actba32`; Windows output only) |
 | `-sjis` | Use Shift_JIS strings and call the A version of APIs named without A/W, like AB4 (Windows output only; see [docs/unicode-api.md](docs/unicode-api.md#sjis)) |
 | `-pN88` | Read the source as N88-BASIC |
 | `-pAB2` | Read the source as ActiveBasic 2.62 |

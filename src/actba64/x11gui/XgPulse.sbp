@@ -1,0 +1,217 @@
+' XgPulse.sbp - PulseAudio の元の手順（PipeWire の pipewire-pulse と WSLg も同じ）で話す
+' ライブラリは使わない（音の部品が入っていない Linux でも起動できるように）。
+' 1 つの便りは、20 バイトの頭（長さ, チャンネル, 位置 2 つ, 旗）+ 中身。数はビッグエンディアン。
+' 命令の中身は、種類の 1 文字と値の並び（L = 32bit の数、t = 文字列、x = バイト列 …）。
+
+Const XP_VERSION = 12           ' 手順の版（13 からは要る値が増える）
+Const XP_CONTROL = -1           ' 命令のチャンネル
+Const XP_BUF = 2047
+
+Dim xpFd As Long                ' 0 = まだ、-1 = 使えない、ほかはソケット
+Dim xpTag As Long
+Dim xpOut[XP_BUF] As Byte       ' 作っている命令（頭の 20 バイトを含む）
+Dim xpN As Long
+Dim xpIn[XP_BUF] As Byte        ' 届いた便りの中身
+Dim xpInN As Long
+
+' == 命令を組み立てる ==
+
+Sub XpByte(v As Long)
+    If xpN > XP_BUF Then Exit Sub
+    xpOut[xpN] = v And 255
+    xpN = xpN + 1
+End Sub
+
+Sub XpNum(v As Long)
+    XpByte(v >> 24)
+    XpByte(v >> 16)
+    XpByte(v >> 8)
+    XpByte(v)
+End Sub
+
+Sub XpL(v As Long)
+    XpByte(&H4C)
+    XpNum(v)
+End Sub
+
+Sub XpStr(s As String)
+    Dim i As Long, n As Long
+    XpByte(&H74)
+    n = Len(s) - 1
+    For i = 0 To n
+        XpByte(s[i])
+    Next
+    XpByte(0)
+End Sub
+
+' 命令 cmd を書き始める。返事と合わせる番号は xpTag
+Sub XpBegin(cmd As Long)
+    xpTag = xpTag + 1
+    xpN = 20
+    XpL(cmd)
+    XpL(xpTag)
+End Sub
+
+' == 送る・受ける ==
+
+' 頭を付けて送る。送れなければ、もう使わない
+Sub XpSend(ch As Long, p As *Byte, n As Long)
+    Dim body As Long, i As Long, all As Long
+    all = xpN
+    xpN = 0
+    XpNum(n)
+    XpNum(ch)
+    For i = 1 To 3
+        XpNum(0)
+    Next
+    XpWrite(VarPtr(xpOut[0]), 20)
+    XpWrite(p, n)
+    xpN = all
+End Sub
+
+Sub XpEnd()
+    XpSend(XP_CONTROL, VarPtr(xpOut[20]), xpN - 20)
+End Sub
+
+' sendto（番号 44）。相手がいなくても SIGPIPE で止まらないよう MSG_NOSIGNAL
+Sub XpWrite(p As VoidPtr, n As Long)
+    Dim r As Long, at As Long
+    at = 0
+    While at < n And xpFd > 0
+        r = Lx_Syscall(44, xpFd, XgAt(p, at), n - at, &H4000, 0, 0) As Long
+        If r <= 0 Then XpClose() Else at = at + r
+    Wend
+End Sub
+
+Sub XpClose()
+    If xpFd > 0 Then Lx_Syscall(LX_SYS_CLOSE, xpFd, 0, 0, 0, 0, 0)
+    xpFd = -1
+End Sub
+
+' ms のあいだに読めるようになれば 1
+Function XpReady(ms As Long) As Long
+    Dim pfd[1] As Long
+    XpReady = 0
+    If xpFd <= 0 Then Exit Function
+    pfd[0] = xpFd
+    pfd[1] = 1
+    If (Lx_Syscall(7, VarPtr(pfd[0]), 1, ms, 0, 0, 0) As Long) > 0 Then XpReady = 1
+End Function
+
+' ちょうど n バイト読む。だめなら 0
+Function XpRead(p As VoidPtr, n As Long) As Long
+    Dim r As Long, at As Long
+    XpRead = 0
+    at = 0
+    While at < n
+        If XpReady(1000) = 0 Then Exit Function
+        r = Lx_Syscall(LX_SYS_READ, xpFd, XgAt(p, at), n - at, 0, 0, 0) As Long
+        If r <= 0 Then Exit Function
+        at = at + r
+    Wend
+    XpRead = 1
+End Function
+
+' 便りを 1 つ読む（長すぎるものは使わないので、手順がずれたとみて切る）
+Function XpRecv() As Long
+    Dim head[19] As Byte
+    XpRecv = 0
+    If XpRead(VarPtr(head[0]), 20) <> 0 Then
+        xpInN = XpNumAt(VarPtr(head[0]), 0)
+        If xpInN >= 0 And xpInN <= XP_BUF Then XpRecv = XpRead(VarPtr(xpIn[0]), xpInN)
+    End If
+    If XpRecv = 0 Then XpClose()
+End Function
+
+Function XpNumAt(p As *Byte, i As Long) As Long
+    XpNumAt = (p[i] << 24) Or (p[i + 1] << 16) Or (p[i + 2] << 8) Or p[i + 3]
+End Function
+
+' 今の命令の返事を待つ。うまくいけば 1（中身の 3 つ目からが xpIn の 10 バイト目から）
+Function XpReply() As Long
+    XpReply = 0
+    Do
+        If XpReady(1000) = 0 Then XpClose()
+        If xpFd <= 0 Then Exit Function
+        If XpRecv() = 0 Then Exit Function
+    Loop Until xpInN >= 10 And XpNumAt(VarPtr(xpIn[0]), 6) = xpTag
+    If XpNumAt(VarPtr(xpIn[0]), 1) = 2 Then XpReply = 1
+End Function
+
+' 届いている便りを捨てる（鳴らす命令の返事は待たないので、次のときに片付ける）
+Sub XpDrain()
+    While XpReady(0) <> 0
+        XpRecv()
+    Wend
+End Sub
+
+' == つなぐ ==
+
+Function XpEnv(name As String) As String
+    Dim p As *Byte
+    XpEnv = ""
+    p = LxGetEnv(StrPtr(name))
+    If p <> 0 Then XpEnv = MakeStr(p)
+End Function
+
+' ソケットの場所。$PULSE_SERVER（unix: だけ）か $XDG_RUNTIME_DIR/pulse/native
+Function XpPath() As String
+    XpPath = XpEnv("PULSE_SERVER")
+    If Left$(XpPath, 5) = "unix:" Then
+        XpPath = Mid$(XpPath, 6)
+        Exit Function
+    End If
+    XpPath = XpEnv("XDG_RUNTIME_DIR")
+    If Len(XpPath) > 0 Then XpPath = XpPath + "/pulse/native"
+End Function
+
+' つながっていれば 1。つなぐのは最初の 1 回だけ
+Function XpOpen() As Long
+    If xpFd = 0 Then XpConnect(XpPath())
+    XpOpen = 0
+    If xpFd > 0 Then XpOpen = 1
+End Function
+
+' socket は番号 41（AF_UNIX 1、SOCK_STREAM 1 と SOCK_CLOEXEC）、connect は 42
+Sub XpConnect(path As String)
+    Dim sa[109] As Byte
+    xpFd = -1
+    If Len(path) = 0 Or Len(path) > 107 Then Exit Sub
+    FillMemory(VarPtr(sa[0]), 110, 0)
+    sa[0] = 1
+    Xg_memcpy(VarPtr(sa[2]), StrPtr(path), Len(path))
+    xpFd = Lx_Syscall(41, 1, &H80001, 0, 0, 0, 0) As Long
+    If xpFd <= 0 Then Exit Sub
+    If (Lx_Syscall(42, xpFd, VarPtr(sa[0]), 110, 0, 0, 0) As Long) < 0 Then XpClose()
+    If xpFd > 0 Then XpHello()
+End Sub
+
+' 名乗る（AUTH 8、SET_CLIENT_NAME 9）
+Sub XpHello()
+    XpBegin(8)
+    XpL(XP_VERSION)
+    XpByte(&H78)
+    XpNum(256)
+    XpCookie()
+    XpEnd()
+    If XpReply() = 0 Then XpClose()
+    If xpFd <= 0 Then Exit Sub
+    XpBegin(9)
+    XpStr("ActBa64")
+    XpEnd()
+    If XpReply() = 0 Then XpClose()
+End Sub
+
+' 合い言葉の 256 バイト。ファイルが無ければ 0 のまま（同じ利用者なら通ることが多い）
+Sub XpCookie()
+    Dim path As String, fd As Long, i As Long
+    path = XpEnv("PULSE_COOKIE")
+    If Len(path) = 0 Then path = XpEnv("HOME") + "/.config/pulse/cookie"
+    For i = 1 To 256
+        XpByte(0)
+    Next
+    fd = Lx_Syscall(LX_SYS_OPEN, StrPtr(path), 0, 0, 0, 0, 0) As Long
+    If fd < 0 Then Exit Sub
+    Lx_Syscall(LX_SYS_READ, fd, VarPtr(xpOut[xpN - 256]), 256, 0, 0, 0)
+    Lx_Syscall(LX_SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+End Sub

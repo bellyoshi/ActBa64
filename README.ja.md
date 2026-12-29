@@ -44,6 +44,14 @@ ActBa64 は非公式のプロジェクトであり、ActiveBasic の開発元で
 | `actba64_jsrt.js` | `-js` / `-wasm` が出力に埋め込む実行時ライブラリー |
 | `ProjectEditor_lang_*.csv`、`keywords.txt`、`setting.ini` | 表示言語、色分けするキーワード、設定 |
 
+### 青い画面（SmartScreen）が出たら
+
+はじめて開くと「Windows によって PC が保護されました」という青い画面が出ることがあります。ActBa64 の exe にまだ署名が無いためで、ウイルスが見つかったという意味ではありません。「詳細情報」→「実行」で開けます。「実行」を押すのは、上の Releases などから自分で取ってきたものだけにしてください。
+
+zip を展開する前に、右クリック →「プロパティ」→「許可する」にチェックを入れておくと、この画面は普通は出ません。
+
+画像つきの説明: [亀でもわかる ActBa64 初心者講座 Vol2](https://yoshiby2nd.netlify.app/kame/step02/)
+
 ## はじめかた
 
 `hello.abp`:
@@ -64,7 +72,7 @@ actba64 hello.abp -linux -o hello           # x86-64 Linux ELF
 ### コマンドライン
 
 ```text
-actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-sjis] [-pN88] [-pAB2] [-o <out>]
+actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-bounds] [-stack <大きさ>] [-sjis] [-pN88] [-pAB2] [-o <out>]
 ```
 
 | オプション | 意味 |
@@ -76,6 +84,8 @@ actba64 <src.abp|.pj> [-actba32] [-linux] [-js] [-wasm] [-X] [-debug] [-sjis] [-
 | `-wasm` | `-js` と同じ形の `.js` を、WebAssembly を埋め込んで出す（速い） |
 | `-X` | 呼ばれない関数・メソッドと、そこからしか使わない API を exe に入れない（Hello World 64bit: 157KB → 10KB）。`-linux` では付けなくても常にこうなる |
 | `-debug` | `_DEBUG` を定義し、デバッグ情報 `.abdbg` を書く |
+| `-bounds` | 配列の添字を実行時に調べ、範囲の外ならファイルと行を示して止まる |
+| `-stack <大きさ>` | exe のスタックの大きさ（`16M` など。既定は 8 MB、`-actba32` は 1 MB。Windows の出力だけ） |
 | `-sjis` | 文字列を Shift_JIS にし、無印の API を AB4 と同じく A 版にする（Windows の出力だけ。[文字コードと API](docs/unicode-api.md#sjis)） |
 | `-pN88` | ソースを N88-BASIC として読む |
 | `-pAB2` | ソースを ActiveBasic 2.62 として読む |

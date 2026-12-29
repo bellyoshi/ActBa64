@@ -1,0 +1,165 @@
+' ===================================================
+'  AstLowerRange - -bounds: 配列の添字が範囲の外なら、実行時に場所を示して終わる
+'  Dim した配列の要素数を (大域か, オフセット) をキーにした表に置き、添字を求めた直後に調べる。
+'  調べるのは利用者のソースの行だけ。ポインタと ByRef の仮引数の配列は、大きさが分からないので調べない
+' ===================================================
+
+Const RNG_REC = 11
+Const RNG_LEN0 = 3
+Dim g_rngTab As *Long
+Dim g_rngName As *Byte
+Dim g_rngN As Long
+Dim g_rngCap As Long
+' 次に求める添字の配列の行（無ければ -1）。求める側が RngTake で受け取る
+Dim g_rngRow As Long
+' 利用者の行かどうかを最後に調べた行と答え
+Dim g_rngLine As Long
+Dim g_rngLineUser As Long
+
+Sub RngReset()
+    g_rngN = 0
+    g_rngRow = -1
+    g_rngLine = -1
+End Sub
+
+' 局所の配列を消す（局所は大域の後ろに並ぶ）
+Sub RngDropLocals()
+    While g_rngN > 0
+        If g_rngTab[(g_rngN - 1) * RNG_REC] <> 0 Then Exit Sub
+        g_rngN = g_rngN - 1
+    Wend
+End Sub
+
+' 戻り値 true : 正常終了  false : メモリ不足
+Function RngReserve() As boolean
+    Dim nc As Long
+    RngReserve = true
+    If g_rngN < g_rngCap Then Exit Function
+    nc = DbgNextCap(g_rngCap)
+    g_rngTab = DbgGrowL(g_rngTab, g_rngCap * RNG_REC, nc * RNG_REC)
+    g_rngName = DbgGrowB(g_rngName, g_rngCap, nc, SYM_NAME_LEN)
+    RngReserve = (g_rngTab <> NULL And g_rngName <> NULL)
+    If RngReserve Then g_rngCap = nc
+End Function
+
+' Dim した配列（節 dimIdx、記号 si）を表に足す。g_dimLen は LowDimEvalBoundNode が置いたばかりのもの
+' 戻り値 true : 正常終了  false : エラーあり
+Function RngNoteDim(ctx As *LowerCtx, dimIdx As Long, si As Long, asGlob As Long) As boolean
+    Dim nodes As *AstNode, offs As *Long
+    RngNoteDim = true
+    nodes = LowAstNodes(ctx)
+    If TyIsBounds() = 0 Or Not LowIsArrTy(nodes[dimIdx].num) Or nodes[dimIdx].left < 0 Then Exit Function
+    offs = ctx->offs
+    If asGlob <> 0 Then offs = g_globOffs As *Long
+    RngNoteDim = RngReserve()
+    If RngNoteDim Then RngPut(ctx, dimIdx, asGlob, offs[si])
+End Function
+
+Sub RngPut(ctx As *LowerCtx, dimIdx As Long, asGlob As Long, off As Long)
+    Dim r As Long
+    r = g_rngN * RNG_REC
+    g_rngTab[r] = asGlob
+    g_rngTab[r + 1] = off
+    RngPutLens(ctx, LowNodeLeft(ctx, dimIdx), r)
+    AstCopyName(ctx->ast, dimIdx, VarPtr(g_rngName[g_rngN * SYM_NAME_LEN]))
+    g_rngN = g_rngN + 1
+End Sub
+
+Sub RngPutLens(ctx As *LowerCtx, bound As Long, r As Long)
+    Dim k As Long
+    g_rngTab[r + 2] = 1
+    If LowNodeKind(ctx, bound) <> AST_ARG Then g_rngTab[r + RNG_LEN0] = LowConstEval(ctx, bound) + 1 : Exit Sub
+    g_rngTab[r + 2] = g_dimRank
+    For k = 0 To g_dimRank - 1
+        g_rngTab[r + RNG_LEN0 + k] = g_dimLen(k)
+    Next
+End Sub
+
+' いま訳している文が、調べる行（利用者のソース）か
+Function RngLineOn() As boolean
+    RngLineOn = false
+    If TyIsBounds() = 0 Then Exit Function
+    If g_rngLine <> g_irSrcLine Then
+        g_rngLine = g_irSrcLine
+        g_rngLineUser = 0
+        If DiagLineIsUser(g_irSrcLine) Then g_rngLineUser = 1
+    End If
+    RngLineOn = (g_rngLineUser <> 0)
+End Function
+
+' 次に添字を求める配列を決める
+Sub RngSet(isGlob As Long, off As Long)
+    Dim i As Long, g As Long
+    g_rngRow = -1
+    If Not RngLineOn() Then Exit Sub
+    If isGlob <> 0 Then g = 1 Else g = 0
+    For i = g_rngN - 1 To 0 Step -1
+        If g_rngTab[i * RNG_REC] = g And g_rngTab[i * RNG_REC + 1] = off Then g_rngRow = i : Exit For
+    Next
+End Sub
+
+' 添字の式の中にも配列があるので、式を訳す前に受け取っておく
+Function RngTake() As Long
+    RngTake = g_rngRow
+    g_rngRow = -1
+End Function
+
+' rax の添字を、表の row 行の k 番目の次元と比べる
+Sub RngCheck(ctx As *LowerCtx, row As Long, k As Long)
+    If row < 0 Then Exit Sub
+    If k >= g_rngTab[row * RNG_REC + 2] Then Exit Sub
+    RngEmit(ctx, VarPtr(g_rngName[row * SYM_NAME_LEN]), g_rngTab[row * RNG_REC + RNG_LEN0 + k])
+End Sub
+
+' Type / Class のメンバの配列（要素が n 個）
+Sub RngCheckMember(ctx As *LowerCtx, mem As Long, n As Long)
+    Dim name(SYM_NAME_LEN - 1) As Byte
+    If Not RngLineOn() Then Exit Sub
+    AstCopyName(ctx->ast, mem, VarPtr(name))
+    RngEmit(ctx, VarPtr(name), n)
+End Sub
+
+' 符号なしで比べるので、負の添字も範囲の外になる。rax は変えない
+Sub RngEmit(ctx As *LowerCtx, name As *Byte, n As Long)
+    Dim labOk As Long
+    labOk = LowNewLabel(ctx)
+    IrEmit(ctx->list, OP_MOV_ECX, n, 0)
+    IrEmit(ctx->list, OP_CMP_ECX_EAX, 0, 0)
+    IrEmit(ctx->list, OP_JA, labOk, 0)
+    RngEmitCall(ctx, "BasicRangeIdx")
+    RngEmitMsg(ctx, name, n)
+    RngEmitCall(ctx, "BasicRangeFail")
+    IrEmit(ctx->list, OP_LABEL, labOk, 0)
+End Sub
+
+Sub RngEmitCall(ctx As *LowerCtx, fn As *Byte)
+    Dim lab As Long
+    lab = LowFindFunc(ctx, fn)
+    If lab < 0 Then ctx->err = 1 : LowPrintErr("error: " + Tr1$(1203, "missing '{0}' (Include\default\RangeCheck.abp)", MakeStr(fn))) : Exit Sub
+    LowEmitCall1Rax(ctx->list, 0, 0, 0, lab)
+End Sub
+
+' 「ファイル(行): 添字が範囲の外」の文。添字の値は実行時に後ろへ足す
+Sub RngEmitMsg(ctx As *LowerCtx, name As *Byte, n As Long)
+    Dim buf(TEXT_LEN - 1) As Byte
+    Dim file As String, localLine As Long, s As String
+    file = PpMapSrcName$(g_diagSrc, g_irSrcLine, localLine)
+    s = file + "(" + Str$(localLine) + "): " + Tr2$(1204, "index of array '{0}' is out of range (0 to {1}): ", MakeStr(name), Str$(n - 1))
+    ' 長すぎるパスは前を落とす
+    If Len(s) >= TEXT_LEN Then s = Mid$(s, Len(s) - TEXT_LEN + 2)
+    lstrcpy(VarPtr(buf), StrPtr(s))
+    If TyIsSjis() <> 0 Then RngToSjis(VarPtr(buf))
+    IrEmitStr(ctx->list, OP_LEA_RAX_STR, 0, VarPtr(buf))
+End Sub
+
+' -sjis のプログラムの文字列は CP932。UTF-8 より長くならないので、その場で書きかえる
+Sub RngToSjis(buf As *Byte)
+    Dim sj As *Byte, sz As Long, k As Long
+    sj = Enc_Utf8AsCp932(buf, lstrlen(buf), sz)
+    If sj = NULL Then Exit Sub
+    For k = 0 To sz - 1
+        buf[k] = sj[k]
+    Next
+    buf[sz] = 0
+    free(sj)
+End Sub
