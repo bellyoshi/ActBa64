@@ -4,6 +4,8 @@ AI に ActBa64 のプログラムを書かせるときに、最初に読ませ�
 
 `basic` の例はどれもそのままコンパイルでき、すぐ下の「出力」はその実行結果です。
 
+この版は v0.3.9 の次の版に合わせています。`AndAlso` / `OrElse`、`bool.sbp`、`kstr.sbp`、`-bounds`、`-stack` は v0.3.9 以前には無く、ActiveBasic 4 にもありません。AB4 でもコンパイルするソースでは使わないでください。
+
 ## 1. ビルド
 
 ```text
@@ -11,6 +13,8 @@ actba64 hello.abp -o hello.exe
 ```
 
 - 既定は 64bit の Windows exe。`-actba32` で 32bit、`-linux` で Linux の ELF、`-js` / `-wasm` で JavaScript（コンソールのプログラムだけ）
+- `-bounds` を付けると、配列の添字を実行時に調べ、範囲の外ならファイルと行を示して止まる。**動きを確かめるときは付ける**
+- `-stack 16M` でスタックの大きさを変える（既定は 64bit が 8 MB、`-actba32` は 1 MB。Windows の exe だけ）
 - メインのソースは `.abp`、`#include "x.sbp"` で読むファイルは `.sbp`。文字コードは UTF-8
 - エラーは `ファイル(行): 内容` の形で出る
 - どこからも呼ばれない関数の中の誤りは、エラーにならないことがある。書いた関数は必ず呼んで確かめる
@@ -73,8 +77,8 @@ total=7
 | `Call S(1)` | `S(1)` |
 | `a == b` / `a != b` | `a = b` / `a <> b` |
 | `// 注釈` | `' 注釈`、`/* 注釈 */` |
-| `True` / `False` / `true` | `TRUE` / `FALSE`（大文字だけ） |
-| `As Boolean` | `As Long` |
+| `True` / `False` / `true` | `TRUE` / `FALSE`（大文字だけ）。`#include <bool.sbp>` と書けば小文字の `true` / `false` も使える |
+| `As Boolean` | `As Long`。`#include <bool.sbp>` と書けば `As boolean`（小文字） |
 | `Const A = 1, B = 2` | `Const` は 1 行に 1 つ |
 | `ReDim a(n)` | 大きさは変えられない。`malloc` / `realloc` を使う |
 | `Try` / `On Error` | 例外は無い。戻り値を調べる |
@@ -85,23 +89,33 @@ total=7
 | `UCase$` / `LCase$` / `Trim$` / `LTrim$` / `Replace$` | `LCase$` は `Lower$`。ほかは無いので自分で書く |
 | 変数名 `line` / `color` | 命令の名前とぶつかる。`lineNo`、`col` などにする |
 | `Sub S(p As 構造体)` | `Sub S(ByRef p As 構造体)`。構造体は `ByRef` だけ |
+| `InStr(s, "b")` | `InStr(1, s, "b")`。開始位置は省けない |
+| `F(1)`（引数は 2 つ） | 引数をすべて書く |
+| `ByRef x As Long` に `Byte` や `DWord` の変数を渡す | 同じ型の変数を渡す |
+| `foo()`（定義は `Foo`） | 定義と同じ綴りで書く |
+| 同じ手続きの中で同じ変数を 2 回 `Dim`（`If` やループの中も） | `Dim` は 1 回だけ。2 回目からは代入する |
 
 ### エラーにならず、結果が違うもの
 
-コンパイルが通るので、特に注意する。
+コンパイルが通るので、特に注意する。「警告」と書いたものは警告が出るので、**警告も必ず直す**。
 
 | 書きがちな形 | 起きること | 正しい形 |
 |---|---|---|
-| `InStr(s, "b")` | でたらめな値になる | `InStr(1, s, "b")`。開始位置は必ず書く |
-| `F(1)`（引数は 2 つ） | 足りない引数は 0 になる | 引数をすべて書く |
-| `"n=" + n`（リテラル + 数） | 連結ではなく番地の足し算（警告だけ出る） | `"n=" + Str$(n)` |
-| `If p <> 0 And G(p) Then` | `And` は両方を計算するので、`p` が 0 でも `G(p)` が呼ばれて落ちる | `If p <> 0 Then` の中に `If G(p) Then` を入れる |
-| `If Not n Then` | `Not` はビット反転。`n` が 5 でも真になる | `If n = 0 Then` |
+| `"n=" + n`（リテラル + 数） | 連結ではなく番地の足し算（警告） | `"n=" + Str$(n)` |
+| `If p <> 0 And G(p) Then` | `And` は両方を計算することがあり、`p` が 0 でも `G(p)` が呼ばれて落ちる | `If p <> 0 AndAlso G(p) Then`（「または」は `OrElse`）。AB4 でも使うなら `If` を 2 つに分ける |
+| `If Not n Then` | `Not` はビット反転。`n` が 5 でも `TRUE`（1）でも真になる | `If n = 0 Then` |
 | `If (a = b) = TRUE Then` | 比較の真は `-1`、`TRUE` は `1` なので偽になる | `If a = b Then` |
-| `Dim x, y As Long` | `x` は `Double` になる | `Dim x As Long, y As Long` |
-| `Dim s = "abc"` | `s` は `Double` になり、数が入る | `Dim s As String` としてから代入 |
-| 引数なし関数の中で自分を `F()` と呼ぶ | 再帰せず、戻り値の変数を読む（コンパイラのバグ。修正予定） | 直るまでは、引数を付けるか、ループにする |
+| `Dim x, y As Long` | `x` は `Double` になる（警告） | `Dim x As Long, y As Long` |
+| `Dim s = "abc"` | `s` は `Double` になり、数が入る（警告） | `Dim s As String` としてから代入 |
 | ループの中の `Dim k As Long` | 前の回の値が残る | `Dim k = 0 As Long`、または `k = 0` |
+| `For i` を `Next k` で閉じる | `i` のループが閉じる（警告） | `Next` か `Next i` |
+| `For i = 1 To n` の中で `n` を変える | 終わりの値を毎回読み直すので、回数が変わる | 別の変数に写してから回す |
+| `q = a * a`（`a` は `Long`、`q` は `Int64`） | 32bit であふれてから代入される | `q = a` のあと `q = q * a` |
+| `If d - 1 < 0 Then`（`d` は 0 の `DWord`） | 4294967295 になり、偽になる | `If d < 1 Then`、または `Long` を使う |
+| `S(5)`（引数は `String`） | 数を番地とみなして落ちる | `S(Str$(5))` |
+| 配列の範囲の外を読み書きする | 隣の変数が変わる | `-bounds` を付けて確かめる |
+| 同じポインタを 2 回 `Delete` | 64bit では落ちる | `Delete p` のあと `p = 0`。0 でないときだけ `Delete` |
+| 深い再帰、大きなローカル配列 | 何も表示せずに落ちる | ループに直すか、配列を手続きの外か `malloc` にする。`-stack` で大きくもできる |
 
 ## 4. 型
 
@@ -110,7 +124,7 @@ total=7
 | `Byte` / `Word` / `DWord` / `QWord` | 1 / 2 / 4 / 8 | 符号なし |
 | `Integer` / `Long` / `Int64` | **2** / 4 / 8 | 符号つき。整数はふつう `Long` を使う |
 | `Single` / `Double` | 4 / 8 | `As` を省いた変数は `Double` |
-| `String` | ポインタ | 中身は UTF-8。`Len` と `Mid$` は**文字数ではなくバイト数**で数える |
+| `String` | ポインタ | 中身は UTF-8。`Len` と `Mid$` は**文字数ではなくバイト数**で数える。文字数なら `kstr.sbp`（[§5](#5-組み込み関数)） |
 | `*T` / `VoidPtr` / `HANDLE` / `HWND` | 8（`-actba32` は 4） | `Long` に入れない |
 
 - 自分で付けた名前と関数の名前は**大文字と小文字を区別する**。`If` や `Dim` などの命令、基本型、`Type` / `Class` の名前は区別しない
@@ -214,6 +228,29 @@ FF 1.5
 -2 -1
 72
 ab
+```
+
+文字数で数えるときは `#include <kstr.sbp>` を書き、`KLen` `KLeft$` `KRight$` `KMid$` `KInStr` を使います。引数の順は `K` の無い関数と同じです。
+
+```basic
+#console
+#include <kstr.sbp>
+
+Dim s As String
+s = "日本語abc"
+Print Len(s); KLen(s)
+Print KLeft$(s, 2)
+Print KMid$(s, 2, 2)
+Print KInStr(1, s, "語")
+```
+
+出力:
+
+```text
+12 6
+日本
+本語
+3
 ```
 
 ## 6. Class と関数ポインタ
