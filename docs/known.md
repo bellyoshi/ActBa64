@@ -56,13 +56,15 @@ AB 4.20 / 4.24 では **`true` / `false` は識別子として無効**。ActBa64
 
 #### 解決策
 
-ソースの先頭で定義する。`true` を関係演算と同じ **-1** にしておくと、`(true = true) = true` も真になる。
+`#include <bool.sbp>` と書く（ActBa64 の `Include` にあり、下の 3 行と同じ）。AB4 でもビルドするソースでは、3 行を自分のソースに書く。`true` は関係演算と同じ **-1** なので、`(true = true) = true` も真になる。
 
 ```basic
 TypeDef boolean = Long
 Const true = -1
 Const false = 0
 ```
+
+`Not` はビット演算なので、`If Not F() Then` が思ったとおりに動くのは、`F` が -1 か 0 を返すとき（`true` / `false` や、比較の結果）だけ。`TRUE`（1）を返す関数や API では `Not 1` が -2 になって真のままなので、`If F() = 0 Then` と書く。
 
 ### 識別子の大小区別（AB 4.20 同様）
 

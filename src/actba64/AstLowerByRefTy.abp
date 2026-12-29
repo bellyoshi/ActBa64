@@ -1,0 +1,224 @@
+' AstLowerByRefTy - ByRef の仮引数と実引数の型の検査
+'
+' 型が違うまま番地を渡すと、呼ばれた側が隣の変数まで読み書きする（Byte の変数を ByRef x As Long へ渡すなど）。
+'   エラー: AB 3.10 でも 4.24 でも通らないもの（整数の幅と符号・実数・文字列・ポインタの違い）
+'   警告  : AB 4.24 だけが通さないもの（別の Type の変数を渡す）と、4.24 は通すが 64bit で枠の大きさが違うもの
+' 型のはっきり分からないもの（BRK_NONE）は調べない。N88-BASIC のソースと -pAB2 も調べない
+
+Const BRK_NONE = 0
+' 1 から 3 は LOW_NARROW_U8 / U16 / S16 と同じ
+Const BRK_I32 = 5
+Const BRK_U32 = 6
+Const BRK_I64 = 7
+Const BRK_U64 = 8
+Const BRK_SGL = 9
+Const BRK_DBL = 10
+Const BRK_STR = 11
+' *T と BytePtr
+Const BRK_PTR = 12
+Const BRK_PTRT = 13
+' VoidPtr・HWND など、ポインタ幅の整数
+Const BRK_PTRW = 14
+Const BRK_UDT = 15
+' Long か DWord か分からない 4 バイトの整数（配列の要素）
+Const BRK_L32 = 16
+
+Const BR_OK = 0
+Const BR_WARN = 1
+Const BR_ERR = 2
+
+' TY_LONG と幅の印 ti
+Function LowBrLong(ti As Long) As Long
+    LowBrLong = LowVarNarrow(TY_LONG, ti)
+    If ti = -1 Or ti = LOW_PTI_I32 Then LowBrLong = BRK_I32
+    If ti = LOW_PTI_U32 Then LowBrLong = BRK_U32
+    If ti = LOW_PTI_I64 Then LowBrLong = BRK_I64
+    If ti = LOW_PTI_U64 Then LowBrLong = BRK_U64
+    If LowTiPtrW(ti) <> 0 Then LowBrLong = BRK_PTRW
+    If TyIs32() = 0 Then Exit Function
+    ' -actba32 の LONG_PTR は Long、WPARAM は DWord（AB 4.24 と同じ）
+    If ti = LOW_PTI_PW Then LowBrLong = BRK_I32
+    If ti = LOW_PTI_PWU Then LowBrLong = BRK_U32
+End Function
+
+' 配列の要素の種類。配列でないか、分からなければ BRK_NONE
+Function LowBrArr(ty As Long) As Long
+    LowBrArr = BRK_NONE
+    If ty = TY_BYTE_ARR Then LowBrArr = LOW_NARROW_U8
+    If ty = TY_WORD_ARR Then LowBrArr = LOW_NARROW_U16
+    If ty = TY_INT16_ARR Then LowBrArr = LOW_NARROW_S16
+    If ty = TY_LONG_ARR Then LowBrArr = BRK_L32
+    If ty = TY_INT64_ARR Then LowBrArr = BRK_I64
+    If ty = TY_QWORD_ARR Then LowBrArr = BRK_U64
+    If ty = TY_SINGLE_ARR Then LowBrArr = BRK_SGL
+    If ty = TY_DOUBLE_ARR Then LowBrArr = BRK_DBL
+    If ty = TY_STRING_ARR Then LowBrArr = BRK_STR
+End Function
+
+' 変数・仮引数の型 ty と印 ti の種類。フィールドの無い TypeDef は BRK_NONE
+Function LowBrKind(ctx As *LowerCtx, ty As Long, ti As Long) As Long
+    LowBrKind = LowBrArr(ty)
+    If ty = TY_LONG Then LowBrKind = LowBrLong(ti)
+    If ty = TY_BYTE Then LowBrKind = LOW_NARROW_U8
+    If ty = TY_SINGLE Then LowBrKind = BRK_SGL
+    If ty = TY_DOUBLE Then LowBrKind = BRK_DBL
+    If ty = TY_STRING Then LowBrKind = BRK_STR
+    If ty = TY_PTR_BYTE Or ty = TY_PTR_LONG Then LowBrKind = BRK_PTR
+    If ty = TY_PTR_UDT Then LowBrKind = BRK_PTRT
+    If (ty = TY_UDT Or ty = TY_UDT_ARR) And LowTiIsStruct(ctx, ti) <> 0 Then LowBrKind = BRK_UDT
+End Function
+
+' *T の変数 p の p[i] の種類
+Function LowBrElem(ctx As *LowerCtx, ty As Long, ti As Long) As Long
+    LowBrElem = LowBrKind(ctx, ty, ti)
+    If ty = TY_LONG Or ty = TY_STRING Or ty = TY_UDT Then LowBrElem = BRK_NONE
+    If ty = TY_PTR_BYTE Then LowBrElem = LOW_NARROW_U8
+    If ty = TY_PTR_UDT And LowTiIsStruct(ctx, ti) <> 0 Then LowBrElem = BRK_UDT
+    If ty = TY_PTR_UDT And LowBrElem = BRK_PTRT Then LowBrElem = BRK_NONE
+    If ty = TY_PTR_LONG Then LowBrElem = LowBrPtrLong(ti)
+End Function
+
+' *Long（印 ti で *Double・*DWord など）の要素の種類
+Function LowBrPtrLong(ti As Long) As Long
+    LowBrPtrLong = BRK_NONE
+    If ti = -1 Then LowBrPtrLong = BRK_L32
+    If ti = LOW_PTI_PU32 Then LowBrPtrLong = BRK_U32
+    If ti = LOW_PTI_WORD Then LowBrPtrLong = LOW_NARROW_U16
+    If ti = LOW_PTI_PI16 Then LowBrPtrLong = LOW_NARROW_S16
+    If ti = LOW_PTI_SGL Then LowBrPtrLong = BRK_SGL
+    If ti = LOW_PTI_DBL Then LowBrPtrLong = BRK_DBL
+    If ti = LOW_PTI_PI64 Then LowBrPtrLong = BRK_I64
+    If ti = LOW_PTI_PU64 Then LowBrPtrLong = BRK_U64
+End Function
+
+' Type のメンバ（配列なら要素）の種類。ti は Type の番号
+Function LowBrField(ctx As *LowerCtx, e As Long, ByRef ti As Long) As Long
+    Dim off As Long, sz As Long, cnt As Long
+    LowBrField = BRK_NONE
+    If Not LowResolveMemberField(ctx, e, off, sz, cnt, ti) Then Exit Function
+    LowBrField = LowFieldNarrow(ti, sz)
+    If ti = -1 And sz = 4 Then LowBrField = BRK_L32
+    If ti = FIELDTY_DWORD Then LowBrField = BRK_U32
+    If ti = FIELDTY_SINGLE Then LowBrField = BRK_SGL
+    If ti = FIELDTY_DOUBLE Then LowBrField = BRK_DBL
+    If ti = FIELDTY_STRING Then LowBrField = BRK_STR
+    If LowPtrTagIs(ti) <> 0 Then LowBrField = BRK_PTR
+    If LowTiIsStruct(ctx, ti) <> 0 Then LowBrField = BRK_UDT
+End Function
+
+' 名前の変数の種類。isElem = 1 なら、その要素
+Function LowBrName(ctx As *LowerCtx, e As Long, isElem As Long, ByRef ti As Long) As Long
+    Dim v As LowVarInfo
+    LowBrName = BRK_NONE
+    If Not LowNodeVarV(ctx, e, VarPtr(v)) Then Exit Function
+    ti = v.ti
+    If isElem <> 0 Then LowBrName = LowBrElem(ctx, v.ty, v.ti) Else LowBrName = LowBrKind(ctx, v.ty, v.ti)
+End Function
+
+' 実引数 e（変数・メンバ・要素）の種類。ti は Type の番号
+Function LowBrArg(ctx As *LowerCtx, e As Long, ByRef ti As Long) As Long
+    Dim k As Long, l As Long
+    LowBrArg = BRK_NONE
+    k = LowNodeKind(ctx, e)
+    If k = AST_VAR Then LowBrArg = LowBrName(ctx, e, 0, ti)
+    If k = AST_CALL Then LowBrArg = LowBrName(ctx, e, 1, ti)
+    If k = AST_MEMBER Then LowBrArg = LowBrField(ctx, e, ti)
+    If k <> AST_INDEX Then Exit Function
+    l = LowNodeLeft(ctx, e)
+    If LowNodeKind(ctx, l) = AST_VAR Then LowBrArg = LowBrName(ctx, l, 1, ti)
+    If LowNodeKind(ctx, l) = AST_MEMBER Then LowBrArg = LowBrField(ctx, l, ti)
+    ' p.f[i] の f がポインタなら、指す先の型までは調べない
+    If LowNodeKind(ctx, l) = AST_MEMBER And LowBrArg = BRK_PTR Then LowBrArg = BRK_NONE
+End Function
+
+' 単独の Long / DWord の変数（64bit でも枠は 8 バイトなので、ポインタ幅で書かれても隣を壊さない）か、配列の全体か
+Function LowBrIsSlotVar(ctx As *LowerCtx, e As Long) As Long
+    Dim v As LowVarInfo
+    LowBrIsSlotVar = 0
+    If LowNodeKind(ctx, e) <> AST_VAR Then Exit Function
+    If Not LowNodeVarV(ctx, e, VarPtr(v)) Then Exit Function
+    If v.ty = TY_LONG Or LowIsArrTy(v.ty) Then LowBrIsSlotVar = 1
+End Function
+
+' ポインタの枠より小さい変数か（64bit で、枠の外まで書かれる）
+Function LowBrIsSmall(a As Long) As Long
+    LowBrIsSmall = 0
+    If a <= BRK_U32 Or a = BRK_SGL Or a = BRK_L32 Then LowBrIsSmall = 1
+    If TyIs32() <> 0 Then LowBrIsSmall = 0
+End Function
+
+' 仮引数がポインタか VoidPtr のとき。AB 4.24 は VoidPtr と *Type へは何でも渡せる
+Function LowBrCmpPtr(p As Long, a As Long) As Long
+    LowBrCmpPtr = BR_OK
+    If a = BRK_PTR Or a = BRK_PTRT Then Exit Function
+    If p = BRK_PTR Then LowBrCmpPtr = BR_ERR
+    If p = BRK_PTR And a = BRK_PTRW Then LowBrCmpPtr = BR_WARN
+    If p <> BRK_PTR And LowBrIsSmall(a) <> 0 Then LowBrCmpPtr = BR_WARN
+End Function
+
+' 仮引数の種類 p と実引数の種類 a（Type どうしは別に比べる）を比べて BR_*
+Function LowBrCmp(p As Long, a As Long) As Long
+    LowBrCmp = BR_OK
+    If p = BRK_NONE Or a = BRK_NONE Or p = a Then Exit Function
+    If a = BRK_L32 And (p = BRK_I32 Or p = BRK_U32) Then Exit Function
+    If p = BRK_L32 And (a = BRK_I32 Or a = BRK_U32) Then Exit Function
+    ' Int64 / QWord の仮引数へ 64bit でない変数を渡すのは LowByRefWideOk がエラーにする
+    If (p = BRK_I64 Or p = BRK_U64) And a <> BRK_I64 And a <> BRK_U64 Then Exit Function
+    LowBrCmp = BR_WARN
+    If p = BRK_I64 Or p = BRK_U64 Then Exit Function
+    If p = BRK_UDT Then Exit Function
+    If a = BRK_PTRW And (p = BRK_I32 Or p = BRK_U32) Then Exit Function
+    LowBrCmp = BR_ERR
+    If p = BRK_PTR Or p = BRK_PTRT Or p = BRK_PTRW Then LowBrCmp = LowBrCmpPtr(p, a)
+End Function
+
+' Type の仮引数 pti へ Type の変数 ati。同じか、pti を継承したクラスなら BR_OK
+Function LowBrCmpUdt(ctx As *LowerCtx, pti As Long, ati As Long) As Long
+    Dim t As *TypeTable
+    t = AccCtxTypes(ctx)
+    LowBrCmpUdt = BR_WARN
+    While ati >= 0
+        If ati = pti Then LowBrCmpUdt = BR_OK : Exit Function
+        ati = AccParent(ati)
+    Wend
+End Function
+
+' 仮引数 argIdx の型と印 pti。分からなければ -1
+Function LowBrParam(ctx As *LowerCtx, name As *Byte, argIdx As Long, isApi As Long, ByRef pti As Long) As Long
+    pti = -1
+    If isApi <> 0 Then LowBrParam = LowStrictDeclScan(ctx, name, argIdx, pti) Else LowBrParam = LowCallParamTy(ctx, name, argIdx, pti)
+End Function
+
+' fn の仮引数 argIdx が ByRef（byBits の印）なら、実引数の節 argNode の型を調べる
+Function LowByRefArgTyOk(ctx As *LowerCtx, argNode As Long, callIdx As Long, fn As *Byte, argIdx As Long, byBits As Long, isApi As Long) As boolean
+    Dim pty As Long, pti As Long
+    LowByRefArgTyOk = true
+    If argNode < 0 Or (byBits And LowArgBit(argIdx)) = 0 Then Exit Function
+    pty = LowBrParam(ctx, fn, argIdx, isApi, pti)
+    LowByRefArgTyOk = LowByRefTyOk(ctx, LowNodeLeft(ctx, argNode), callIdx, fn, pty, pti, isApi)
+End Function
+
+' ByRef の仮引数（型 pty・印 pti）へ実引数 e を渡せるか。渡せなければ呼び出し callIdx の行でエラーにして false
+Function LowByRefTyOk(ctx As *LowerCtx, e As Long, callIdx As Long, fn As *Byte, pty As Long, pti As Long, isApi As Long) As boolean
+    Dim p As Long, a As Long, ati As Long, r As Long
+    LowByRefTyOk = true
+    ' 印の無い TY_LONG の仮引数（BOOL など）は、元の型が分からない
+    If g_nameLoose <> 0 Or pty < 0 Or (pty = TY_LONG And pti = -1) Then Exit Function
+    ati = -1
+    p = LowBrKind(ctx, pty, pti)
+    a = LowBrArg(ctx, e, ati)
+    r = LowBrCmp(p, a)
+    If p = BRK_UDT And a = BRK_UDT Then r = LowBrCmpUdt(ctx, pti, ati)
+    ' DLL が書く大きさは分からないので、Declare の VoidPtr と *Type は調べない
+    If (p = BRK_PTRW Or p = BRK_PTRT) And (isApi <> 0 Or LowBrIsSlotVar(ctx, e) <> 0) Then r = BR_OK
+    If r <> BR_OK Then LowByRefTyOk = LowBrReport(ctx, callIdx, fn, r)
+End Function
+
+Function LowBrReport(ctx As *LowerCtx, callIdx As Long, fn As *Byte, r As Long) As boolean
+    LowBrReport = (r = BR_WARN)
+    If LowBrReport Then
+        LowerDiagWarn(ctx, callIdx, Tr1$(1197, "the variable's type differs from the ByRef parameter ('{0}')", LowSigShown(fn)))
+    Else
+        LowerDiagError(ctx, callIdx, Tr1$(1198, "type mismatch: the variable's type differs from the ByRef parameter ('{0}')", LowSigShown(fn)))
+    End If
+End Function
