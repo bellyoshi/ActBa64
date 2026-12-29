@@ -2,6 +2,7 @@
 
 ## 未リリース（v0.3.9 からの変更点）
 
+- 引数の無い `Function F()` の中の `F()` が、自分を呼ばずに戻り値の変数の値になっていたのを直しました。AB4.24 と同じく再帰します。戻り値の変数を読むときは、括弧を付けずに `F` と書いてください。
 - `src/actba64/x11gui`: 窓のプログラムを Linux（`-linux`）の X11 で動かすための部品を足しました。`samples/badon` が Linux で動きます。今は `samples/badon` で使う API だけに対応しています。
 - CI のブートストラップのコンパイラを v0.3.9 に上げました。
 - **互換性が変わります**: 名前の大文字と小文字を、AB4.24 と同じく区別するようにしました。定義と違う綴りで書いた関数・`Const`・`Declare`・メンバー・ライブラリの関数（`ABS(x)`、`LEFT$(s, 1)`、`Instr(...)` など）はエラーになります。定義の綴りに直してください。
@@ -16,10 +17,12 @@
   - `Function F(a)(b)` の 2 つ目の括弧の引数は、今までどおり省けます。N88-BASIC のソースと `-pAB2` も今までどおりです。
   - 仮引数のあるコンストラクタしかないクラスを `Dim c As C` と書くのもエラーです。`Dim c As C(0)` のように渡してください。
 
+
 ## v0.3.9（v0.3.8 からの変更点）
 
 WebAssembly の出力（`-wasm`）を足し、大きなプロジェクトをコンパイルできるようにし、`pdfium.dll` の同梱をやめる更新です。
 
+- `src/actba64/x11gui`: 窓のプログラムを Linux（`-linux`）の X11 で動かすための部品を足しました。`samples/badon` が Linux で動きます。今は `samples/badon` で使う API だけに対応しています。
 - `samples/viewerby2nd` に入れていた `pdfium.dll` の同梱をやめました。ビルドしたビューアーを動かすには、同じフォルダの `get_pdfium.ps1` を 1 回実行してください（決めた版をダウンロードし、SHA-256 を確かめて置きます）。無いと起動しません。以前同梱していた PDFium のライセンスは [licenses/pdfium](../licenses/pdfium/README.md) に置きました。
 - `samples/viewerby2nd` にランチャー（`launcher.abp`）を足しました。`viewerby2nd.exe` と `pdfium.dll` がそろっていれば、窓を出さずにビューアーを起動します。`pdfium.dll` が無いときだけ窓を出し、ボタンから `get_pdfium.ps1` でダウンロードして、置けたらそのまま起動します。引数で渡したファイルはビューアーで開きます。
 - DirectX11対応アプリケーションのひな形（`templates\directx\main.abp`）を書き直しました。`InitProc` / `QuitProc` / `InputActionProc` / `RenderProc` の名前と呼ばれる順は同じです。準備に失敗したときの終了コードは 1 になります（前は 0）。

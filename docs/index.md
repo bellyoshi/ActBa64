@@ -42,6 +42,7 @@ CallBack.wbpとMakeWindow.wbpをProjectEditorが書き換えます。これら�
 
 | 文書 | 内容 |
 |---|---|
+| [ai-cheatsheet.md](./ai-cheatsheet.md) | AI にプログラムを書かせるときに最初に読ませる 1 枚（ひな形、書きがちな誤りと正しい形、組み込み関数。例はすべてコンパイルして確認） |
 | [language.md](./language.md) | 言語仕様（ソース・構文・型・IEEE Double・ファイル I/O・標準ライブラリ、32/64 ターゲット） |
 | [PE+32.md](./PE+32.md) | PE32+（64bit）と PE32（32bit、`-actba32`）の出力 |
 | [string-gc.md](./string-gc.md) | String GC（ハイブリッドマーク掃き出しの設計・BSS レイアウト・セーフポイント） |
