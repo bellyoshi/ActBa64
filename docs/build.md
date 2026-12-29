@@ -198,7 +198,7 @@ python tools/ab4_check.py --rules           # 項目と根拠の一覧
 
 未確認（指摘しない）: `Class A : Inherits B` を 1 行に書く形。
 
-`rc.abp` は `#SOURCE` のほかのファイルを `#include` していないので、指摘が無くても AB4 ではそのままではビルドできない（チェックは `#SOURCE` をつないで読む）。
+`rc.pj` の `#SOURCE` にファイルを足すときは、`actba64.idx` と同じく `rc.idx` にも足す（忘れると `idx` の指摘が出る）。AB4.20 / 4.24 でビルドするときは `rc.abp` を渡す。
 
 ### コンパイル診断（複数エラー）
 
