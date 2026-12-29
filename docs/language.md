@@ -350,7 +350,7 @@ Dim h As COFF_HEADER
 - `Const name = expr`: 整数式（リテラル、先に書いた `Const`、加減乗、整数除算、`Mod`、`And` / `Or` / `Xor` / `Not`、`<<` / `>>`、`^`、`As` の幅マスク）か文字列リテラル。式に `Double` のリテラルか `Double` の `Const` があれば、AB 4.24 と同じく `Double` で計算して `Double` の定数にする（`Const DX_TWO_PHI = DX_PHI * 2.0`。`+` `-` `*` `/` `^` と単項の `-`。`\` と `Mod` は 0 へ切り捨ててから整数で割る。ビット演算とシフトは不可）。`(2.0 As Single)` や後ろの `As Single` は AB4 と同じく `Single` の精度へ丸める（`Const DX_PHI_F = 3.14159… As Single` は 3.14159274101257）。後ろの `As Byte` / `As Word` は下位を切り取る（`300 As Byte` は 44）。整数だけの式は整数のまま（`Const D = 7 / 2` は 3。AB4 も同じ）
 - `Const` の名前には、AB 4.24 と同じく `&` を書ける（`Const POF_TRNSALP&HA = &H00040000`。`&` の前後の空白は名前に入らない）。その名前を使えるのは、ほかの `Const` の式の中（`_` で続けた行も）だけ。ふつうの文の `a = AB&BA` は、AB 4.24 と同じく `&BA` を数として読むのでエラー
 - `Const name(仮引数) = expr`: 使うたびに仮引数へ実引数の式を埋め込んで展開する（64 個まで、入れ子 16 段まで）
-- `Dim` の `As` は省ける。スカラーも配列も `Double`（`#n88basic` は不要）
+- `Dim` の `As` は省ける。スカラーも配列も `Double`（`#n88basic` は不要）。AB 4.24 と同じく `"a" 型が指定されていません` の警告を出す（`Dim a, b As Long` の `a` も。`s$` と、N88-BASIC のソース・`-pAB2` では出さない）
 - 末尾 `$` は `String`（`Dim name$`、`Dim name$(n)`）。配列の添字は 0 始まり
 - `Dim name[n] = [式, ...] As *Byte` は要素が C 文字列ポインタの配列。`0` は NULL。`As` は初期化子の後。要素にも `&H3031 As BytePtr` のように `As` を付けられる
 - `Dim v = [式, ...] As T`（`T` は `Type`）は、値をメンバへ書いた順に入れる（AB 4.24 と同じ。`Dim v = [0, 2, -4] As D3DVECTOR`）。`Type` の配列は要素ごとに `[ ]` で書く（`Dim vs[1] = [[0, 1, 2], [3, 4, 5]] As D3DVECTOR`）。値はメンバの型（`Byte` / `Integer` / `Long` / `Int64` / `Single` / `Double` / ポインタ）へ変えて入れ、`BytePtr` のメンバには文字列リテラルも書ける。値の足りないメンバは 0（ローカルも）、多すぎるとエラー。`String` のメンバには書けない
@@ -660,7 +660,7 @@ AddressOf(手続き名)
 AddressOf(obj->Method)   ' obj のクラス（か継承元）のメソッド。obj.Method も可
 SizeOf(型名)
 SizeOf(*型名)            ' ポインタの幅（*Function も。64bit は 8、-actba32 は 4）
-Len(文字列 | UDT変数)     ' 文字列長 or 構造体サイズ
+Len(文字列 | UDT変数)     ' 文字列のバイト数 or 構造体サイズ
 Asc(s)
 Left$(s, n) / Right$(s, n) / Mid$(s, start[, len])
 Chr$(n) / Chr(n)
