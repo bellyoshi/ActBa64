@@ -350,7 +350,7 @@ Dim h As COFF_HEADER
 - `Const name = expr`: 整数式（リテラル、先に書いた `Const`、加減乗、整数除算、`Mod`、`And` / `Or` / `Xor` / `Not`、`<<` / `>>`、`^`、`As` の幅マスク）か文字列リテラル。式に `Double` のリテラルか `Double` の `Const` があれば、AB 4.24 と同じく `Double` で計算して `Double` の定数にする（`Const DX_TWO_PHI = DX_PHI * 2.0`。`+` `-` `*` `/` `^` と単項の `-`。`\` と `Mod` は 0 へ切り捨ててから整数で割る。ビット演算とシフトは不可）。`(2.0 As Single)` や後ろの `As Single` は AB4 と同じく `Single` の精度へ丸める（`Const DX_PHI_F = 3.14159… As Single` は 3.14159274101257）。後ろの `As Byte` / `As Word` は下位を切り取る（`300 As Byte` は 44）。整数だけの式は整数のまま（`Const D = 7 / 2` は 3。AB4 も同じ）
 - `Const` の名前には、AB 4.24 と同じく `&` を書ける（`Const POF_TRNSALP&HA = &H00040000`。`&` の前後の空白は名前に入らない）。その名前を使えるのは、ほかの `Const` の式の中（`_` で続けた行も）だけ。ふつうの文の `a = AB&BA` は、AB 4.24 と同じく `&BA` を数として読むのでエラー
 - `Const name(仮引数) = expr`: 使うたびに仮引数へ実引数の式を埋め込んで展開する（64 個まで、入れ子 16 段まで）
-- `Dim` の `As` は省ける。スカラーも配列も `Double`（`#n88basic` は不要）
+- `Dim` の `As` は省ける。スカラーも配列も `Double`（`#n88basic` は不要）。AB 4.24 と同じく `"a" 型が指定されていません` の警告を出す（`Dim a, b As Long` の `a` も。`s$` と、N88-BASIC のソース・`-pAB2` では出さない）
 - 末尾 `$` は `String`（`Dim name$`、`Dim name$(n)`）。配列の添字は 0 始まり
 - `Dim name[n] = [式, ...] As *Byte` は要素が C 文字列ポインタの配列。`0` は NULL。`As` は初期化子の後。要素にも `&H3031 As BytePtr` のように `As` を付けられる
 - `Dim v = [式, ...] As T`（`T` は `Type`）は、値をメンバへ書いた順に入れる（AB 4.24 と同じ。`Dim v = [0, 2, -4] As D3DVECTOR`）。`Type` の配列は要素ごとに `[ ]` で書く（`Dim vs[1] = [[0, 1, 2], [3, 4, 5]] As D3DVECTOR`）。値はメンバの型（`Byte` / `Integer` / `Long` / `Int64` / `Single` / `Double` / ポインタ）へ変えて入れ、`BytePtr` のメンバには文字列リテラルも書ける。値の足りないメンバは 0（ローカルも）、多すぎるとエラー。`String` のメンバには書けない
@@ -375,7 +375,7 @@ Sub Inc(ByRef x As Long)
 End Sub
 ```
 
-- `ByRef` 対応。呼び出し側の `ByVal` は無視してよい。構造体引数は `ByRef` 必須（`ByVal` と指定なしはエラー）。フィールド代入は呼び出し元に残る
+- `ByRef` 対応。渡す変数の型は仮引数と同じにする。整数の幅と符号・実数・文字列・ポインタが違えば、AB 3.10 / 4.24 と同じくエラー。別の `Type` の変数は、AB 4.24 ではエラーだが警告にとどめる（継承したクラスは警告なし）。N88-BASIC のソースと `-pAB2` では調べない。構造体引数は `ByRef` 必須（`ByVal` と指定なしはエラー）。フィールド代入は呼び出し元に残る
 - 戻り値は `Function名 = 式`
 - `Function F(a As Long)(ByRef e As Long) As Long` のように、同じ行で続く 2 つ目の括弧は省略できる引数。呼び出しで省いた引数は 0、`ByRef` なら `VarPtr(e)` が 0。1 つ目の括弧の引数は省けず、足りなければ AB 4.24 と同じく `"F" のパラメータ指定が間違っています` のエラー（`Declare`・メソッド・コンストラクタ・`Dim` した変数の関数ポインタも。N88-BASIC のソースと `-pAB2` では調べず、足りない分は 0）
 - 仮引数より多い実引数を渡すと、AB 4.24 と同じく `"F" のパラメータ指定が間違っています` のエラー。`Sub` / `Function`・`Declare`・メソッド・コンストラクタ・`Dim` した変数の関数ポインタを調べる。後ろに `...` のある宣言と、仮引数の数が分からない呼び出し（本体の無い `Virtual`、`Type` のメンバと仮引数の関数ポインタ、仮引数の無い関数ポインタ）は調べない
@@ -660,7 +660,7 @@ AddressOf(手続き名)
 AddressOf(obj->Method)   ' obj のクラス（か継承元）のメソッド。obj.Method も可
 SizeOf(型名)
 SizeOf(*型名)            ' ポインタの幅（*Function も。64bit は 8、-actba32 は 4）
-Len(文字列 | UDT変数)     ' 文字列長 or 構造体サイズ
+Len(文字列 | UDT変数)     ' 文字列のバイト数 or 構造体サイズ
 Asc(s)
 Left$(s, n) / Right$(s, n) / Mid$(s, start[, len])
 Chr$(n) / Chr(n)
@@ -739,6 +739,7 @@ SetByte(p, n) / SetWord(p, n) / SetDWord(p, n) / SetSingle(p, sng) / SetDouble(p
 - `RegisterClassEx` で作った窓は Unicode。無印の `DefWindowProc` / `DefFrameProc` / `DefMDIChildProc` は W 版。コモンコントロールの通知も W 版で来る。`-sjis` を付けると、AB4 と同じく登録も窓も A 版になり、通知も A 版で来る（[unicode-api.md](./unicode-api.md#sjis)）
 - `GetClassInfoEx` のクラス名とメニュー名は、次に呼ぶまで有効な UTF-8。クラス名がアトム、NULL、または問い合わせ用の変換バッファのときは、引いた名前の UTF-8 を返す
 - `ChooseFont` / `FindText` / `PrintDlg` / `PageSetupDlg` は A 版のまま。ダイアログが呼び出し側の ANSI バッファへ書き戻す
+- 文字単位で数えるときは `#include <kstr.sbp>` と書き、`KLen(s)` / `KLeft$(s, n)` / `KRight$(s, n)` / `KMid$(s, start[, n])` / `KInStr(start, s, 探す文字列)` を使う（位置は 1 から）。既定の UTF-8 でも `-sjis` でも `KLen("日本語")` は 3。1 文字は Unicode の符号位置 1 つ。`-pAB2` では `#include` なしで使える
 - `Len(s)` はその長さを返す（`lstrlen` ではない）。`Chr$(0)` は長さ 1
 - 末尾に WinAPI 用の NUL を付けるが、データ中の埋め込み NUL も有効
 - `StrPtr(s)` はデータ先頭（恒等）。`MakeStr(p)` は NUL 終端 `BytePtr` から長さ付き String を複製
@@ -1015,7 +1016,7 @@ pMouse->GetState(VarPtr(ms))                  ' DIMOUSESTATE の lX / lY（カ�
 - `#define 名前` はその名前を定義する（置換テキストは持たない）。無効な分岐の中では定義しない
 - `#ifdef` / `#ifndef` / `#else` / `#endif`。ネストできる（深さ 32）。`.abp` 単体、`.pj` の各ソース、`#include` のどれでも有効。指令行と無効な行は空行として残り、行番号はソースと一致する
 - 名前の比較は大小文字を無視する
-- 自動定義は **`_AB_VER4`** と **`_ACTBA64`**。64bit のときだけ **`_WIN64`**。**`_INT64`**（Int64 / QWord を 64bit として読むコンパイラ）は `-actba32` でも定義する。**`_DEBUG` は自動定義しない**。`-debug` を付けたときだけ定義する（AB4 のデバッグ実行で `#IFDEF _DEBUG` の部分が入るのに合わせるため。`-debug` はデバッグ情報 `.abdbg` も書く。[debugger.md](./debugger.md)）。**`_SJIS`** は `-sjis` を付けたときだけ定義する（内部の文字列が Shift_JIS、無印の API が A 版。[unicode-api.md](./unicode-api.md#sjis)）
+- 自動定義は **`_AB_VER4`** と **`_ACTBA64`**。64bit のときだけ **`_WIN64`**。**`_INT64`**（Int64 / QWord を 64bit として読むコンパイラ）は `-actba32` でも定義する。**`_DEBUG` は自動定義しない**。`-debug` を付けたときだけ定義する（AB4 のデバッグ実行で `#IFDEF _DEBUG` の部分が入るのに合わせるため。`-debug` はデバッグ情報 `.abdbg` も書く。[debugger.md](./debugger.md)）。**`_PAB2`** は `-pAB2` を付けたときだけ定義する。**`_SJIS`** は `-sjis` を付けたときだけ定義する（内部の文字列が Shift_JIS、無印の API が A 版。[unicode-api.md](./unicode-api.md#sjis)）
 
 ---
 
