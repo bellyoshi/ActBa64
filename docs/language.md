@@ -571,7 +571,7 @@ ExitProcess(式)
 | `If` / `ElseIf` / 単行 If | ○ |
 | `Select Case` | ○（式を求めるのは 1 回だけ。`Case` は上から順に比べる） |
 | `While` / `Wend` | ○ |
-| `For ... To ... [Step] Next` | ○（負の Step 可。`Next` の後ろは変数名・式・文字列リテラルも含め行末まで読み飛ばす。AB 4.20 と同じ） |
+| `For ... To ... [Step] Next` | ○（負の Step 可。`Next` の後ろは変数名・式・文字列リテラルも含め、`:` か行末まで読み飛ばす。AB 3.10 / 4.20 / 4.24 と同じ。`For i` を `Next k` で閉じると、ActBa64 だけの警告を出す） |
 | `Do ... Loop` | ○（`While` / `Until` を先頭または末尾に可） |
 | `With ... End With` | ○（ネスト可） |
 | `Exit Do` / `Exit While` / `Exit For` | ○ |
