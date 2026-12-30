@@ -4,7 +4,7 @@ AI に ActBa64 のプログラムを書かせるときに、最初に読ませ�
 
 `basic` の例はどれもそのままコンパイルでき、すぐ下の「出力」はその実行結果です。
 
-この版は v0.3.9 の次の版に合わせています。`AndAlso` / `OrElse`、`bool.sbp`、`kstr.sbp`、`-bounds`、`-stack` は v0.3.9 以前には無く、ActiveBasic 4 にもありません。AB4 でもコンパイルするソースでは使わないでください。
+この版は v0.4.0 に合わせています。`AndAlso` / `OrElse`、`bool.sbp`、`kstr.sbp`、`-bounds`、`-stack` は v0.3.9 以前には無く、ActiveBasic 4 にもありません。AB4 でもコンパイルするソースでは使わないでください。
 
 ## 1. ビルド
 
@@ -12,7 +12,7 @@ AI に ActBa64 のプログラムを書かせるときに、最初に読ませ�
 actba64 hello.abp -o hello.exe
 ```
 
-- 既定は 64bit の Windows exe。`-actba32` で 32bit、`-linux` で Linux の ELF、`-js` / `-wasm` で JavaScript（コンソールのプログラムだけ）
+- 既定は 64bit の Windows exe。`-actba32` で 32bit、`-linux` で Linux の ELF、`-mac`（Intel）/ `-mac-arm64`（Apple シリコン）で macOS の Mach-O（作りかけ）、`-js` / `-wasm` で JavaScript（コンソールのプログラムだけ）
 - `-bounds` を付けると、配列の添字を実行時に調べ、範囲の外ならファイルと行を示して止まる。**動きを確かめるときは付ける**
 - `-stack 16M` でスタックの大きさを変える（既定は 64bit が 8 MB、`-actba32` は 1 MB。Windows の exe だけ）
 - メインのソースは `.abp`、`#include "x.sbp"` で読むファイルは `.sbp`。文字コードは UTF-8
@@ -408,6 +408,6 @@ Application.Run(mainWnd)
 | ActiveBasic との違い | [different.md](./different.md) |
 | `TRUE` と比較など、つまずきやすい動き | [known.md](./known.md) |
 | 文字コードと API | [unicode-api.md](./unicode-api.md) |
-| コマンドのオプション、`-linux` / `-js` / `-wasm` | [build.md](./build.md) |
+| コマンドのオプション、`-linux` / `-mac` / `-js` / `-wasm` | [build.md](./build.md) |
 | N88-BASIC（行番号・`LINE`・`CIRCLE`） | [language.md §1.6](./language.md#16-n88basic-モード) |
 | 動く見本 | [src/actba64/samples](../src/actba64/samples) |

@@ -351,8 +351,14 @@ Linux の上で `release_build.sh` を動かすと、`release-linux/` に `actba
 - **API の代役**は `Include\linux` の `Lx_<API名>` をそのまま使う。その下の `Lx_Syscall` だけが `Include\mac\MacSys.abp` の BASIC の関数で、Linux の番号と引数を `libSystem` の関数に写す（macOS のシステムコールの番号は互換が保証されないため）
 - **取り込み**: Lib が `xxx.dylib` の Declare は動的リンクで呼ぶ（`/` の無い名前は `/usr/lib` の下）。踏み台は `LinuxThunk` と同じ。`.so` の Declare は未対応 API として扱う
 - **書き出し**（`MachoWriter` / `MachoLink`）: RVA は PE と同じで、`&H1_0000_0000` に置く。IAT のスロットは rebase、`.dylib` の関数は bind で dyld が埋める。入口は `LC_MAIN`（`MacStub`）
-- 窓（`Forms` と N88 の画面）は未対応。N88 は端末で動く（`INKEY$` / `INPUT$` の端末のモードは `MacSysIoctl` が Linux の `termios` の形に写す）
-- **テスト**: `build_test_mac.ps1` が `test\linux`・`test\mac` と共通の `test\*.abp` を `-mac` で作り（窓を使うもの、Windows だけの API を呼ぶもの、`-sjis` は除く）、mac の上で `run_test_mac.sh` が動かす。`run_pty.py` は端末の中で動かしてキー入力を確かめる。`-Arch arm64` で `-mac-arm64` のものを作る（mac の 2 つの `.sh` には 2 番目の引数に `arm64`）。CI の mac は署名が壊れていても動いてしまうので、署名は `codesign --verify --strict` で確かめる。`mac-port` ブランチに push すると GitHub Actions（`mac.yml`）が両方を回す
+- **窓**: `Forms`・N88 の画面・`x11gui`（badon）が開く。どれも Linux では X11・FreeType・fontconfig を呼ぶので、使っている関数だけを `Lx_XOpenDisplay` のような名前で `Include\mac` に作り、Cocoa と CoreText で動かす。上の層は Linux と同じコード
+  - `MxLib.sbp`（宣言）・`MxDraw.abp`（画素に描く）・`MxFont.abp`（文字。ヒラギノ角ゴ、N88 は Menlo）・`MxWin.abp`（`NSWindow`。画素を `CALayer` の `contents` にする）・`MxEvent.abp`（`NSEvent` を `XEvent` に）
+  - `Declare` の `Lib` に `"AppKit.framework"` と書くと `/System/Library/Frameworks` のものを取り込む。`libc.so.6` / `libm.so.6` は `libSystem` に読み替える。ほかの `.so` の関数は `Lx_<関数名>` があればそれを呼ぶ
+  - Cmd は Ctrl と同じに見せる。Cmd+Q と Cmd+W は閉じるボタンと同じ
+  - 画面の無い所（ssh など）と、環境変数 `DISPLAY` が空のとき（`DISPLAY= ./prog`）は窓を開かない。N88 は端末で動く
+  - 無いもの: 日本語の入力（IME）、クリップボード、Retina の細かさの文字（点をそのまま拡大する）、`.app` の形
+- N88 の端末版（`INKEY$` / `INPUT$` の端末のモードは `MacSysIoctl` が Linux の `termios` の形に写す）
+- **テスト**: `build_test_mac.ps1` が `test\linux`・`test\mac` と共通の `test\*.abp` を `-mac` で作り（Windows の窓を使うもの、Windows だけの API を呼ぶもの、`-sjis` は除く）、mac の上で `run_test_mac.sh` が動かす。`run_pty.py` は端末の中で動かしてキー入力を確かめる。`-Arch arm64` で `-mac-arm64` のものを作る（mac の 2 つの `.sh` には 2 番目の引数に `arm64`）。CI の mac は署名が壊れていても動いてしまうので、署名は `codesign --verify --strict` で確かめる。窓を開くテストは `run_gui_mac.sh` が動かし、サンプルの画面も撮る（Actions の成果物 `gui_shots_*`）。名前が `mac-` で始まるブランチに push すると GitHub Actions（`mac.yml`）が全部を回す
 - **セルフホスト**: `actba64.pj` と `src\rc\rc.pj` を `-mac` で作れば、mac で動くコンパイラーと rc になる（隣に `Include` を置く）。`build_selfhost_mac.ps1` が Windows でそれと比べる相手を作り、mac の `run_selfhost_mac.sh` が、mac の上で出したもの（`-mac` の自分自身・rc・Windows の PE・Linux の ELF）が Windows で出したものとバイト単位で同じことを確かめる
 - mac 版のコンパイラーが出したファイルには実行の印が付く（`LxMakeExec`）
 

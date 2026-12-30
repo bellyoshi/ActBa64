@@ -1,0 +1,317 @@
+' MxFont - 文字。CoreText で描いた字を、FreeType の構造体の形（x86-64 の並び）で見せる
+' フォントの「ファイル名」は PostScript 名（"mac:HiraginoSans-W3" など）。Linux のパスが来たらヒラギノ角ゴを使う。
+
+' FT_FaceRec の代わり（256 バイト）。+24 style_flags、+136 units_per_EM、+138 ascender、+140 descender、
+' +142 height、+152 glyph、+160 size。その後ろは自分用: +200 CTFont、+208 名前、+216 字の大きさ（1/64 画素）
+Const MX_FACE_SIZE = 256
+Const MX_EM = 1000
+
+Function Lx_FT_Init_FreeType(ByVal out As VoidPtr) As Long
+    LxSetQ(out, 0, 1)
+    Lx_FT_Init_FreeType = 0
+End Function
+
+' "mac:" で始まれば 1
+Function MxIsMacName(p As *Byte) As Long
+    MxIsMacName = 0
+    If p[0] <> &H6D Then Exit Function
+    If p[1] <> &H61 Or p[2] <> &H63 Then Exit Function
+    If p[3] = &H3A Then MxIsMacName = 1
+End Function
+
+Function Lx_FT_New_Face(ByVal lib As VoidPtr, ByVal path As *Byte, ByVal index As VoidPtr, ByVal out As VoidPtr) As Long
+    Dim f As VoidPtr, s As String
+    Lx_FT_New_Face = 1
+    s = "HiraginoSans-W3"
+    If path <> 0 Then
+        If MxIsMacName(path) <> 0 Then s = MakeStr(VarPtr(path[4]))
+    End If
+    f = calloc(MX_FACE_SIZE)
+    If f = 0 Then Exit Function
+    LxSetQ(f, 152, calloc(MX_FACE_SIZE))
+    LxSetQ(f, 160, calloc(MX_FACE_SIZE))
+    LxSetQ(f, 208, MxDup(StrPtr(s)))
+    MxSetS(f, 136, MX_EM)
+    If InStr(1, s, "-W6") > 0 Then MxSetL(f, 24, 2)
+    LxSetQ(out, 0, f)
+    Lx_FT_New_Face = Lx_FT_Set_Char_Size(f, 1024, 1024, 0, 0)
+End Function
+
+' 大きさ size（画素）、横だけ scale 倍の CTFont
+Function MxFontNew(name As *Byte, size As Double, scale As Double) As VoidPtr
+    Dim m(5) As Double, pool As VoidPtr
+    m(0) = scale
+    m(1) = 0
+    m(2) = 0
+    m(3) = 1
+    m(4) = 0
+    m(5) = 0
+    pool = MxPoolPush()
+    MxFontNew = MxCtFont(MxStr(name), size, VarPtr(m(0)))
+    MxPoolPop(pool)
+End Function
+
+' w, h は 1/64 画素。解像度は見ない
+Function Lx_FT_Set_Char_Size(ByVal f As VoidPtr, ByVal w As VoidPtr, ByVal h As VoidPtr, ByVal dx As Long, ByVal dy As Long) As Long
+    Dim ww As Long, hh As Long, size As Double, scale As Double
+    Lx_FT_Set_Char_Size = 1
+    ww = w As Long
+    hh = h As Long
+    If hh <= 0 Then hh = ww
+    If ww <= 0 Then ww = hh
+    If hh <= 0 Then Exit Function
+    size = hh
+    scale = ww
+    scale = scale / size
+    size = size / 64
+    If LxGetQ(f, 200) <> 0 Then MxCFRelease(LxGetQ(f, 200))
+    LxSetQ(f, 200, MxFontNew(LxGetQ(f, 208), size, scale))
+    If LxGetQ(f, 200) = 0 Then Exit Function
+    MxSetL(f, 216, hh)
+    MxMetrics(f, size)
+    Lx_FT_Set_Char_Size = 0
+End Function
+
+' 寸法。1 行の高さは字の大きさの 1.2 倍より詰めない（ヒラギノは上下の合計がちょうど 1.0）
+Sub MxMetrics(f As VoidPtr, size As Double)
+    Dim asc As Long, desc As Long, high As Long, px As Double
+    asc = (MxCtAscent(LxGetQ(f, 200)) * MX_EM / size) As Long
+    desc = (MxCtDescent(LxGetQ(f, 200)) * MX_EM / size) As Long
+    high = asc + desc
+    If high < 1200 Then
+        asc = asc + (1200 - high) \ 2
+        high = 1200
+    End If
+    MxSetS(f, 138, asc)
+    MxSetS(f, 140, -desc)
+    MxSetS(f, 142, high)
+    px = size * high * 64 / MX_EM
+    LxSetQ(LxGetQ(f, 160), 64, px As Long)
+End Sub
+
+Function Lx_FT_Set_Pixel_Sizes(ByVal f As VoidPtr, ByVal w As Long, ByVal h As Long) As Long
+    Lx_FT_Set_Pixel_Sizes = Lx_FT_Set_Char_Size(f, w * 64, h * 64, 0, 0)
+End Function
+
+' ---- 字 ----
+
+Dim g_mxChars(1) As Word        ' UTF-16（1 つか 2 つ）
+Dim g_mxGlyph(1) As Word
+
+' 字の番号を g_mxChars へ。戻り値は数
+Function MxSetChars(cp As Long) As Long
+    MxSetChars = 1
+    If cp < &H10000 Then
+        g_mxChars(0) = cp As Word
+        Exit Function
+    End If
+    g_mxChars(0) = (&HD800 + ((cp - &H10000) >> 10)) As Word
+    g_mxChars(1) = (&HDC00 + ((cp - &H10000) And &H3FF)) As Word
+    MxSetChars = 2
+End Function
+
+' font にある字なら 1（字の形の番号は g_mxGlyph(0)）
+Function MxHasGlyph(font As VoidPtr, n As Long) As Long
+    MxHasGlyph = 0
+    g_mxGlyph(0) = 0
+    If (MxCtGlyphs(font, VarPtr(g_mxChars(0)), VarPtr(g_mxGlyph(0)), n) And 255) <> 0 Then MxHasGlyph = 1
+End Function
+
+Function Lx_FT_Get_Char_Index(ByVal f As VoidPtr, ByVal code As VoidPtr) As Long
+    Lx_FT_Get_Char_Index = 0
+    If MxHasGlyph(LxGetQ(f, 200), MxSetChars(code As Long)) <> 0 Then Lx_FT_Get_Char_Index = g_mxGlyph(0)
+End Function
+
+' その字のあるフォントを OS に選ばせる（MxCFRelease する）。無ければ 0
+Function MxFallback(font As VoidPtr, n As Long) As VoidPtr
+    Dim pool As VoidPtr, s As VoidPtr, r As VoidPtr
+    pool = MxPoolPush()
+    s = MxSend(MxCls("NSString"), MxSel("stringWithCharacters:length:"), VarPtr(g_mxChars(0)), n, 0, 0)
+    r = MxCtFontFor(font, s, 0, n)
+    MxPoolPop(pool)
+    MxFallback = r
+    If r = 0 Then Exit Function
+    If MxHasGlyph(r, n) <> 0 Then Exit Function
+    MxCFRelease(r)
+    MxFallback = 0
+End Function
+
+' いつも灰色の濃さで描く（flags は見ない）。無い字は、ほかのフォントから借りる
+Function Lx_FT_Load_Char(ByVal f As VoidPtr, ByVal code As VoidPtr, ByVal flags As Long) As Long
+    Dim font As VoidPtr, other As VoidPtr, n As Long
+    Lx_FT_Load_Char = 1
+    font = LxGetQ(f, 200)
+    If font = 0 Then Exit Function
+    n = MxSetChars(code As Long)
+    other = 0
+    If MxHasGlyph(font, n) = 0 Then other = MxFallback(font, n)
+    If other <> 0 Then
+        MxLoad(LxGetQ(f, 152), other, MxL(f, 216))
+        MxCFRelease(other)
+    Else
+        MxLoad(LxGetQ(f, 152), font, MxL(f, 216))
+    End If
+    Lx_FT_Load_Char = 0
+End Function
+
+' FT_GlyphSlotRec: linearHoriAdvance +112（1/65536）、advance.x +128（1/64）、rows +152、width +156、pitch +160、
+' buffer +168、pixel_mode +178、left +192、top +196。+200 は描いた所（次の字で free する）
+Sub MxLoad(g As VoidPtr, font As VoidPtr, size64 As Long)
+    Dim adv As Double, pad As Long, w As Long, h As Long, px As Long, buf As VoidPtr
+    adv = MxCtAdvance(font, 0, VarPtr(g_mxGlyph(0)), 0, 1)
+    LxSetQ(g, 112, (adv * 65536) As Long)
+    LxSetQ(g, 128, (MxFloor(adv + 0.5) As Long) * 64)
+    MxSetL(g, 152, 0)
+    MxSetL(g, 156, 0)
+    MxSetS(g, 178, 2)
+    LxSetQ(g, 168, 0)
+    If LxGetQ(g, 200) <> 0 Then free(LxGetQ(g, 200))
+    px = (size64 + 63) \ 64
+    pad = px \ 2 + 2
+    w = (MxFloor(adv) As Long) + 1 + pad * 2
+    h = px + pad * 2
+    buf = calloc(w * h)
+    LxSetQ(g, 200, buf)
+    If buf = 0 Then Exit Sub
+    MxRender(font, buf, w, h, pad)
+    MxCrop(g, buf, w, h, pad)
+End Sub
+
+' 左から pad、下から pad の所を基線の始まりにして描く
+Sub MxRender(font As VoidPtr, buf As VoidPtr, w As Long, h As Long, pad As Long)
+    Dim ctx As VoidPtr, pos(1) As Double
+    ctx = MxCtxNew(buf, w, h, 8, w, 0, 7)       ' kCGImageAlphaOnly
+    If ctx = 0 Then Exit Sub
+    MxCtxSmooth(ctx, 0)
+    pos(0) = pad
+    pos(1) = pad
+    MxCtDraw(font, VarPtr(g_mxGlyph(0)), VarPtr(pos(0)), 1, ctx)
+    MxCtxFree(ctx)
+End Sub
+
+' 墨のある所だけを bitmap にする
+Sub MxCrop(g As VoidPtr, buf As *Byte, w As Long, h As Long, pad As Long)
+    Dim x As Long, y As Long, l As Long, r As Long, t As Long, b As Long
+    l = w
+    r = -1
+    t = h
+    b = -1
+    For y = 0 To h - 1
+        For x = 0 To w - 1
+            If buf[y * w + x] <> 0 Then
+                If x < l Then l = x
+                If x > r Then r = x
+                If y < t Then t = y
+                b = y
+            End If
+        Next
+    Next
+    If r < 0 Then Exit Sub
+    MxSetL(g, 152, b - t + 1)
+    MxSetL(g, 156, r - l + 1)
+    MxSetL(g, 160, w)
+    LxSetQ(g, 168, MxAt(buf, t * w + l))
+    MxSetL(g, 192, l - pad)
+    MxSetL(g, 196, h - pad - t)
+End Sub
+
+' もう描いてある
+Function Lx_FT_Render_Glyph(ByVal slot As VoidPtr, ByVal mode As Long) As Long
+    Lx_FT_Render_Glyph = 0
+End Function
+
+' 太字は太い字体（W6）を選ぶので、輪郭は太らせない
+Sub Lx_FT_GlyphSlot_Embolden(ByVal slot As VoidPtr)
+End Sub
+
+' ---- fontconfig: 日本語のゴシックはヒラギノ角ゴ。太字かどうかだけを見る ----
+
+Function Lx_FcNameParse(ByVal name As *Byte) As VoidPtr
+    Dim s As String
+    s = "mac:HiraginoSans-W3"
+    If InStr(1, MakeStr(name), ":bold") > 0 Then s = "mac:HiraginoSans-W6"
+    Lx_FcNameParse = MxDup(StrPtr(s))
+End Function
+
+Function Lx_FcConfigSubstitute(ByVal cfg As VoidPtr, ByVal pat As VoidPtr, ByVal kind As Long) As Long
+    Lx_FcConfigSubstitute = 1
+End Function
+
+Sub Lx_FcDefaultSubstitute(ByVal pat As VoidPtr)
+End Sub
+
+Function Lx_FcFontMatch(ByVal cfg As VoidPtr, ByVal pat As VoidPtr, ByVal result As VoidPtr) As VoidPtr
+    Lx_FcFontMatch = MxDup(pat)
+End Function
+
+Function Lx_FcPatternGetString(ByVal pat As VoidPtr, ByVal obj As VoidPtr, ByVal n As Long, ByVal out As VoidPtr) As Long
+    LxSetQ(out, 0, pat)
+    Lx_FcPatternGetString = 0
+End Function
+
+Function Lx_FcPatternGetInteger(ByVal pat As VoidPtr, ByVal obj As VoidPtr, ByVal n As Long, ByVal out As VoidPtr) As Long
+    MxSetL(out, 0, 0)
+    Lx_FcPatternGetInteger = 0
+End Function
+
+Sub Lx_FcPatternDestroy(ByVal pat As VoidPtr)
+    If pat <> 0 Then free(pat)
+End Sub
+
+' ---- X のコアフォント（N88BASIC の文字）。名前は見ず、8x16 の枠に入る Menlo を使う ----
+' XFontStruct: fid +8、max_bounds.width +72（short）、ascent +88、descent +92
+
+Function Lx_XLoadQueryFont(ByVal d As VoidPtr, ByVal name As VoidPtr) As VoidPtr
+    Dim fs As VoidPtr, face As VoidPtr, s As String
+    Lx_XLoadQueryFont = 0
+    s = "mac:Menlo-Regular"
+    face = 0
+    If Lx_FT_New_Face(0, StrPtr(s), 0, VarPtr(face)) <> 0 Then Exit Function
+    Lx_FT_Set_Pixel_Sizes(face, 0, 13)
+    fs = calloc(128)
+    If fs = 0 Then Exit Function
+    LxSetQ(fs, 8, face)
+    MxSetL(fs, 72, 8)
+    MxSetL(fs, 88, 12)
+    MxSetL(fs, 92, 4)
+    Lx_XLoadQueryFont = fs
+End Function
+
+Function Lx_XSetFont(ByVal d As VoidPtr, ByVal gc As *MxGc, ByVal font As VoidPtr) As Long
+    gc->font = font
+    Lx_XSetFont = 1
+End Function
+
+' ASCII。1 文字 8 画素
+Function Lx_XDrawString(ByVal d As VoidPtr, ByVal dr As *MxSurf, ByVal gc As *MxGc, ByVal x As Long, ByVal y As Long, ByVal s As *Byte, ByVal n As Long) As Long
+    Dim i As Long
+    Lx_XDrawString = 1
+    If gc->font = 0 Then Exit Function
+    For i = 0 To n - 1
+        If Lx_FT_Load_Char(gc->font, s[i], 4) = 0 Then MxBlit(dr, LxGetQ(gc->font, 152), x + i * 8, y, gc->fg)
+    Next
+End Function
+
+' 字の絵 g を基線の点 (x, y) に色 c で重ねる
+Sub MxBlit(s As *MxSurf, g As VoidPtr, x As Long, y As Long, c As DWord)
+    Dim i As Long, j As Long, gx As Long, gy As Long, a As *Byte, p As *DWord
+    gx = x + MxL(g, 192)
+    For j = 0 To MxL(g, 152) - 1
+        gy = y - MxL(g, 196) + j
+        If gy >= 0 And gy < s->h Then
+            a = MxAt(LxGetQ(g, 168), j * MxL(g, 160)) As *Byte
+            p = MxRow(s, gy)
+            For i = 0 To MxL(g, 156) - 1
+                If a[i] <> 0 And gx + i >= 0 And gx + i < s->w Then p[gx + i] = MxMix(p[gx + i], c, a[i])
+            Next
+        End If
+    Next
+End Sub
+
+Function MxMix(d As DWord, c As DWord, a As Long) As DWord
+    Dim k As DWord, rb As DWord, g As DWord
+    k = a + (a >> 7)
+    rb = ((d And &HFF00FF) * (256 - k) + (c And &HFF00FF) * k) >> 8
+    g = ((d And &HFF00) * (256 - k) + (c And &HFF00) * k) >> 8
+    MxMix = (rb And &HFF00FF) Or (g And &HFF00)
+End Function

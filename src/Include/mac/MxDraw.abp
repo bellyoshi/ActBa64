@@ -1,0 +1,324 @@
+' MxDraw - X11 の描く先（窓と Pixmap）・GC・XImage の代わり。画素は 1 行目が上の &H00RRGGBB
+' 線の太さは X と同じ規則（中心線の両側へ半分ずつ。画素の中心が入れば塗る）
+
+Type MxSurf
+    w As Long
+    h As Long
+    buf As VoidPtr
+    ns As VoidPtr           ' 窓なら NSWindow、Pixmap なら 0
+    view As VoidPtr
+    layer As VoidPtr
+    mask As Long            ' XSelectInput
+    back As DWord           ' 背景の色
+    backPm As VoidPtr       ' 背景の Pixmap（MxSurf）
+    x As Long
+    y As Long
+    hint As Long            ' XSizeHints の flags
+    fixed As Long           ' 1 = 大きさを変えられない
+    mapped As Long
+    parent As VoidPtr       ' XSetTransientForHint の NSWindow
+    nxt As VoidPtr          ' 次の窓
+End Type
+
+Type MxGc
+    fg As DWord
+    op As Long              ' 3 = 写す、6 = XOR
+    lw As Long
+    font As VoidPtr
+End Type
+
+' 画素の場所を作り直して色 c で塗る。戻り値 0 はメモリ不足（前のまま）
+Function MxSurfSize(s As *MxSurf, w As Long, h As Long, c As DWord) As Long
+    Dim p As VoidPtr
+    MxSurfSize = 0
+    If w < 1 Or h < 1 Or w > 16384 Or h > 16384 Then Exit Function
+    p = malloc(w * h * 4)
+    If p = 0 Then Exit Function
+    If s->buf <> 0 Then free(s->buf)
+    s->buf = p
+    s->w = w
+    s->h = h
+    MxFill(p, c, w * h)
+    MxSurfSize = 1
+End Function
+
+Function MxSurfNew(w As Long, h As Long, c As DWord) As *MxSurf
+    Dim s As *MxSurf
+    MxSurfNew = 0
+    s = calloc(SizeOf(MxSurf))
+    If s = 0 Then Exit Function
+    If MxSurfSize(s, w, h, c) = 0 Then
+        free(s)
+        Exit Function
+    End If
+    MxSurfNew = s
+End Function
+
+Function MxRow(s As *MxSurf, y As Long) As *DWord
+    MxRow = MxAt(s->buf, y * s->w * 4) As *DWord
+End Function
+
+' ---- 点と四角 ----
+
+Sub MxDot(s As *MxSurf, g As *MxGc, x As Long, y As Long)
+    Dim p As *DWord
+    If x < 0 Or y < 0 Or x >= s->w Or y >= s->h Then Exit Sub
+    p = MxRow(s, y)
+    If g->op = 6 Then p[x] = (p[x] Xor g->fg) And &HFFFFFF Else p[x] = g->fg
+End Sub
+
+' l <= x < r、t <= y < b
+Sub MxBox(s As *MxSurf, g As *MxGc, ByVal l As Long, ByVal t As Long, ByVal r As Long, ByVal b As Long)
+    Dim y As Long
+    l = MxMax(l, 0)
+    r = MxMin(r, s->w)
+    t = MxMax(t, 0)
+    b = MxMin(b, s->h)
+    If l >= r Then Exit Sub
+    For y = t To b - 1
+        MxSpan(s, g, l, r, y)
+    Next
+End Sub
+
+Sub MxSpan(s As *MxSurf, g As *MxGc, l As Long, r As Long, y As Long)
+    Dim x As Long
+    If g->op <> 6 Then
+        MxFill(MxAt(MxRow(s, y), l * 4), g->fg, r - l)
+        Exit Sub
+    End If
+    For x = l To r - 1
+        MxDot(s, g, x, y)
+    Next
+End Sub
+
+Function Lx_XFillRectangle(ByVal d As VoidPtr, ByVal dr As *MxSurf, ByVal gc As *MxGc, ByVal x As Long, ByVal y As Long, ByVal w As Long, ByVal h As Long) As Long
+    MxBox(dr, gc, x, y, x + w, y + h)
+    Lx_XFillRectangle = 1
+End Function
+
+' 枠。太さ lw の 4 本（角は重ねない。XOR でも 2 度塗らない）
+Function Lx_XDrawRectangle(ByVal d As VoidPtr, ByVal dr As *MxSurf, ByVal gc As *MxGc, ByVal x As Long, ByVal y As Long, ByVal w As Long, ByVal h As Long) As Long
+    Dim n As Long, l As Long, t As Long, r As Long, b As Long
+    n = MxMax(gc->lw, 1)
+    l = x - n \ 2
+    t = y - n \ 2
+    r = x + w - n \ 2
+    b = y + h - n \ 2
+    MxBox(dr, gc, l, t, r + n, t + n)
+    MxBox(dr, gc, l, b, r + n, b + n)
+    MxBox(dr, gc, l, t + n, l + n, b)
+    MxBox(dr, gc, r, t + n, r + n, b)
+    Lx_XDrawRectangle = 1
+End Function
+
+Function Lx_XDrawPoint(ByVal d As VoidPtr, ByVal dr As *MxSurf, ByVal gc As *MxGc, ByVal x As Long, ByVal y As Long) As Long
+    MxDot(dr, gc, x, y)
+    Lx_XDrawPoint = 1
+End Function
+
+' ---- 線 ----
+
+' 太さ 1（ブレゼンハム）
+Sub MxThin(s As *MxSurf, g As *MxGc, ByVal x As Long, ByVal y As Long, x2 As Long, y2 As Long)
+    Dim dx As Long, dy As Long, sx As Long, sy As Long, e As Long, e2 As Long
+    dx = Abs(x2 - x)
+    dy = Abs(y2 - y)
+    sx = 1
+    If x2 < x Then sx = -1
+    sy = 1
+    If y2 < y Then sy = -1
+    e = dx - dy
+    Do
+        MxDot(s, g, x, y)
+        If x = x2 And y = y2 Then Exit Do
+        e2 = e * 2
+        If e2 > -dy Then e = e - dy : x = x + sx
+        If e2 < dx Then e = e + dx : y = y + sy
+    Loop
+End Sub
+
+' 太い線の、長い向きの位置 k の 1 列。(ux, uy) は向き、a / b は長い向き / 短い向きの始点
+' swap = 1 なら縦に長い線。端は切り落とし（CapButt）
+Sub MxThickAt(s As *MxSurf, g As *MxGc, k As Long, a As Double, b As Double, ua As Double, ub As Double, leng As Double, swap As Long)
+    Dim c As Double, e As Double, t As Double, j As Long, j1 As Long, j2 As Long, half As Double
+    half = g->lw
+    half = half / 2
+    c = b + (k + 0.5 - a) * ub / ua
+    e = half / Abs(ua)
+    j1 = MxFloor(c - e + 0.5) As Long
+    j2 = MxFloor(c + e - 0.5000001) As Long
+    For j = j1 To j2
+        t = (k + 0.5 - a) * ua + (j + 0.5 - b) * ub
+        If t >= 0 And t < leng Then
+            If swap = 0 Then MxDot(s, g, k, j) Else MxDot(s, g, j, k)
+        End If
+    Next
+End Sub
+
+Sub MxThick(s As *MxSurf, g As *MxGc, a1 As Double, b1 As Double, a2 As Double, b2 As Double, swap As Long)
+    Dim leng As Double, k As Long, k1 As Long, k2 As Long, n As Long
+    leng = MxSqrt((a2 - a1) * (a2 - a1) + (b2 - b1) * (b2 - b1))
+    n = g->lw
+    k1 = a1 As Long
+    k2 = a2 As Long
+    If k1 > k2 Then
+        k1 = a2 As Long
+        k2 = a1 As Long
+    End If
+    For k = k1 - n To k2 + n
+        MxThickAt(s, g, k, a1, b1, (a2 - a1) / leng, (b2 - b1) / leng, leng, swap)
+    Next
+End Sub
+
+Function Lx_XDrawLine(ByVal d As VoidPtr, ByVal dr As *MxSurf, ByVal gc As *MxGc, ByVal x1 As Long, ByVal y1 As Long, ByVal x2 As Long, ByVal y2 As Long) As Long
+    Lx_XDrawLine = 1
+    If gc->lw <= 1 Or (x1 = x2 And y1 = y2) Then
+        MxThin(dr, gc, x1, y1, x2, y2)
+    ElseIf Abs(x2 - x1) >= Abs(y2 - y1) Then
+        MxThick(dr, gc, x1, y1, x2, y2, 0)
+    Else
+        MxThick(dr, gc, y1, x1, y2, x2, 1)
+    End If
+End Function
+
+' ---- 円と弧（角度は 1/64 度、3 時から反時計回り） ----
+
+' 弧の上の点に、太さ lw の四角を押していく
+Function Lx_XDrawArc(ByVal d As VoidPtr, ByVal dr As *MxSurf, ByVal gc As *MxGc, ByVal x As Long, ByVal y As Long, ByVal w As Long, ByVal h As Long, ByVal a1 As Long, ByVal a2 As Long) As Long
+    Dim rx As Double, ry As Double, a As Double, da As Double, i As Long, n As Long, k As Long, px As Long, py As Long
+    Lx_XDrawArc = 1
+    rx = w / 2
+    ry = h / 2
+    n = MxMax(8, Abs(a2) \ 64 * MxMax(w, h) \ 50 + 8)
+    da = a2 * MX_PI / 11520 / n
+    a = a1 * MX_PI / 11520
+    k = MxMax(gc->lw, 1)
+    For i = 0 To n
+        px = MxFloor(x + rx + rx * MxCos(a + da * i) + 0.5) As Long
+        py = MxFloor(y + ry - ry * MxSin(a + da * i) + 0.5) As Long
+        MxBox(dr, gc, px - k \ 2, py - k \ 2, px - k \ 2 + k, py - k \ 2 + k)
+    Next
+End Function
+
+' 点の向き（X の角度。0〜23039）が a1 から a2 の中か。dx, dy は半径で割ったもの
+Function MxInArc(dx As Double, dy As Double, a1 As Long, a2 As Long) As Long
+    Dim a As Long
+    a = (MxAtan2(-dy, dx) * 11520 / MX_PI) As Long
+    a = a - a1
+    While a < 0
+        a = a + 23040
+    Wend
+    MxInArc = 0
+    If a Mod 23040 <= a2 Then MxInArc = 1
+End Function
+
+' 扇形（ArcPieSlice）。a2 は 0 以上
+Function Lx_XFillArc(ByVal d As VoidPtr, ByVal dr As *MxSurf, ByVal gc As *MxGc, ByVal x As Long, ByVal y As Long, ByVal w As Long, ByVal h As Long, ByVal a1 As Long, ByVal a2 As Long) As Long
+    Dim i As Long, j As Long, dx As Double, dy As Double, rx As Double, ry As Double
+    Lx_XFillArc = 1
+    If w <= 0 Or h <= 0 Then Exit Function
+    rx = w / 2
+    ry = h / 2
+    For j = 0 To h - 1
+        dy = (j + 0.5 - ry) / ry
+        For i = 0 To w - 1
+            dx = (i + 0.5 - rx) / rx
+            If dx * dx + dy * dy <= 1 Then
+                If a2 >= 23040 Then
+                    MxDot(dr, gc, x + i, y + j)
+                ElseIf MxInArc(dx, dy, a1, a2) <> 0 Then
+                    MxDot(dr, gc, x + i, y + j)
+                End If
+            End If
+        Next
+    Next
+End Function
+
+' ---- GC ----
+
+Function Lx_XCreateGC(ByVal d As VoidPtr, ByVal dr As VoidPtr, ByVal mask As VoidPtr, ByVal values As VoidPtr) As VoidPtr
+    Dim g As *MxGc
+    g = calloc(SizeOf(MxGc))
+    If g <> 0 Then g->op = 3
+    Lx_XCreateGC = g
+End Function
+
+Dim g_mxGc As VoidPtr
+
+Function Lx_XDefaultGC(ByVal d As VoidPtr, ByVal scr As Long) As VoidPtr
+    If g_mxGc = 0 Then g_mxGc = Lx_XCreateGC(d, 0, 0, 0)
+    Lx_XDefaultGC = g_mxGc
+End Function
+
+Function Lx_XSetForeground(ByVal d As VoidPtr, ByVal gc As *MxGc, ByVal pixel As VoidPtr) As Long
+    gc->fg = (pixel As DWord) And &HFFFFFF
+    Lx_XSetForeground = 1
+End Function
+
+Function Lx_XSetFunction(ByVal d As VoidPtr, ByVal gc As *MxGc, ByVal op As Long) As Long
+    gc->op = op
+    Lx_XSetFunction = 1
+End Function
+
+Function Lx_XSetLineAttributes(ByVal d As VoidPtr, ByVal gc As *MxGc, ByVal width As Long, ByVal style As Long, ByVal cap As Long, ByVal join1 As Long) As Long
+    gc->lw = width
+    Lx_XSetLineAttributes = 1
+End Function
+
+Function Lx_XCreatePixmap(ByVal d As VoidPtr, ByVal dr As VoidPtr, ByVal w As Long, ByVal h As Long, ByVal depth As Long) As VoidPtr
+    Lx_XCreatePixmap = MxSurfNew(w, h, 0)
+End Function
+
+' ---- XImage: width +0、height +4、data +16、bytes_per_line +44、bits_per_pixel +48 ----
+
+Function Lx_XCreateImage(ByVal d As VoidPtr, ByVal visual As VoidPtr, ByVal depth As Long, ByVal format As Long, ByVal offset As Long, ByVal data As VoidPtr, ByVal w As Long, ByVal h As Long, ByVal pad As Long, ByVal bpl As Long) As VoidPtr
+    Dim m As VoidPtr
+    m = calloc(136)
+    Lx_XCreateImage = m
+    If m = 0 Then Exit Function
+    MxSetL(m, 0, w)
+    MxSetL(m, 4, h)
+    LxSetQ(m, 16, data)
+    MxSetL(m, 44, w * 4)
+    If bpl <> 0 Then MxSetL(m, 44, bpl)
+    MxSetL(m, 48, 32)
+End Function
+
+Function Lx_XDestroyImage(ByVal m As VoidPtr) As Long
+    Lx_XDestroyImage = 1
+    If m = 0 Then Exit Function
+    If LxGetQ(m, 16) <> 0 Then free(LxGetQ(m, 16))
+    free(m)
+End Function
+
+Function Lx_XGetImage(ByVal d As VoidPtr, ByVal dr As *MxSurf, ByVal x As Long, ByVal y As Long, ByVal w As Long, ByVal h As Long, ByVal planes As VoidPtr, ByVal format As Long) As VoidPtr
+    Dim data As VoidPtr, i As Long
+    Lx_XGetImage = 0
+    If x < 0 Or y < 0 Or w < 1 Or h < 1 Or x + w > dr->w Or y + h > dr->h Then Exit Function
+    data = malloc(w * h * 4)
+    If data = 0 Then Exit Function
+    For i = 0 To h - 1
+        MxMove(MxAt(data, i * w * 4), MxAt(MxRow(dr, y + i), x * 4), w * 4)
+    Next
+    Lx_XGetImage = Lx_XCreateImage(d, 0, 24, 2, 0, data, w, h, 32, 0)
+End Function
+
+Function Lx_XPutImage(ByVal d As VoidPtr, ByVal dr As *MxSurf, ByVal gc As VoidPtr, ByVal img As VoidPtr, ByVal sx As Long, ByVal sy As Long, ByVal dx As Long, ByVal dy As Long, ByVal w As Long, ByVal h As Long) As Long
+    Dim i As Long, i1 As Long, i2 As Long, l As Long, r As Long
+    Lx_XPutImage = 1
+    l = MxMax(0, MxMax(-sx, -dx))
+    r = MxMin(w, MxMin(MxL(img, 0) - sx, dr->w - dx))
+    i1 = MxMax(0, MxMax(-sy, -dy))
+    i2 = MxMin(h, MxMin(MxL(img, 4) - sy, dr->h - dy)) - 1
+    If r > l Then
+        For i = i1 To i2
+            MxMove(MxAt(MxRow(dr, dy + i), (dx + l) * 4), MxAt(LxGetQ(img, 16), (sy + i) * MxL(img, 44) + (sx + l) * 4), (r - l) * 4)
+        Next
+    End If
+    MxShow(dr)
+End Function
+
+Function Lx_XFree(ByVal p As VoidPtr) As Long
+    Lx_XFree = 1
+    If p <> 0 Then free(p)
+End Function
