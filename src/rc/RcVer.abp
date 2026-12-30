@@ -1,0 +1,293 @@
+' RcVer - VERSIONINFO 文（VS_VERSIONINFO）と RT_VERSION の枝
+
+' VS_VERSIONINFO の頭: 長さ 3 つ 6 バイト + "VS_VERSION_INFO" と 0 で 32 バイト + 詰め物 2 バイト
+Const RC_VER_FIXED = 40
+Const RC_VER_FIXED_LEN = 52
+Const RC_VER_DEPTH_MAX = 8
+
+' 空白と // の行を飛ばす
+Sub RcSkipGap()
+    RcSkipWs()
+    While g_src[g_pos] = 47
+        If g_src[g_pos + 1] <> 47 Then Exit Sub
+        RcSkipLine()
+        RcSkipWs()
+    Wend
+End Sub
+
+Function RcEatCh(c As Long) As Long
+    RcSkipGap()
+    If g_src[g_pos] <> c Then Exit Function
+    g_pos = g_pos + 1
+    RcEatCh = 1
+End Function
+
+Function RcEatWord(kw As *Byte) As Long
+    RcSkipGap()
+    RcEatWord = RcEatKw(kw, lstrlen(kw))
+End Function
+
+Function RcVerName() As Long
+    Dim name(31) As Byte
+    If RcTok(VarPtr(name)) = 0 Then Print "error: expected number"
+    If name[0] = 0 Then Exit Function
+    g_num = RcLookup(VarPtr(name))
+    If g_num >= 0 Then RcVerName = 1
+End Function
+
+Function RcVerTerm() As Long
+    RcSkipGap()
+    g_numLong = 0
+    If RcIsDig(g_src[g_pos]) = 0 Then
+        RcVerTerm = RcVerName()
+        Exit Function
+    End If
+    RcVerTerm = RcNumC()
+    If RcVerTerm = 0 Then Print "error: bad number"
+End Function
+
+' 項 | 項 ... を読んで、v と合わせた値を g_num に入れる
+Function RcVerOr(v As Long) As Long
+    If RcVerTerm() = 0 Then Exit Function
+    g_num = g_num Or v
+    RcVerOr = 1
+    If RcEatCh(124) <> 0 Then RcVerOr = RcVerOr(g_num)
+End Function
+
+Function RcVerWord() As Long
+    RcVerWord = RcVerOr(0)
+    If RcVerWord = 0 Then Exit Function
+    If g_num >= 0 And g_num <= 65535 Then Exit Function
+    Print "error: number must be 0 to 65535"
+    RcVerWord = 0
+End Function
+
+' 固定の部分の文: 読めたら 1、その文でなければ 0、誤りなら -1
+Function RcVerDword(kw As *Byte, off As Long) As Long
+    If RcEatWord(kw) = 0 Then Exit Function
+    RcVerDword = -1
+    If RcVerOr(0) = 0 Then Exit Function
+    RcPut32(g_ver, RC_VER_FIXED + off, g_num)
+    RcVerDword = 1
+End Function
+
+' a, b, c, d を a.b（上の DWORD）と c.d（下の DWORD）に入れる。足りない分は 0
+Function RcVerParts(off As Long) As Long
+    Dim i As Long
+    For i = 0 To 3
+        If RcVerWord() = 0 Then Exit Function
+        RcPut16(g_ver, RC_VER_FIXED + off + (i Xor 1) * 2, g_num)
+        If RcEatCh(44) = 0 Then Exit For
+    Next
+    RcVerParts = 1
+End Function
+
+Function RcVerQuad(kw As *Byte, off As Long) As Long
+    If RcEatWord(kw) = 0 Then Exit Function
+    RcVerQuad = -1
+    If RcVerParts(off) <> 0 Then RcVerQuad = 1
+End Function
+
+Function RcVerFixedFlag() As Long
+    RcVerFixedFlag = RcVerDword("FILEFLAGSMASK", 24)
+    If RcVerFixedFlag = 0 Then RcVerFixedFlag = RcVerDword("FILEFLAGS", 28)
+    If RcVerFixedFlag = 0 Then RcVerFixedFlag = RcVerDword("FILEOS", 32)
+    If RcVerFixedFlag = 0 Then RcVerFixedFlag = RcVerDword("FILETYPE", 36)
+    If RcVerFixedFlag = 0 Then RcVerFixedFlag = RcVerDword("FILESUBTYPE", 40)
+End Function
+
+Function RcVerFixedOne() As Long
+    RcVerFixedOne = RcVerQuad("FILEVERSION", 8)
+    If RcVerFixedOne = 0 Then RcVerFixedOne = RcVerQuad("PRODUCTVERSION", 16)
+    If RcVerFixedOne = 0 Then RcVerFixedOne = RcVerFixedFlag()
+End Function
+
+Function RcVerFixedAll() As Long
+    Dim r As Long
+    r = 1
+    While r > 0
+        r = RcVerFixedOne()
+    Wend
+    If r = 0 Then RcVerFixedAll = 1
+End Function
+
+Sub RcVerAlign()
+    g_verN = RcAlign4(g_verN)
+End Sub
+
+' 枝の頭（長さ、値の長さ、型）。型は 1 が文字列、0 がバイナリー
+Function RcVerHead(isText As Long) As Long
+    RcVerAlign()
+    RcVerHead = g_verN
+    RcVerPut16(0)
+    RcVerPut16(0)
+    RcVerPut16(isText)
+End Function
+
+' 枝の長さを書く（後ろの詰め物は入れない）
+Function RcVerTail(start As Long) As Long
+    If g_verN - start > 65535 Then Print "error: VERSIONINFO is too large"
+    If g_verN - start > 65535 Then Exit Function
+    RcPut16(g_ver, start, g_verN - start)
+    RcVerTail = 1
+End Function
+
+Function RcVerDataText(start As Long) As Long
+    Dim from As Long
+    from = g_verN
+    If RcVerText() = 0 Then Exit Function
+    RcPut16(g_ver, start + 2, (g_verN - from) >> 1)
+    RcPut16(g_ver, start + 4, 1)
+    RcVerDataText = 1
+End Function
+
+' 数の値は 2 バイト。L の付いた数は 4 バイト
+Function RcVerNumItem() As Long
+    If RcVerTerm() = 0 Then Exit Function
+    If g_numLong = 0 And (g_num < 0 Or g_num > 65535) Then Print "error: number must be 0 to 65535"
+    If g_numLong = 0 And (g_num < 0 Or g_num > 65535) Then Exit Function
+    RcVerPut16(g_num And 65535)
+    If g_numLong <> 0 Then RcVerPut16((g_num >> 16) And 65535)
+    RcVerNumItem = 1
+End Function
+
+Function RcVerDataNum(start As Long) As Long
+    Dim from As Long
+    from = g_verN
+    If RcVerNumItem() = 0 Then Exit Function
+    While RcEatCh(44) <> 0
+        If RcVerNumItem() = 0 Then Exit Function
+    Wend
+    RcPut16(g_ver, start + 2, g_verN - from)
+    RcVerDataNum = 1
+End Function
+
+Function RcVerData(start As Long) As Long
+    RcVerAlign()
+    If RcVerAtStr() <> 0 Then
+        RcVerData = RcVerDataText(start)
+        Exit Function
+    End If
+    RcVerData = RcVerDataNum(start)
+End Function
+
+Function RcVerComma() As Long
+    RcVerComma = RcEatCh(44)
+    If RcVerComma = 0 Then Print "error: expected , after VALUE name"
+End Function
+
+Function RcVerValue() As Long
+    Dim start As Long
+    start = RcVerHead(0)
+    If RcVerText() = 0 Then Exit Function
+    If RcVerComma() = 0 Then Exit Function
+    If RcVerData(start) = 0 Then Exit Function
+    RcVerValue = RcVerTail(start)
+End Function
+
+Function RcVerBlock(depth As Long) As Long
+    Dim start As Long
+    start = RcVerHead(1)
+    If RcVerText() = 0 Then Exit Function
+    If RcVerItems(depth + 1) = 0 Then Exit Function
+    RcVerBlock = RcVerTail(start)
+End Function
+
+Function RcVerItem(depth As Long) As Long
+    If RcEatWord("BLOCK") <> 0 Then
+        RcVerItem = RcVerBlock(depth)
+        Exit Function
+    End If
+    If RcEatWord("VALUE") = 0 Then Print "error: expected BLOCK, VALUE or END in VERSIONINFO" Else RcVerItem = RcVerValue()
+End Function
+
+Function RcVerOpen() As Long
+    RcVerOpen = RcEatCh(123)
+    If RcVerOpen = 0 Then RcVerOpen = RcEatWord("BEGIN")
+    If RcVerOpen = 0 Then Print "error: expected BEGIN in VERSIONINFO"
+End Function
+
+Function RcVerClose() As Long
+    RcVerClose = RcEatCh(125)
+    If RcVerClose = 0 Then RcVerClose = RcEatWord("END")
+End Function
+
+Function RcVerItems(depth As Long) As Long
+    If depth > RC_VER_DEPTH_MAX Then Print "error: too many nested BLOCK"
+    If depth > RC_VER_DEPTH_MAX Then Exit Function
+    If RcVerOpen() = 0 Then Exit Function
+    While RcVerClose() = 0
+        If RcVerItem(depth) = 0 Then Exit Function
+    Wend
+    RcVerItems = 1
+End Function
+
+Sub RcVerKey(s As *Byte)
+    Dim i As Long
+    For i = 0 To lstrlen(s)
+        RcVerPut16(s[i])
+    Next
+End Sub
+
+Sub RcVerRoot()
+    RcVerHead(0)
+    RcVerKey("VS_VERSION_INFO")
+    RcPut16(g_ver, 2, RC_VER_FIXED_LEN)
+    RcPut32(g_ver, RC_VER_FIXED, &HFEEF04BD)
+    RcPut32(g_ver, RC_VER_FIXED + 4, 65536)
+End Sub
+
+' 出力はソースの 1 バイトにつき 4 バイトを超えない
+Function RcVerStart() As Long
+    g_ver = calloc(g_srcN * 4 + 256)
+    If g_ver = 0 Then Print "error: out of memory"
+    If g_ver = 0 Then Exit Function
+    RcVerRoot()
+    RcVerStart = 1
+End Function
+
+Function RcVerBody() As Long
+    If RcVerStart() = 0 Then Exit Function
+    If RcVerFixedAll() = 0 Then Exit Function
+    g_verN = RC_VER_FIXED + RC_VER_FIXED_LEN
+    If RcVerItems(1) = 0 Then Exit Function
+    RcVerBody = RcVerTail(0)
+End Function
+
+Function RcVerStmt(id As Long) As Long
+    If id <> 1 Then Print "error: VERSIONINFO id must be 1"
+    If id <> 1 Then Exit Function
+    If g_verN > 0 Then Print "error: more than one VERSIONINFO"
+    If g_verN > 0 Then Exit Function
+    RcVerStmt = RcVerBody()
+End Function
+
+Function RcVerCount() As Long
+    If g_verN > 0 Then RcVerCount = 1
+End Function
+
+' RT_VERSION の枝: 型の表 24、言語の表 24、データの項目 16 バイト
+Function RcLayoutVer(o As Long) As Long
+    g_verType = o
+    RcLayoutVer = o + RcVerCount() * 64
+End Function
+
+Sub RcPlaceVerPay(ByRef o As Long)
+    g_verPay = o
+    o = RcAlign4(o + g_verN)
+End Sub
+
+Sub RcEmitVer(buf As *Byte)
+    If g_verN = 0 Then Exit Sub
+    RcPutDirHdr(buf, g_verType, 1)
+    RcPutDirEnt(buf, g_verType + 16, 1, g_verType + 24, 1)
+    RcPutDirHdr(buf, g_verType + 24, 1)
+    RcPutDirEnt(buf, g_verType + 40, 0, g_verType + 48, 0)
+    RcPut32(buf, g_verType + 48, g_verPay)
+    RcPut32(buf, g_verType + 52, g_verN)
+    memcpy(RcAt(buf, g_verPay), g_ver, g_verN)
+End Sub
+
+Sub RcFillVerOff(buf As *Byte)
+    If g_verN > 0 Then RcPut32(buf, 16 + (g_nImg + g_nGrp + g_nBmp) * 4, g_verType + 48)
+End Sub

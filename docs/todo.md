@@ -38,7 +38,7 @@
 
 ### P2 — リソース・Win32
 
-- **`#resource` の MENU / DIALOG / VERSIONINFO**: `LoadMenu` などで使う型付きリソース。ICON / BITMAP は `src/rc` の `rc.exe` で済み
+- **`#resource` の MENU / DIALOG**: `LoadMenu` などで使う型付きリソース。ICON / BITMAP / VERSIONINFO は `src/rc` の `rc.exe` で済み
 - **Win32 `api_*.sbp` 増分**: 需要に応じ `Declare` / idx 追加（4.20 は 382 関数超。主要 API は `default.idx` + `Declare`）
 
 ### P2 — DirectX（4.20 の D3D9 + `dx_*.sbp` を D3D11 で段階的に）
@@ -94,6 +94,8 @@ Windows ARM64・`.obj` / `.lib`・Android / iOS・RISC-V は後回し（未定�
 
 ### P3 — 保留
 
+- **手続きの数の上限（8,192 個）を無くす**: 名前の表（`NameHash.abp`）が 8,192 個の決まった大きさで、標準ヘッダーの手続きも入る。超えると、行と関係の無い `missing function label` や `unknown API/call` になる
+- **mini ビルド**: AB4 で最初の 1 段を作るときだけ、`-mac` / `-linux` / `-js` / `-wasm` / `-debug` の出力の中身を外した小さなコンパイラーを作る。別のソースにはせず、同じソースから作る。[行を減らした写し](./build.md#コンパイラー本体は写しをビルドする)でも AB4 の行数の上限に近づいたらやる。2026-12-30 の試作では、37 ファイルの約 6,900 行が約 300 行になり（外から呼ばれる 41 個の手続きは中身を空にして残した）、AB4.20 / 4.24 ともエラー・警告なしでビルドでき、その mini で作ったフル版は v0.3.9 から作ったものとバイト単位で一致した。残りは、外した機能を頼まれたときにエラーにすること
 - 4.20 の `#N88BASIC As EXE` / `IDNAME` 相当（実行ファイル名・サブシステム指定）。いまは `.pj` / CLI で代わりにする
 - **Int64 / QWord を本物の型名として字句解析する**: いまは字句解析で Long / DWord に読み替えて印（`Tok.wide`）を付け、64bit を読める所が `ParseTakeWide` で印を使い、使われなかった印を `ParseWarnWide` が警告する。対応の抜けはもう無い（2026-12-03 に TypeDef の別名・`*Int64` の仮引数／戻り値／メンバ・Declare の戻り値まで埋めた）ので、作り直しても利用者の得は小さい。やるなら `ParseTakeWide` の約 10 か所と `"long"` / `"dword"` を名前で比べる約 18 か所を書き換え、`TyPrimSize` に 8 バイトで足す。対応し損ねた所が 8 バイトの枠を 32bit で読み書きして黙って誤るので、その場合はエラーにする仕組みが要る。型の扱いを別の理由でまとめて作り直すときに一緒にやる
 
@@ -104,7 +106,7 @@ Windows ARM64・`.obj` / `.lib`・Android / iOS・RISC-V は後回し（未定�
 AB 4.24 の BasicHelp.chm の目次と付属 Include（`basic\function.sbp` / `command.sbp` / `prompt.sbp`、`memory.sbp`、`system\string.sbp`）にある命令・関数を、小さなプログラムで ActBa64 と AB 4.24 の BasicCompiler の両方にかけた結果。
 
 - **通ったもの**: `Abs` `Atn` `Cos` `Exp` `Fix` `Int` `Log` `Rnd` / `Randomize` `Sgn` `Sin` `Sqr` `Tan`、`CDbl` `CInt` `CSng` `CDWord`、`HIBYTE` `LOBYTE` `HIWORD` `LOWORD` `MAKELONG` `MAKEWORD`、`Space$` `String$` `InStr` `Val`（`&H` `&O` 指数）`Hex$` `Oct$`、`_splitpath`、`malloc` `calloc` `realloc` `free`、`memcmp`、`GetBasicColor`、`pow` `ipow` `ldexp` `rand` `srand`、`Set*` / `Get*`、`Print Using`、`Write`、`Dim` の初期値、多次元配列、`With`、`Enum`、`TypeDef`、`Private`。BasicHelp の Win32API の章の 449 項目は、ヘルプ側の綴り違いと MCI の定数を除き、すべて Include にある
-- **ActBa64 に無いもの**: 上の P2 の DirectX 高レベル部品・`Field` の変数割り当て形・`#resource` の MENU / DIALOG / VERSIONINFO・RAD の残り
+- **ActBa64 に無いもの**: 上の P2 の DirectX 高レベル部品・`Field` の変数割り当て形・`#resource` の MENU / DIALOG・RAD の残り
 - **AB 4.24 にも無かったもの**: 上の「意図的に対応しない」に入れた
 
 ## AB 5.0 の言語機能
@@ -113,5 +115,5 @@ AB 4.24 の BasicHelp.chm の目次と付属 Include（`basic\function.sbp` / `c
 
 | 状態 | 項目 |
 |---|---|
-| 使える | `#require`、引数つきの `Const`（`Const SQ(x) = ...`）、`/* */` のコメント、`Protected`、`Dim x = 値`（型を推定）、`Dim c As C(引数)`（コンストラクタに渡す）、`Delete` しない `New` |
-| 使えない | `Namespace` / `Imports`、`Interface` / `Implements`、`Abstract`、`Delegate`、`Try` / `Catch` / `Finally` / `Throw`、`Foreach`、ジェネリクス（`Class List<T>`）、演算子の多重定義（`Function Operator +`）、`Static` のメンバーとメソッド、クラスの中の `Const`、`Nothing` / `Is`、`Return 値`、`AndAlso` / `OrElse`、`SByte` / `Boolean` 型、`For` での暗黙の変数宣言、`Object` / `String` クラスと `System.*` のクラス群（`Console.WriteLine` など） |
+| 使える | `AndAlso` / `OrElse`、`#require`、引数つきの `Const`（`Const SQ(x) = ...`）、`/* */` のコメント、`Protected`、`Dim x = 値`（型を推定）、`Dim c As C(引数)`（コンストラクタに渡す）、`Delete` しない `New` |
+| 使えない | `Namespace` / `Imports`、`Interface` / `Implements`、`Abstract`、`Delegate`、`Try` / `Catch` / `Finally` / `Throw`、`Foreach`、ジェネリクス（`Class List<T>`）、演算子の多重定義（`Function Operator +`）、`Static` のメンバーとメソッド、クラスの中の `Const`、`Nothing` / `Is`、`Return 値`、`SByte` / `Boolean` 型、`For` での暗黙の変数宣言、`Object` / `String` クラスと `System.*` のクラス群（`Console.WriteLine` など） |

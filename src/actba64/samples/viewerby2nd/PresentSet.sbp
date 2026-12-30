@@ -1,0 +1,265 @@
+' ============================================================
+' PresentSet.sbp - 発表セット（*.vb2set）の保存と読み込み
+'
+' 一覧のファイルの並びと、ファイルごとのページ・回転・拡大、背景色、半ページずつ表示を
+' 1 つのファイルに書き、あとで同じ状態に戻す。ファイルの中身は入れない（場所だけ）。
+' 形は settings.ini と同じ INI（UTF-16、BOM 付き）:
+'   [Set]   Format=1 / Count / Selected（選んでいる番号。無ければ 0）/ BackgroundColor / HalfPage
+'   [File1] Path（フルパス）/ Rel（セットのフォルダの中にあるときの、そこからのパス）
+'           Page（1 から）/ LowerHalf / Rotate（度）/ Zoom（%×100）/ CenterX / CenterY（100 万分率）
+' 開くときは Rel を先に見る。セットと資料を同じフォルダに入れておけば、USB メモリーなどで
+' 別の PC に移しても開ける。
+'
+' 開いただけではスクリーンに何も映さない（「操作中に自動表示」のときを除く）。
+' ============================================================
+
+Const SET_EXT = ".vb2set"
+Const SET_FORMAT = 1
+Const SET_FILTER = "発表セット (*.vb2set)|*.vb2set"
+Const SET_CENTER_UNIT = 1000000
+
+Declare Function SetMoveFileExW Lib "kernel32.dll" Alias "MoveFileExW" (ByVal lpFrom As VoidPtr, ByVal lpTo As VoidPtr, ByVal dwFlags As DWord) As Long
+
+Dim g_setPath As String                 ' 開いている発表セット（無ければ ""）
+Dim g_setVer As Long                    ' 保存した・開いたときの g_model.ListVer（違えば一覧が変わっている）
+Dim g_setLost As Long                   ' 開けなかったファイルがあった（上書きの前に名前を確かめる）
+
+Function IsSetFile(path As String) As Long
+    IsSetFile = (ViewerExt(path) = SET_EXT)
+End Function
+
+Function SetChanged() As Long
+    SetChanged = (g_model.ListVer <> g_setVer)
+End Function
+
+' 開いているセットを path にして、操作画面の見出しに名前を出す
+Sub SetAttach(path As String, lost As Long)
+    g_setPath = path
+    g_setVer = g_model.ListVer
+    g_setLost = lost
+    g_op.SetCaption(SetTitle() + "Viewer By 2nd Monitor 操作画面")
+End Sub
+
+Function SetTitle() As String
+    Dim s As String
+    SetTitle = ""
+    If g_setPath = "" Then Exit Function
+    s = ExtractFileName(g_setPath)
+    SetTitle = Left$(s, Len(s) - Len(SET_EXT)) + " - "
+End Function
+
+' --- 書く ---
+
+Function SetLine(key As String, v As Long) As String
+    SetLine = key + "=" + Str$(v) + Chr$(13) + Chr$(10)
+End Function
+
+' パスは " で囲む（INI を読む API が、囲みを外し、中の空白を残す）
+Function SetPathLine(key As String, path As String) As String
+    SetPathLine = key + "=" + Chr$(34) + path + Chr$(34) + Chr$(13) + Chr$(10)
+End Function
+
+' path のあるフォルダ（最後に \ が付く）
+Function SetDirOf(path As String) As String
+    SetDirOf = Left$(path, Len(path) - Len(ExtractFileName(path)))
+End Function
+
+' dir の中にある path の、dir からのパス。中に無ければ ""
+Function SetRelative(dir As String, path As String) As String
+    SetRelative = ""
+    If Len(path) <= Len(dir) Then Exit Function
+    If ViewerLower(Left$(path, Len(dir))) = ViewerLower(dir) Then SetRelative = Mid$(path, Len(dir) + 1, Len(path) - Len(dir))
+End Function
+
+Function SetText(dir As String) As String
+    Dim s As String, i As Long
+    s = "[Set]" + Chr$(13) + Chr$(10) + SetLine("Format", SET_FORMAT)
+    s = s + SetLine("Count", g_model.Count()) + SetLine("Selected", g_model.SelectedIndex() + 1)
+    s = s + SetLine("BackgroundColor", g_model.BgColor) + SetLine("HalfPage", Abs(g_halfPage <> 0))
+    For i = 0 To g_model.Count() - 1
+        s = s + SetFileText(i, dir)
+    Next
+    SetText = s
+End Function
+
+Function SetFileText(i As Long, dir As String) As String
+    Dim s As String, d As *DocFile
+    d = g_model.FileAt(i)
+    s = "[File" + Str$(i + 1) + "]" + Chr$(13) + Chr$(10) + SetPathLine("Path", d->Path())
+    If SetRelative(dir, d->Path()) <> "" Then s = s + SetPathLine("Rel", SetRelative(dir, d->Path()))
+    s = s + SetLine("Page", d->PageIndex() + 1) + SetLine("LowerHalf", Abs(d->IsLowerHalf() <> 0))
+    s = s + SetLine("Rotate", d->Degree()) + SetLine("Zoom", DRound(d->Zoom.Rate * 10000))
+    s = s + SetLine("CenterX", DRound(d->Zoom.Cx * SET_CENTER_UNIT)) + SetLine("CenterY", DRound(d->Zoom.Cy * SET_CENTER_UNIT))
+    SetFileText = s
+End Function
+
+' s を UTF-16（BOM 付き）で path に書く。隣に書き終えてから入れ替えるので、途中で失敗しても前の中身が残る
+Function SetWriteFile(path As String, s As String) As Long
+    Dim w As *Word, tmp As *Word, dst As *Word
+    w = IniWide(" " + s)
+    w[0] = &HFEFF
+    tmp = IniWide(path + ".tmp") : dst = IniWide(path)
+    SetWriteFile = SetWriteWide(tmp, w)
+    If SetWriteFile Then SetWriteFile = SetMoveFileExW(tmp, dst, 1 Or 8)        ' REPLACE_EXISTING / WRITE_THROUGH
+    If SetWriteFile = 0 Then DeleteFileW(tmp As *Byte)
+    free(w) : free(tmp) : free(dst)
+End Function
+
+Function SetWriteWide(file As *Word, w As *Word) As Long
+    Dim h As HANDLE, n As DWord, size As Long
+    SetWriteWide = FALSE
+    h = IniCreateFileW(file, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0)
+    If h = INVALID_HANDLE_VALUE Then Exit Function
+    size = 0
+    While w[size \ 2] <> 0
+        size = size + 2
+    Wend
+    If WriteFile(h, w, size, VarPtr(n), 0) Then SetWriteWide = (n = size)
+    CloseHandle(h)
+End Function
+
+Function SetSaveTo(path As String) As Long
+    SetSaveTo = SetWriteFile(path, SetText(SetDirOf(path)))
+    If SetSaveTo Then
+        SetAttach(path, FALSE)
+    Else
+        OpWarn("発表セットを保存できませんでした:" + Chr$(13) + Chr$(10) + path)
+    End If
+End Function
+
+' 上書き保存（まだ名前が無いか、開けなかったファイルがあったときは名前を聞く）。保存したら True
+Function SetSave() As Long
+    If g_model.Count() = 0 Then SetSave = FALSE : Exit Function
+    If g_setPath = "" Or g_setLost Then SetSave = SetSaveAs() Else SetSave = SetSaveTo(g_setPath)
+End Function
+
+Function SetSaveAs() As Long
+    Dim path As String
+    SetSaveAs = FALSE
+    If g_model.Count() = 0 Then Exit Function
+    path = g_setPath
+    If path = "" Then path = "発表セット" + SET_EXT
+    path = SetAskPath(path, TRUE)
+    If path = "" Then Exit Function
+    If IsSetFile(path) = 0 Then path = path + SET_EXT : If SetConfirmOver(path) = 0 Then Exit Function
+    SetSaveAs = SetSaveTo(path)
+End Function
+
+' ダイアログのあとで拡張子を足したときの、上書きの確かめ
+Function SetConfirmOver(path As String) As Long
+    SetConfirmOver = TRUE
+    If ViewerFileExists(path) = 0 Then Exit Function
+    SetConfirmOver = (MessageBox(g_op.Handle, ExtractFileName(path) + " は既にあります。上書きしますか？", APP_NAME, MB_YESNO Or MB_ICONWARNING) = IDYES)
+End Function
+
+' 開く / 保存 のダイアログ。やめたら ""
+Function SetAskPath(initial As String, saving As Long) As String
+    Dim ofn As OPENFILENAME, buf As *Word, filt[2048] As Byte, ext[15] As Byte, ok As Long
+    SetAskPath = ""
+    buf = calloc(VIEWER_WPATH * 2)
+    ViewerToWide(initial, buf, VIEWER_WPATH)
+    OpFillOfn(ofn, g_op.Handle, buf, SET_FILTER, VarPtr(filt[0]) As *Word)
+    ViewerToWide("vb2set", VarPtr(ext[0]) As *Word, 8)
+    ofn.lpstrDefExt = VarPtr(ext[0])
+    ofn.Flags = OFN_HIDEREADONLY Or OFN_EXPLORER Or OFN_PATHMUSTEXIST Or OFN_NOCHANGEDIR
+    If saving Then ofn.Flags = ofn.Flags Or OFN_OVERWRITEPROMPT Else ofn.Flags = ofn.Flags Or OFN_FILEMUSTEXIST
+    If saving Then ok = GetSaveFileNameW(ofn) Else ok = GetOpenFileNameW(ofn)
+    If ok Then SetAskPath = ViewerFromWide(buf)
+    free(buf)
+End Function
+
+' 保存していない一覧を保存するか聞く。先へ進んでよければ True
+Function SetAskSave() As Long
+    Dim r As Long, s As String
+    SetAskSave = TRUE
+    If SetChanged() = 0 Or g_model.Count() = 0 Then Exit Function
+    s = "今の一覧を、発表セットに保存しますか？"
+    If g_setPath <> "" Then s = "「" + ExtractFileName(g_setPath) + "」の一覧が変わっています。保存しますか？"
+    r = MessageBox(g_op.Handle, s, APP_NAME, MB_YESNOCANCEL Or MB_ICONQUESTION)
+    If r = IDCANCEL Then SetAskSave = FALSE
+    If r = IDYES Then SetAskSave = SetSave()
+End Function
+
+' 操作画面を閉じてよいか（発表セットを開いていて、一覧を変えたときだけ聞く）
+Function SetCanClose() As Long
+    SetCanClose = TRUE
+    If g_setPath <> "" Then SetCanClose = SetAskSave()
+End Function
+
+' --- 読む ---
+
+Sub SetOpenDialog()
+    Dim path As String
+    path = SetAskPath("", FALSE)
+    If path = "" Then Exit Sub
+    If IsSetFile(path) Then SetOpen(path) Else SetBadFile(path)
+    OpReportFailed()
+End Sub
+
+' 今の一覧を、path の発表セットに入れ替える
+Sub SetOpen(path As String)
+    If SetFormatOk(path) = 0 Then Exit Sub
+    If SetAskSave() Then SetLoad(path)
+End Sub
+
+Sub SetBadFile(path As String)
+    OpWarn("発表セットとして読めませんでした:" + Chr$(13) + Chr$(10) + path)
+End Sub
+
+' 読める発表セットか（読めなければ知らせる）
+Function SetFormatOk(path As String) As Long
+    Dim file As *Word, f As Long
+    file = IniWide(path)
+    f = SetReadInt(file, "Set", "Format", 0)
+    free(file)
+    SetFormatOk = (f = SET_FORMAT)
+    If f > SET_FORMAT Then OpWarn("この発表セットは、新しい版の Viewer By 2nd Monitor で作られています。") : Exit Function
+    If f <> SET_FORMAT Then SetBadFile(path)
+End Function
+
+Function SetReadInt(file As *Word, sec As String, key As String, def As Long) As Long
+    SetReadInt = Val(IniReadFrom(file, sec, key, Str$(def)))
+End Function
+
+' SetFormatOk を確かめてから呼ぶ
+Sub SetLoad(path As String)
+    Dim file As *Word, n As Long, sel As Long, lost As Long
+    file = IniWide(path)
+    g_model.Clear()
+    AppUpdate()
+    g_model.BgColor = SetReadInt(file, "Set", "BackgroundColor", g_model.BgColor)
+    g_op.SetHalfPage(SetReadInt(file, "Set", "HalfPage", 0))
+    n = SetReadInt(file, "Set", "Count", 0)
+    sel = SetReadInt(file, "Set", "Selected", 0) - 1
+    sel = SetLoadFiles(file, SetDirOf(path), n, sel, lost)
+    free(file)
+    If sel >= 0 Then g_model.SelectOnly(sel) Else g_model.DeselectAll()
+    SetAttach(path, lost)
+End Sub
+
+' 1 番目から n 個を足す。セットの sel 番目が、一覧の何番目に入ったかを返す（開けなければ -1）
+Function SetLoadFiles(file As *Word, dir As String, n As Long, sel As Long, ByRef lost As Long) As Long
+    Dim i As Long
+    SetLoadFiles = -1
+    lost = FALSE
+    For i = 0 To n - 1
+        If SetLoadFile(file, "File" + Str$(i + 1), dir) = 0 Then
+            lost = TRUE
+        ElseIf i = sel Then
+            SetLoadFiles = g_model.Count() - 1
+        End If
+    Next
+End Function
+
+Function SetLoadFile(file As *Word, sec As String, dir As String) As Long
+    Dim path As String, rel As String, d As *DocFile
+    path = IniReadFrom(file, sec, "Path", "")
+    rel = IniReadFrom(file, sec, "Rel", "")
+    If rel <> "" Then If ViewerFileExists(dir + rel) Then path = dir + rel
+    SetLoadFile = OpAddFile(path)
+    If SetLoadFile = 0 Then Exit Function
+    d = g_model.FileAt(g_model.Count() - 1)
+    d->Restore(SetReadInt(file, sec, "Page", 1) - 1, SetReadInt(file, sec, "LowerHalf", 0), SetReadInt(file, sec, "Rotate", 0))
+    d->Zoom.SetRate(SetReadInt(file, sec, "Zoom", 10000) / 10000)
+    d->Zoom.SetCenter(SetReadInt(file, sec, "CenterX", SET_CENTER_UNIT \ 2) / SET_CENTER_UNIT, SetReadInt(file, sec, "CenterY", SET_CENTER_UNIT \ 2) / SET_CENTER_UNIT)
+End Function
