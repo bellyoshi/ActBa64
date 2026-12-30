@@ -10,7 +10,7 @@
 # 最後に N88 のキー入力を端末（pty）の中で確かめる（run_pty.py）。
 # 実行ファイルは Windows で作っておく（build_test_mac.ps1）。コンパイラーはまだ mac で動かさない。
 # メタと期待する出力は run_test_linux.ps1 と同じ（Expect / Args / Stdin / Env、.out.txt / .stderr.txt）。
-# Linux の .so を使うテストは対象外（build_test_mac.ps1 が作らない）。
+# 窓を開くものは run_gui_mac.sh。ここでは DISPLAY を空にして、N88 を端末で動かす。
 root=$(cd "$(dirname "$0")" && pwd)
 bin=$(cd "$1" && pwd)
 arch=${2:-x64}
@@ -21,6 +21,7 @@ fail=0
 
 # UTF-8 の途中を不正な文字とみなさないように
 export LC_ALL=C
+export DISPLAY=
 
 meta() { tr -d '\r' < "$2" | sed -n "s/^' $1: *//p"; }
 
@@ -29,7 +30,7 @@ printf '### -mac %s: macOS %s %s\n\n' "$arch" "$(sw_vers -productVersion)" "$(un
 # ---- 署名 ----
 if [ "$arch" = arm64 ]; then
     n=0
-    for f in "$bin"/os/* "$bin"/common/*; do
+    for f in "$bin"/os/* "$bin"/common/* "$bin"/gui/* "$bin"/shots/*; do
         case $f in *.in|*/list) continue;; esac
         n=$((n + 1))
         codesign --verify --strict "$f" 2>> "$work/sign" || fail=$((fail + 1))

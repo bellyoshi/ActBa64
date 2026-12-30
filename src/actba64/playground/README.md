@@ -1,6 +1,6 @@
 # プレイグラウンド
 
-ブラウザーの中で ActBa64 のコンソールプログラムをコンパイルして動かすページです。`-wasm` で WebAssembly にした ActBa64 自身を Worker で動かし、出てきた JavaScript を別の Worker で実行します。サーバーでの処理はありません。
+ブラウザーの中で ActBa64 のプログラムをコンパイルして動かすページです。`-wasm` で WebAssembly にした ActBa64 自身を Worker で動かし、出てきた JavaScript を別の Worker で実行します（窓のプログラムは、下の「窓のプログラム」のとおり iframe で実行します）。サーバーでの処理はありません。
 
 ## 作り方
 
@@ -27,8 +27,22 @@ node playground/build.mjs actba64.js playground/out
 - `Exec "notepad.exe", "a.txt"` は、窓のかわりに、ファイルの中身を出力欄に出します。ほかの `Exec` は何もしません。
 - `index.html#code=` のあとへ `encodeURIComponent` したソースを付けると、そのソースが入った状態で開きます。「実行」を押すまで動きません。`#src=/path/a.abp` は同じサイトのソースを読みます。どちらも `&file=/path/a.txt` を足すと、そのファイルを `Open` できます。
 
+## 複数のファイル
+
+- 左上の一覧で、`main.abp` と `#include` で読むファイルを切り替えて直せます。1 つしか無いときは、一覧は出ません。
+- 「ファイルを足す」で、`#include "名前"` で読むファイルを足せます。
+- 「実行」を押すと、いつも `main.abp` をコンパイルします。
+- サンプルが `#include` する同じフォルダーのファイルは、`build.mjs` が集めて入れます。`playground/samples` の外にあるサンプルは、`build.mjs` の `OUTSIDE` に書きます（今は [samples/badon](../samples/badon/badon.abp)）。
+
+## 窓のプログラム
+
+- `CreateWindowEx` を使うプログラムは、[webgui](../webgui/README.md) の部品を使って、出力欄の場所に窓を出します。使える API と操作は、そちらを見てください。
+- 「窓を大きく」で、ソースを隠して窓を広げます。
+- プログラムが書いたファイル（ゲームの記録など）は、このブラウザーの `localStorage` に残り、次に開いたときも読めます。名前は `playground/actba64/<サンプルの名前>/` で始まります。単独の HTML にした版の記録とは別です。
+- 窓は `sandbox` の付いた iframe で動きます。無限ループになったとき、Chrome と Edge では「停止」で止められます。iframe を別のプロセスにしないブラウザーでは、ページごと固まることがあります。
+
 ## 制限
 
-- コンソールだけです。窓・`#prompt`・グラフィックなどは `API not implemented` で止まります。
-- ファイルは仮想のもので、ページを閉じるまで残ります（次の実行でも読めます）。
+- `#prompt`・ダイアログ・ボタンなどの部品は使えません。無い API を呼ぶと `API not implemented` で止まります。
+- コンソールのプログラムのファイルは仮想のもので、ページを閉じるまで残ります（次の実行でも読めます）。
 - コンパイルには 1 秒ほどかかります（開いて最初の 1 回は少し長くなります）。

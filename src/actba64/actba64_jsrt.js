@@ -601,6 +601,17 @@ W.FileTimeToSystemTime = function () {
     .forEach(function (v, i) { U8[p + 2 * i] = v; U8[p + 2 * i + 1] = v >> 8; });
   ret32(1);
 };
+W.GetFullPathNameW = function () {
+  var name = wstr(cx).replace(/\//g, '\\'), cap = dx, buf = r8, part = r9, out = [], cwd = HOST.cwd().replace(/\//g, '\\');
+  if (/^\\/.test(name)) name = cwd.slice(0, 2) + name;
+  else if (!/^[A-Za-z]:/.test(name)) name = cwd + '\\' + name;
+  name.split('\\').forEach(function (p, i, all) { if (p === '..') { if (out.length > 1) out.pop(); } else if (p !== '.' && (p !== '' || i === 0 || i === all.length - 1)) out.push(p); });
+  name = out.length > 1 ? out.join('\\') : out[0] + '\\';
+  if (name.length + 1 > cap) { ret32(name.length + 1); return; }
+  putWZ(buf, name);
+  if (part) { st32(part, buf + 2 * (name.lastIndexOf('\\') + 1)); st32(part + 4, 0); }
+  ret32(name.length);
+};
 W.lstrlenW = function () { ret32(wstrlen(cx)); };
 W.lstrcpyW = function () { var d = cx, s = dx, n = wstrlen(s); U8.copyWithin(d, s, s + 2 * n + 2); ret32(d); };
 W.lstrcatW = function () { var d = cx, s = dx, n = wstrlen(s), e = d + 2 * wstrlen(d); U8.copyWithin(e, s, s + 2 * n + 2); ret32(d); };

@@ -15,7 +15,7 @@ function stop(e) {
   stopped = true;
   Object.keys(timers).forEach(function (id) { clearInterval(timers[id]); });
   console.error(e);
-  GUI.notice('エラーで止まりました: ' + (e && e.message || e) + '　ページを読み直してください。');
+  GUI.error(e);
 }
 // 窓の手続きを呼ぶ。API の中から呼ばれることもあるので、スタックの位置を戻す
 function send(msg, wp, lp) {
@@ -73,7 +73,7 @@ W.SetTimer = function () {
   ret32(id || 1);
 };
 W.KillTimer = function () { clearInterval(timers[dx]); delete timers[dx]; ret32(1); };
-W.PostQuitMessage = function () { stopped = true; ret32(0); };
+W.PostQuitMessage = function () { stopped = true; GUI.quit(cx); ret32(0); };
 W.GetMessageW = function () { baseSp = sp; throw PUMP; };
 
 // ---- 音 ----
@@ -171,6 +171,7 @@ canvas.addEventListener('focus', function () { post(7, 0, 0); });
 
 GUI.start = function () {
   canvas.focus();
-  try { run(JSRT_MAIN); } catch (e) { if (e !== PUMP) stop(e); }
+  try { run(JSRT_MAIN); } catch (e) { if (e !== PUMP) stop(e); return; }
+  GUI.quit(HOST_OVERRIDE.exitCode());   // メッセージを待たずに終わった
 };
 })();

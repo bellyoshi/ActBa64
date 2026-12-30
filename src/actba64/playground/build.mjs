@@ -22,16 +22,31 @@ function walk(dir, prefix, files) {
   return files;
 }
 
+// #include "..." で読むファイルを、その先まで集める。標準ヘッダーなど、同じフォルダーに無いものは入れない
+function includes(dir, source, files) {
+  for (const [, f] of source.matchAll(/^[ \t]*#include[ \t]+"([^"]+)"/gim)) {
+    if (f in files || /[\\/]/.test(f) || !fs.existsSync(path.join(dir, f))) continue;
+    files[f] = text(path.join(dir, f));
+    includes(dir, files[f], files);
+  }
+  return files;
+}
+
+// playground/samples の外にあるサンプル
+const OUTSIDE = [{ name: '6-badon.abp', file: path.join(cc, 'samples', 'badon', 'badon.abp') }];
+
 function build(compiler, out) {
   const files = walk(include, 'Include/', {});
   files['actba64_jsrt.js'] = text(path.join(cc, 'actba64_jsrt.js'));
   files['actba_lang_ja.csv'] = text(path.join(cc, 'actba_lang_ja.csv'));
   const dir = path.join(here, 'samples');
-  const samples = fs.readdirSync(dir).filter((f) => f.endsWith('.abp')).sort().map((f) => {
-    const stdin = path.join(dir, f.replace(/\.abp$/, '.txt'));
-    return { name: f, source: text(path.join(dir, f)), stdin: fs.existsSync(stdin) ? text(stdin) : '' };
+  const list = fs.readdirSync(dir).filter((f) => f.endsWith('.abp')).sort().map((f) => ({ name: f, file: path.join(dir, f) }));
+  const samples = [...list, ...OUTSIDE].map(({ name, file }) => {
+    const stdin = file.replace(/\.abp$/, '.txt'), source = text(file);
+    return { name, source, files: includes(path.dirname(file), source, {}), stdin: fs.existsSync(stdin) ? text(stdin) : '' };
   });
-  const data = { worker: text(path.join(here, 'worker.js')), compiler: text(compiler), files, samples };
+  const gui = Object.fromEntries(['page.html', 'host.js', 'gdi.js', 'window.js'].map((f) => [f, text(path.join(cc, 'webgui', f))]));
+  const data = { worker: text(path.join(here, 'worker.js')), compiler: text(compiler), files, samples, gui };
   fs.mkdirSync(out, { recursive: true });
   fs.writeFileSync(path.join(out, 'index.html'), text(path.join(here, 'page.html')));
   fs.writeFileSync(path.join(out, 'page.js'), text(path.join(here, 'page.js')));
