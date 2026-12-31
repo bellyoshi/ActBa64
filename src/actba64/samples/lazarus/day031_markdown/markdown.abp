@@ -1,0 +1,347 @@
+' ============================================================
+' Markdown エディタ - 左に打つと、右にすぐ整えた形が出る
+'
+' Lazarusチャレンジ day031（Pas2JS）の作り直し。
+'
+' Build（src\actba64 で）:
+'   actba64.exe samples\lazarus\day031_markdown\markdown.abp -o samples\lazarus\day031_markdown\markdown.exe
+'
+' 操作: 左の欄に書く   右はホイールか右端のつまみでスクロール   リンクを押す = ブラウザーで開く
+' 使える書き方は MdCore.sbp の初めに。元と同じく保存はしない。
+' 確かめは markdown_test.abp。
+' ============================================================
+
+#USEWINDOW=1
+#include "Gui.sbp"
+#include "GuiEdit.sbp"
+#include "MdCore.sbp"
+
+Const WIN_W = 1040
+Const WIN_H = 700
+Const PV_X = 520                    ' 右の欄の左端
+Const PV_L = 545                    ' その中で字を書く左端と右端
+Const PV_R = 1010
+Const PAD = 25
+Const BAR_X = 1026
+Const BAR_W = 10
+Const LINE_MAX = 19999
+Const LINK_MAX = 39                 ' 一度に見えるリンク
+
+Dim g_edit As HWND
+Dim g_kind[LINE_MAX] As Long
+Dim g_text[LINE_MAX] As String
+Dim g_lines As Long
+Dim g_top As Long                   ' 上へ隠れている高さ
+Dim g_total As Long                 ' 全体の高さ
+Dim g_grab As Long                  ' つまみをつかんだ所（つかんでいなければ -1）
+Dim g_url[LINK_MAX] As String
+Dim g_urlN As Long
+Dim g_f13 As HFONT, g_mono As HFONT
+Dim g_font[5] As HFONT              ' 本文・見出し 1・見出し 2 の、普通と太字
+Dim g_widthOf[393215] As Integer    ' 字の幅 + 1（フォント 6 つ × 65536 字。0 = まだ測っていない）
+
+' 書いている位置
+Dim g_x As Long, g_y As Long
+Dim g_lineH As Long                 ' 行の高さ
+Dim g_fk As Long                    ' フォントの番号
+Dim g_strong As Long
+Dim g_link As Long                  ' 今のリンクの番号（無ければ -1）
+Dim g_base As Long                  ' フォントの組（0 = 本文、2 = 見出し 1、4 = 見出し 2）
+
+' ---------- 左の欄を読む ----------
+
+Sub ParseAll()
+    Dim s As String, i As Long, start As Long, e As Long, k As Long
+    s = GeText(g_edit)
+    g_lines = 0
+    start = 0
+    For i = 0 To Len(s)
+        If i = Len(s) OrElse s[i] = 10 Then
+            e = i
+            If e > start AndAlso s[e - 1] = 13 Then e = e - 1
+            If g_lines <= LINE_MAX Then
+                g_text[g_lines] = MdLine(Mid$(s, start + 1, e - start), k)
+                g_kind[g_lines] = k
+                g_lines = g_lines + 1
+            End If
+            start = i + 1
+        End If
+    Next
+End Sub
+
+' ---------- 右の欄に書く ----------
+
+' 1 字の幅。一度測ったら覚えておく
+Function CharW(s As String, at As Long, n As Long, cp As Long) As Long
+    Dim sz As SIZE, k As Long
+    k = -1
+    If cp < 65536 Then
+        k = g_fk * 65536 + cp
+        If g_widthOf[k] > 0 Then
+            CharW = g_widthOf[k] - 1
+            Exit Function
+        End If
+    End If
+    SelectObject(guDC, g_font[g_fk])
+    GetTextExtentPoint32(guDC, StrPtr(s) + at, n, sz)
+    CharW = sz.cx
+    If k >= 0 Then g_widthOf[k] = sz.cx + 1
+End Function
+
+Sub SetFont()
+    g_fk = g_base
+    If g_strong <> 0 Or g_base > 0 Then g_fk = g_base + 1
+End Sub
+
+Sub NewLine()
+    g_x = PV_L
+    g_y = g_y + g_lineH
+End Sub
+
+' 折り返さない 1 かたまり（英語の 1 語や、日本語の 1 字）を書く
+Sub PutPiece(s As String, at As Long, n As Long, w As Long)
+    Dim c As Long, ty As Long
+    If g_x + w > PV_R And g_x > PV_L Then NewLine()
+    If g_y + g_lineH > 0 And g_y < WIN_H Then
+        c = &H222222
+        If g_strong <> 0 Then c = &H2F2FD3
+        If g_link >= 0 Then c = &HEE0000
+        SelectObject(guDC, g_font[g_fk])
+        SetTextColor(guDC, c)
+        ty = g_y + (g_lineH - GuTextH(g_font[g_fk])) \ 2
+        TextOut(guDC, g_x, ty, StrPtr(s) + at, n)
+        If g_link >= 0 Then
+            GuBox(g_x, ty + GuTextH(g_font[g_fk]) - 3, w, 1, c)
+            LinkArea(g_link + 1, g_x, g_y, w, g_lineH)
+        End If
+    End If
+    g_x = g_x + w
+End Sub
+
+' リンクの押す場所。同じ行で続くものは 1 つにまとめる
+Sub LinkArea(id As Long, x As Long, y As Long, w As Long, h As Long)
+    If guBtnN > 0 Then
+        If guBtnId[guBtnN - 1] = id And guBtnY[guBtnN - 1] = y And guBtnX[guBtnN - 1] + guBtnW[guBtnN - 1] = x Then
+            guBtnW[guBtnN - 1] = guBtnW[guBtnN - 1] + w
+            Exit Sub
+        End If
+    End If
+    GuArea(id, x, y, w, h)
+End Sub
+
+' at の印を読んで、次の位置を返す
+Function DoMark(s As String, at As Long) As Long
+    Dim e As Long
+    DoMark = at + 1
+    Select Case s[at]
+        Case MK_STRONG
+            g_strong = 1
+        Case MK_PLAIN
+            g_strong = 0
+        Case MK_LINK
+            ' 行き先は字より後ろにあるので、先に見ておく
+            e = InStr(at + 1, s, Chr$(MK_URL))
+            If g_y + g_lineH > 0 And g_y < WIN_H And g_urlN <= LINK_MAX Then
+                g_url[g_urlN] = Mid$(s, e + 1, InStr(e, s, Chr$(MK_END)) - e - 1)
+                g_link = g_urlN
+                g_urlN = g_urlN + 1
+            Else
+                g_link = LINK_MAX + 1       ' 見えていない。色だけ付ける
+            End If
+        Case MK_URL
+            g_link = -1
+            DoMark = InStr(at + 1, s, Chr$(MK_END))
+    End Select
+    SetFont()
+End Function
+
+' 印の付いた文字を、g_x・g_y から折り返して書く
+Sub PutText(s As String)
+    Dim at As Long, i As Long, n As Long, w As Long, cw As Long, cp As Long
+    g_strong = 0
+    g_link = -1
+    SetFont()
+    at = 0
+    While at < Len(s)
+        If s[at] < &H20 Then
+            at = DoMark(s, at)
+        ElseIf s[at] = &H20 Then
+            If g_x > PV_L Then PutPiece(s, at, 1, CharW(s, at, 1, &H20))
+            at = at + 1
+        Else
+            ' 半角の字は続くだけまとめる。欄より長くなるなら、そこで切る
+            i = at
+            w = 0
+            Do
+                n = MdChar(s, i, cp)
+                cw = CharW(s, i, n, cp)
+                If i > at And w + cw > PV_R - PV_L Then Exit Do
+                w = w + cw
+                i = i + n
+                If cp >= &H100 Or i >= Len(s) Then Exit Do
+            Loop While s[i] > &H20 And s[i] < &H80
+            PutPiece(s, at, i - at, w)
+            at = i
+        End If
+    Wend
+End Sub
+
+' 種類ごとの上下の空き。隣どうしは大きいほうだけを空ける
+Function Margin(kind As Long) As Long
+    Select Case kind
+        Case MD_P
+            Margin = 16
+        Case MD_H1
+            Margin = 21
+        Case MD_H2
+            Margin = 20
+        Case MD_HR
+            Margin = 8
+        Case Else
+            Margin = 0
+    End Select
+End Function
+
+Sub DrawBlock(kind As Long, s As String)
+    Dim h As Long
+    If kind = MD_HR Then
+        GuBox(PV_L, g_y, PV_R - PV_L, 1, &HA0A0A0)
+        g_y = g_y + 2
+        Exit Sub
+    End If
+    g_base = 0
+    g_lineH = 27
+    If kind = MD_H1 Then
+        g_base = 2
+        g_lineH = 48
+    ElseIf kind = MD_H2 Then
+        g_base = 4
+        g_lineH = 38
+    End If
+    If kind = MD_LI Then GuRound(PV_L - 15, g_y + 11, 6, 6, 3, &H222222)
+    g_x = PV_L
+    PutText(s)
+    g_y = g_y + g_lineH
+    If g_base > 0 Then
+        h = 1
+        If kind = MD_H1 Then h = 2
+        GuBox(PV_L, g_y + 6, PV_R - PV_L, h, &HEEEEEE)
+        g_y = g_y + 6 + h
+    End If
+End Sub
+
+Sub DrawPreview()
+    Dim i As Long, below As Long
+    g_y = PAD - g_top
+    g_urlN = 0
+    below = 0
+    For i = 0 To g_lines - 1
+        If g_kind[i] <> MD_BLANK Then
+            g_y = g_y + Max(below, Margin(g_kind[i]))
+            DrawBlock(g_kind[i], g_text[i])
+            below = Margin(g_kind[i])
+        End If
+    Next
+    g_total = g_y + below + PAD + g_top
+End Sub
+
+Sub ScrollTo(t As Long)
+    g_top = t
+    If g_top > g_total - WIN_H Then g_top = g_total - WIN_H
+    If g_top < 0 Then g_top = 0
+End Sub
+
+Function BarH() As Long
+    BarH = WIN_H
+    If g_total > WIN_H Then BarH = Max(WIN_H * (WIN_H / g_total), 30)
+End Function
+
+Function BarY() As Long
+    BarY = 0
+    If g_total > WIN_H Then BarY = (WIN_H - BarH()) * (g_top / (g_total - WIN_H))
+End Function
+
+Sub AppDraw()
+    Dim old As Long, w As Long
+    GuBox(0, 0, WIN_W, WIN_H, &HFFFFFF)
+    DrawPreview()
+    old = g_top
+    ScrollTo(g_top)                 ' 字が減って下が余ったら、書き直す
+    If g_top <> old Then
+        GuBox(0, 0, WIN_W, WIN_H, &HFFFFFF)
+        guBtnN = 0
+        DrawPreview()
+    End If
+    GuBox(0, 0, PV_X, WIN_H, &HF9F9F9)
+    GuBox(PV_X - 1, 0, 1, WIN_H, &HDDDDDD)
+    If g_total > WIN_H Then GuRound(BAR_X, BarY(), BAR_W, BarH(), 4, &HC0C0C0)
+    If guHot > 0 And guHot <= g_urlN Then
+        w = GuTextW(g_f13, g_url[guHot - 1]) + 16
+        GuBox(PV_X, WIN_H - 24, w, 24, &HE8E8E8)
+        GuText(g_f13, PV_X + 8, WIN_H - 21, g_url[guHot - 1], &H444444)
+    End If
+End Sub
+
+' ---------- 操作 ----------
+
+Sub AppEdit(h As HWND)
+    ParseAll()
+End Sub
+
+Sub AppButton(id As Long)
+    If id > g_urlN Then Exit Sub
+    If MdSafeUrl(g_url[id - 1]) = 0 Then Exit Sub
+    ShellExecute(g_hwnd, "open", StrPtr(g_url[id - 1]), 0, 0, SW_SHOWNORMAL)
+End Sub
+
+Sub AppWheel(d As Double)
+    ScrollTo(g_top - Int(d * 80))
+End Sub
+
+Sub AppDown(x As Long, y As Long)
+    g_grab = -1
+    If g_total <= WIN_H Or x < BAR_X Then Exit Sub
+    If y >= BarY() And y < BarY() + BarH() Then g_grab = y - BarY()
+End Sub
+
+Sub AppMove(x As Long, y As Long)
+    If guDrag = 0 Or g_grab < 0 Or g_total <= WIN_H Then Exit Sub
+    ScrollTo((y - g_grab) * ((g_total - WIN_H) / (WIN_H - BarH())))
+    GuRedraw()
+End Sub
+
+Sub AppUp(x As Long, y As Long)
+    g_grab = -1
+End Sub
+
+Sub AppEnter(h As HWND)
+End Sub
+
+Sub AppKey(vk As Long)
+End Sub
+
+Sub AppChar(ch As Long)
+End Sub
+
+Sub AppTimer()
+End Sub
+
+Sub Main31()
+    Dim i As Long, px As Long
+    g_grab = -1
+    GuOpen("Markdown エディタ", WIN_W, WIN_H)
+    g_f13 = GuFont(13, 400, "Meiryo UI")
+    g_mono = GuFont(15, 400, "Consolas")
+    For i = 0 To 5
+        px = 16
+        If i >= 2 Then px = 32
+        If i >= 4 Then px = 24
+        g_font[i] = GuFont(px, 400 + (i Mod 2) * 300, "Meiryo UI")
+    Next
+    GeInit(&HF9F9F9)
+    g_edit = GeNew(PAD, PAD, PV_X - PAD - 2, WIN_H - PAD * 2, ES_MULTILINE Or ES_AUTOVSCROLL Or ES_WANTRETURN Or WS_VSCROLL, g_mono, "Markdownを入力...")
+    SendMessage(g_edit, EM_SETLIMITTEXT, 1000000, 0)
+    GuRun()
+End Sub
+
+Main31()
