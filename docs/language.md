@@ -310,6 +310,8 @@ flat = i0 * L1 * L2 + i1 * L2 + i2   ' Dim a(N, M, L) の a(i0, i1, i2)
 
 回帰: `test/t_bounds_*.abp`。
 
+- 配列の名前は文に書けない（`s`、`s 5`、`s(1)`、改行が抜けた `s chk[i]=0`）。AB 4.24 と同じくエラー（`test/t_err_arr_stmt.abp`）
+
 回帰: `test/t_arr2d_rw.abp`、`test/t_arr2d_const.abp`、`test/t_arr3d_rw.abp`、`test/t_arr_layout.abp`、`test/t_err_arr_flat.abp`。サンプル: `samples/reversi.abp`。
 
 ### 2.2 ユーザ定義型
