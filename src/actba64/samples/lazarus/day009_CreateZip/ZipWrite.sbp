@@ -1,0 +1,295 @@
+' ZipWrite.sbp - フォルダーの中身を集めて .zip に書く
+
+Declare Function MoveFileExW Lib "kernel32.dll" (src As *Word, dst As *Word, flags As DWord) As Long
+Declare Function ZipFindFirst Lib "kernel32.dll" Alias "FindFirstFileW" (path As *Word, ByRef fd As ZipFindData) As HANDLE
+Declare Function ZipFindNext Lib "kernel32.dll" Alias "FindNextFileW" (h As HANDLE, ByRef fd As ZipFindData) As Long
+Declare Function ZipFileSize Lib "kernel32.dll" Alias "GetFileSizeEx" (h As HANDLE, ByRef size As Int64) As Long
+
+Type ZipFindData                    ' WIN32_FIND_DATAW（長い日本語の名前を切らずに受け取る）
+    dwFileAttributes As DWord
+    ftCreationTime As FILETIME
+    ftLastAccessTime As FILETIME
+    ftLastWriteTime As FILETIME
+    nFileSizeHigh As DWord
+    nFileSizeLow As DWord
+    dwReserved0 As DWord
+    dwReserved1 As DWord
+    cFileName[259] As Word
+    cAlternateFileName[13] As Word
+End Type
+
+Const ZIP_FILE_MAX = 1073741824     ' 1 つのファイルは 1 GB まで（全体をメモリに読む）
+
+' ---------- 集める
+
+Type ZipItem
+    path As *Byte                   ' 読むファイル。フォルダーなら 0
+    zname As *Byte                  ' .zip の中の名前（区切りは /）
+    pos As DWord                    ' .zip の中の、項目の位置
+    crc As DWord
+    packed As DWord
+    size As DWord
+    way As Word                     ' 0: そのまま  8: Deflate
+    dosDate As Word
+    dosTime As Word
+End Type
+
+Dim g_zi As *ZipItem
+Dim g_ziCount As Long
+Dim g_ziCap As Long
+Dim g_ziSkipped As Long             ' 入れなかった実行ファイルの数
+Dim g_ziLinks As Long               ' たどらなかったリンクの数
+Dim g_ziBad As String               ' 読めなかったフォルダーかファイル。"" なら無い
+
+Function KeepStr(s As String) As *Byte
+    Dim b As *Byte
+    b = malloc(Len(s) + 1)
+    memcpy(b, StrPtr(s), Len(s) + 1)
+    KeepStr = b
+End Function
+
+Sub ZipClear()
+    Dim i As Long, p As *ZipItem
+    For i = 0 To g_ziCount - 1
+        p = g_zi + i * SizeOf(ZipItem)
+        If p->path <> 0 Then free(p->path)
+        free(p->zname)
+    Next
+    g_ziCount = 0
+    g_ziSkipped = 0
+    g_ziLinks = 0
+    g_ziBad = ""
+End Sub
+
+Sub ZipAdd(path As String, zname As String, ByRef ft As FILETIME)
+    Dim p As *ZipItem, lt As FILETIME, dd As Word, tt As Word
+    If g_ziCount >= g_ziCap Then
+        g_ziCap = g_ziCap * 2 + 256
+        If g_zi = 0 Then g_zi = malloc(g_ziCap * SizeOf(ZipItem)) Else g_zi = realloc(g_zi, g_ziCap * SizeOf(ZipItem))
+    End If
+    p = g_zi + g_ziCount * SizeOf(ZipItem)
+    FillMemory(p, SizeOf(ZipItem), 0)
+    If path <> "" Then p->path = KeepStr(path)
+    p->zname = KeepStr(zname)
+    p->dosDate = &H21                       ' 1980-01-01（それより前の日付は書けない）
+    FileTimeToLocalFileTime(ft, lt)
+    If FileTimeToDosDateTime(lt, dd, tt) <> 0 Then
+        p->dosDate = dd
+        p->dosTime = tt
+    End If
+    g_ziCount = g_ziCount + 1
+End Sub
+
+' 元のアプリと同じ除外の規則
+Function IsExecutableFile(fname As String) As Long
+    Dim p As Long, ext As String
+    IsExecutableFile = 0
+    p = InStr(1, fname, ".")
+    If p = 0 Then Exit Function
+    While p > 0
+        ext = Mid$(fname, p, Len(fname) - p + 1)
+        p = InStr(p + 1, fname, ".")
+    Wend
+    ext = Lower$(ext)
+    If ext = ".exe" Or ext = ".dll" Or ext = ".so" Or ext = ".dylib" Or ext = ".app" Then IsExecutableFile = 1
+    If ext = ".bat" Or ext = ".cmd" Or ext = ".com" Or ext = ".scr" Then IsExecutableFile = 1
+End Function
+
+' 260 文字より長いパスも開けるように、頭に \\?\ を付ける
+Function LongPath(path As String) As String
+    LongPath = path
+    If Mid$(path, 2, 2) = ":\" Then LongPath = "\\?\" + path
+End Function
+
+' folder の中を集める（中のフォルダーも）。top は .zip の中での頭（"" か "a/b/"）。
+' 何も入らないフォルダーは、フォルダーだけの項目にする。skipPath はできる .zip（中にあっても入れない）
+Sub ZipScan(folder As String, top As String, skipPath As String)
+    Dim fd As ZipFindData, h As HANDLE, w As *Word, name As String, path As String, b[1039] As Byte, isDir As Long
+    w = ToWide(LongPath(folder) + "\*")
+    h = ZipFindFirst(w, fd)
+    free(w)
+    If h = INVALID_HANDLE_VALUE Then
+        If g_ziBad = "" Then g_ziBad = folder
+        Exit Sub
+    End If
+    Do
+        WideCharToMultiByte(CP_UTF8, 0, VarPtr(fd.cFileName) As *Word, -1, VarPtr(b[0]), 1040, 0, 0)
+        name = MakeStr(VarPtr(b[0]))
+        path = folder + "\" + name
+        isDir = (fd.dwFileAttributes And FILE_ATTRIBUTE_DIRECTORY)
+        If name = "." Or name = ".." Then
+            isDir = 0
+        ElseIf isDir <> 0 And (fd.dwFileAttributes And &H400) <> 0 And (fd.dwReserved0 = &HA000000C Or fd.dwReserved0 = &HA0000003) Then
+            g_ziLinks = g_ziLinks + 1       ' ほかのフォルダーへのリンク。たどると終わらないことがある
+        ElseIf isDir <> 0 Then
+            ZipScanSub(path, top + name + "/", skipPath, fd.ftLastWriteTime)
+        ElseIf Lower$(path) = Lower$(skipPath) Then
+            isDir = 0
+        ElseIf IsExecutableFile(name) <> 0 Then
+            g_ziSkipped = g_ziSkipped + 1
+        Else
+            ZipAdd(path, top + name, fd.ftLastWriteTime)
+        End If
+    Loop While ZipFindNext(h, fd) <> 0
+    FindClose(h)
+End Sub
+
+Sub ZipScanSub(path As String, zname As String, skipPath As String, ByRef ft As FILETIME)
+    Dim before As Long
+    before = g_ziCount
+    ZipScan(path, zname, skipPath)
+    If g_ziCount = before Then ZipAdd("", zname, ft)
+End Sub
+
+' ---------- 書く
+
+Dim g_zh As HANDLE
+Dim g_zPos As Int64
+Dim g_zOk As Long                   ' 1 なら、ここまで書けている
+Dim g_zHead[63] As Byte
+Dim g_zHeadLen As Long
+
+Sub ZipOut(p As *Byte, n As Long)
+    Dim done As DWord, ok As Long
+    If n = 0 Or g_zOk = 0 Then Exit Sub
+    ok = WriteFile(g_zh, p, n, VarPtr(done), ByVal 0)
+    If ok = 0 Or done <> n Then g_zOk = 0
+    g_zPos = g_zPos + n
+End Sub
+
+' 下の桁から size バイト
+Sub ZipPut(v As DWord, size As Long)
+    Dim i As Long
+    For i = 1 To size
+        g_zHead[g_zHeadLen] = v And 255
+        g_zHeadLen = g_zHeadLen + 1
+        v = v >> 8
+    Next
+End Sub
+
+' 両方の見出しに共通の部分（使う機能の版 〜 名前の長さ）
+Sub ZipPutCommon(p As *ZipItem)
+    ZipPut(20, 2)
+    ZipPut(&H800, 2)                        ' 名前は UTF-8
+    ZipPut(p->way, 2)
+    ZipPut(p->dosTime, 2)
+    ZipPut(p->dosDate, 2)
+    ZipPut(p->crc, 4)
+    ZipPut(p->packed, 4)
+    ZipPut(p->size, 4)
+    ZipPut(lstrlen(p->zname), 2)
+    ZipPut(0, 2)
+End Sub
+
+' ファイルを読んで b に。長さ。読めなければ -1、大きすぎれば -2
+Function ReadWhole(path As String, ByRef b As *Byte) As Long
+    Dim h As HANDLE, w As *Word, n As Long, size As Int64, got As DWord, ok As Long
+    ReadWhole = -1
+    w = ToWide(LongPath(path))
+    h = CreateFileW(w As *Byte, GENERIC_READ, FILE_SHARE_READ Or FILE_SHARE_WRITE, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0)
+    free(w)
+    If h = INVALID_HANDLE_VALUE Then Exit Function
+    If ZipFileSize(h, size) = 0 Or size > ZIP_FILE_MAX Then
+        CloseHandle(h)
+        ReadWhole = -2
+        Exit Function
+    End If
+    n = size As Long
+    b = malloc(n + 1)
+    ok = 1
+    If n > 0 Then ok = ReadFile(h, b, n, VarPtr(got), ByVal 0)
+    CloseHandle(h)
+    If ok <> 0 And got = n Then ReadWhole = n Else free(b)
+End Function
+
+Function ZipWriteItem(p As *ZipItem) As Long
+    Dim b As *Byte, d As *Byte, n As Long, m As Long
+    ZipWriteItem = 0
+    n = 0
+    If p->path <> 0 Then n = ReadWhole(MakeStr(p->path), b)
+    If n < 0 Then Exit Function
+    p->pos = g_zPos As DWord
+    p->size = n
+    p->packed = n
+    If n > 0 Then
+        p->crc = Crc32(b, n)
+        d = DeflateAll(b, n, m)
+        If m < n Then p->way = 8 : p->packed = m
+    End If
+    g_zHeadLen = 0
+    ZipPut(&H04034B50, 4)
+    ZipPutCommon(p)
+    ZipOut(VarPtr(g_zHead[0]), g_zHeadLen)
+    ZipOut(p->zname, lstrlen(p->zname))
+    If p->way = 8 Then ZipOut(d, m) Else ZipOut(b, n)
+    If d <> 0 Then free(d)
+    If p->path <> 0 Then free(b)
+    ZipWriteItem = 1
+End Function
+
+Sub ZipWriteCentral()
+    Dim i As Long, p As *ZipItem, top As Int64
+    top = g_zPos
+    For i = 0 To g_ziCount - 1
+        p = g_zi + i * SizeOf(ZipItem)
+        g_zHeadLen = 0
+        ZipPut(&H02014B50, 4)
+        ZipPut(20, 2)
+        ZipPutCommon(p)
+        ZipPut(0, 2)                        ' 注釈
+        ZipPut(0, 2)
+        ZipPut(0, 2)
+        If p->path = 0 Then ZipPut(FILE_ATTRIBUTE_DIRECTORY, 4) Else ZipPut(FILE_ATTRIBUTE_ARCHIVE, 4)
+        ZipPut(p->pos, 4)
+        ZipOut(VarPtr(g_zHead[0]), g_zHeadLen)
+        ZipOut(p->zname, lstrlen(p->zname))
+    Next
+    g_zHeadLen = 0
+    ZipPut(&H06054B50, 4)
+    ZipPut(0, 4)
+    ZipPut(g_ziCount, 2)
+    ZipPut(g_ziCount, 2)
+    ZipPut((g_zPos - top) As DWord, 4)
+    ZipPut(top As DWord, 4)
+    ZipPut(0, 2)
+    ZipOut(VarPtr(g_zHead[0]), g_zHeadLen)
+End Sub
+
+' folder を zipPath に圧縮する。うまくいけば ""、だめなら理由。
+' 別の名前で書いてから、最後に置き換える（途中でだめになっても、前の .zip は残る）
+Function ZipFolder(folder As String, zipPath As String, hStatus As HWND) As String
+    Dim tmp As String, w As *Word, w2 As *Word, i As Long, s As String, p As *ZipItem, m As MSG
+    ZipClear()
+    ZipScan(folder, "", zipPath)
+    If g_ziBad <> "" Then ZipFolder = "フォルダーを読めませんでした: " + g_ziBad : Exit Function
+    If g_ziCount > 65535 Then ZipFolder = "ファイルが 65535 個より多いので圧縮できません。" : Exit Function
+    tmp = zipPath + ".tmp"
+    w = ToWide(tmp)
+    g_zh = CreateFileW(w As *Byte, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0)
+    If g_zh = INVALID_HANDLE_VALUE Then free(w) : ZipFolder = "書き込めませんでした: " + tmp : Exit Function
+    g_zPos = 0
+    g_zOk = 1
+    ZipFolder = ""
+    For i = 0 To g_ziCount - 1
+        p = g_zi + i * SizeOf(ZipItem)
+        If hStatus <> 0 And (i And 7) = 0 Then
+            s = "圧縮しています... " + Str$(i + 1) + " / " + Str$(g_ziCount)
+            SetWindowText(hStatus, StrPtr(s))
+            UpdateWindow(hStatus)
+            PeekMessage(m, 0, 0, 0, PM_NOREMOVE)        ' 「応答なし」にならないように
+        End If
+        If ZipWriteItem(p) = 0 Then ZipFolder = "読めないか、1 GB より大きいファイルがあります: " + MakeStr(p->path)
+        If g_zPos > 4000000000 Then ZipFolder = "4 GB より大きい .zip は作れません。"
+        If ZipFolder <> "" Or g_zOk = 0 Then Exit For
+    Next
+    If ZipFolder = "" Then ZipWriteCentral()
+    If g_zOk = 0 And ZipFolder = "" Then ZipFolder = "書き込めませんでした（空きを確かめてください）: " + tmp
+    CloseHandle(g_zh)
+    w2 = ToWide(zipPath)
+    If ZipFolder = "" Then
+        If MoveFileExW(w, w2, 1) = 0 Then ZipFolder = "置き換えられませんでした（ほかのアプリが開いているかもしれません）: " + zipPath
+    End If
+    If ZipFolder <> "" Then DeleteFile(StrPtr(tmp))
+    free(w)
+    free(w2)
+End Function
