@@ -156,6 +156,7 @@ PSET (x, y) [, color]       ' 1 ドット。color 省略は 7（白）
 ```
 
 - `LOCATE` 後の `Print` は窓上の文字位置へ描画する。`;` が無いと次の行へ進み、桁を 0 に戻す。`;` は同じ行に残し、描いた桁だけ進む。先頭バイトが `&H80` 以上の文字は 2 桁
+- 窓は 30 行。一番下の行で改行すると、AB 4.24 と同じくすぐに 1 行上へ送る（`Input` の Enter も。`Include\N88BASIC\n88scroll.abp`）。`;` で終わる `Print` は送らない。文字と図形は同じ面なので、図形も一緒に上がる
 - 数値の `Print` は `Str$`（Long）／`StrD$`（Double。64bit と `-actba32`）の文字だけを描く
 - `PAINT` は `(x,y)` から境界色 `color2`（省略時は `color1`）までを `color1` で塗りつぶす
 - `PSET` は `(x,y)` に 1 ドットを描く。`#n88basic` / `#prompt` のときだけ有効。実行後 LP はその点へ移動
@@ -311,6 +312,8 @@ flat = i0 * L1 * L2 + i1 * L2 + i2   ' Dim a(N, M, L) の a(i0, i1, i2)
 - 使えるのは、すべての出力形式。`_BOUNDS` を定義する
 
 回帰: `test/t_bounds_*.abp`。
+
+- 配列の名前は文に書けない（`s`、`s 5`、`s(1)`、改行が抜けた `s chk[i]=0`）。AB 4.24 と同じくエラー（`test/t_err_arr_stmt.abp`）
 
 回帰: `test/t_arr2d_rw.abp`、`test/t_arr2d_const.abp`、`test/t_arr3d_rw.abp`、`test/t_arr_layout.abp`、`test/t_err_arr_flat.abp`。サンプル: `samples/reversi.abp`。
 

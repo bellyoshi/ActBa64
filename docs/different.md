@@ -176,5 +176,6 @@ API 別の詳細（変換する API・戻り値の決まり・まだ A 版のま
 | DirectX 9 Include | `Include\directx9\`（`d3d9` / `d3dx9*` / `dinput` / `dsound` / `dmusic*`） | DirectX 9 のヘッダーそのものは移植しない。`dx_graphics` / `dx_input` / `dx_music` に当たる部品は `Include\d3d11\` にある（[改良点](#directx-11)）。バイナリの X ファイル・JPEG / PNG のテクスチャ・アニメーションなどは未（[todo.md](./todo.md)） |
 | RAD | Project Editor | AB4 の `.wnd` の編集とコードの生成、`Forms.sbp` のフォームデザイナは済。残りは [todo.md](./todo.md#p2--projecteditor-の-rad) |
 | Prompt 窓 | `basic\prompt.sbp`（`PromptProc` / `DrawPromptBuffer`） | `#prompt`（`#n88basic` の別名）の N88 画面が受け持つ（`Color` / `Locate` / `Cls` / `Inkey$` / `Input$`）。`prompt.sbp` そのものは移植しない。`#console` では `Print` / `Input` はコンソールで、`Inkey$` / `Input$` は無い（AB 4.24 も同じ） |
+| N88 画面のスクロール | 一番下の行を越えると文字だけが上がり、図形は動かない | 文字も図形も一緒に上がる（同じ面に描いているため） |
 | デバッガランタイム | `system\debug.sbp` の `_DebugSys_*` | IDE デバッガ用。移植しない（ActBa64 のデバッガーは別プロセスの `abdbg.exe` と `.abdbg` を使う。[debugger.md](./debugger.md)） |
 
