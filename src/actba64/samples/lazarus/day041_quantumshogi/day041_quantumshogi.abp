@@ -1,0 +1,322 @@
+' ============================================================
+' day041_quantumshogi - 量子将棋（Lazarusチャレンジ Day41 の ActBa64 版）
+'
+' 初めは、どの駒も 8 種類のどれでもありうる。動かすと、その動きが
+' できない種類が消えていく。可能性のある字を、重ねて薄く描く。
+'
+' 操作（二人で 1 つのマウスを使う）:
+'   自分の駒を押す（黄色）→ 緑のマスを押す。もう一度押すとやめる。
+'   駒台の駒を押す → 空いているマスを押すと打つ
+'   成り・二歩・勝ち負けの判定は無い（元と同じ）
+'
+' Build:
+'   actba64 day041_quantumshogi.abp -o day041_quantumshogi.exe
+'   （Windows のみ。元は Pas2JS のブラウザー版。exe の隣に
+'     day041_quantumshogi.exe.manifest があると、ボタンが新しい見た目になる）
+' ============================================================
+
+#include <Forms.sbp>
+#include "QuantumUnit.sbp"
+#include "QuantumDraw.sbp"
+
+Const FORM_STYLE = &HCF0000         ' WS_OVERLAPPEDWINDOW
+Const CLIENT_W = 916
+Const CLIENT_H = 712
+Const TRAY_X = 10                   ' 盤と駒台を載せる茶色の台
+Const TRAY_Y = 10
+Const TRAY_W = 896
+Const TRAY_H = 629
+Const BOX_Y = 30                    ' 盤と駒台の上の端
+Const BOX_H = 589
+Const STAND_W = 136
+Const GOTE_X = 30
+Const BOARD_X = 186
+Const BOARD_W = 544
+Const SENTE_X = 750
+Const CELL_W = 60
+Const CELL_H = 65
+Const STAND_PAD = 8                 ' 駒台の縁から駒まで
+
+' 色は &HBBGGRR（元の style.css の色。半透明は混ぜたあとの色）
+Const C_BACK = &H333333
+Const C_TRAY = &H13458B
+Const C_LINE = &H1A3A5D
+Const C_BOARD = &H98C9F3
+Const C_SELECT = &H5BDFF8
+Const C_DEST = &H7EC9AC
+Const C_STAND = &H8CB4D2
+Const C_STAND_SEL = &H54D2E4
+
+' 手番を出す灰色の札
+Class StatusLabel
+    Inherits Control
+Public
+    Override Sub CreateHandle(parent As HWND)
+        Handle = CreateWindowEx(0, "STATIC", StrPtr(Caption), WS_CHILD Or WS_VISIBLE Or SS_CENTER Or SS_CENTERIMAGE, Left, Top, Width, Height, parent, 0, GetModuleHandle(0), 0)
+    End Sub
+End Class
+
+Class QuantumForm
+    Inherits Form
+Private
+    TurnLabel As StatusLabel
+    TestButton As Button
+    testGame As QuantumGame
+    game As QuantumGame
+    selX As Long                    ' 選んでいる盤の駒。無ければ 0
+    selY As Long
+    selStand As Long                ' 選んでいる駒台の駒（何番目か）。無ければ -1
+    statusFont As HFONT
+    statusBrush As HBRUSH
+
+Public
+    Override Function WndProc(msg As DWord, wParam As WPARAM, lParam As LPARAM) As LRESULT
+        WndProc = 0
+        If msg = WM_CREATE Then SendMessage(TurnLabel.Handle, WM_SETFONT, statusFont As WPARAM, 0)
+        If msg = WM_PAINT Then
+            FormPaint()
+            Exit Function
+        End If
+        If msg = WM_ERASEBKGND Then
+            WndProc = 1
+            Exit Function
+        End If
+        If msg = WM_CTLCOLORSTATIC Then
+            SetBkColor(wParam As HDC, &HEEEEEE)
+            WndProc = statusBrush As LRESULT
+            Exit Function
+        End If
+        If msg = WM_COMMAND Then
+            If lParam = TestButton.Handle Then TestClick()
+        End If
+        If msg = WM_LBUTTONDOWN Then FormClick(LOWORD(lParam), HIWORD(lParam))
+        WndProc = Super.WndProc(msg, wParam, lParam)
+        If msg = WM_DESTROY Then
+            DeleteObject(statusFont)
+            DeleteObject(statusBrush)
+        End If
+    End Function
+
+Private
+    Override Sub InitializeComponent()
+        Dim rc As RECT
+        rc.left = 0 : rc.top = 0 : rc.right = CLIENT_W : rc.bottom = CLIENT_H
+        AdjustWindowRect(rc, FORM_STYLE, FALSE)
+        Width = rc.right - rc.left
+        Height = rc.bottom - rc.top
+        Caption = "量子将棋"
+        TurnLabel.Left = (CLIENT_W - 180) \ 2
+        TurnLabel.Top = 652
+        TurnLabel.Width = 180
+        TurnLabel.Height = 46
+        TurnLabel.Caption = "手番: 先手"
+        AddControl(TurnLabel)
+        TestButton.Left = 686
+        TestButton.Top = 658
+        TestButton.Width = 210
+        TestButton.Height = 34
+        TestButton.Caption = "香・桂・金・銀 2枚テスト"
+        AddControl(TestButton)
+        statusFont = CreateFont(-28, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, "Yu Gothic UI")
+        statusBrush = CreateSolidBrush(&HEEEEEE)
+        LoadGlyphs()
+        selStand = -1
+    End Sub
+
+    ' ---- 押したとき ----
+
+    Sub FormClick(px As Long, py As Long)
+        Dim x As Long, y As Long, i As Long, side As Long
+        x = px - BOARD_X - 2
+        y = py - BOX_Y - 2
+        side = game.CurrentPlayer()
+        If x >= 0 And y >= 0 And x < CELL_W * 9 And y < CELL_H * 9 Then
+            CellClick(x \ CELL_W + 1, y \ CELL_H + 1)
+        Else
+            For i = 0 To game.StandSize(side) - 1
+                If InStandCell(side, i, px, py) Then
+                    selStand = i
+                    selX = 0
+                End If
+            Next
+        End If
+        UpdateView()
+    End Sub
+
+    Sub CellClick(x As Long, y As Long)
+        Dim id As Long
+        id = game.PieceAt(x, y)
+        If selStand >= 0 Then
+            If id <> Q_NONE Then Exit Sub
+            game.DropPiece(selStand, x, y)
+            selStand = -1
+            Exit Sub
+        End If
+        If selX = x And selY = y Then
+            selX = 0
+            Exit Sub
+        End If
+        If selX > 0 Then
+            If game.MovePiece(selX, selY, x, y) Then
+                selX = 0
+                Exit Sub
+            End If
+        End If
+        If id = Q_NONE Then Exit Sub
+        If game.OwnerOf(id) <> game.CurrentPlayer() Then Exit Sub
+        selX = x
+        selY = y
+    End Sub
+
+    Sub UpdateView()
+        Dim s As String
+        s = "手番: 先手"
+        If game.CurrentPlayer() = 1 Then s = "手番: 後手"
+        If TurnLabel.Caption <> s Then TurnLabel.SetCaption(s)
+        InvalidateRect(Handle, 0, FALSE)
+    End Sub
+
+    ' 元のテスト用ボタン: 香が 2 枚決まると、3 枚目から香が消えるか。対局の盤は使わない
+    ' （結果は、元は手番の札に出した。長くて収まらないので、別の窓に出す）
+    Sub TestClick()
+        Dim p1 As Long, p2 As Long, p3 As Long, s As String
+        testGame.Clear()
+        p1 = testGame.AddPiece(1, 5, 0, 0, QB_LANCE)
+        p2 = testGame.AddPiece(2, 5, 0, 0, QB_LANCE)
+        p3 = testGame.AddPiece(3, 5, 0, 0, QB_LANCE Or QB_KNIGHT)
+        testGame.RemoveFromGroup(0, QT_LANCE, p2)
+        s = "FAIL: 香グループ内2枚テスト"
+        If testGame.PossOf(p1) = QB_LANCE And testGame.PossOf(p2) = QB_LANCE And testGame.PossOf(p3) = QB_KNIGHT Then
+            s = "PASS: 香グループ内2枚テスト — 1枚目・2枚目は香のまま、3枚目から香の可能性が削除されている"
+        End If
+        MessageBox(Handle, s, "量子将棋", MB_OK)
+    End Sub
+
+    ' ---- 駒台の並べ方 ----
+    ' 20 枚までは 2 列で大きく、増えたら 3 列で小さく（元はスクロールした）
+
+    Function StandCellSize(side As Long) As Long
+        StandCellSize = 52
+        If game.StandSize(side) > 20 Then StandCellSize = 36
+    End Function
+
+    Sub StandCellRect(side As Long, i As Long, ByRef rc As RECT)
+        Dim size As Long, cols As Long, stride As Long
+        size = StandCellSize(side)
+        cols = 2
+        stride = 56
+        If size = 36 Then
+            cols = 3
+            stride = 40
+        End If
+        rc.left = SENTE_X + STAND_PAD + (i Mod cols) * stride
+        If side = 1 Then rc.left = GOTE_X + STAND_PAD + (i Mod cols) * stride
+        rc.top = BOX_Y + STAND_PAD + (i \ cols) * stride
+        rc.right = rc.left + size
+        rc.bottom = rc.top + size
+    End Sub
+
+    Function InStandCell(side As Long, i As Long, px As Long, py As Long) As Long
+        Dim rc As RECT
+        StandCellRect(side, i, rc)
+        InStandCell = 0
+        If px >= rc.left And px < rc.right And py >= rc.top And py < rc.bottom Then InStandCell = 1
+    End Function
+
+    ' ---- 描く ----
+
+    ' 裏の画用紙に、GDI で四角を描いてから、字を点で重ねて、写す
+    Sub FormPaint()
+        Dim ps As PAINTSTRUCT, hdc As HDC, mem As HDC, bmp As HBITMAP, oldBmp As HANDLE, rc As RECT, bits As VoidPtr
+        hdc = BeginPaint(Handle, ps)
+        GetClientRect(Handle, rc)
+        FillAround(hdc, rc)
+        mem = CreateCompatibleDC(hdc)
+        bmp = MakeDib(CLIENT_W, CLIENT_H, bits)
+        oldBmp = SelectObject(mem, bmp)
+        Box(mem, 0, 0, CLIENT_W, CLIENT_H, C_BACK, C_BACK)
+        Box(mem, TRAY_X, TRAY_Y, TRAY_W, TRAY_H, C_TRAY, C_TRAY)
+        DrawBoard(mem, bits As *Byte)
+        DrawStand(mem, bits As *Byte, 0, SENTE_X)
+        DrawStand(mem, bits As *Byte, 1, GOTE_X)
+        ExcludeClipRect(hdc, TurnLabel.Left, TurnLabel.Top, TurnLabel.Left + TurnLabel.Width, TurnLabel.Top + TurnLabel.Height)
+        BitBlt(hdc, 0, 0, CLIENT_W, CLIENT_H, mem, 0, 0, SRCCOPY)
+        SelectObject(mem, oldBmp)
+        DeleteObject(bmp)
+        DeleteDC(mem)
+        EndPaint(Handle, ps)
+    End Sub
+
+    ' 窓を広げたときの、画用紙の外
+    Sub FillAround(hdc As HDC, ByRef rc As RECT)
+        If rc.right > CLIENT_W Then Box(hdc, CLIENT_W, 0, rc.right - CLIENT_W, rc.bottom, C_BACK, C_BACK)
+        If rc.bottom > CLIENT_H Then Box(hdc, 0, CLIENT_H, rc.right, rc.bottom - CLIENT_H, C_BACK, C_BACK)
+    End Sub
+
+    Sub DrawBoard(hdc As HDC, dots As *Byte)
+        Dim x As Long, y As Long, col As DWord, id As Long, l As Long, t As Long
+        Box(hdc, BOARD_X, BOX_Y, BOARD_W, BOX_H, C_BOARD, C_LINE)
+        For y = 1 To 9
+            For x = 1 To 9
+                col = C_BOARD
+                If selX > 0 Then
+                    If game.BitsAfterMove(selX, selY, x, y) <> 0 Then col = C_DEST
+                    If selX = x And selY = y Then col = C_SELECT
+                End If
+                Box(hdc, BOARD_X + 2 + (x - 1) * CELL_W, BOX_Y + 2 + (y - 1) * CELL_H, CELL_W, CELL_H, col, C_LINE)
+            Next
+        Next
+        GdiFlush()
+        For y = 1 To 9
+            For x = 1 To 9
+                id = game.PieceAt(x, y)
+                l = BOARD_X + 2 + (x - 1) * CELL_W + (CELL_W - GLYPH) \ 2
+                t = BOX_Y + 2 + (y - 1) * CELL_H + (CELL_H - GLYPH) \ 2
+                If id <> Q_NONE Then DrawQuantum(dots, CLIENT_W, l, t, game.PossOf(id), game.OwnerOf(id))
+            Next
+        Next
+    End Sub
+
+    Sub DrawStand(hdc As HDC, dots As *Byte, side As Long, left As Long)
+        Dim i As Long, col As DWord, id As Long, rc As RECT, inset As Long
+        Box(hdc, left, BOX_Y, STAND_W, BOX_H, C_STAND, C_LINE)
+        inset = (StandCellSize(side) - GLYPH) \ 2
+        For i = 0 To game.StandSize(side) - 1
+            StandCellRect(side, i, rc)
+            col = C_STAND
+            If side = game.CurrentPlayer() And i = selStand Then col = C_STAND_SEL
+            Box(hdc, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, col, C_LINE)
+        Next
+        GdiFlush()
+        For i = 0 To game.StandSize(side) - 1
+            StandCellRect(side, i, rc)
+            id = game.StandPiece(side, i)
+            DrawQuantum(dots, CLIENT_W, rc.left + inset, rc.top + inset, game.PossOf(id), side)
+        Next
+    End Sub
+
+    ' 枠付きの四角
+    Sub Box(hdc As HDC, x As Long, y As Long, w As Long, h As Long, fillC As DWord, lineC As DWord)
+        Dim rc As RECT, brush As HBRUSH
+        rc.left = x : rc.top = y : rc.right = x + w : rc.bottom = y + h
+        brush = CreateSolidBrush(fillC)
+        FillRect(hdc, rc, brush)
+        DeleteObject(brush)
+        If fillC = lineC Then Exit Sub
+        brush = CreateSolidBrush(lineC)
+        FrameRect(hdc, rc, brush)
+        DeleteObject(brush)
+    End Sub
+End Class
+
+Dim mainForm As QuantumForm
+mainForm.Show()
+
+' Application.Run は手続きの中で回るので、使い終えた文字列が回収されない。
+' ここで回して、メッセージごとに回収する
+Dim appMsg As MSG
+While GetMessage(appMsg, 0, 0, 0) > 0
+    StrCollect()
+    TranslateMessage(appMsg)
+    DispatchMessage(appMsg)
+Wend
