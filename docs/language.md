@@ -785,6 +785,7 @@ SetByte(p, n) / SetWord(p, n) / SetDWord(p, n) / SetSingle(p, sng) / SetDouble(p
 - `ChooseFont` / `FindText` / `PrintDlg` / `PageSetupDlg` は A 版のまま。ダイアログが呼び出し側の ANSI バッファへ書き戻す
 - 文字単位で数えるときは `#include <kstr.sbp>` と書き、`KLen(s)` / `KLeft$(s, n)` / `KRight$(s, n)` / `KMid$(s, start[, n])` / `KInStr(start, s, 探す文字列)` を使う（位置は 1 から）。既定の UTF-8 でも `-sjis` でも `KLen("日本語")` は 3。1 文字は Unicode の符号位置 1 つ。`-pAB2` では `#include` なしで使える
 - `Len(s)` はその長さを返す（`lstrlen` ではない）。`Chr$(0)` は長さ 1
+- `Len` は、ポインターの変数には大きさ（`*Byte` も。中の文字列の長さは `lstrlen(p)`）、`p[i]` には指す先の要素のバイト数、`String` の `z[i]` には 1、配列の名前には全体のバイト数を返す（AB 4.24 と同じ）
 - `Type` / `Class` のメンバーの `Len` は AB 4.24 と同じ。数・ポインター・入れ子の `Type` とその配列の要素（`Len(v.d[1])`）はバイト数、`String` は文字列の長さ、配列のメンバーの名前だけ（`Len(v.d)`）は 0
 - 末尾に WinAPI 用の NUL を付けるが、データ中の埋め込み NUL も有効
 - `StrPtr(s)` はデータ先頭（恒等）。`MakeStr(p)` は NUL 終端 `BytePtr` から長さ付き String を複製
