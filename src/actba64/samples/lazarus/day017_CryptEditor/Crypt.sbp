@@ -1,0 +1,194 @@
+' Crypt.sbp - パスワードで文を暗号化して Base64 にする（元のアプリと同じ形式）
+'
+' 形式: "MYCRYPT" + 本文（UTF-8、改行は CRLF）を AES-256 の CBC で暗号化して、Base64 で 1 行に書く
+'   K = SHA-256(パスワード)   V = SHA-256(パスワード + "IV")   （どちらも 32 バイト）
+'   初めの値（IV） = V の前半 16 バイト
+'   鍵             = V の後半 16 バイト + K の後半 16 バイト
+' 鍵が K そのものでないのは、元のアプリの不具合。16 バイトの IV に V を 32 バイト書き、はみ出した分が
+' 隣にある鍵の前半を上書きしている。元のアプリのファイルを読み書きできるように、同じ鍵にする。
+' 同じ文とパスワードからは、いつも同じファイルができる（塩を入れない形式なので、大事な秘密には向かない）
+
+Declare Function BCryptOpenAlgorithmProvider Lib "bcrypt.dll" (ByRef hAlg As HANDLE, alg As *Word, impl As *Word, flags As DWord) As Long
+Declare Function BCryptCloseAlgorithmProvider Lib "bcrypt.dll" (hAlg As HANDLE, flags As DWord) As Long
+Declare Function BCryptSetProperty Lib "bcrypt.dll" (h As HANDLE, prop As *Word, p As VoidPtr, n As DWord, flags As DWord) As Long
+Declare Function BCryptGenerateSymmetricKey Lib "bcrypt.dll" (hAlg As HANDLE, ByRef hKey As HANDLE, keyObj As VoidPtr, nObj As DWord, secret As *Byte, nSecret As DWord, flags As DWord) As Long
+Declare Function BCryptDestroyKey Lib "bcrypt.dll" (hKey As HANDLE) As Long
+Declare Function BCryptEncrypt Lib "bcrypt.dll" (hKey As HANDLE, src As *Byte, n As DWord, padInfo As VoidPtr, iv As *Byte, nIv As DWord, dst As *Byte, nDst As DWord, ByRef done As DWord, flags As DWord) As Long
+Declare Function BCryptDecrypt Lib "bcrypt.dll" (hKey As HANDLE, src As *Byte, n As DWord, padInfo As VoidPtr, iv As *Byte, nIv As DWord, dst As *Byte, nDst As DWord, ByRef done As DWord, flags As DWord) As Long
+Declare Function BCryptHash Lib "bcrypt.dll" (hAlg As HANDLE, secret As *Byte, nSecret As DWord, src As *Byte, n As DWord, dst As *Byte, nDst As DWord) As Long
+Declare Function lstrlenW Lib "kernel32.dll" (s As *Word) As Long
+
+Const CRYPT_MARK = "MYCRYPT"
+
+Function OpenAlg(name As String, ByRef hAlg As HANDLE) As Long
+    Dim w As *Word
+    w = ToWide(name)
+    OpenAlg = (BCryptOpenAlgorithmProvider(hAlg, w, 0, 0) = 0)
+    free(w)
+End Function
+
+' p から n バイトの SHA-256 を dst（32 バイト）に。できたら 1
+Function Sha256(p As *Byte, n As Long, dst As *Byte) As Long
+    Dim hAlg As HANDLE
+    Sha256 = 0
+    If OpenAlg("SHA256", hAlg) = 0 Then Exit Function
+    If BCryptHash(hAlg, 0, 0, p, n, dst, 32) = 0 Then Sha256 = 1
+    BCryptCloseAlgorithmProvider(hAlg, 0)
+End Function
+
+' AES-256 の CBC。n は 16 の倍数。enc = 1 なら暗号化、0 なら復号。できたら 1
+Function AesCbc(enc As Long, key As *Byte, iv As *Byte, src As *Byte, n As Long, dst As *Byte) As Long
+    Dim hAlg As HANDLE, hKey As HANDLE, w As *Word, v As *Word, work[15] As Byte, done As DWord, r As Long
+    AesCbc = 0
+    If OpenAlg("AES", hAlg) = 0 Then Exit Function
+    w = ToWide("ChainingMode")
+    v = ToWide("ChainingModeCBC")
+    r = BCryptSetProperty(hAlg, w, v, 32, 0)
+    free(w)
+    free(v)
+    If r = 0 Then r = BCryptGenerateSymmetricKey(hAlg, hKey, 0, 0, key, 32, 0)
+    If r = 0 Then
+        memcpy(VarPtr(work[0]), iv, 16)         ' IV は書き換えられるので、写しを渡す
+        If enc <> 0 Then
+            r = BCryptEncrypt(hKey, src, n, 0, VarPtr(work[0]), 16, dst, n, done, 0)
+        Else
+            r = BCryptDecrypt(hKey, src, n, 0, VarPtr(work[0]), 16, dst, n, done, 0)
+        End If
+        If r = 0 And done = n Then AesCbc = 1
+        BCryptDestroyKey(hKey)
+    End If
+    BCryptCloseAlgorithmProvider(hAlg, 0)
+End Function
+
+' パスワードから鍵（32 バイト）と IV（16 バイト）を作る
+Function MakeKey(password As String, key As *Byte, iv As *Byte) As Long
+    Dim v[31] As Byte, s As String
+    MakeKey = 0
+    s = password + "IV"
+    If Sha256(StrPtr(password), Len(password), key) = 0 Then Exit Function
+    If Sha256(StrPtr(s), Len(s), VarPtr(v[0])) = 0 Then Exit Function
+    memcpy(iv, VarPtr(v[0]), 16)
+    memcpy(key, VarPtr(v[16]), 16)
+    MakeKey = 1
+End Function
+
+' ---------- Base64
+
+Const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+Function Base64Encode(p As *Byte, n As Long) As String
+    Dim t As *Byte, d As *Byte, i As Long, j As Long, k As Long, v As DWord
+    t = StrPtr(B64)
+    d = malloc((n + 2) \ 3 * 4 + 1)
+    For i = 0 To n - 1 Step 3
+        v = p[i] << 16
+        If i + 1 < n Then v = v Or (p[i + 1] << 8)
+        If i + 2 < n Then v = v Or p[i + 2]
+        For k = 0 To 3
+            d[j + k] = t[(v >> (18 - k * 6)) And 63]
+        Next
+        If i + 1 >= n Then d[j + 2] = Asc("=")
+        If i + 2 >= n Then d[j + 3] = Asc("=")
+        j = j + 4
+    Next
+    d[j] = 0
+    Base64Encode = MakeStr(d)
+    free(d)
+End Function
+
+Function Base64Value(c As Long) As Long
+    Base64Value = -1
+    If c >= 65 And c <= 90 Then Base64Value = c - 65
+    If c >= 97 And c <= 122 Then Base64Value = c - 71
+    If c >= 48 And c <= 57 Then Base64Value = c + 4
+    If c = 43 Then Base64Value = 62
+    If c = 47 Then Base64Value = 63
+End Function
+
+' 戻したバイト列（使い終わったら free）。長さは n。Base64 でなければ n = -1 で 0
+Function Base64Decode(s As *Byte, ByRef n As Long) As *Byte
+    Dim d As *Byte, i As Long, v As DWord, bits As Long, c As Long, x As Long, ended As Long
+    d = malloc(lstrlen(s) + 1)
+    n = 0
+    While s[i] <> 0
+        c = s[i]
+        i = i + 1
+        x = Base64Value(c)
+        If c = Asc("=") Then
+            ended = 1
+        ElseIf x >= 0 And ended = 0 Then
+            v = ((v << 6) Or x) And &HFFFFFF
+            bits = bits + 6
+            If bits >= 8 Then
+                bits = bits - 8
+                d[n] = (v >> bits) And 255
+                n = n + 1
+            End If
+        ElseIf c <> 13 And c <> 10 And c <> 32 And c <> 9 Then
+            free(d)
+            n = -1
+            Base64Decode = 0
+            Exit Function
+        End If
+    Wend
+    Base64Decode = d
+End Function
+
+' ---------- 文の暗号化と復号
+
+' 本文 text（n バイト）を暗号化した Base64。できなければ ""
+Function EncryptText(text As *Byte, n As Long, password As String) As String
+    Dim key[31] As Byte, iv[15] As Byte, b As *Byte, m As Long, pad As Long, i As Long, mk As Long
+    EncryptText = ""
+    If MakeKey(password, VarPtr(key[0]), VarPtr(iv[0])) = 0 Then Exit Function
+    mk = Len(CRYPT_MARK)
+    m = mk + n
+    ' 16 の倍数にする詰め物。ちょうどのときも 16 バイト足す。元のアプリは足さないので、本文の終わりが
+    ' 改行だと、読むときに本文を詰め物と間違えて削ってしまう。足しておけば、元のアプリでも正しく読める
+    pad = 16 - (m And 15)
+    b = malloc(m + pad)
+    memcpy(b, StrPtr(CRYPT_MARK), mk)
+    memcpy(b + mk, text, n)
+    For i = m To m + pad - 1
+        b[i] = pad
+    Next
+    If AesCbc(1, VarPtr(key[0]), VarPtr(iv[0]), b, m + pad, b) <> 0 Then EncryptText = Base64Encode(b, m + pad)
+    FillMemory(VarPtr(key[0]), 32, 0)
+    free(b)
+End Function
+
+' p から n バイトの写し（終わりに 0 を付ける）
+Function KeepBytes(p As *Byte, n As Long) As *Byte
+    Dim d As *Byte
+    d = malloc(n + 1)
+    memcpy(d, p, n)
+    d[n] = 0
+    KeepBytes = d
+End Function
+
+' 復号した本文（0 で終わる。使い終わったら free）。パスワードが違うか、データが壊れていれば 0
+Function DecryptText(b64 As *Byte, password As String) As *Byte
+    Dim key[31] As Byte, iv[15] As Byte, b As *Byte, n As Long, pad As Long, i As Long, mk As Long, ok As Long
+    DecryptText = 0
+    mk = Len(CRYPT_MARK)
+    b = Base64Decode(b64, n)
+    If b = 0 Then Exit Function
+    If n >= 16 And (n And 15) = 0 And MakeKey(password, VarPtr(key[0]), VarPtr(iv[0])) <> 0 Then
+        ok = AesCbc(0, VarPtr(key[0]), VarPtr(iv[0]), b, n, b)
+        FillMemory(VarPtr(key[0]), 32, 0)
+    End If
+    If ok <> 0 Then
+        If memcmp(b, StrPtr(CRYPT_MARK), mk) <> 0 Then ok = 0
+    End If
+    If ok = 0 Then free(b) : Exit Function
+    ' 詰め物は、全部が同じ値のときだけ取る（元のアプリが書いた、詰め物の無いファイルを削らないため）
+    pad = b[n - 1]
+    If pad >= 1 And pad <= 16 And pad <= n - mk Then
+        For i = n - pad To n - 1
+            If b[i] <> pad Then ok = 0
+        Next
+        If ok <> 0 Then n = n - pad
+    End If
+    DecryptText = KeepBytes(b + mk, n - mk)
+    free(b)
+End Function
