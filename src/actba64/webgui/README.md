@@ -41,6 +41,7 @@ node webgui/build.mjs bin/web/badon.js <サイト>/actba64/badon/index.html "赤
 ## 制限
 
 - `GetMessage` より後ろの文は実行されません（後始末をここに書いていても通りません）。
+- 文字列は自動では回収されません（回収は MAIN のループの先頭で走り、ブラウザーではそこへ戻らないため）。文字列を作り続けるプログラムは、`WM_TIMER` の処理の初めなど、一時の文字列を使っていない所で `StrCollect()` を呼んでください。呼ばないと、しばらくして `out of memory (heap)` で止まります。
 - 窓は 1 つだけです。ボタンなどの部品、`MsgBox`、メニュー、ダイアログはありません。
 - 無い API を呼ぶと `API not implemented` と名前を出して止まります。`gdi.js` か `window.js` に `W.<API の名前>` を足してください。
 - 音は `PlaySound` の `SND_MEMORY` で、8 ビットのモノラルの WAV だけです。最初にクリックするかキーを押すまでは鳴りません。
