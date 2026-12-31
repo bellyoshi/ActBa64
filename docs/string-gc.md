@@ -216,7 +216,7 @@ CALL StrGcMarkPrecise
 
 x64 の第 5 引数以降は `LowAddSym` 時点の負オフセットから、実在の `[rbp+0x30+(i-4)*8]` へ [`LowRetargetFnPreciseRoot`](../src/actba64/AstLowerApi.abp) で付け替える。付け替えないと、存在しないスタックスロットをマークして戻り String を落とす。
 
-非引数ローカルは関数入口で 0 初期化。未初期化のゴミを String ポインタとしてマークしないため。
+非引数ローカルは関数入口で 0 初期化。未初期化のゴミを String ポインタとしてマークしないため。String の配列は、入口では先頭の要素だけが 0 になり、残りは `Dim` を通るときに 0 にする（ほかの配列と同じ `LowDimZeroLocal`。回帰: `t_str_arr_zero.abp`）。
 
 ### 6.4 Conservative: ユーザ BSS
 
