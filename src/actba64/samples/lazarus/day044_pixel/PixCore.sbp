@@ -1,0 +1,200 @@
+' ============================================================
+' PixCore.sbp - 16x16 の絵と、その保存・PNG・色の計算（画面には触らない）
+' ============================================================
+
+Const PX_N = 16
+Const PX_LAST = 255
+Const PX_CELL = 20
+Const PX_SIZE = 320                 ' 絵の縦横（16 * 20）
+Const PX_LINE = &H444444            ' マス目の線
+
+Dim pxGrid[PX_LAST] As Long         ' y * 16 + x。COLORREF（&HBBGGRR）
+
+Sub PxClear()
+    Dim i As Long
+    For i = 0 To PX_LAST
+        pxGrid[i] = 0
+    Next
+End Sub
+
+' "#ff8000"
+Function PxHex(c As Long) As String
+    Dim i As Long, s As String
+    s = "#"
+    For i = 0 To 16 Step 8
+        s = s + Right$("0" + Lower$(Hex$((c >> i) And 255)), 2)
+    Next
+    PxHex = s
+End Function
+
+' 自動保存の中身。1 行に 16 個
+Function PxToText() As String
+    Dim x As Long, y As Long, s As String
+    s = ""
+    For y = 0 To PX_N - 1
+        For x = 0 To PX_N - 1
+            s = s + PxHex(pxGrid[y * PX_N + x]) + " "
+        Next
+        s = s + Chr$(13) + Chr$(10)
+    Next
+    PxToText = s
+End Function
+
+Function PxHexDigit(c As Long) As Long
+    PxHexDigit = -1
+    If c >= &H30 And c <= &H39 Then PxHexDigit = c - &H30
+    If c >= &H41 And c <= &H46 Then PxHexDigit = c - &H41 + 10
+    If c >= &H61 And c <= &H66 Then PxHexDigit = c - &H61 + 10
+End Function
+
+' 自動保存を読む。足りない所や壊れた所は黒にする
+Sub PxFromText(s As String)
+    Dim i As Long, k As Long, n As Long, v As Long, bad As Long, d As Long
+    PxClear()
+    n = 0
+    For i = 0 To Len(s) - 1
+        If s[i] = &H23 And n <= PX_LAST Then
+            v = 0
+            bad = 0
+            For k = 1 To 6
+                d = -1
+                If i + k < Len(s) Then d = PxHexDigit(s[i + k])
+                If d < 0 Then bad = 1
+                v = v * 16 + d
+            Next
+            If bad = 0 Then pxGrid[n] = ((v And 255) << 16) Or (v And &HFF00) Or (v >> 16)
+            n = n + 1
+        End If
+    Next
+End Sub
+
+' 絵の (x, y) の点の色。マスの左と上、絵の右端と下端が線
+Function PxPixel(x As Long, y As Long) As Long
+    PxPixel = PX_LINE
+    If x Mod PX_CELL = 0 Or y Mod PX_CELL = 0 Or x = PX_SIZE - 1 Or y = PX_SIZE - 1 Then Exit Function
+    PxPixel = pxGrid[(y \ PX_CELL) * PX_N + x \ PX_CELL]
+End Function
+
+' ---------- PNG（圧縮はせず、そのまま入れる） ----------
+
+Dim pxCrc[255] As DWord
+Dim pxOut As *Byte
+Dim pxAt As Long
+
+Sub PxCrcInit()
+    Dim i As Long, k As Long, c As DWord
+    For i = 0 To 255
+        c = i
+        For k = 1 To 8
+            If (c And 1) <> 0 Then c = (c >> 1) Xor &HEDB88320 Else c = c >> 1
+        Next
+        pxCrc[i] = c
+    Next
+End Sub
+
+Sub PxPut1(v As Long)
+    pxOut[pxAt] = v And 255
+    pxAt = pxAt + 1
+End Sub
+
+' 上の桁から 4 バイト
+Sub PxPut4(v As DWord)
+    PxPut1((v >> 24) And 255)
+    PxPut1((v >> 16) And 255)
+    PxPut1((v >> 8) And 255)
+    PxPut1(v And 255)
+End Sub
+
+' 塊の初め。返した所から PxChunkEnd までが中身
+Function PxChunk(size As Long, name As String) As Long
+    Dim i As Long
+    PxPut4(size)
+    PxChunk = pxAt
+    For i = 0 To 3
+        PxPut1(name[i])
+    Next
+End Function
+
+Sub PxChunkEnd(start As Long)
+    Dim i As Long, c As DWord
+    c = &HFFFFFFFF
+    For i = start To pxAt - 1
+        c = pxCrc[(c Xor pxOut[i]) And 255] Xor (c >> 8)
+    Next
+    PxPut4(c Xor &HFFFFFFFF)
+End Sub
+
+' 1 行分（フィルターなしの 0 と、赤緑青）を書き、zlib の検査の数を進める
+Sub PxRow(y As Long, ByRef a As Long, ByRef b As Long)
+    Dim x As Long, i As Long, c As Long, start As Long
+    start = pxAt
+    PxPut1(0)
+    For x = 0 To PX_SIZE - 1
+        c = PxPixel(x, y)
+        PxPut1(c)
+        PxPut1(c >> 8)
+        PxPut1(c >> 16)
+    Next
+    For i = start To pxAt - 1
+        a = (a + pxOut[i]) Mod 65521
+        b = (b + a) Mod 65521
+    Next
+End Sub
+
+' 今の絵を PNG にする。返した場所は使ったあと free する
+Function PxPng(ByRef size As Long) As *Byte
+    Dim y As Long, at As Long, a As Long, b As Long, rowLen As Long
+    rowLen = 1 + PX_SIZE * 3
+    PxCrcInit()
+    pxOut = calloc((rowLen + 5) * PX_SIZE + 100)
+    pxAt = 0
+    PxPut4(&H89504E47)
+    PxPut4(&H0D0A1A0A)
+    at = PxChunk(13, "IHDR")
+    PxPut4(PX_SIZE)
+    PxPut4(PX_SIZE)
+    PxPut4(&H08020000)              ' 8 ビット、RGB
+    PxPut1(0)
+    PxChunkEnd(at)
+    at = PxChunk(2 + (rowLen + 5) * PX_SIZE + 4, "IDAT")
+    PxPut1(&H78)
+    PxPut1(1)
+    a = 1
+    b = 0
+    For y = 0 To PX_SIZE - 1
+        If y = PX_SIZE - 1 Then PxPut1(1) Else PxPut1(0)    ' 最後の塊か
+        PxPut1(rowLen)
+        PxPut1(rowLen >> 8)
+        PxPut1(rowLen Xor &HFFFF)
+        PxPut1((rowLen Xor &HFFFF) >> 8)
+        PxRow(y, a, b)
+    Next
+    PxPut1(b >> 8)
+    PxPut1(b)
+    PxPut1(a >> 8)
+    PxPut1(a)
+    PxChunkEnd(at)
+    at = PxChunk(0, "IEND")
+    PxChunkEnd(at)
+    size = pxAt
+    PxPng = pxOut
+End Function
+
+' ---------- 色 ----------
+
+' 色合い h（0〜360）、鮮やかさ s、明るさ v（0〜1）から COLORREF
+Function PxHsv(h As Double, s As Double, v As Double) As Long
+    Dim k[2] As Long, i As Long, t As Double
+    k[0] = 5
+    k[1] = 3
+    k[2] = 1
+    PxHsv = 0
+    For i = 0 To 2
+        t = k[i] + h / 60
+        If t >= 6 Then t = t - 6
+        If t > 2 Then t = 4 - t
+        If t < 0 Then t = 0
+        If t > 1 Then t = 1
+        PxHsv = PxHsv Or (Int((v - v * s * t) * 255 + 0.5) << (i * 8))
+    Next
+End Function
