@@ -1,0 +1,211 @@
+' ===================================================
+'  LexerData - -pN88 / -pAB2 の DATA の項目（引用符の無い文字列）
+' ===================================================
+'   DATA ABC, HELLO WORLD, 12-30 → "ABC" "HELLO WORLD" "12-30"
+' 項目は , : ' 行末まで（前後の空白は除く）。何も書いていない項目は ""。
+' "..." と、数だけの項目（-5 / 1.5 / 2E3 / &HFF）は通常の字句のまま読む。
+' 前に 0 の付いた数（007）は、Read a$ で 0 が消えないように文字列にする（Read a は Val で数にする）。
+
+' lx->dataMode の値
+Const LEX_DATA_FIRST = 1    ' DATA の直後
+Const LEX_DATA_ITEM = 2     ' , の後ろ
+Const LEX_DATA_IN = 3       ' 項目の途中か後ろ
+
+' n88 = 1 は -pN88 の字句
+Sub LexDataReset(lx As *Lexer, n88 As Long)
+    lx->dataMode = 0
+    lx->n88 = n88
+End Sub
+
+' 積んだばかりの語が文の始まりの DATA なら、項目を読む状態にする
+Sub LexDataStart(lx As *Lexer)
+    Dim w(LEX_TEXT_MAXIDX) As Byte
+    Dim k As Long
+    k = lx->count - 1
+    If LexTokIs(lx, k, TK_IDENT) = 0 Then Exit Sub
+    LexCopyTokText(lx, k, VarPtr(w))
+    If ByteStrEqCI("data", VarPtr(w)) = 0 Then Exit Sub
+    If LexDataAtHead(lx, k) <> 0 Then lx->dataMode = LEX_DATA_FIRST
+End Sub
+
+' 通常の Lexer（-pAB2）。data = 1 や data As Long は名前
+Sub LexDataStartAB2(lx As *Lexer)
+    If CompIsAB2() = 0 Then Exit Sub
+    If LexDataIsName(lx) = 0 Then LexDataStart(lx)
+End Sub
+
+' k 番目の字句が文の始まり（行頭、: の後ろ、行頭の行番号の後ろ）なら 1
+Function LexDataAtHead(lx As *Lexer, k As Long) As Long
+    LexDataAtHead = 1
+    If LexDataNewLine(lx, k) <> 0 Then Exit Function
+    If LexTokIs(lx, k - 1, TK_COLON) <> 0 Then Exit Function
+    LexDataAtHead = 0
+    If LexTokIs(lx, k - 1, TK_NUMBER) <> 0 Then LexDataAtHead = LexDataNewLine(lx, k - 1)
+End Function
+
+Function LexDataNewLine(lx As *Lexer, k As Long) As Long
+    Dim toks As *Tok
+    LexDataNewLine = 1
+    If k <= 0 Then Exit Function
+    toks = lx->toks
+    If toks[k].logLine = toks[k - 1].logLine Then LexDataNewLine = 0
+End Function
+
+Function LexDataIsName(lx As *Lexer) As Long
+    Dim s As *Byte, i As Long
+    s = lx->src + lx->pos
+    i = LexDataSkipSp(s, 0)
+    LexDataIsName = 1
+    If s[i] = CH_EQ Or s[i] = CH_LPAREN Or s[i] = CH_LBRACK Then Exit Function
+    If s[i] = CH_MINUS And s[i + 1] = CH_GREATER Then Exit Function
+    If s[i] = CH_DOT And IsIdentChar(s[i + 1]) Then Exit Function
+    LexDataIsName = LexDataIsAs(s, i)
+End Function
+
+Function LexDataIsAs(s As *Byte, i As Long) As Long
+    LexDataIsAs = 0
+    If ToLowerChar(s[i]) <> CH_La Then Exit Function
+    If ToLowerChar(s[i + 1]) <> CH_Ls Then Exit Function
+    If IsHSpace(s[i + 2]) Then LexDataIsAs = 1
+End Function
+
+Function LexDataSkipSp(s As *Byte, i As Long) As Long
+    While IsHSpace(s[i])
+        i = i + 1
+    Wend
+    LexDataSkipSp = i
+End Function
+
+' 1 文字ごとに、通常の字句より先に呼ぶ。項目を文字列として積んだら 1、通常の字句に任せるなら 0
+Function LexDataStep(lx As *Lexer, c As Long) As Long
+    LexDataStep = 0
+    If lx->dataMode = 0 Then Exit Function
+    If c = CH_NUL Or c = CH_COLON Or IsEol(c) Then LexDataEnd(lx)
+    If c = CH_COMMA Then LexDataComma(lx)
+    If lx->dataMode = 0 Or lx->dataMode = LEX_DATA_IN Then Exit Function
+    If c = CH_COMMA Or c = CH_SQUOTE Or IsHSpace(c) Then Exit Function
+    If LexDataCont(lx, lx->pos) = 0 Then LexDataStep = LexDataItem(lx, c)
+End Function
+
+' DATA A, の最後の項目は ""
+Sub LexDataEnd(lx As *Lexer)
+    If lx->dataMode = LEX_DATA_ITEM Then LexDataEmpty(lx)
+    lx->dataMode = 0
+End Sub
+
+Sub LexDataComma(lx As *Lexer)
+    If lx->dataMode <> LEX_DATA_IN Then LexDataEmpty(lx)
+    lx->dataMode = LEX_DATA_ITEM
+End Sub
+
+Sub LexDataEmpty(lx As *Lexer)
+    Dim buf(LEX_TEXT_MAXIDX) As Byte
+    LexPushStrTok(lx, VarPtr(buf), 0, -1)
+End Sub
+
+' at が行の続きの _ なら 1（-pN88 には無い）。読む位置は動かさない
+Function LexDataCont(lx As *Lexer, at As Long) As Long
+    Dim src As *Byte, pos As Long, ln As Long, jn As Long
+    LexDataCont = 0
+    src = lx->src
+    If lx->n88 <> 0 Or src[at] <> CH_UNDER Then Exit Function
+    pos = lx->pos : ln = lx->srcLine : jn = lx->joinNext
+    lx->pos = at
+    If LexLineContHere(lx) Then LexDataCont = 1
+    lx->pos = pos : lx->srcLine = ln : lx->joinNext = jn
+End Function
+
+' 項目の始まり c。文字列として積んだら 1、"..." と数なら 0
+Function LexDataItem(lx As *Lexer, c As Long) As Long
+    Dim fin As Long
+    LexDataItem = 0
+    lx->dataMode = LEX_DATA_IN
+    If c = CH_DQUOTE Then Exit Function
+    fin = LexDataFin(lx)
+    If LexDataIsNum(lx, fin) <> 0 Then Exit Function
+    LexDataItem = LexDataPush(lx, fin)
+End Function
+
+' 項目の終わり（後ろの空白は除く）
+Function LexDataFin(lx As *Lexer) As Long
+    Dim src As *Byte, i As Long
+    src = lx->src
+    i = lx->pos
+    LexDataFin = i
+    While LexDataStops(lx, i) = 0
+        i = i + 1
+        If Not IsHSpace(src[i - 1]) Then LexDataFin = i
+    Wend
+End Function
+
+Function LexDataStops(lx As *Lexer, i As Long) As Long
+    Dim src As *Byte, c As Long
+    src = lx->src
+    c = src[i]
+    LexDataStops = 1
+    If c = CH_NUL Or c = CH_COMMA Or c = CH_COLON Or c = CH_SQUOTE Or IsEol(c) Then Exit Function
+    LexDataStops = 0
+    If c = CH_UNDER And IsHSpace(src[i - 1]) Then LexDataStops = LexDataCont(lx, i)
+End Function
+
+Function LexDataPush(lx As *Lexer, fin As Long) As Long
+    Dim buf(LEX_TEXT_MAXIDX) As Byte
+    Dim i As Long, lid As Long
+    i = 0
+    lid = -1
+    While lx->pos < fin
+        If Not LexPutSrc(lx, VarPtr(buf), i, lid) Then lx->err = 1
+    Wend
+    LexDataPush = LexPushStrTok(lx, VarPtr(buf), i, lid)
+End Function
+
+' == 数だけの項目 ==
+
+' 今の位置から fin までが、符号（あれば）と数 1 つだけなら 1
+Function LexDataIsNum(lx As *Lexer, fin As Long) As Long
+    Dim src As *Byte, i As Long
+    src = lx->src
+    i = lx->pos
+    If src[i] = CH_PLUS Or src[i] = CH_MINUS Then i = LexDataSkipSp(src, i + 1)
+    If src[i] = CH_AMP Then LexDataIsNum = LexDataIsHex(src, i + 1, fin) : Exit Function
+    LexDataIsNum = 0
+    If LexDataDigit0(src, i) <> 0 Then LexDataIsNum = LexDataIsDec(lx, i, fin)
+End Function
+
+' 数の始まり（数字か .数字）なら 1。007 は 0
+Function LexDataDigit0(src As *Byte, i As Long) As Long
+    LexDataDigit0 = 0
+    If src[i] = CH_0 And IsDigit(src[i + 1]) Then Exit Function
+    If src[i] = CH_DOT Then i = i + 1
+    If IsDigit(src[i]) Then LexDataDigit0 = 1
+End Function
+
+' 3.14# の # は -pAB2 だけの Double の印
+Function LexDataIsDec(lx As *Lexer, at As Long, fin As Long) As Long
+    Dim src As *Byte, pos As Long
+    src = lx->src
+    pos = lx->pos
+    lx->pos = LexSkipDigits(src, at)
+    LexScanFrac(lx) : LexScanExp(lx)
+    If lx->n88 = 0 And src[lx->pos] = CH_HASH Then lx->pos = lx->pos + 1
+    If lx->pos = fin Then LexDataIsDec = 1 Else LexDataIsDec = 0
+    lx->pos = pos
+End Function
+
+' &HFF / &HFF&
+Function LexDataIsHex(src As *Byte, i As Long, fin As Long) As Long
+    Dim k As Long
+    LexDataIsHex = 0
+    If Not IsHexPrefix(src[i]) Then Exit Function
+    k = LexDataSkipHex(src, i + 1)
+    If k = i + 1 Then Exit Function
+    If src[k] = CH_AMP Then k = k + 1
+    If k = fin Then LexDataIsHex = 1
+End Function
+
+Function LexDataSkipHex(src As *Byte, i As Long) As Long
+    While IsHexDigit(src[i])
+        i = i + 1
+    Wend
+    LexDataSkipHex = i
+End Function

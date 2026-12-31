@@ -156,6 +156,7 @@ PSET (x, y) [, color]       ' 1 ドット。color 省略は 7（白）
 ```
 
 - `LOCATE` 後の `Print` は窓上の文字位置へ描画する。`;` が無いと次の行へ進み、桁を 0 に戻す。`;` は同じ行に残し、描いた桁だけ進む。先頭バイトが `&H80` 以上の文字は 2 桁
+- 窓は 30 行。一番下の行で改行すると、AB 4.24 と同じくすぐに 1 行上へ送る（`Input` の Enter も。`Include\N88BASIC\n88scroll.abp`）。`;` で終わる `Print` は送らない。文字と図形は同じ面なので、図形も一緒に上がる
 - 数値の `Print` は `Str$`（Long）／`StrD$`（Double。64bit と `-actba32`）の文字だけを描く
 - `PAINT` は `(x,y)` から境界色 `color2`（省略時は `color1`）までを `color1` で塗りつぶす
 - `PSET` は `(x,y)` に 1 ドットを描く。`#n88basic` / `#prompt` のときだけ有効。実行後 LP はその点へ移動
@@ -206,7 +207,9 @@ actba64 a.abp -pN88 -o a.exe
 - 実行は当時の機種よりずっと速い。`FOR J=1 TO 1000:NEXT` のような待ちのループはほぼ一瞬で終わる
 - 命令の途中の引数は省略できる（`CONSOLE ,,,1`）。省いた引数には `-2` を渡す。`-2` を省略として扱うのは `COLOR` と `CONSOLE` だけ
 - 1 行の `IF 条件 THEN 文[:文...] [ELSE 文...]`。`THEN` / `ELSE` の後ろが行番号なら `GOTO`。`IF 条件 GOTO 行番号` も書ける
-- `DATA 項目, ...` / `READ 変数, ...`。`DATA` は書いた場所にかかわらず、プログラムの先頭で読んだものとして扱い、`READ` は順に読む（`-pAB2` と同じ。値は exe の中に持つ）。`READ` の変数は `$` 付きなら文字列、ほかは数値。項目が尽きたら `0` / `""`。項目は式（数値・`&H..`・`"文字列"`）で、引用符の無い文字列は未対応。`RESTORE` は未対応。実行時の関数は `Include\Data`（`-pN88` / `-pAB2` のときだけ読む）
+- `DATA 項目, ...` / `READ 変数, ...`。`DATA` は書いた場所にかかわらず、プログラムの先頭で読んだものとして扱い、`READ` は順に読む（`-pAB2` と同じ。値は exe の中に持つ）。`READ` の変数は `$` 付きなら文字列、ほかは数値。項目が尽きたら `0` / `""`。項目は数（`-5`・`1.5`・`2E3`・`&HFF`）か文字列。実行時の関数は `Include\Data`（`-pN88` / `-pAB2` のときだけ読む）
+- `DATA` の文字列は引用符が無くてもよい（`DATA ABC, HELLO WORLD`）。`,`・`:`・`'`・行末までが 1 項目で、前後の空白は除く。これらや前後の空白を含む文字列は `"..."` で書く。数 1 つだけでない項目（`12-30`・`3D`・`1+2`・定数の名前）は計算せず、書いたままの文字列になる。何も書いていない項目（`DATA A,,B`）は `""`（数の変数には `0`）
+- `RESTORE` で次の `READ` を最初の項目へ戻す。`RESTORE 行番号` は、その行か、それより後ろにある最初の `DATA` から読む（後ろに無ければ、項目が尽きたときと同じ `0` / `""`）。その行番号が無ければ `undefined line` のエラー
 - 未対応: `WHILE` などのほかの制御文、配列の暗黙宣言
 - **`-linux`**（`-pN88` / `#N88BASIC` とも）では X11 の窓（640x480）に出す（`Include\N88BASIC\n88x11.abp`。`libX11.so.6` を呼ぶので ELF は動的リンク）。X につながらなければ（`DISPLAY` が無いなど）端末へ出す（`n88tty.abp`）
   - 窓: 文字も `LINE` / `CIRCLE` / `PSET` / `PAINT` も Windows と同じ窓に描く。描いた絵は窓と同じ大きさの Pixmap に持つので、隠れても X サーバーが描き直す
@@ -241,7 +244,7 @@ actba64 old.bas -pAB2 -o old.exe
 - `GetWndMsg hWnd, Message, wParam, lParam` は待ち行列のメッセージ、無ければ受け取って配ったメッセージを返す
 - `SendWndMsg h, msg, wParam, lParam [, 戻り値]`。`lParam` に文字列の変数を書くと、`WM_GETTEXT` ではその変数に受け取る。`WM_GETTEXTLENGTH` / `WM_GETTEXT` は UTF-8 のバイト数と文字列。`wParam` と `lParam` が両方変数の `EM_GETSEL` は両方に結果が入る
 - `ShowWnd` / `WndPos` / `OwnerWnd()`、`ClipStr$` / `SetClipStr`、`CmdLine$` / `CurDir$`（括弧なしで書ける。`CurDir$` は末尾に `\`）、`KLen` / `KMid$`（文字単位）、`SelectPrinter` / `LPrint`（`LPrint Chr$(12)` で改ページして印刷を終える）
-- `Data` / `Read`。`Data` は書いた場所にかかわらず、プログラムの先頭で読んだものとして扱う。`Read` の変数は `$` 付きなら文字列、ほかは数値
+- `Data` / `Read`。`Data` は書いた場所にかかわらず、プログラムの先頭で読んだものとして扱う。`Read` の変数は `$` 付きなら文字列、ほかは数値。文字列の項目は引用符が無くてもよい（[§1.7](#pn88) と同じ）。`Restore` は最初の項目へ、`Restore *ラベル` / `Restore 行番号` はその場所より後ろの最初の `Data` へ戻す
 - `Field #n, 長さ As 変数` で変数をバッファにし、`Get #n, rec` / `Put #n, rec` はその変数を読み書きする（ファイル番号は定数）
 - `Lof(#1)` のように式の中のファイル番号に `#` を付けられる
 - `Type` の配列メンバは `( )` でも添字にできる（`LogFont.lfFaceName(0) = ...`）
@@ -309,6 +312,8 @@ flat = i0 * L1 * L2 + i1 * L2 + i2   ' Dim a(N, M, L) の a(i0, i1, i2)
 - 使えるのは、すべての出力形式。`_BOUNDS` を定義する
 
 回帰: `test/t_bounds_*.abp`。
+
+- 配列の名前は文に書けない（`s`、`s 5`、`s(1)`、改行が抜けた `s chk[i]=0`）。AB 4.24 と同じくエラー（`test/t_err_arr_stmt.abp`）
 
 回帰: `test/t_arr2d_rw.abp`、`test/t_arr2d_const.abp`、`test/t_arr3d_rw.abp`、`test/t_arr_layout.abp`、`test/t_err_arr_flat.abp`。サンプル: `samples/reversi.abp`。
 
