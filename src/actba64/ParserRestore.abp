@@ -1,0 +1,133 @@
+' ===================================================
+'  ParserRestore - -pN88 / -pAB2 の RESTORE
+' ===================================================
+'   RESTORE            → Data_Restore(0)
+'   RESTORE 行番号     → Data_Restore(その行か、それより後ろの最初の項目の番号)
+'   RESTORE *ラベル    → 同じ
+' 行番号とラベルは後ろにあってもよいので、読み終えてから番号を決める。
+' ノードはソースの順に増えるので、飛び先のノードより前に作った Data の数が項目の番号になる。
+
+' 番号を決めていない飛び先（AST_GOTO）の連なり。0 なら空。
+' 飛び先の left = 次の飛び先、right = 番号を入れる AST_ARG
+Dim g_restFirst As Long
+
+Function ParseRestore(p As *Parser) As Long
+    Dim srcLn As Long
+    ParseRestore = -2
+    If ParseCmdKw(p, "restore") = 0 Then Exit Function
+    srcLn = ParseTokLogLine(p)
+    p->pos = p->pos + 1
+    ParseRestore = ParseRestCall(p, ParseRestTarget(p, srcLn))
+End Function
+
+' 同じ行に行番号か *ラベル があれば AST_GOTO。無ければ -1
+Function ParseRestTarget(p As *Parser, srcLn As Long) As Long
+    Dim k As Long, at As Long
+    ParseRestTarget = -1
+    k = ParseTokKind(p)
+    If ParseTokLogLine(p) <> srcLn Then Exit Function
+    at = ParseTokLine(p)
+    If k = TK_NUMBER Then ParseRestTarget = ParseGoNum(p, AST_GOTO)
+    If k = TK_STAR Then ParseRestTarget = ParseGoStar(p, AST_GOTO)
+    AstSetSrcLine(p->ast, ParseRestTarget, at)
+End Function
+
+' Data_Restore(0)。飛び先 t があれば、番号は後で入れる
+Function ParseRestCall(p As *Parser, t As Long) As Long
+    Dim name(SYM_NAME_LEN - 1) As Byte
+    Dim arg0 As Long, nPrev As Long, nArgs As Long
+    ParseRestCall = -1 : arg0 = -1 : nPrev = -1 : nArgs = 0
+    If p->err <> 0 Then Exit Function
+    If Not ParseLinkArg(p->ast, arg0, nPrev, nArgs, ParseMakeNum(p->ast, 0)) Then Exit Function
+    If t >= 0 Then ParseRestPend(p->ast, t, arg0)
+    lstrcpy(VarPtr(name), "Data_Restore")
+    ParseRestCall = ParseMakeCall(p->ast, VarPtr(name), arg0, nArgs)
+End Function
+
+Sub ParseRestPend(ast As *Ast, t As Long, arg As Long)
+    Dim nodes As *AstNode
+    nodes = ast->nodes
+    nodes[t].left = g_restFirst
+    nodes[t].right = arg
+    g_restFirst = t
+End Sub
+
+' == 番号を決める ==
+
+' プログラムを読み終えたところで呼ぶ（Data を前へ寄せる前）
+Sub ParseRestResolve(ast As *Ast)
+    Dim nodes As *AstNode, t As Long
+    nodes = ast->nodes
+    t = g_restFirst
+    g_restFirst = 0
+    While t > 0
+        ParseRestBind(ast, t)
+        t = nodes[t].left
+    Wend
+End Sub
+
+Sub ParseRestBind(ast As *Ast, t As Long)
+    Dim nodes As *AstNode
+    Dim lab As Long, v As Long
+    lab = ParseRestFind(ast, t)
+    If lab < 0 Then ParseRestBad(ast, t)
+    If lab < 0 Then Exit Sub
+    nodes = ast->nodes
+    v = nodes[nodes[t].right].left
+    nodes[v].num = ParseRestIndex(ast, lab)
+End Sub
+
+' 飛び先の行番号 / ラベルのノード。無ければ -1
+Function ParseRestFind(ast As *Ast, t As Long) As Long
+    Dim i As Long
+    ParseRestFind = -1
+    For i = 0 To ast->count - 1
+        If ParseRestIsLab(ast, i, t) <> 0 Then
+            ParseRestFind = i
+            Exit Function
+        End If
+    Next
+End Function
+
+Function ParseRestIsLab(ast As *Ast, i As Long, t As Long) As Long
+    Dim nodes As *AstNode
+    ParseRestIsLab = 0
+    nodes = ast->nodes
+    If nodes[t].strId >= 0 Then
+        If nodes[i].kind = AST_LAB Then ParseRestIsLab = ParseRestSame(ast, i, t)
+        Exit Function
+    End If
+    If nodes[i].kind = AST_LINE And nodes[i].num = nodes[t].num Then ParseRestIsLab = 1
+End Function
+
+' ラベルの名前は GoTo と同じ比べ方（LbEq）
+Function ParseRestSame(ast As *Ast, a As Long, b As Long) As Long
+    Dim na(SYM_NAME_LEN - 1) As Byte
+    Dim nb(SYM_NAME_LEN - 1) As Byte
+    AstCopyName(ast, a, VarPtr(na))
+    AstCopyName(ast, b, VarPtr(nb))
+    ParseRestSame = 0
+    If LowNameEqExact(VarPtr(na), VarPtr(nb)) Then ParseRestSame = 1
+End Function
+
+' ノード lab より前に作った Data の項目の数
+Function ParseRestIndex(ast As *Ast, lab As Long) As Long
+    Dim nodes As *AstNode, c As Long, i As Long
+    nodes = ast->nodes
+    c = g_ab2DataFirst
+    For i = 1 To g_ab2DataN
+        If c > lab Then Exit For
+        ParseRestIndex = i
+        c = nodes[c].nxt
+    Next
+End Function
+
+Sub ParseRestBad(ast As *Ast, t As Long)
+    Dim nodes As *AstNode
+    Dim name(SYM_NAME_LEN - 1) As Byte
+    nodes = ast->nodes
+    AstCopyName(ast, t, VarPtr(name))
+    If nodes[t].strId < 0 Then DiagError(nodes[t].srcLine, Tr1$(1054, "undefined line {0}", Str$(nodes[t].num)))
+    If nodes[t].strId < 0 Then Exit Sub
+    DiagError(nodes[t].srcLine, Tr1$(1057, "undefined label {0}", MakeStr(VarPtr(name))))
+End Sub
