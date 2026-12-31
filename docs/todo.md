@@ -60,18 +60,10 @@ AB4 プロジェクト作成の「DirectX11対応アプリケーション」（`
 
 ### P2 — 出力形式（Mac と ARM64）
 
-次の順に進める。
+`-mac`（x86-64）と `-mac-arm64`（Apple シリコン用）は、コンソールのプログラムとセルフホスト、ad-hoc の署名まで済み（しくみは [build.md](./build.md) の「macOS」）。次の順に進める。
 
-1. **Mac x64**（作業中）: 自己ホストまで通し、Mach-O と Windows API の代わりの土台を固める
-2. **Linux ARM64**: ARM64 の機械語を、動いている ELF の上で作る。WSL の `qemu-aarch64` で試せて、不具合を機械語の側に絞れる
-3. **Mac ARM64**: 1 の Mach-O と 2 の機械語を合わせる。x64 版を Apple Silicon で動かす Rosetta 2 は、広く使えるのが macOS 27 までの予定なので、x64 版だけでは長く使えない
-
-Mac x64 のうちに気をつけること（ARM64 で作り直さないため）:
-
-- CPU で変わる値（Mach-O の CPU 種別、ページの大きさ（x64 は 4 KB、ARM64 は 16 KB）、再配置の種類）を 1 か所にまとめる
-- システムコールを直接呼ばず、libSystem を通す（macOS は番号の互換を保証しない）
-- ad-hoc のコード署名を早めに入れる（ARM64 の Mac では、署名の無い実行ファイルは起動しない）
-- 書き込みと実行を同時に許すメモリーを使わない
+1. **Mac を仕上げる**: 窓（`Forms`・N88 の画面・`x11gui`）を Cocoa と CoreText で開く（`mac-gui` ブランチで作業中）。そのあと、配る `tar.gz` を作る
+2. **Linux ARM64**: 機械語は `-mac-arm64` の `CodeGenA64` / `A64` を使い、ELF の書き出しと `-linux` の API の代役につなぐ。システムコールは番号が x64 と違い、`open` のように無いものもある。WSL の `qemu-aarch64` で試せる
 
 Mac 版の配り方:
 
@@ -79,12 +71,9 @@ Mac 版の配り方:
 - `tar.gz` を `curl` で取る手順を案内する。Gatekeeper が止めるのは、ブラウザーなどが `com.apple.quarantine` の印を付けたファイルで、`curl` では普通付かない
 - ブラウザーで落とした人には、`xattr -d com.apple.quarantine actba64` で印を外してもらう
 - 既定は、ビルド済み一式の `tar.gz`。窓のアプリと、ソースから作りたい人には、`curl` で `actba64` とソース・`Include` を取り、スクリプトで自分自身とほかのツールをビルドしてもらう（手元でビルドしたファイルには印が付かない。Xcode も C コンパイラーも要らない）
-- ad-hoc 署名は、コンパイラーが出力のときに付ける（ARM64 では手元でビルドしたものにも要る）
 - 自分自身をビルドするときは、別名で書き出してから `mv` で置き換える（署名済みの実行ファイルを同じ場所で書き換えると、Apple Silicon では次の起動で強制終了されることがある）
-- x64 版の間は、Apple Silicon では先に `softwareupdate --install-rosetta` が要ることがある、と案内に書く
+- x64 版を Apple Silicon で動かすには、先に `softwareupdate --install-rosetta` が要ることがある、と案内に書く
 - できたアプリをブラウザーや AirDrop でほかの人に渡すと、印が付いて止められる。相手にも同じ手順でビルドしてもらう
-
-ARM64 の機械語は、IR に x64 のレジスターを前提にした命令（`OP_MOVQ_RAX_XMM0` など）があるので、最初は `rax` や `rcx` を ARM64 の決まったレジスターに割り当て、1 命令ずつ置き換える。分け方は、同じ IR から出している `WasmOpAlu` / `WasmOpMov` を下敷きにする。
 
 Windows ARM64・`.obj` / `.lib`・Android / iOS・RISC-V は後回し（未定）。
 
