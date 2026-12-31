@@ -1,0 +1,220 @@
+' XmlRead.sbp - XML を前から順に読む（UTF-8 だけ）
+'   XmlNext() を呼ぶごとに 1 つ進む: XML_START 開始タグ  XML_END 終了タグ  XML_TEXT 文字  XML_EOF 終わり
+'   <a/> は、XML_START のあとに XML_END が来る。名前の「x:」は外す
+
+Const XML_EOF = 0
+Const XML_START = 1
+Const XML_END = 2
+Const XML_TEXT = 3
+
+Dim g_x As *Byte                    ' 0 で終わる XML
+Dim g_xp As Long
+Dim g_xName As String               ' タグの名前
+Dim g_xText As String               ' XML_TEXT の文字
+Dim g_xAttr As Long                 ' 属性の始まりと終わり
+Dim g_xAttrEnd As Long
+Dim g_xSelf As Long                 ' 1: <a/> だったので、次に終了タグを返す
+Dim g_xBad As Long                  ' 1: 書き方の誤りで止まった
+
+Sub XmlOpen(p As *Byte)
+    g_x = p
+    g_xp = 0
+    g_xSelf = 0
+    g_xBad = 0
+    If p[0] = &HEF And p[1] = &HBB And p[2] = &HBF Then g_xp = 3
+End Sub
+
+' s が p の位置にあるか
+Function XmlAt(p As Long, s As String) As Long
+    Dim i As Long, t As *Byte
+    t = StrPtr(s)
+    XmlAt = 0
+    For i = 0 To Len(s) - 1
+        If g_x[p + i] <> t[i] Then Exit Function
+    Next
+    XmlAt = 1
+End Function
+
+' s の次の位置。無ければ終わりまで進めて、誤りにする
+Function XmlSkipTo(p As Long, s As String) As Long
+    While g_x[p] <> 0
+        If XmlAt(p, s) <> 0 Then XmlSkipTo = p + Len(s) : Exit Function
+        p = p + 1
+    Wend
+    g_xBad = 1
+    XmlSkipTo = p
+End Function
+
+Function XmlNext() As Long
+    Dim p As Long, q As Long, quote As Long
+    If g_xSelf <> 0 Then g_xSelf = 0 : XmlNext = XML_END : Exit Function
+    Do
+        p = g_xp
+        If g_x[p] = 0 Or g_xBad <> 0 Then XmlNext = XML_EOF : Exit Function
+        If g_x[p] <> Asc("<") Then
+            While g_x[g_xp] <> 0 And g_x[g_xp] <> Asc("<")
+                g_xp = g_xp + 1
+            Wend
+            g_xText = XmlDecode(p, g_xp)
+            XmlNext = XML_TEXT
+            Exit Function
+        End If
+        If XmlAt(p, "<![CDATA[") <> 0 Then
+            g_xp = XmlSkipTo(p + 9, "]]>")
+            If g_xBad <> 0 Then XmlNext = XML_EOF : Exit Function
+            g_xText = FirstBytes(g_x + p + 9, g_xp - p - 12)
+            XmlNext = XML_TEXT
+            Exit Function
+        End If
+        If XmlAt(p, "<!--") <> 0 Then
+            g_xp = XmlSkipTo(p + 4, "-->")
+        ElseIf g_x[p + 1] = Asc("?") Or g_x[p + 1] = Asc("!") Then
+            g_xp = XmlSkipTo(p + 2, ">")
+        Else
+            Exit Do
+        End If
+    Loop
+    XmlNext = XML_START
+    p = p + 1
+    If g_x[p] = Asc("/") Then XmlNext = XML_END : p = p + 1
+    q = p
+    While g_x[q] > 32 And g_x[q] <> Asc(">") And g_x[q] <> Asc("/")
+        q = q + 1
+        If g_x[q - 1] = Asc(":") Then p = q
+    Wend
+    g_xName = FirstBytes(g_x + p, q - p)
+    g_xAttr = q
+    While g_x[q] <> 0 And (quote <> 0 Or g_x[q] <> Asc(">"))        ' " " の中の > は終わりでない
+        If quote <> 0 Then
+            If g_x[q] = quote Then quote = 0
+        ElseIf g_x[q] = 34 Or g_x[q] = 39 Then
+            quote = g_x[q]
+        End If
+        q = q + 1
+    Wend
+    If g_x[q] = 0 Then g_xBad = 1 : XmlNext = XML_EOF : Exit Function
+    g_xAttrEnd = q
+    g_xp = q + 1
+    If XmlNext = XML_START And g_x[q - 1] = Asc("/") Then g_xSelf = 1 : g_xAttrEnd = q - 1
+End Function
+
+' 今の開始タグの属性。無ければ def。名前の「r:」などは外して比べる
+Function XmlAttr(aname As String, def As String) As String
+    Dim p As Long, a As Long, b As Long, quote As Long
+    XmlAttr = def
+    p = g_xAttr
+    While p < g_xAttrEnd
+        While p < g_xAttrEnd And g_x[p] <= 32
+            p = p + 1
+        Wend
+        a = p
+        While p < g_xAttrEnd And g_x[p] <> Asc("=") And g_x[p] > 32
+            If g_x[p] = Asc(":") Then a = p + 1
+            p = p + 1
+        Wend
+        b = p
+        While p < g_xAttrEnd And g_x[p] <> 34 And g_x[p] <> 39
+            p = p + 1
+        Wend
+        quote = g_x[p]
+        p = p + 1
+        If b - a = Len(aname) And XmlAt(a, aname) <> 0 Then
+            a = p
+            While p < g_xAttrEnd And g_x[p] <> quote
+                p = p + 1
+            Wend
+            XmlAttr = XmlDecode(a, p)
+            Exit Function
+        End If
+        While p < g_xAttrEnd And g_x[p] <> quote
+            p = p + 1
+        Wend
+        p = p + 1
+    Wend
+End Function
+
+' 今の開始タグの中を読み飛ばす
+Sub XmlSkip()
+    Dim depth As Long, k As Long
+    depth = 1
+    While depth > 0
+        k = XmlNext()
+        If k = XML_EOF Then Exit Sub
+        If k = XML_START Then depth = depth + 1
+        If k = XML_END Then depth = depth - 1
+    Wend
+End Sub
+
+' 番号の文字を UTF-8 で d に。書いたバイト数
+Function PutUtf8(d As *Byte, c As DWord) As Long
+    If c < &H80 Then
+        d[0] = c
+        PutUtf8 = 1
+    ElseIf c < &H800 Then
+        d[0] = &HC0 Or (c >> 6)
+        d[1] = &H80 Or (c And 63)
+        PutUtf8 = 2
+    ElseIf c < &H10000 Then
+        d[0] = &HE0 Or (c >> 12)
+        d[1] = &H80 Or ((c >> 6) And 63)
+        d[2] = &H80 Or (c And 63)
+        PutUtf8 = 3
+    Else
+        d[0] = &HF0 Or ((c >> 18) And 7)
+        d[1] = &H80 Or ((c >> 12) And 63)
+        d[2] = &H80 Or ((c >> 6) And 63)
+        d[3] = &H80 Or (c And 63)
+        PutUtf8 = 4
+    End If
+End Function
+
+' p の位置の &…; が表す文字の番号。知らなければ 0
+Function XmlEntity(p As Long) As DWord
+    Dim v As DWord, c As Long
+    XmlEntity = 0
+    If XmlAt(p, "&lt;") <> 0 Then XmlEntity = 60
+    If XmlAt(p, "&gt;") <> 0 Then XmlEntity = 62
+    If XmlAt(p, "&amp;") <> 0 Then XmlEntity = 38
+    If XmlAt(p, "&quot;") <> 0 Then XmlEntity = 34
+    If XmlAt(p, "&apos;") <> 0 Then XmlEntity = 39
+    If g_x[p + 1] <> Asc("#") Then Exit Function
+    p = p + 2
+    If g_x[p] = Asc("x") Then
+        Do
+            p = p + 1
+            c = g_x[p] Or 32
+            If (c >= 48 And c <= 57) = 0 And (c >= 97 And c <= 102) = 0 Or v > &H10FFFF Then Exit Do
+            If c >= 97 Then c = c - 39
+            v = v * 16 + c - 48
+        Loop
+    Else
+        While g_x[p] >= 48 And g_x[p] <= 57 And v <= &H10FFFF
+            v = v * 10 + g_x[p] - 48
+            p = p + 1
+        Wend
+    End If
+    If g_x[p] = Asc(";") And v <= &H10FFFF Then XmlEntity = v
+End Function
+
+Function XmlDecode(a As Long, b As Long) As String
+    Dim d As *Byte, i As Long, o As Long, c As DWord
+    d = malloc(b - a + 1)
+    i = a
+    While i < b
+        c = 0
+        If g_x[i] = Asc("&") Then c = XmlEntity(i)
+        If c <> 0 Then
+            o = o + PutUtf8(d + o, c)
+            While g_x[i] <> Asc(";")
+                i = i + 1
+            Wend
+        ElseIf g_x[i] <> 13 Then                    ' XML では、改行は LF に揃える
+            d[o] = g_x[i]
+            o = o + 1
+        End If
+        i = i + 1
+    Wend
+    d[o] = 0
+    XmlDecode = MakeStr(d)
+    free(d)
+End Function

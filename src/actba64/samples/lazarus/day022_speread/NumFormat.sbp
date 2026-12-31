@@ -1,0 +1,327 @@
+' NumFormat.sbp - 数値を、セルの表示形式（"#,##0.00" や "yyyy/m/d" など）で文字にする
+'   ファイルに書かれた 10 進の数字のまま丸めるので、2 進の誤差が出ない
+
+Dim g_nNeg As Long                  ' 数 = 0.g_nDig × 10 の g_nExp 乗
+Dim g_nDig As String                ' "" なら 0
+Dim g_nExp As Long
+Dim g_nRed As Long                  ' 表示形式に色があれば、その色。無ければ -1
+
+' s の i 番目（1 から）の文字。無ければ 0
+Function ByteAt(s As String, i As Long) As Long
+    Dim p As *Byte
+    ByteAt = 0
+    If i < 1 Or i > Len(s) Then Exit Function
+    p = StrPtr(s)
+    ByteAt = p[i - 1]
+End Function
+
+Sub NumTrim()
+    While Left$(g_nDig, 1) = "0"
+        g_nDig = Mid$(g_nDig, 2, Len(g_nDig) - 1)
+        g_nExp = g_nExp - 1
+    Wend
+    While Right$(g_nDig, 1) = "0"
+        g_nDig = Left$(g_nDig, Len(g_nDig) - 1)
+    Wend
+    If g_nDig = "" Then g_nExp = 0
+End Sub
+
+' 数字を keep 個だけ残して四捨五入
+Sub NumKeep(keep As Long)
+    Dim i As Long, p As *Byte
+    If keep >= Len(g_nDig) Then Exit Sub
+    If keep < 0 Then g_nDig = "" : g_nExp = 0 : Exit Sub
+    i = ByteAt(g_nDig, keep + 1)
+    g_nDig = "0" + Left$(g_nDig, keep)
+    g_nExp = g_nExp + 1
+    If i >= Asc("5") Then
+        p = StrPtr(g_nDig)
+        i = keep
+        While p[i] = Asc("9")
+            p[i] = Asc("0")
+            i = i - 1
+        Wend
+        p[i] = p[i] + 1
+    End If
+    NumTrim()
+End Sub
+
+' "-1.5E-3" などを読む。数でなければ 0
+Function NumParse(s As String) As Long
+    Dim i As Long, c As Long, point As Long, e As Long, eNeg As Long, any As Long
+    NumParse = 0
+    g_nNeg = 0
+    g_nDig = ""
+    g_nExp = 0
+    i = 1
+    If ByteAt(s, 1) = Asc("-") Then g_nNeg = 1 : i = 2
+    If ByteAt(s, 1) = Asc("+") Then i = 2
+    Do
+        c = ByteAt(s, i)
+        If c >= 48 And c <= 57 Then
+            g_nDig = g_nDig + Chr$(c)
+            If point = 0 Then g_nExp = g_nExp + 1
+            any = 1
+        ElseIf c = Asc(".") And point = 0 Then
+            point = 1
+        Else
+            Exit Do
+        End If
+        i = i + 1
+    Loop
+    If any = 0 Then Exit Function
+    If (c Or 32) = Asc("e") Then
+        i = i + 1
+        c = ByteAt(s, i)
+        If c = Asc("-") Then eNeg = 1
+        If c = Asc("-") Or c = Asc("+") Then i = i + 1 : c = ByteAt(s, i)
+        If c < 48 Or c > 57 Then Exit Function
+        While c >= 48 And c <= 57 And e < 10000
+            e = e * 10 + c - 48
+            i = i + 1
+            c = ByteAt(s, i)
+        Wend
+        If eNeg <> 0 Then e = -e
+        g_nExp = g_nExp + e
+    End If
+    If i <= Len(s) Then Exit Function
+    NumTrim()
+    If g_nDig = "" Then g_nNeg = 0
+    NumKeep(15)                     ' 表計算ソフトと同じ 15 桁
+    NumParse = 1
+End Function
+
+' 10 の k 乗の位の数字（0 の位は k = 0、小数第 1 位は k = -1）
+Function NumDigit(k As Long) As Long
+    NumDigit = 48
+    If g_nExp - k >= 1 And g_nExp - k <= Len(g_nDig) Then NumDigit = ByteAt(g_nDig, g_nExp - k)
+End Function
+
+' 今の数を、小数 places 桁までそのまま（余分な 0 は出さない）
+Function NumPlain(places As Long) As String
+    Dim k As Long, s As String
+    For k = Max(g_nExp, 1) - 1 To 0 Step -1
+        s = s + Chr$(NumDigit(k))
+    Next
+    If Len(g_nDig) > g_nExp And places > 0 Then
+        s = s + "."
+        For k = 1 To Min(Len(g_nDig) - g_nExp, places)
+            s = s + Chr$(NumDigit(-k))
+        Next
+    End If
+    NumPlain = s
+End Function
+
+' 「標準」の表示。11 桁に入らなければ指数で
+Function NumGeneral() As String
+    Dim s As String, e As Long
+    If g_nExp > 11 Or g_nExp < -3 Then
+        NumKeep(6)
+        e = g_nExp - 1
+        g_nExp = 1
+        s = NumPlain(5) + "E"
+        If e < 0 Then s = s + "-" Else s = s + "+"
+        s = s + Right$("0" + Str$(Abs(e) As Long), Max(2, Len(Str$(Abs(e) As Long))))
+    Else
+        If g_nExp > 0 Then NumKeep(10 + (g_nExp > 10) * -1) Else NumKeep(g_nExp + 9)
+        s = NumPlain(20)
+    End If
+    If g_nNeg <> 0 And g_nDig <> "" Then s = "-" + s
+    NumGeneral = s
+End Function
+
+' ---------- 表示形式を読む
+
+' fmt の i 番目から始まる 1 つの部品の、次の位置。kind: 0 そのまま出す  1 記号  2 [ ] の中
+' lit は出す文字（kind = 0）か、[ ] の中身（kind = 2）
+Function FmtToken(fmt As String, i As Long, ByRef kind As Long, ByRef lit As String) As Long
+    Dim c As Long, j As Long, n As Long
+    c = ByteAt(fmt, i)
+    kind = 0
+    If c = 34 Then
+        j = InStr(i + 1, fmt, Chr$(34))
+        If j = 0 Then j = Len(fmt) + 1
+        lit = Mid$(fmt, i + 1, j - i - 1)
+        FmtToken = j + 1
+        Exit Function
+    End If
+    If c = Asc("[") Then
+        j = InStr(i, fmt, "]")
+        If j = 0 Then j = Len(fmt) + 1
+        lit = Mid$(fmt, i + 1, j - i - 1)
+        kind = 2
+        FmtToken = j + 1
+        Exit Function
+    End If
+    If c = Asc("\") Or c = Asc("_") Or c = Asc("*") Then
+        i = i + 1
+        If c <> Asc("\") Then lit = "" Else lit = "?"
+        If c = Asc("_") Then lit = " "
+        c = ByteAt(fmt, i)
+        n = Utf8Size(c)
+        If lit = "?" Then lit = Mid$(fmt, i, n)
+        FmtToken = i + n
+        Exit Function
+    End If
+    n = Utf8Size(c)
+    lit = Mid$(fmt, i, n)
+    If n = 1 Then kind = 1
+    FmtToken = i + n
+End Function
+
+Function Utf8Size(c As Long) As Long
+    Utf8Size = 1
+    If c >= &HC0 Then Utf8Size = 2
+    If c >= &HE0 Then Utf8Size = 3
+    If c >= &HF0 Then Utf8Size = 4
+End Function
+
+' ; で区切った k 番目（0 から）。total は区切りの数 + 1
+Function FmtSection(fmt As String, k As Long, ByRef total As Long) As String
+    Dim i As Long, j As Long, top As Long, kind As Long, lit As String
+    FmtSection = ""
+    total = 0
+    top = 1
+    i = 1
+    While i <= Len(fmt) + 1
+        If i <= Len(fmt) Then j = FmtToken(fmt, i, kind, lit) Else j = i + 1 : kind = 1 : lit = ";"
+        If kind = 1 And lit = ";" Then
+            If total = k Then FmtSection = Mid$(fmt, top, i - top)
+            total = total + 1
+            top = j
+        End If
+        i = j
+    Wend
+End Function
+
+' [ ] の中身が文字を出すなら、その文字（[$¥-411] の ¥）。色なら g_nRed に
+Function FmtBracket(s As String) As String
+    Dim t As String, p As Long
+    FmtBracket = ""
+    t = Lower$(s)
+    If t = "red" Or t = "赤" Then g_nRed = &H0000FF
+    If t = "blue" Or t = "青" Then g_nRed = &HFF0000
+    If t = "green" Or t = "緑" Then g_nRed = &H00FF00
+    If t = "black" Or t = "黒" Then g_nRed = 0
+    If t = "yellow" Or t = "黄" Then g_nRed = &H00FFFF
+    If t = "magenta" Or t = "紫" Then g_nRed = &HFF00FF
+    If t = "cyan" Or t = "水" Then g_nRed = &HFFFF00
+    If t = "white" Or t = "白" Then g_nRed = &HFFFFFF
+    If Left$(s, 1) <> "$" Then Exit Function
+    p = InStr(1, s, "-")
+    If p = 0 Then p = Len(s) + 1
+    FmtBracket = Mid$(s, 2, p - 2)
+End Function
+
+' 日付か時刻の表示形式か
+Function FmtIsDate(sec As String) As Long
+    Dim i As Long, kind As Long, lit As String, t As String
+    FmtIsDate = 0
+    i = 1
+    While i <= Len(sec)
+        i = FmtToken(sec, i, kind, lit)
+        t = Lower$(lit)
+        If kind = 1 And (t = "y" Or t = "m" Or t = "d" Or t = "h" Or t = "s" Or t = "g" Or t = "a") Then FmtIsDate = 1 : Exit Function
+        If kind = 2 And (t = "h" Or t = "hh" Or t = "m" Or t = "mm" Or t = "s" Or t = "ss") Then FmtIsDate = 1 : Exit Function
+    Wend
+End Function
+
+' 数の表示形式の 1 区切りで、今の数を文字にする
+Function NumApply(sec As String) As String
+    Dim i As Long, k As Long, kind As Long, lit As String, s As String
+    Dim nInt As Long, nDec As Long, point As Long, comma As Long, scale As Long, inE As Long, e As Long, pos As Long, decs As Long
+    ' 1 回目: 桁の数を数える
+    i = 1
+    While i <= Len(sec)
+        i = FmtToken(sec, i, kind, lit)
+        If kind = 1 Then
+            If lit = "/" Then NumApply = NumGeneral() : Exit Function       ' 分数は「標準」で出す
+            If (lit = "0" Or lit = "#" Or lit = "?") And inE = 0 Then
+                If point = 0 Then nInt = nInt + 1 Else nDec = nDec + 1
+                If scale > 0 Then comma = 1 : scale = 0
+            End If
+            If lit = "," And nInt > 0 Then scale = scale + 1
+            If lit = "." Then point = 1
+            If lit = "%" Then g_nExp = g_nExp + 2
+            If lit = "E" Or lit = "e" Then inE = 1
+        End If
+    Wend
+    If nInt + nDec = 0 Then                     ' 桁の無い形式は、文字だけ
+        i = 1
+        While i <= Len(sec)
+            i = FmtToken(sec, i, kind, lit)
+            If kind = 2 Then lit = FmtBracket(lit)
+            s = s + lit
+        Wend
+        NumApply = s
+        Exit Function
+    End If
+    g_nExp = g_nExp - scale * 3
+    If inE <> 0 Then
+        NumKeep(nInt + nDec)
+        If g_nDig <> "" Then e = g_nExp - nInt : g_nExp = nInt
+    Else
+        NumKeep(g_nExp + nDec)
+    End If
+    ' 2 回目: 書く
+    pos = nInt
+    point = 0
+    inE = 0
+    i = 1
+    While i <= Len(sec)
+        i = FmtToken(sec, i, kind, lit)
+        If kind = 2 Then s = s + FmtBracket(lit)
+        If kind = 0 Then s = s + lit
+        If kind = 1 Then
+            If lit = "E" Or lit = "e" Then
+                inE = 1
+                s = s + "E"
+                k = 0
+                While ByteAt(sec, i + 1 + k) = Asc("0")
+                    k = k + 1
+                Wend
+                If e < 0 Then s = s + "-" Else If Mid$(sec, i, 1) = "+" Then s = s + "+"
+                s = s + Right$("0000" + Str$(Abs(e) As Long), Max(k, Len(Str$(Abs(e) As Long))))
+                i = i + 1 + k
+            ElseIf (lit = "0" Or lit = "#" Or lit = "?") And point = 0 Then
+                If pos = nInt And g_nExp > nInt Then
+                    For k = g_nExp - 1 To nInt Step -1
+                        s = s + Chr$(NumDigit(k))
+                        If comma <> 0 And k Mod 3 = 0 Then s = s + ","
+                    Next
+                End If
+                pos = pos - 1
+                If pos < g_nExp Or lit = "0" Or NumZeroLeft(sec, pos, nInt) <> 0 Then
+                    s = s + Chr$(NumDigit(pos))
+                    If comma <> 0 And pos > 0 And pos Mod 3 = 0 Then s = s + ","
+                ElseIf lit = "?" Then
+                    s = s + " "
+                End If
+            ElseIf lit = "0" Or lit = "#" Or lit = "?" Then
+                decs = decs + 1
+                If lit = "0" Or decs <= Len(g_nDig) - g_nExp Then s = s + Chr$(NumDigit(-decs)) Else If lit = "?" Then s = s + " "
+            ElseIf lit = "." Then
+                point = 1
+                s = s + "."
+            ElseIf lit <> "," Then
+                s = s + lit
+            End If
+        End If
+    Wend
+    NumApply = s
+End Function
+
+' 整数の部分の、pos より左の桁に "0" があるか（"0#" のとき、# も 0 を出す）
+Function NumZeroLeft(sec As String, pos As Long, nInt As Long) As Long
+    Dim i As Long, kind As Long, lit As String, k As Long
+    NumZeroLeft = 0
+    k = nInt
+    i = 1
+    While i <= Len(sec) And k > pos + 1
+        i = FmtToken(sec, i, kind, lit)
+        If kind = 1 And (lit = "0" Or lit = "#" Or lit = "?") Then
+            If lit = "0" Then NumZeroLeft = 1 : Exit Function
+            k = k - 1
+        End If
+    Wend
+End Function

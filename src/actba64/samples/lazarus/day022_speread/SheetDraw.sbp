@@ -1,0 +1,277 @@
+' SheetDraw.sbp - 表を描く。画面の左上の行と列（g_topRow・g_leftCol）から、見える分だけ描く
+
+Declare Function DrawTextW Lib "user32.dll" (hdc As HDC, s As *Word, n As Long, ByRef rc As RECT, flags As DWord) As Long
+Declare Function SetRect Lib "user32.dll" (ByRef rc As RECT, x1 As Long, y1 As Long, x2 As Long, y2 As Long) As Long
+
+Const HEAD_W = 56                   ' 行の番号の幅
+Const HEAD_H = 22                   ' 列の名前の高さ
+
+Dim g_topRow As Long
+Dim g_leftCol As Long
+Dim g_selRow As Long
+Dim g_selCol As Long
+Dim g_uiFont As HFONT
+
+Function RowTotal() As Long
+    RowTotal = Max(g_rows, 100)
+End Function
+
+Function ColTotal() As Long
+    ColTotal = Max(g_cols, 26)
+End Function
+
+' 画面の中の、その列の左端。左に隠れていれば負の方へ（遠くなら適当に打ち切る）
+Function ColX(c As Long) As Long
+    Dim i As Long, x As Long
+    x = HEAD_W
+    If c >= g_leftCol Then
+        For i = g_leftCol To c - 1
+            x = x + g_colW[i]
+            If x > 20000 Then Exit For
+        Next
+    Else
+        For i = g_leftCol - 1 To c Step -1
+            x = x - g_colW[i]
+            If x < -20000 Then Exit For
+        Next
+    End If
+    ColX = x
+End Function
+
+Function RowY(r As Long) As Long
+    Dim i As Long, y As Long
+    y = HEAD_H
+    If r >= g_topRow Then
+        For i = g_topRow To r - 1
+            y = y + g_rowH[i]
+            If y > 20000 Then Exit For
+        Next
+    Else
+        For i = g_topRow - 1 To r Step -1
+            y = y - g_rowH[i]
+            If y < -20000 Then Exit For
+        Next
+    End If
+    RowY = y
+End Function
+
+Function CellFont(k As Long) As HFONT
+    Dim f As *FontRec, w As Long
+    f = FontAt(k)
+    If f->handle = 0 Then
+        w = FW_NORMAL
+        If f->bold <> 0 Then w = FW_BOLD
+        f->handle = CreateFont(-(Int(f->size * 96 / 72 + 0.5) As Long), 0, 0, 0, w, f->italic, f->under, 0, DEFAULT_CHARSET, 0, 0, 0, 0, f->face)
+    End If
+    CellFont = f->handle
+End Function
+
+Sub FillBox(hdc As HDC, x1 As Long, y1 As Long, x2 As Long, y2 As Long, c As Long)
+    Dim rc As RECT, b As HBRUSH
+    SetRect(rc, x1, y1, x2, y2)
+    b = CreateSolidBrush(c)
+    FillRect(hdc, rc, b)
+    DeleteObject(b)
+End Sub
+
+Sub DrawUtf8(hdc As HDC, s As *Byte, ByRef rc As RECT, flags As DWord)
+    Dim w As *Word
+    w = ToWide(MakeStr(s))
+    DrawTextW(hdc, w, -1, rc, flags)
+    free(w)
+End Sub
+
+' 1 つのセル（まとめたセルなら r2・c2 まで）の、塗りと枠の線と目盛りの線
+Sub DrawCellBack(hdc As HDC, r As Long, c As Long, x As Long, y As Long, x2 As Long, y2 As Long)
+    Dim cell As *CellRec, st As *StyleRec, back As Long
+    back = &HFFFFFF
+    cell = FindCell(r, c)
+    If cell <> 0 Then
+        st = StyleAt(cell->style)
+        If st->fill >= 0 Then back = st->fill
+    End If
+    FillBox(hdc, x, y, x2, y2, back)
+    If back = &HFFFFFF Then
+        FillBox(hdc, x2 - 1, y, x2, y2, &HC0C0C0)
+        FillBox(hdc, x, y2 - 1, x2, y2, &HC0C0C0)
+    End If
+End Sub
+
+' 枠の線は、目盛りの線の上に描く
+Sub DrawCellBorder(hdc As HDC, cell As *CellRec, x As Long, y As Long, x2 As Long, y2 As Long)
+    Dim st As *StyleRec, b As *BorderRec, i As Long, w As Long, c As Long
+    st = StyleAt(cell->style)
+    b = BorderAt(st->border)
+    For i = 0 To 3
+        w = b->width[i]
+        c = b->color[i]
+        If w > 0 Then
+            If i = 0 Then FillBox(hdc, x - 1, y - 1, x - 1 + w, y2, c)
+            If i = 1 Then FillBox(hdc, x2 - w, y - 1, x2, y2, c)
+            If i = 2 Then FillBox(hdc, x - 1, y - 1, x2, y - 1 + w, c)
+            If i = 3 Then FillBox(hdc, x - 1, y2 - w, x2, y2, c)
+        End If
+    Next
+End Sub
+
+' 文字。左寄せで入りきらなければ、右の空いているセルへはみ出す
+Sub DrawCellText(hdc As HDC, cell As *CellRec, x As Long, y As Long, x2 As Long, y2 As Long, merged As Long)
+    Dim st As *StyleRec, rc As RECT, flags As DWord, horz As Long, f As *FontRec, c As Long, need As RECT, n As *CellRec, h As Long
+    st = StyleAt(cell->style)
+    f = FontAt(st->font)
+    SelectObject(hdc, CellFont(st->font))
+    If cell->color >= 0 Then SetTextColor(hdc, cell->color) Else SetTextColor(hdc, f->color)
+    horz = st->horz
+    If horz = 0 Then
+        horz = 1
+        If cell->right = 1 Then horz = 2
+        If cell->right = 2 Then horz = 3
+    End If
+    flags = DT_NOPREFIX
+    If st->wrap <> 0 Then flags = flags Or DT_WORDBREAK Else flags = flags Or DT_SINGLELINE
+    SetRect(need, 0, 0, x2 - x - 6, 0)
+    DrawUtf8(hdc, cell->text, need, flags Or DT_CALCRECT)
+    h = need.bottom
+    If st->wrap = 0 And need.right > x2 - x - 6 And merged = 0 Then
+        If cell->right = 2 Then                             ' 数は切ると別の値に見えるので、# で埋める
+            SetRect(rc, x + 3, y, x2 - 3, y2 - 1)
+            DrawUtf8(hdc, StrPtr("########################"), rc, flags Or DT_BOTTOM)
+            Exit Sub
+        End If
+        If horz = 1 Then
+            For c = cell->col + 1 To ColTotal() - 1
+                n = FindCell(cell->row, c)
+                If n <> 0 Then
+                    If n->text <> 0 Then Exit For
+                End If
+                x2 = x2 + g_colW[c]
+                If x2 - x - 6 >= need.right Then Exit For
+            Next
+        End If
+    End If
+    SetRect(rc, x + 3, y, x2 - 3, y2 - 1)
+    If st->vert = 0 Then rc.top = Max(y2 - 1 - h, y)
+    If st->vert = 1 Then rc.top = Max((y + y2 - h) \ 2, y)
+    If horz = 2 Then flags = flags Or DT_CENTER
+    If horz = 3 Then flags = flags Or DT_RIGHT
+    DrawUtf8(hdc, cell->text, rc, flags)
+End Sub
+
+' そのセルを含む「まとめたセル」。無ければ 0
+Function MergeOf(r As Long, c As Long) As *MergeRec
+    Dim i As Long, m As *MergeRec
+    MergeOf = 0
+    For i = 0 To g_merges.count - 1
+        m = MergeAt(i)
+        If r >= m->r1 And r <= m->r2 And c >= m->c1 And c <= m->c2 Then MergeOf = m : Exit Function
+    Next
+End Function
+
+Sub DrawMerges(hdc As HDC, lastRow As Long, lastCol As Long)
+    Dim i As Long, m As *MergeRec, cell As *CellRec, x As Long, y As Long, x2 As Long, y2 As Long
+    For i = 0 To g_merges.count - 1
+        m = MergeAt(i)
+        If m->r2 >= g_topRow And m->r1 <= lastRow And m->c2 >= g_leftCol And m->c1 <= lastCol Then
+            x = ColX(m->c1)
+            y = RowY(m->r1)
+            x2 = ColX(m->c2 + 1)
+            y2 = RowY(m->r2 + 1)
+            DrawCellBack(hdc, m->r1, m->c1, x, y, x2, y2)
+            cell = FindCell(m->r1, m->c1)
+            If cell <> 0 Then
+                If cell->text <> 0 Then DrawCellText(hdc, cell, x, y, x2, y2, 1)
+            End If
+        End If
+    Next
+End Sub
+
+Sub DrawHeadBox(hdc As HDC, x As Long, y As Long, x2 As Long, y2 As Long, s As String)
+    Dim rc As RECT
+    FillBox(hdc, x, y, x2, y2, &HF0F0F0)
+    FillBox(hdc, x2 - 1, y, x2, y2, &H808080)
+    FillBox(hdc, x, y2 - 1, x2, y2, &H808080)
+    SetRect(rc, x, y, x2 - 1, y2 - 1)
+    DrawUtf8(hdc, StrPtr(s), rc, DT_CENTER Or DT_VCENTER Or DT_SINGLELINE Or DT_NOPREFIX)
+End Sub
+
+Sub DrawSelection(hdc As HDC)
+    Dim m As *MergeRec, x As Long, y As Long, x2 As Long, y2 As Long
+    m = MergeOf(g_selRow, g_selCol)
+    If m <> 0 Then
+        x = ColX(m->c1) : y = RowY(m->r1) : x2 = ColX(m->c2 + 1) : y2 = RowY(m->r2 + 1)
+    Else
+        x = ColX(g_selCol) : y = RowY(g_selRow) : x2 = ColX(g_selCol + 1) : y2 = RowY(g_selRow + 1)
+    End If
+    FillBox(hdc, x - 1, y - 1, x2, y + 1, 0)
+    FillBox(hdc, x - 1, y2 - 2, x2, y2, 0)
+    FillBox(hdc, x - 1, y - 1, x + 1, y2, 0)
+    FillBox(hdc, x2 - 2, y - 1, x2, y2, 0)
+End Sub
+
+' 見える範囲のセルを、pass 0: 下地  1: 文字  2: 枠の線 の順に描く
+Sub DrawPass(hdc As HDC, pass As Long, w As Long, h As Long, ByRef lastRow As Long, ByRef lastCol As Long)
+    Dim r As Long, c As Long, x As Long, y As Long, x2 As Long, y2 As Long, cell As *CellRec, first As Long
+    y = HEAD_H
+    first = g_leftCol
+    If pass = 1 Then first = Max(g_leftCol - 20, 0)         ' 左に隠れたセルから、はみ出してくる文字
+    r = g_topRow
+    While r < RowTotal() And y < h
+        y2 = y + g_rowH[r]
+        If y2 > y Then
+            x = ColX(first)
+            c = first
+            While c < ColTotal() And x < w
+                x2 = x + g_colW[c]
+                If x2 > x Then
+                    If pass = 0 Then
+                        DrawCellBack(hdc, r, c, x, y, x2, y2)
+                    Else
+                        cell = FindCell(r, c)
+                        If cell <> 0 Then
+                            If pass = 2 Then DrawCellBorder(hdc, cell, x, y, x2, y2)
+                            If pass = 1 And cell->text <> 0 Then
+                                If g_merges.count = 0 Then
+                                    DrawCellText(hdc, cell, x, y, x2, y2, 0)
+                                ElseIf MergeOf(r, c) = 0 Then
+                                    DrawCellText(hdc, cell, x, y, x2, y2, 0)
+                                End If
+                            End If
+                        End If
+                    End If
+                End If
+                x = x2
+                c = c + 1
+            Wend
+            lastCol = c - 1
+        End If
+        y = y2
+        r = r + 1
+    Wend
+    lastRow = r - 1
+End Sub
+
+Sub DrawSheet(hdc As HDC, w As Long, h As Long)
+    Dim i As Long, x As Long, y As Long, lastRow As Long, lastCol As Long
+    FillBox(hdc, 0, 0, w, h, &HFFFFFF)
+    SetBkMode(hdc, TRANSPARENT)
+    DrawPass(hdc, 0, w, h, lastRow, lastCol)
+    DrawPass(hdc, 1, w, h, lastRow, lastCol)
+    DrawMerges(hdc, lastRow, lastCol)
+    DrawPass(hdc, 2, w, h, lastRow, lastCol)
+    DrawSelection(hdc)
+    ' 見出しは最後に描いて、はみ出した分を隠す
+    If g_uiFont = 0 Then g_uiFont = CreateFont(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, "Yu Gothic UI")
+    SelectObject(hdc, g_uiFont)
+    SetTextColor(hdc, 0)
+    x = HEAD_W
+    For i = g_leftCol To lastCol
+        If g_colW[i] > 0 Then DrawHeadBox(hdc, x, 0, x + g_colW[i], HEAD_H, ColName(i))
+        x = x + g_colW[i]
+    Next
+    y = HEAD_H
+    For i = g_topRow To lastRow
+        If g_rowH[i] > 0 Then DrawHeadBox(hdc, 0, y, HEAD_W, y + g_rowH[i], Str$(i + 1))
+        y = y + g_rowH[i]
+    Next
+    DrawHeadBox(hdc, 0, 0, HEAD_W, HEAD_H, "")
+End Sub
