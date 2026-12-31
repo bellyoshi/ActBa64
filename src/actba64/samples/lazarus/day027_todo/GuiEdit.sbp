@@ -1,0 +1,142 @@
+' ============================================================
+' GuiEdit.sbp - 文字を打つ欄（Windows の EDIT 部品）。Gui.sbp の後に読む
+'
+' 日本語の変換が要るので、打つ欄だけは自前で描かずに EDIT を使う。枠は使う側が描く。
+' 使う側は GuOpen のすぐ後に GeInit、次に GeNew を呼び、次の手続きも書く。使わないものも空で書く。
+'   AppEdit(h)     文字が変わった     AppEnter(h)   1 行の欄で Enter を押した
+'   AppWheel(d)    ホイール（上へ回すと正、1 目盛りが 1）
+' lazarus の day027〜043 のうち、文字を打つものが同じ写しを持つ。
+' ============================================================
+
+Declare Function GeGetLong Lib "user32.dll" Alias "GetWindowLongPtrW" (hWnd As HWND, nIndex As Long) As LONG_PTR
+
+Const GE_MAX = 7
+
+Dim geWnd[GE_MAX] As HWND
+Dim geProc[GE_MAX] As VoidPtr           ' EDIT のもとの手続き
+Dim geHint[GE_MAX] As String            ' 空のときに薄く出す字
+Dim geFont[GE_MAX] As HFONT
+Dim geN As Long
+Dim geFocus As HWND                     ' 最後に使った欄
+Dim geBack As Long                      ' 欄の地の色
+Dim geBrush As HBRUSH
+
+Function GeIndex(h As HWND) As Long
+    Dim i As Long
+    GeIndex = -1
+    For i = 0 To geN - 1
+        If geWnd[i] = h Then GeIndex = i
+    Next
+End Function
+
+Function GeMultiLine(h As HWND) As Long
+    GeMultiLine = 0
+    If (GeGetLong(h, GWL_STYLE) And ES_MULTILINE) <> 0 Then GeMultiLine = 1
+End Function
+
+' 空の欄に薄い字を書く
+Sub GeDrawHint(k As Long, hdc As HDC)
+    Dim rc As RECT, old As HANDLE
+    If Len(geHint[k]) = 0 Then Exit Sub
+    If GetWindowTextLength(geWnd[k]) > 0 Then Exit Sub
+    SendMessage(geWnd[k], EM_GETRECT, 0, VarPtr(rc) As LPARAM)
+    old = SelectObject(hdc, geFont[k])
+    SetBkMode(hdc, TRANSPARENT)
+    SetTextColor(hdc, &H757575)
+    TextOut(hdc, rc.left, rc.top, StrPtr(geHint[k]), Len(geHint[k]))
+    SelectObject(hdc, old)
+End Sub
+
+' EDIT の手続きの前に、Enter・Tab・Ctrl+A を受ける
+Function GeEditProc(hWnd As HWND, message As DWord, wParam As WPARAM, lParam As LPARAM) As LRESULT
+    Dim k As Long, hdc As HDC
+    GeEditProc = 0
+    k = GeIndex(hWnd)
+    If message = WM_SETFOCUS Then geFocus = hWnd
+    If message = WM_CHAR Then
+        If wParam = 1 Then              ' Ctrl+A
+            SendMessage(hWnd, EM_SETSEL, 0, -1)
+            Exit Function
+        End If
+        If GeMultiLine(hWnd) = 0 Then
+            If wParam = 13 Then
+                AppEnter(hWnd)
+                Exit Function
+            End If
+            If wParam = 9 Then          ' Tab で次の欄へ
+                SetFocus(geWnd[(k + 1) Mod geN])
+                Exit Function
+            End If
+        End If
+    End If
+    GeEditProc = CallWindowProc(geProc[k], hWnd, message, wParam, lParam)
+    If message = WM_PAINT Then
+        hdc = GetDC(hWnd)
+        GeDrawHint(k, hdc)
+        ReleaseDC(hWnd, hdc)
+    End If
+End Function
+
+' 窓の手続き。欄のことだけを受けて、残りは Gui.sbp へ渡す
+Function GeWndProc(hWnd As HWND, message As DWord, wParam As WPARAM, lParam As LPARAM) As LRESULT
+    Dim d As Long
+    GeWndProc = 0
+    Select Case message
+        Case WM_COMMAND
+            If HIWORD(wParam) = EN_CHANGE Then
+                InvalidateRect(lParam As HWND, 0, 1)
+                AppEdit(lParam As HWND)
+                GuRedraw()
+            End If
+        Case WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC
+            SetBkColor(wParam As HDC, geBack)
+            GeWndProc = geBrush As LRESULT
+        Case WM_SETFOCUS
+            If geFocus <> 0 Then SetFocus(geFocus)
+        Case WM_MOUSEWHEEL
+            d = (wParam >> 16) And &HFFFF
+            If d > 32767 Then d = d - 65536
+            AppWheel(d / 120)
+            GuRedraw()
+        Case Else
+            GeWndProc = GuProc(hWnd, message, wParam, lParam)
+    End Select
+End Function
+
+Sub GeInit(back As Long)
+    geN = 0
+    geFocus = 0
+    geBack = back
+    geBrush = CreateSolidBrush(back)
+    SetWindowLongPtr(g_hwnd, GWL_STYLE, GeGetLong(g_hwnd, GWL_STYLE) Or WS_CLIPCHILDREN)
+    SetWindowLongPtr(g_hwnd, GWL_WNDPROC, AddressOf(GeWndProc) As LONG_PTR)
+End Sub
+
+' 欄を作る。style は ES_NUMBER や ES_MULTILINE など、1 行の欄なら 0。hint は空のときに出す字
+Function GeNew(x As Long, y As Long, w As Long, h As Long, style As DWord, font As HFONT, hint As String) As HWND
+    Dim e As HWND
+    If (style And ES_MULTILINE) = 0 Then style = style Or ES_AUTOHSCROLL
+    e = CreateWindowEx(0, "EDIT", StrPtr(""), WS_CHILD Or WS_VISIBLE Or style, x, y, w, h, g_hwnd, 0, GetModuleHandle(0), 0)
+    SendMessage(e, WM_SETFONT, font As WPARAM, 0)
+    geWnd[geN] = e
+    geHint[geN] = hint
+    geFont[geN] = font
+    geProc[geN] = SetWindowLongPtr(e, GWL_WNDPROC, AddressOf(GeEditProc) As LONG_PTR) As VoidPtr
+    geN = geN + 1
+    If geFocus = 0 Then geFocus = e
+    GeNew = e
+End Function
+
+' 今の文字（UTF-8）
+Function GeText(h As HWND) As String
+    Dim n As Long, buf As *Byte
+    n = GetWindowTextLength(h) * 3 + 1  ' UTF-16 の 1 つは UTF-8 で 3 バイトまで
+    buf = calloc(n)
+    GetWindowText(h, buf, n)
+    GeText = MakeStr(buf)
+    free(buf)
+End Function
+
+Sub GeSetText(h As HWND, s As String)
+    SetWindowText(h, StrPtr(s))
+End Sub
