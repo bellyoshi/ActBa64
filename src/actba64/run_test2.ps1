@@ -27,6 +27,7 @@
 #   ' Target: actba64  … このランナーの対象（必須）
 #   ' Skip32: 1        … -Actba32 時はスキップ（ポインタ幅に依存する SizeOf 等）
 #   ' Prebuild: x.pj   … 本体の前に x.pj をコンパイル（出力は <base>.dll、exe と同じディレクトリ）
+#   ' Need: path 説明 … 実行に要るファイル（src\actba64 から）。無ければ SKIP（-ShowSkipped なしでも理由を表示）
 # スキップ内訳は Summary 直後に表示。残りはビルド不能（no Target）・pj 包含・GUI・32bit 制限。
 # Print はコンソール WriteFile（上記ルール以外の GUI 自動判定なし）
 # .pj の #SOURCE に載る .abp は単独ビルドしない
@@ -119,7 +120,7 @@ function Get-PjOwnedAbp {
     return $owned
 }
 
-$stats = @{ pass = 0; fail = 0; skip = 0; skipNoTarget = 0; skipPj = 0; skipGui = 0; skip32Meta = 0 }
+$stats = @{ pass = 0; fail = 0; skip = 0; skipNoTarget = 0; skipPj = 0; skipGui = 0; skip32Meta = 0; skipNeed = 0 }
 $pjOwned = Get-PjOwnedAbp
 
 function Add-Result([string]$name, [string]$status, [string]$detail) {
@@ -197,6 +198,12 @@ function Invoke-OneTest([string]$src, [string]$name, [hashtable]$meta) {
         if ($ShowSkipped) {
             Add-Result $name "SKIP" "skip32"
         }
+        return
+    }
+    if ($meta.Need -and -not (Test-Path -LiteralPath (Join-Path $Root $meta.Need))) {
+        $stats.skip++
+        $stats.skipNeed++
+        Add-Result $name "SKIP" "missing $($meta.Need) ($($meta.NeedHint))"
         return
     }
     $exeName = [System.IO.Path]::GetFileNameWithoutExtension($name) + "_test.exe"
@@ -425,6 +432,7 @@ if ($stats.skip -gt 0) {
     if ($stats.skipPj -gt 0) { $parts += ("{0} pj-covered" -f $stats.skipPj) }
     if ($stats.skipGui -gt 0) { $parts += ("{0} gui (-IncludeGui)" -f $stats.skipGui) }
     if ($stats.skip32Meta -gt 0) { $parts += ("{0} Skip32" -f $stats.skip32Meta) }
+    if ($stats.skipNeed -gt 0) { $parts += ("{0} missing Need file" -f $stats.skipNeed) }
     Write-Host ("  skipped: {0}" -f ($parts -join ", "))
 }
 

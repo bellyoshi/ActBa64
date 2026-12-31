@@ -146,6 +146,7 @@ actba64 <src.abp|.pj> [-actba32] [-linux] [-mac] [-mac-arm64] [-js] [-wasm] [-X]
 | `' Gui: 1` | 対話 UI 想定。**既定は SKIP**（`-IncludeGui` で実行） |
 | `' Skip32: 1` | `-Actba32` 時はスキップ（ポインタ幅依存など） |
 | `' Prebuild: file.pj` | 本体の前にその `.pj` をコンパイルし、成果物をテスト exe と同じディレクトリへ置く（DLL 名は `.pj` のベース名 + `.dll`） |
+| `' Need: path 説明` | 実行に要るファイル（`src\actba64` からの相対パス）。無ければ、説明を付けて SKIP。`t_pe_sjis_open` は `release\ProjectEditor.exe` を起動するので、先に `.\release_build.ps1 -SkipSelfHost` を回す |
 
 ### CI（GitHub Actions）
 
@@ -265,6 +266,7 @@ AB4 には、表示された `bin\ab4src\src\actba64\actba64.abp` を絶対パ�
 | pj-covered | `.pj` の `#SOURCE` に含まれる `.abp`（プロジェクト側で実行） |
 | gui | 上記 GUI（`-IncludeGui` で有効） |
 | skip32 | `-Actba32` 時の `Skip32: 1`（ポインタ幅依存など） |
+| missing Need file | `' Need:` のファイルが無い（`-ShowSkipped` が無くても理由を表示） |
 
 `SizeOf(UDT)` やポインタ幅に依存する期待値は、64bit 決め打ちせず `SizeOf(*Byte)` 相当（例: ポインタ用ダミー Type）や `' Skip32: 1` で扱う。
 
