@@ -1,0 +1,147 @@
+' ProcRun.sbp - ファイルを探す、プログラムを起動する、出力を受け取る（day003 LazManager も使う）
+' パスに日本語があってもよいように、W 版を直接呼ぶ。
+
+Declare Function ProcCreateW Lib "kernel32.dll" Alias "CreateProcessW" (app As VoidPtr, cmd As *Word, pa As VoidPtr, ta As VoidPtr, inherit As Long, flags As DWord, env As VoidPtr, dir As *Word, ByRef si As STARTUPINFO, ByRef pi As PROCESS_INFORMATION) As Long
+Declare Function PeekNamedPipe Lib "kernel32.dll" (h As HANDLE, buf As VoidPtr, n As DWord, got As VoidPtr, ByRef avail As DWord, rest As VoidPtr) As Long
+
+Function ToWide(s As String) As *Word
+    Dim n As Long, w As *Word
+    n = MultiByteToWideChar(CP_UTF8, 0, StrPtr(s), -1, 0, 0)
+    w = calloc((n + 1) * 2)
+    MultiByteToWideChar(CP_UTF8, 0, StrPtr(s), -1, w, n)
+    ToWide = w
+End Function
+
+Function IsFile(path As String) As Long
+    Dim a As DWord
+    IsFile = 0
+    a = GetFileAttributes(StrPtr(path))
+    If a <> &HFFFFFFFF And (a And FILE_ATTRIBUTE_DIRECTORY) = 0 Then IsFile = 1
+End Function
+
+Function IsFolder(path As String) As Long
+    Dim a As DWord
+    IsFolder = 0
+    a = GetFileAttributes(StrPtr(path))
+    If a <> &HFFFFFFFF And (a And FILE_ATTRIBUTE_DIRECTORY) <> 0 Then IsFolder = 1
+End Function
+
+' 最後に \ が付いていなければ付ける
+Function WithSlash(path As String) As String
+    WithSlash = path
+    If path <> "" And Right$(path, 1) <> "\" And Right$(path, 1) <> "/" Then WithSlash = path + "\"
+End Function
+
+Function Quoted(s As String) As String
+    Quoted = Chr$(34) + s + Chr$(34)
+End Function
+
+' フォルダーで、pattern（"*.exe" など）に合う最初のファイルのパス。無ければ ""
+Function FirstFile(folder As String, pattern As String) As String
+    Dim fd As WIN32_FIND_DATA, h As HANDLE, more As Long, path As String
+    FirstFile = ""
+    path = WithSlash(folder) + pattern
+    h = FindFirstFile(StrPtr(path), fd)
+    If h = INVALID_HANDLE_VALUE Then Exit Function
+    more = 1
+    While more <> 0 And FirstFile = ""
+        If (fd.dwFileAttributes And FILE_ATTRIBUTE_DIRECTORY) = 0 Then FirstFile = WithSlash(folder) + MakeStr(VarPtr(fd.cFileName))
+        more = FindNextFile(h, fd)
+    Wend
+    FindClose(h)
+End Function
+
+' この .exe のあるフォルダー（最後に \ が付く）
+Function ExeFolder() As String
+    Dim buf[1039] As Byte, path As String
+    GetModuleFileName(0, VarPtr(buf[0]), 1040)
+    path = MakeStr(VarPtr(buf[0]))
+    ExeFolder = Left$(path, Len(path) - Len(ExtractFileName(path)))
+End Function
+
+' "C:\..." か "\\..." でなければ、この .exe のフォルダーからの道とみる
+Function FromExe(path As String) As String
+    FromExe = path
+    If path = "" Or Mid$(path, 2, 1) = ":" Or Left$(path, 2) = "\\" Then Exit Function
+    FromExe = ExeFolder() + path
+End Function
+
+' cmd を folder で起動する。hOut が 0 でなければ、出力はそこへ。できたら 1 で pi に入る
+Function ProcStart(cmd As String, folder As String, flags As DWord, hOut As HANDLE, ByRef pi As PROCESS_INFORMATION) As Long
+    Dim si As STARTUPINFO, wCmd As *Word, wDir As *Word
+    si.cb = SizeOf(STARTUPINFO)
+    If hOut <> 0 Then
+        si.dwFlags = &H100                  ' STARTF_USESTDHANDLES
+        si.hStdOutput = hOut
+        si.hStdError = hOut
+    End If
+    wCmd = ToWide(cmd)
+    If folder <> "" Then wDir = ToWide(folder)
+    ProcStart = ProcCreateW(0, wCmd, 0, 0, hOut <> 0, flags, 0, wDir, si, pi)
+    If ProcStart <> 0 Then ProcStart = 1
+    free(wCmd)
+    If wDir <> 0 Then free(wDir)
+End Function
+
+' 起動だけして待たない。できたら 1
+Function RunProgram(cmd As String, folder As String, flags As DWord) As Long
+    Dim pi As PROCESS_INFORMATION
+    RunProgram = ProcStart(cmd, folder, flags, 0, pi)
+    If RunProgram = 0 Then Exit Function
+    CloseHandle(pi.hThread)
+    CloseHandle(pi.hProcess)
+End Function
+
+' 黒い窓を出さずに走らせ、終わるまで待つ。画面の描き直しは続く。
+' 起動できたら 1 で、exitCode に終了コード、outText に出力が入る
+Function RunCapture(cmd As String, folder As String, ByRef exitCode As Long, ByRef outText As String) As Long
+    Dim sa As SECURITY_ATTRIBUTES, pi As PROCESS_INFORMATION, hr As HANDLE, hw As HANDLE, code As DWord
+    RunCapture = 0
+    outText = ""
+    sa.nLength = SizeOf(SECURITY_ATTRIBUTES)
+    sa.bInheritHandle = 1
+    If CreatePipe(hr, hw, sa, 0) = 0 Then Exit Function
+    SetHandleInformation(hr, 1, 0)          ' 読む側は子に渡さない（HANDLE_FLAG_INHERIT）
+    RunCapture = ProcStart(cmd, folder, &H08000000, hw, pi)     ' CREATE_NO_WINDOW
+    CloseHandle(hw)
+    If RunCapture <> 0 Then
+        outText = ReadPipe(hr, pi.hProcess)
+        GetExitCodeProcess(pi.hProcess, code)
+        exitCode = code As Long
+        CloseHandle(pi.hThread)
+        CloseHandle(pi.hProcess)
+    End If
+    CloseHandle(hr)
+End Function
+
+' 終わるまで出力をためる（読まずに待つと、管がいっぱいになって子が止まる）
+Function ReadPipe(hr As HANDLE, hProc As HANDLE) As String
+    Dim b As *Byte, n As Long, cap As Long, avail As DWord, got As DWord, ended As Long, msg As MSG
+    cap = 65536
+    b = malloc(cap)
+    Do
+        ended = 0
+        If WaitForSingleObject(hProc, 0) = 0 Then ended = 1
+        avail = 0
+        PeekNamedPipe(hr, 0, 0, 0, avail, 0)
+        If avail > 0 Then
+            If n + avail + 1 > cap Then
+                cap = (n + avail + 1) * 2
+                b = realloc(b, cap)
+            End If
+            ReadFile(hr, b + n, avail, VarPtr(got), ByVal 0)
+            n = n + got
+        End If
+        If avail = 0 Then
+            If ended <> 0 Then Exit Do
+            Sleep(10)
+        End If
+        While PeekMessage(msg, 0, 0, 0, PM_REMOVE) <> 0
+            TranslateMessage(msg)
+            DispatchMessage(msg)
+        Wend
+    Loop
+    b[n] = 0
+    ReadPipe = MakeStr(b)
+    free(b)
+End Function

@@ -1,0 +1,217 @@
+' Menu100 - Daily Lazarus Apps（Lazarus チャレンジ day019 の作り直し）
+'   一覧からアプリを選び、「実行」で起動、「ブログ」で記事を開く。「管理」は LazManager を起動する
+'   下の欄はアプリごとのメモで、「保存」で apps.json に書く
+'   apps.json は、できた .exe と同じフォルダーに置く。baseDir と LazManager は、
+'   .exe のフォルダーからの相対パスでも書ける（ここの apps.json は ActBa64 で作り直したものを指す）
+' ビルド（このフォルダーで）:
+'   actba64 day019_Menu100.abp -o day019_Menu100.exe
+' 確かめ: actba64 menu_test.abp -o menu_test.exe
+
+#include <Forms.sbp>
+#include "Json.sbp"
+#include "ProcRun.sbp"
+#include "AppList.sbp"
+#include "MenuParts.sbp"
+
+Const APP_NAME = "Menu100 - Daily Lazarus Apps"
+Const LAZBUILD = "C:\Lazarus\lazbuild.exe"
+
+Class MenuForm
+    Inherits Form
+Private
+    ListApps As ListView
+    ButtonRun As Button
+    ButtonBlog As Button
+    ButtonManager As Button
+    ButtonSave As Button
+    MemoNotes As Memo
+    current As Long                 ' メモを出しているアプリ。無ければ -1
+    changed As Long                 ' 1 なら、出しているメモを変えた
+    unsaved As Long                 ' 1 なら、apps.json に書いていない変更がある
+    loading As Long                 ' 1 なら、プログラムがメモを入れ替えている
+
+    Sub Place(ByRef c As Control, x As Long, y As Long, w As Long, h As Long, s As String)
+        c.Left = x
+        c.Top = y
+        c.Width = w
+        c.Height = h
+        c.Caption = s
+        AddControl(c)
+    End Sub
+
+    Override Sub InitializeComponent()
+        Width = 516
+        Height = 639
+        Caption = APP_NAME
+        Place(ListApps, 8, 8, 484, 300, "")
+        Place(ButtonRun, 8, 320, 100, 30, "実行")
+        Place(ButtonBlog, 116, 320, 100, 30, "ブログ")
+        Place(ButtonManager, 224, 320, 100, 30, "管理")
+        Place(ButtonSave, 332, 320, 100, 30, "保存")
+        Place(MemoNotes, 8, 360, 484, 220, "")
+        ButtonBlog.Enabled = FALSE
+        ButtonSave.Enabled = FALSE
+        current = -1
+    End Sub
+
+    Sub ShowError(s As String)
+        MessageBox(Handle, StrPtr(s), "エラー", MB_OK Or MB_ICONERROR)
+    End Sub
+
+    Function JsonPath() As String
+        JsonPath = ExeFolder() + "apps.json"
+    End Function
+
+    Sub LoadList()
+        Dim i As Long
+        ListApps.AddColumn(0, "ID", 150)
+        ListApps.AddColumn(1, "タイトル", 300)
+        If AppsLoad(JsonPath()) = 0 Then
+            If IsFile(JsonPath()) = 0 Then ShowError("JSON ファイルが見つかりません: " + JsonPath()) Else ShowError("JSON の解析に失敗しました（" + Str$(g_jsPos) + " バイト目）: " + JsonPath())
+            Exit Sub
+        End If
+        For i = 0 To g_appCount - 1
+            ListApps.AddRow(i, g_jsKey[g_app[i]], JsonStr(g_app[i], "title", ""))
+        Next
+        If g_appCount > 0 Then ListApps.SelectRow(0)
+    End Sub
+
+    ' 出しているメモを変えていれば、一覧の側に写す
+    Sub KeepNotes()
+        If current >= 0 And changed <> 0 Then AppSetNotes(current, MemoNotes.GetText())
+        changed = 0
+    End Sub
+
+    Sub RowSelected()
+        Dim i As Long
+        i = ListApps.Selected()
+        If i < 0 Or i = current Then Exit Sub
+        KeepNotes()
+        current = i
+        loading = 1
+        MemoNotes.SetCaption(AppNotes(i))
+        loading = 0
+        ButtonBlog.SetEnabled(JsonStr(g_app[i], "blogUrl", "") <> "")
+    End Sub
+
+    Sub NotesChanged()
+        If loading <> 0 Or current < 0 Then Exit Sub
+        changed = 1
+        unsaved = 1
+        ButtonSave.SetEnabled(TRUE)
+    End Sub
+
+    ' apps.json へ書く。書けたら 1
+    Function SaveNotes() As Long
+        SaveNotes = 0
+        KeepNotes()
+        If g_jsErr <> 0 Then ShowError("メモが多すぎて保存できません。") : Exit Function
+        If JsonSave(JsonPath(), g_root) = 0 Then ShowError("JSON ファイルの保存に失敗しました: " + JsonPath()) : Exit Function
+        unsaved = 0
+        ButtonSave.SetEnabled(FALSE)
+        SaveNotes = 1
+    End Function
+
+    Sub SaveClick()
+        If SaveNotes() <> 0 Then MessageBox(Handle, "apps.json を保存しました", "成功", MB_OK Or MB_ICONINFORMATION)
+    End Sub
+
+    Sub RunClick()
+        Dim i As Long, folder As String, exe As String
+        i = ListApps.Selected()
+        If i < 0 Then ShowError("アプリが選択されていません") : Exit Sub
+        folder = WithSlash(FromExe(JsonStr(g_root, "baseDir", ""))) + g_jsKey[g_app[i]]
+        exe = AppExe(folder)
+        If exe = "" Then
+            If MessageBox(Handle, "実行ファイルが見つかりません。" + Chr$(10) + "LazBuild でビルドしますか？" + Chr$(10) + folder, "確認", MB_YESNO Or MB_ICONQUESTION) <> IDYES Then Exit Sub
+            If BuildApp(folder) = 0 Then Exit Sub
+            exe = AppExe(folder)
+            If exe = "" Then ShowError("ビルド後も実行ファイルが見つかりません:" + Chr$(10) + folder) : Exit Sub
+        End If
+        If RunProgram(Quoted(exe), folder, 0) = 0 Then ShowError("アプリケーションの起動に失敗しました:" + Chr$(10) + exe)
+    End Sub
+
+    ' LazBuild でビルドする。できたら 1
+    Function BuildApp(folder As String) As Long
+        Dim lpi As String, code As Long, outText As String, ok As Long
+        BuildApp = 0
+        If IsFile(LAZBUILD) = 0 Then ShowError("LazBuild が見つかりません:" + Chr$(10) + LAZBUILD) : Exit Function
+        lpi = FirstFile(folder, "*.lpi")
+        If lpi = "" Then ShowError("プロジェクトファイル (.lpi) が見つかりません:" + Chr$(10) + folder) : Exit Function
+        SetCaption(APP_NAME + " - ビルド中...")
+        EnableWindow(Handle, FALSE)             ' ビルドのあいだはボタンを押せない
+        ok = RunCapture(Quoted(LAZBUILD) + " " + Quoted(lpi), folder, code, outText)
+        EnableWindow(Handle, TRUE)
+        SetCaption(APP_NAME)
+        If ok = 0 Then ShowError("LazBuild を起動できませんでした:" + Chr$(10) + LAZBUILD) : Exit Function
+        If code <> 0 Then
+            ' 長い出力は、誤りの出ている終わりのほうだけ
+            If Len(outText) > 1500 Then outText = "..." + Mid$(outText, InStr(Len(outText) - 1500, outText, Chr$(10)))
+            ShowError("ビルドに失敗しました。" + Chr$(10) + "終了コード: " + Str$(code) + Chr$(10) + "出力:" + Chr$(10) + outText)
+            Exit Function
+        End If
+        MessageBox(Handle, "ビルドが完了しました", "成功", MB_OK Or MB_ICONINFORMATION)
+        BuildApp = 1
+    End Function
+
+    ' http:// か https:// だけを開く（ほかの文字だと、プログラムが動くことがあるため）
+    Sub BlogClick()
+        Dim i As Long, url As String
+        i = ListApps.Selected()
+        If i < 0 Then Exit Sub
+        url = JsonStr(g_app[i], "blogUrl", "")
+        If Left$(url, 7) <> "http://" And Left$(url, 8) <> "https://" Then ShowError("ブログの URL が正しくありません:" + Chr$(10) + url) : Exit Sub
+        If ShellExecute(Handle, "open", StrPtr(url), "", "", SW_SHOWNORMAL) <= 32 Then ShowError("ブラウザの起動に失敗しました:" + Chr$(10) + url)
+    End Sub
+
+    Sub ManagerClick()
+        Dim path As String
+        path = FromExe(JsonStr(g_root, "LazManager", ""))
+        If path = "" Then ShowError("LazManager のパスが設定されていません") : Exit Sub
+        If IsFile(path) = 0 Then ShowError("LazManager が見つかりません:" + Chr$(10) + path) : Exit Sub
+        If RunProgram(Quoted(path), "", 0) = 0 Then ShowError("LazManager の起動に失敗しました:" + Chr$(10) + path)
+    End Sub
+
+    ' 閉じてよければ 1
+    Function CanClose() As Long
+        Dim r As Long
+        CanClose = 1
+        If unsaved = 0 Then Exit Function
+        r = MessageBox(Handle, "メモに変更があります。保存しますか？", "確認", MB_YESNOCANCEL Or MB_ICONQUESTION)
+        If r = IDCANCEL Then CanClose = 0
+        If r = IDYES Then CanClose = SaveNotes()
+    End Function
+
+    Sub OnCommand(from As LPARAM, code As Long)
+        If from = ButtonRun.Handle Then RunClick()
+        If from = ButtonBlog.Handle Then BlogClick()
+        If from = ButtonManager.Handle Then ManagerClick()
+        If from = ButtonSave.Handle Then SaveClick()
+        If from = MemoNotes.Handle And code = EN_CHANGE Then NotesChanged()
+    End Sub
+
+    Sub OnNotify(p As *NMHDR)
+        If p->hwndFrom = ListApps.Handle And p->code = LVN_ITEMCHANGED Then RowSelected()
+    End Sub
+
+    Override Function WndProc(msg As DWord, wParam As WPARAM, lParam As LPARAM) As LRESULT
+        WndProc = 0
+        If msg = WM_CREATE Then LoadList()
+        If msg = WM_COMMAND And lParam <> 0 Then OnCommand(lParam, HIWORD(wParam))
+        If msg = WM_NOTIFY Then OnNotify(lParam As *NMHDR)
+        If msg = WM_CLOSE Then
+            If CanClose() = 0 Then Exit Function
+        End If
+        WndProc = Super.WndProc(msg, wParam, lParam)
+    End Function
+End Class
+
+Dim menuForm As MenuForm
+Dim g_msg As MSG
+
+menuForm.Show()
+While GetMessage(g_msg, 0, 0, 0) > 0
+    StrCollect()                    ' 使い終わった文字列を回収する
+    TranslateMessage(g_msg)
+    DispatchMessage(g_msg)
+Wend
