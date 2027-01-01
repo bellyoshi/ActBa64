@@ -11,7 +11,7 @@ actba64 actba64.pj -wasm -X -o actba64.js
 node playground/build.mjs actba64.js playground/out
 ```
 
-`playground/out` に `index.html`（見た目）・`page.js`（動き）・`data.js`（コンパイラーと `Include`・サンプル。約 6 MB）ができます。`index.html` はそのままブラウザーで開けます。
+`playground/out` に `index.html`（見た目）・`page.js`（動き）・`files.js`（手元のファイル）・`data.js`（コンパイラーと `Include`・サンプル。約 6 MB）ができます。`index.html` はそのままブラウザーで開けます。
 
 ## Input
 
@@ -33,6 +33,15 @@ node playground/build.mjs actba64.js playground/out
 - 「ファイルを足す」で、`#include "名前"` で読むファイルを足せます。
 - 「実行」を押すと、いつも `main.abp` をコンパイルします。
 - サンプルが `#include` する同じフォルダーのファイルは、`build.mjs` が集めて入れます。`playground/samples` の外にあるサンプルは、`build.mjs` の `OUTSIDE` に書きます（今は [samples/badon](../samples/badon/badon.abp)）。
+
+## 手元のファイル
+
+- 「新規」で、空のプログラム（`new.abp`、2 つ目からは `new2.abp`…）から書き始めます。保存していない変更があれば、消してよいか聞きます。
+- 「開く」（またはドラッグ）で `.abp` を開きます。`#include` で読む `.sbp` もいっしょに選べます。`.sbp` だけを開くと、今のプログラムに足します。
+- 「保存」（Ctrl + S）は、今見ているファイルをダウンロードとして保存します。
+- 文字コードは UTF-8 か Shift_JIS かを見分け、開いたときと同じもので保存します（改行も）。Shift_JIS に無い字があれば UTF-8 にします。新しく書いたものは UTF-8・CR LF です。
+- `#include` の名前にフォルダーが付くファイルは、開いて足すことができません。
+- この部分は `files.js` にあり、`playground-n88` も使います。
 
 ## 窓のプログラム
 

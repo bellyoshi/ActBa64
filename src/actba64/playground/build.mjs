@@ -1,4 +1,4 @@
-// ActBa64 プレイグラウンドのページ（index.html・page.js・data.js）を作る
+// ActBa64 プレイグラウンドのページ（index.html・files.js・page.js・data.js）を作る
 //
 //   node build.mjs <actba64 -wasm の出力（コンパイラー自身。-js でもよい）> [出力フォルダー]
 //   node build.mjs --serve <作ったフォルダー> [ポート]
@@ -62,13 +62,13 @@ function build(compiler, out) {
   const data = { worker: text(path.join(here, 'worker.js')), compiler: text(compiler), files: compilerFiles(), samples, gui };
   writeData(out, data);
   fs.writeFileSync(path.join(out, 'index.html'), text(path.join(here, 'page.html')));
-  fs.writeFileSync(path.join(out, 'page.js'), text(path.join(here, 'page.js')));
+  for (const f of ['files.js', 'page.js']) fs.writeFileSync(path.join(out, f), text(path.join(here, f)));
 }
 
 export function serve(dir, port) {
   http.createServer((req, res) => {
     const name = req.url.replace(/[?#].*$/, '').slice(1) || 'index.html';
-    if (!['index.html', 'page.js', 'data.js'].includes(name)) { res.writeHead(404).end(); return; }
+    if (!['index.html', 'files.js', 'page.js', 'data.js'].includes(name)) { res.writeHead(404).end(); return; }
     res.writeHead(200, {
       'Content-Type': (name.endsWith('.js') ? 'text/javascript' : 'text/html') + '; charset=utf-8',
       'Cross-Origin-Opener-Policy': 'same-origin',
