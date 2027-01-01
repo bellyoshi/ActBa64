@@ -16,16 +16,30 @@
 '     CssDeclValue[d]      値（トークンをつなげた文字）  red  20px  1px solid #ccc
 '     CssDeclImportant[d]  !important があれば 1
 '
-'   扱えるセレクター: タグ（p）・クラス（.a）・ID（#a）・全部（*）と、その組み合わせ
-'   （p.lead#top）を , で並べたもの。
-'   子孫（div p）・子（div > p）・属性（[href]）・疑似クラス（a:hover）などは
-'   CssSelValid が 0 になる（ルールは残すが、あとで当てはめに使わない）。
-'   @media などの @ ルールは、中身ごと読み飛ばす。
+'   扱えるセレクター: タグ（p）・クラス（.a）・ID（#a）・全部（*）・属性（[href]）・
+'   疑似クラス（a:hover）・疑似要素（::before ::after）と、その組み合わせ（p.lead#top）。
+'   それを子孫（div p）・子（div > p）・となり（h1 + p）・後ろの兄弟（h1 ~ p）でつなぎ、, で並べたもの。
+'   つないだセレクターは、いちばん右の部品が CssRuleSel* の範囲に入り、CssSelPrev をたどると左の部品になる
+'   （左の部品は CssSelPart が 1。範囲の中に混ざっているので、当てはめるときは飛ばす）。
+'     CssSelPrev[s]     左の部品の番号（なければ 0）
+'     CssSelComb[s]     左の部品とのつなぎ方 CSS_COMB_*
+'     CssSelAttr[s]     属性の条件。1 行に 1 つ、名前 TAB 記号 TAB 値
+'     CssSelPseudo[s]   疑似クラス。1 行に 1 つ（link  nth-child(2n+1) など）
+'     CssSelElem[s]     1 なら ::before、2 なら ::after
+'   読めない書き方のものは CssSelValid が 0 になる（ルールは残すが、あとで当てはめに使わない）。
+'   @media は、いまの画面の大きさ（CssViewW / CssViewH）に合うものだけ中身を読む。
+'   ほかの @ ルール（@keyframes など）は、中身ごと読み飛ばす。
 '   書き間違いの宣言は、次の ; か } まで飛ばす（CSS の仕様と同じ）。
 
-Const CSS_MAX_RULES = 256
-Const CSS_MAX_SELS = 256
-Const CSS_MAX_DECLS = 512
+Const CSS_MAX_RULES = 4000
+Const CSS_MAX_SELS = 8000
+Const CSS_MAX_DECLS = 16000
+
+Const CSS_COMB_NONE = 0
+Const CSS_COMB_DESCENDANT = 1    ' div p
+Const CSS_COMB_CHILD = 2         ' div > p
+Const CSS_COMB_NEXT = 3          ' h1 + p
+Const CSS_COMB_AFTER = 4         ' h1 ~ p
 
 Dim CssRuleCount As Long
 Dim CssRuleSelFirst[CSS_MAX_RULES] As Long
@@ -38,6 +52,16 @@ Dim CssSelTag[CSS_MAX_SELS] As String
 Dim CssSelId[CSS_MAX_SELS] As String
 Dim CssSelClass[CSS_MAX_SELS] As String
 Dim CssSelValid[CSS_MAX_SELS] As Long
+Dim CssSelPrev[CSS_MAX_SELS] As Long
+Dim CssSelComb[CSS_MAX_SELS] As Long
+Dim CssSelPart[CSS_MAX_SELS] As Long
+Dim CssSelAttr[CSS_MAX_SELS] As String
+Dim CssSelPseudo[CSS_MAX_SELS] As String
+Dim CssSelElem[CSS_MAX_SELS] As Long
+
+Dim CssViewW As Long        ' 画面の大きさ（CSS の px）。@media で使う。0 なら幅の条件は合わない
+Dim CssViewH As Long
+Dim CssMediaCount As Long   ' 読んだ @media の数（画面の幅が変わったら読み直すかどうかに使う）
 
 Dim CssDeclCount As Long
 Dim CssDeclProp[CSS_MAX_DECLS] As String
@@ -83,6 +107,12 @@ Function CssNewSel() As Long
     CssSelId[CssSelCount] = ""
     CssSelClass[CssSelCount] = ""
     CssSelValid[CssSelCount] = 1
+    CssSelPrev[CssSelCount] = 0
+    CssSelComb[CssSelCount] = CSS_COMB_NONE
+    CssSelPart[CssSelCount] = 0
+    CssSelAttr[CssSelCount] = ""
+    CssSelPseudo[CssSelCount] = ""
+    CssSelElem[CssSelCount] = 0
     CssNewSel = CssSelCount
 End Function
 
@@ -180,6 +210,96 @@ Sub CssParseDecls()
     Wend
 End Sub
 
+' 今のトークンが > + ~ なら、そのつなぎ方。ちがえば 0
+Function CssIsCombToken() As Long
+    CssIsCombToken = CSS_COMB_NONE
+    If CssTokKind <> CSS_T_DELIM Then Exit Function
+    Select Case CssTokText
+    Case ">": CssIsCombToken = CSS_COMB_CHILD
+    Case "+": CssIsCombToken = CSS_COMB_NEXT
+    Case "~": CssIsCombToken = CSS_COMB_AFTER
+    End Select
+End Function
+
+' 部品 prev の右につながる、新しい部品を作る
+Function CssChainSel(prev As Long, comb As Long) As Long
+    Dim t As Long
+    t = CssNewSel()
+    CssChainSel = t
+    If t = 0 Then Exit Function
+    CssSelPart[prev] = 1
+    CssSelPrev[t] = prev
+    CssSelComb[t] = comb
+End Function
+
+' [名前] [名前=値] [名前^=値] など（[ はもう読んだあと）。] まで読む
+Sub CssParseSelAttr(sel As Long)
+    Dim k As Long, name As String, op As String, value As String
+    k = CssTokNext()
+    If k = CSS_T_IDENT Then
+        name = Lower$(CssTokText)
+    Else
+        CssSelValid[sel] = 0
+    End If
+    op = ""
+    value = ""
+    k = CssTokNext()
+    While k <> CSS_T_CLOSE_SQUARE
+        If k = CSS_T_EOF Then
+            CssSelValid[sel] = 0
+            Exit Sub
+        End If
+        If k = CSS_T_DELIM Then
+            op = op + CssTokText
+        Else
+            value = value + CssTokText + CssTokUnit
+        End If
+        k = CssTokNext()
+    Wend
+    CssSelAttr[sel] = CssSelAttr[sel] + name + Chr$(9) + op + Chr$(9) + value + Chr$(10)
+End Sub
+
+' :hover :nth-child(2n+1) ::before など（最初の : はもう読んだあと）。最後のトークンで止まる
+Sub CssParseSelPseudo(sel As Long)
+    Dim k As Long, name As String, depth As Long, isElem As Long
+    isElem = 0
+    k = CssTokNext()
+    If k = CSS_T_COLON Then
+        isElem = 1
+        k = CssTokNext()
+    End If
+    If k <> CSS_T_IDENT Then
+        CssSelValid[sel] = 0
+        Exit Sub
+    End If
+    name = Lower$(CssTokText)
+    If name = "before" Or name = "after" Then
+        CssSelElem[sel] = 1
+        If name = "after" Then CssSelElem[sel] = 2
+        Exit Sub
+    End If
+    If isElem Then CssSelValid[sel] = 0         ' ::marker ::selection などはまだ
+    ' ( がすぐ続けば、) までが中身
+    If CssCh(g_cssPos) = &H28 Then
+        CssTokNext()
+        name = name + "("
+        depth = 1
+        While depth > 0
+            k = CssTokNext()
+            If k = CSS_T_EOF Then
+                CssSelValid[sel] = 0
+                Exit Sub
+            End If
+            If k = CSS_T_OPEN_PAREN Then depth = depth + 1
+            If k = CSS_T_CLOSE_PAREN Then depth = depth - 1
+            If k = CSS_T_COMMA And depth = 1 Then CssSelValid[sel] = 0    ' :not(a, b) はまだ
+            If CssTokSpaceBefore And depth > 0 And Right$(name, 1) <> "(" Then name = name + " "
+            name = name + CssTokValueText()
+        Wend
+    End If
+    CssSelPseudo[sel] = CssSelPseudo[sel] + name + Chr$(10)
+End Sub
+
 ' ルールを 1 つ読む。今のトークンがセレクターの最初
 Sub CssParseRule()
     Dim k As Long, sel As Long, parts As Long, r As Long
@@ -207,18 +327,31 @@ Sub CssParseRule()
             Exit Sub
         End If
         If sel <> 0 Then
-            ' 2 つ目からの部品の前に空白があれば「子孫」なので、まだ扱えない
-            If parts > 0 And CssTokSpaceBefore And k <> CSS_T_COMMA Then CssSelValid[sel] = 0
+            ' 2 つ目からの部品の前に空白があれば「子孫」
+            If parts > 0 And CssTokSpaceBefore And k <> CSS_T_COMMA And CssIsCombToken() = 0 Then
+                sel = CssChainSel(sel, CSS_COMB_DESCENDANT)
+                parts = 0
+                If sel = 0 Then Goto *CSS_SEL_NEXT
+            End If
             Select Case k
             Case CSS_T_COMMA
                 If parts = 0 Then CssSelValid[sel] = 0
                 sel = CssNewSel()
                 parts = -1
             Case CSS_T_IDENT
-                If parts > 0 Then CssSelValid[sel] = 0     ' p.a div のようにタグが後ろに来た
+                If parts > 0 Then CssSelValid[sel] = 0     ' [x]div のようにタグが後ろに来た
                 CssSelTag[sel] = Lower$(CssTokText)
             Case CSS_T_HASH
                 CssSelId[sel] = CssTokText
+            Case CSS_T_OPEN_SQUARE
+                CssParseSelAttr(sel)
+            Case CSS_T_COLON
+                CssParseSelPseudo(sel)
+                If CssTokKind = CSS_T_OPEN_CURLY Or CssTokKind = CSS_T_EOF Then
+                    CssSelValid[sel] = 0
+                    k = CssTokKind
+                    Goto *CSS_SEL_AGAIN
+                End If
             Case CSS_T_DELIM
                 If CssTokText = "*" Then
                     If parts > 0 Then CssSelValid[sel] = 0
@@ -231,14 +364,19 @@ Sub CssParseRule()
                         CssSelValid[sel] = 0
                         Goto *CSS_SEL_AGAIN          ' このトークンをもう一度見る
                     End If
+                ElseIf CssIsCombToken() Then
+                    If parts = 0 Then CssSelValid[sel] = 0
+                    sel = CssChainSel(sel, CssIsCombToken())
+                    parts = -1
                 Else
-                    CssSelValid[sel] = 0             ' > + ~ など
+                    CssSelValid[sel] = 0
                 End If
             Case Else
-                CssSelValid[sel] = 0                 ' : [ ( など
+                CssSelValid[sel] = 0                 ' ( など
             End Select
             parts = parts + 1
         End If
+*CSS_SEL_NEXT
         k = CssTokNext()
 *CSS_SEL_AGAIN
     Wend
@@ -249,18 +387,96 @@ Sub CssParseRule()
     CssRuleDeclNum[r] = CssDeclCount - CssRuleDeclFirst[r] + 1
 End Sub
 
+' --- @media ---
+
+' "(min-width:700px)" のような 1 つの条件が、いまの画面に合うか
+Function CssMediaFeature(cond As String) As Long
+    Dim p As Long, name As String, value As String, v As Double
+    CssMediaFeature = 0
+    p = InStr(1, cond, ":")
+    If p = 0 Then
+        ' (color) (hover) など
+        If cond = "color" Or cond = "hover" Or cond = "width" Then CssMediaFeature = 1
+        Exit Function
+    End If
+    name = Left$(cond, p - 1)
+    value = Mid$(cond, p + 1)
+    v = Val(value)
+    If Right$(value, 2) = "em" Then v = v * 16      ' em も rem も、@media では 16px
+    Select Case name
+    Case "min-width": CssMediaFeature = -(CssViewW > 0 And CssViewW >= v)
+    Case "max-width": CssMediaFeature = -(CssViewW > 0 And CssViewW <= v)
+    Case "min-height": CssMediaFeature = -(CssViewH > 0 And CssViewH >= v)
+    Case "max-height": CssMediaFeature = -(CssViewH > 0 And CssViewH <= v)
+    Case "orientation"
+        If value = "landscape" Then CssMediaFeature = -(CssViewW > CssViewH)
+        If value = "portrait" Then CssMediaFeature = -(CssViewW <= CssViewH)
+    Case "prefers-color-scheme": CssMediaFeature = -(value = "light")
+    Case "prefers-reduced-motion": CssMediaFeature = -(value = "no-preference")
+    Case "hover", "any-hover": CssMediaFeature = -(value = "hover")
+    Case "pointer", "any-pointer": CssMediaFeature = -(value = "fine")
+    End Select
+End Function
+
+' @media のあとの条件を { まで読む。いまの画面に合えば 1
+Function CssMediaMatches() As Long
+    Dim k As Long, all As Long, one As Long, neg As Long, cond As String, depth As Long, ok As Long
+    all = 0          ' , で並べたもののどれかが合ったか
+    one = 1          ' and でつないだものが、ここまで全部合っているか
+    neg = 0
+    depth = 0
+    cond = ""
+    While 1
+        k = CssTokNext()
+        If k = CSS_T_OPEN_CURLY Or k = CSS_T_SEMICOLON Or k = CSS_T_EOF Or (k = CSS_T_COMMA And depth = 0) Then
+            If neg Then one = 1 - one
+            If one Then all = 1
+            one = 1
+            neg = 0
+            If k <> CSS_T_COMMA Then Exit While
+        ElseIf k = CSS_T_OPEN_PAREN Then
+            depth = depth + 1
+            If depth = 1 Then cond = ""
+        ElseIf k = CSS_T_CLOSE_PAREN Then
+            depth = depth - 1
+            If depth = 0 Then
+                ok = CssMediaFeature(cond)
+                If ok = 0 Then one = 0
+            End If
+        ElseIf depth > 0 Then
+            cond = cond + Lower$(CssTokValueText())
+        ElseIf k = CSS_T_IDENT Then
+            Select Case Lower$(CssTokText)
+            Case "not"
+                neg = 1
+            Case "and", "only", "all", "screen"
+            Case Else
+                one = 0          ' print など
+            End Select
+        End If
+    Wend
+    CssMediaMatches = all
+End Function
+
 Sub CssParse(css As String)
     Dim k As Long
     CssRuleCount = 0
     CssSelCount = 0
     CssDeclCount = 0
     CssError = ""
+    CssMediaCount = 0
     CssTokInit(css)
     While 1
         k = CssTokNext()
         If k = CSS_T_EOF Then Exit While
         If k = CSS_T_AT Then
-            CssSkipAtRule()
+            If CssTokText = "media" Then
+                CssMediaCount = CssMediaCount + 1
+                ' 合うなら、中のルールをふつうのルールと同じに読む（閉じる } は外に出てきた } として捨てられる）
+                If CssMediaMatches() = 0 And CssTokKind = CSS_T_OPEN_CURLY Then CssSkipBlock()
+            Else
+                CssSkipAtRule()
+            End If
         ElseIf k = CSS_T_CLOSE_CURLY Or k = CSS_T_SEMICOLON Then
             ' 外に出てきた } や ; は無視する
         Else
@@ -270,13 +486,39 @@ Sub CssParse(css As String)
     Wend
 End Sub
 
-' セレクターを書く: p.lead#top  *  使えないものは ?
+' 部品 s と、その左の部品が全部使えるか
+Function CssSelOk(s As Long) As Long
+    Dim t As Long
+    CssSelOk = 1
+    t = s
+    While t <> 0
+        If CssSelValid[t] = 0 Then CssSelOk = 0
+        t = CssSelPrev[t]
+    Wend
+End Function
+
+' セレクターを書く: p.lead#top  div p  ul>li  a[href]:hover  *  使えないものは ?
 Function CssSelDescribe(s As Long) As String
-    Dim t As String, classes As String, i As Long, c As String
-    If CssSelValid[s] = 0 Then
+    Dim t As String
+    If CssSelOk(s) = 0 Then
         CssSelDescribe = "?"
         Exit Function
     End If
+    t = ""
+    If CssSelPrev[s] <> 0 Then
+        t = CssSelDescribe(CssSelPrev[s])
+        Select Case CssSelComb[s]
+        Case CSS_COMB_DESCENDANT: t = t + " "
+        Case CSS_COMB_CHILD: t = t + ">"
+        Case CSS_COMB_NEXT: t = t + "+"
+        Case CSS_COMB_AFTER: t = t + "~"
+        End Select
+    End If
+    CssSelDescribe = t + CssPartDescribe(s)
+End Function
+
+Function CssPartDescribe(s As Long) As String
+    Dim t As String, classes As String, i As Long, c As String
     t = CssSelTag[s]
     If Len(CssSelId[s]) > 0 Then t = t + "#" + CssSelId[s]
     classes = CssSelClass[s]
@@ -288,8 +530,28 @@ Function CssSelDescribe(s As Long) As String
             t = t + c
         Next i
     End If
+    ' 属性と疑似クラス
+    If Len(CssSelAttr[s]) > 0 Then
+        t = t + "["
+        For i = 1 To Len(CssSelAttr[s]) - 1
+            c = Mid$(CssSelAttr[s], i, 1)
+            If c = Chr$(10) Then c = "]["
+            If c <> Chr$(9) Then t = t + c
+        Next i
+        t = t + "]"
+    End If
+    If Len(CssSelPseudo[s]) > 0 Then
+        t = t + ":"
+        For i = 1 To Len(CssSelPseudo[s]) - 1
+            c = Mid$(CssSelPseudo[s], i, 1)
+            If c = Chr$(10) Then c = ":"
+            t = t + c
+        Next i
+    End If
+    If CssSelElem[s] = 1 Then t = t + "::before"
+    If CssSelElem[s] = 2 Then t = t + "::after"
     If Len(t) = 0 Then t = "*"
-    CssSelDescribe = t
+    CssPartDescribe = t
 End Function
 
 ' ルールを 1 行で書く（テスト用）  h1,p.lead{color:red;font-size:20px!important}
@@ -297,8 +559,10 @@ Function CssRuleDescribe(r As Long) As String
     Dim s As String, i As Long
     s = ""
     For i = CssRuleSelFirst[r] To CssRuleSelFirst[r] + CssRuleSelNum[r] - 1
-        If i > CssRuleSelFirst[r] Then s = s + ","
-        s = s + CssSelDescribe(i)
+        If CssSelPart[i] = 0 Then
+            If Len(s) > 0 Then s = s + ","
+            s = s + CssSelDescribe(i)
+        End If
     Next i
     s = s + "{"
     For i = CssRuleDeclFirst[r] To CssRuleDeclFirst[r] + CssRuleDeclNum[r] - 1

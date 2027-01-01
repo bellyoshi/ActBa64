@@ -6,14 +6,16 @@
 '   ImgLoadAll(doc, base)    ページの <img> の src を全部読む（base は今のページの URL）。
 '                            読めた画像の大きさを LayIntrinsicW / LayIntrinsicH に入れる
 '   ImgOfNode[n]             <img> の要素 n の画像の番号（0 ならない・読めなかった）
-'   ImgDraw(hdc, i, x, y, w, h)  画像 i を描く
+'   ImgDrawFit(hdc, g, i, x, y, w, h, fit)  画像 i を、object-fit（STY_FIT_*）に合わせて描く。
+'                            g に GDI+ の Graphics を渡せば、hdc ではなくそこに描く
 '   ImgClear()               読んだ画像を全部捨てる（次のページを開く前に）
 '
 '   GDI+ は PNG・JPEG・GIF・BMP などを読める。HTTP で受け取ったバイト列から
 '   SHCreateMemStream でストリームを作り、GdipCreateBitmapFromStream で読む。
+'   GDI+ が読めないもの（WebP など）は、Windows の WIC で読んで GDI+ の画像にする。
 '   同じ URL の画像は 1 度だけ取ってくる。
 
-Const IMG_MAX = 64
+Const IMG_MAX = 256
 
 Type ImgGdiplusStartupInput
     GdiplusVersion As DWord
@@ -44,11 +46,29 @@ Declare Function SHCreateMemStream Lib "shlwapi.dll" (pInit As *Byte, cbInit As 
 
 Const IMG_INTERP_HQ_BICUBIC = 7
 
+Declare Function ImgGdipDrawImageRectRectI Lib "gdiplus.dll" Alias "GdipDrawImageRectRectI" (graphics As VoidPtr, image As VoidPtr, dx As Long, dy As Long, dw As Long, dh As Long, sx As Long, sy As Long, sw As Long, sh As Long, unit As Long, attr As VoidPtr, callback As VoidPtr, cbData As VoidPtr) As Long
+Declare Function ImgGdipSetPixelOffsetMode Lib "gdiplus.dll" Alias "GdipSetPixelOffsetMode" (graphics As VoidPtr, mode As Long) As Long
+Declare Function ImgGdipCreateBitmapFromScan0 Lib "gdiplus.dll" Alias "GdipCreateBitmapFromScan0" (w As Long, h As Long, stride As Long, format As Long, scan0 As VoidPtr, ByRef bitmap As VoidPtr) As Long
+
+' WIC（windowscodecs.dll の、C から呼ぶための入口）
+Declare Function ImgCoInitializeEx Lib "ole32.dll" Alias "CoInitializeEx" (reserved As VoidPtr, mode As DWord) As Long
+Declare Function WICCreateImagingFactory_Proxy Lib "windowscodecs.dll" (version As DWord, ByRef factory As VoidPtr) As Long
+Declare Function IWICImagingFactory_CreateDecoderFromStream_Proxy Lib "windowscodecs.dll" (factory As VoidPtr, stream As VoidPtr, vendor As VoidPtr, options As DWord, ByRef decoder As VoidPtr) As Long
+Declare Function IWICBitmapDecoder_GetFrame_Proxy Lib "windowscodecs.dll" (decoder As VoidPtr, index As DWord, ByRef frame As VoidPtr) As Long
+Declare Function IWICBitmapSource_GetSize_Proxy Lib "windowscodecs.dll" (source As VoidPtr, ByRef w As DWord, ByRef h As DWord) As Long
+Declare Function IWICBitmapSource_CopyPixels_Proxy Lib "windowscodecs.dll" (source As VoidPtr, rect As VoidPtr, stride As DWord, size As DWord, pixels As VoidPtr) As Long
+Declare Function WICConvertBitmapSource Lib "windowscodecs.dll" (format As VoidPtr, source As VoidPtr, ByRef result As VoidPtr) As Long
+
+Const IMG_WIC_VERSION = &H0236
+Const IMG_PARGB = &H000E200B        ' PixelFormat32bppPARGB
+
 Dim g_imgToken As ULONG_PTR
 Dim ImgCount As Long
 Dim ImgUrl[IMG_MAX] As String
 Dim ImgBitmap[IMG_MAX] As VoidPtr
 Dim ImgStream[IMG_MAX] As VoidPtr
+Dim ImgPixels[IMG_MAX] As VoidPtr   ' WIC で読んだときの画素（GDI+ の画像が使うので取っておく）
+Dim g_imgWic As VoidPtr
 Dim ImgW[IMG_MAX] As Long
 Dim ImgH[IMG_MAX] As Long
 Dim ImgOfNode[DOM_MAX_NODES] As Long
@@ -58,6 +78,7 @@ Sub ImgStartup()
     FillMemory(VarPtr(si), SizeOf(ImgGdiplusStartupInput), 0)
     si.GdiplusVersion = 1
     ImgGdiplusStartup(g_imgToken, si, 0)
+    ImgCoInitializeEx(0, 2)
 End Sub
 
 Sub ImgShutdown()
@@ -74,8 +95,10 @@ Sub ImgClear()
             st = ImgStream[i]
             st->Release()
         End If
+        If ImgPixels[i] <> 0 Then free(ImgPixels[i])
         ImgBitmap[i] = 0
         ImgStream[i] = 0
+        ImgPixels[i] = 0
     Next i
     ImgCount = 0
 End Sub
@@ -96,6 +119,7 @@ Function ImgLoad(url As String) As Long
     ImgUrl[i] = url
     ImgBitmap[i] = 0
     ImgStream[i] = 0
+    ImgPixels[i] = 0
     If g_imgToken = 0 Then Exit Function
     If UrlParse(url) = 0 Then Exit Function
     If HttpGet(UrlHost, UrlPort, UrlPathAndSearch()) = 0 Then Exit Function
@@ -109,7 +133,13 @@ Function ImgLoad(url As String) As Long
     If ImgGdipCreateBitmapFromStream(stream, bmp) <> 0 Or bmp = 0 Then
         st = stream
         st->Release()
-        Exit Function
+        stream = SHCreateMemStream(HttpBodyBytes(), HttpBodyLen())
+        If stream = 0 Then Exit Function
+        bmp = ImgDecodeWic(stream, i)
+        st = stream
+        st->Release()
+        stream = 0                  ' 画素に写したので、もういらない
+        If bmp = 0 Then Exit Function
     End If
     ImgGdipGetImageWidth(bmp, w)
     ImgGdipGetImageHeight(bmp, h)
@@ -119,6 +149,56 @@ Function ImgLoad(url As String) As Long
     ImgH[i] = h
     ImgLoad = i
 End Function
+
+Sub ImgRelease(p As VoidPtr)
+    Dim st As *ImgComObject
+    If p = 0 Then Exit Sub
+    st = p
+    st->Release()
+End Sub
+
+' WIC で stream の画像を読んで、GDI+ の画像にする。画素は ImgPixels[i] に置く。だめなら 0
+Function ImgDecodeWic(stream As VoidPtr, i As Long) As VoidPtr
+    Dim decoder As VoidPtr, frame As VoidPtr, conv As VoidPtr, w As DWord, h As DWord, bmp As VoidPtr, pixels As VoidPtr
+    Dim fmt As *Byte
+    ImgDecodeWic = 0
+    If g_imgWic = 0 Then WICCreateImagingFactory_Proxy(IMG_WIC_VERSION, g_imgWic)
+    If g_imgWic = 0 Then Exit Function
+    decoder = 0 : frame = 0 : conv = 0 : bmp = 0
+    If IWICImagingFactory_CreateDecoderFromStream_Proxy(g_imgWic, stream, 0, 0, decoder) < 0 Or decoder = 0 Then Exit Function
+    If IWICBitmapDecoder_GetFrame_Proxy(decoder, 0, frame) >= 0 And frame <> 0 Then
+        ' GUID_WICPixelFormat32bppPBGRA {6fddc324-4e03-4bfe-b185-3d77768dc910}
+        fmt = malloc(16)
+        ImgPutHex(fmt, "24C3DD6F034EFE4BB1853D77768DC910")
+        If WICConvertBitmapSource(fmt, frame, conv) >= 0 And conv <> 0 Then
+            IWICBitmapSource_GetSize_Proxy(conv, w, h)
+            If w > 0 And h > 0 And w < 20000 And h < 20000 Then
+                pixels = malloc(w * h * 4)
+                If IWICBitmapSource_CopyPixels_Proxy(conv, 0, w * 4, w * h * 4, pixels) >= 0 Then
+                    ImgGdipCreateBitmapFromScan0(w, h, w * 4, IMG_PARGB, pixels, bmp)
+                End If
+                If bmp = 0 Then
+                    free(pixels)
+                Else
+                    ImgPixels[i] = pixels
+                End If
+            End If
+        End If
+        free(fmt)
+    End If
+    ImgRelease(conv)
+    ImgRelease(frame)
+    ImgRelease(decoder)
+    ImgDecodeWic = bmp
+End Function
+
+' 16 進の文字をバイトの並びにする
+Sub ImgPutHex(p As *Byte, hexText As String)
+    Dim k As Long
+    For k = 0 To Len(hexText) \ 2 - 1
+        p[k] = Val("&H" + Mid$(hexText, k * 2 + 1, 2))
+    Next k
+End Sub
 
 Sub ImgLoadAll(doc As Long, base As String)
     Dim n As Long, src As String, i As Long
@@ -141,11 +221,35 @@ Sub ImgLoadAll(doc As Long, base As String)
     Next n
 End Sub
 
-Sub ImgDraw(hdc As HDC, i As Long, x As Long, y As Long, w As Long, h As Long)
-    Dim g As VoidPtr
-    If i = 0 Or ImgBitmap[i] = 0 Then Exit Sub
-    If ImgGdipCreateFromHDC(hdc, g) <> 0 Then Exit Sub
+Sub ImgDrawFit(hdc As HDC, graphics As VoidPtr, i As Long, x As Long, y As Long, w As Long, h As Long, fit As Long)
+    Dim g As VoidPtr, sx As Long, sy As Long, sw As Long, sh As Long, dw As Long, dh As Long
+    If i = 0 Then Exit Sub
+    If ImgBitmap[i] = 0 Or ImgW[i] < 1 Or ImgH[i] < 1 Then Exit Sub
+    g = graphics
+    If g = 0 Then
+        If ImgGdipCreateFromHDC(hdc, g) <> 0 Then Exit Sub
+    End If
     ImgGdipSetInterpolationMode(g, IMG_INTERP_HQ_BICUBIC)
-    ImgGdipDrawImageRectI(g, ImgBitmap[i], x, y, w, h)
-    ImgGdipDeleteGraphics(g)
+    ImgGdipSetPixelOffsetMode(g, 4)
+    sx = 0 : sy = 0 : sw = ImgW[i] : sh = ImgH[i]
+    dw = w : dh = h
+    If fit = STY_FIT_COVER Then
+        ' 場所いっぱいになるように、はみ出す向きの両側を切る
+        If (sw As Double) * h > (sh As Double) * w Then
+            sw = Int((sh As Double) * w / h + 0.5)
+            sx = (ImgW[i] - sw) \ 2
+        Else
+            sh = Int((sw As Double) * h / w + 0.5)
+            sy = (ImgH[i] - sh) \ 2
+        End If
+    ElseIf fit = STY_FIT_CONTAIN Then
+        ' 全部見えるように縮めて、真ん中に置く
+        If (sw As Double) * h > (sh As Double) * w Then
+            dh = Int((w As Double) * sh / sw + 0.5)
+        Else
+            dw = Int((h As Double) * sw / sh + 0.5)
+        End If
+    End If
+    ImgGdipDrawImageRectRectI(g, ImgBitmap[i], x + (w - dw) \ 2, y + (h - dh) \ 2, dw, dh, sx, sy, sw, sh, 2, 0, 0, 0)
+    If graphics = 0 Then ImgGdipDeleteGraphics(g)
 End Sub
