@@ -1,0 +1,154 @@
+' HyOs - Windows だけの部分: ファイルを選ぶ窓、クリップボード、日本語入力の場所
+
+' 符号位置 → UTF-8
+Function OsUtf8(cp As Long) As String
+	If cp < &H80 Then
+		OsUtf8 = Chr$(cp)
+	ElseIf cp < &H800 Then
+		OsUtf8 = Chr$(&HC0 Or (cp >> 6)) + Chr$(&H80 Or (cp And &H3F))
+	ElseIf cp < &H10000 Then
+		OsUtf8 = Chr$(&HE0 Or (cp >> 12)) + Chr$(&H80 Or ((cp >> 6) And &H3F)) + Chr$(&H80 Or (cp And &H3F))
+	Else
+		OsUtf8 = Chr$(&HF0 Or (cp >> 18)) + Chr$(&H80 Or ((cp >> 12) And &H3F)) + Chr$(&H80 Or ((cp >> 6) And &H3F)) + Chr$(&H80 Or (cp And &H3F))
+	End If
+End Function
+
+' ファイルを選ぶ。選んだら 1 で path に入る
+Function OsAskPath(hOwner As HWND, saving As Long, ByRef path As String) As Long
+	Dim ofn As OPENFILENAME, buf[4095] As Byte, filt As String, ext As String, r As Long
+	OsAskPath = 0
+	filt = "CSV (*.csv)" + Chr$(0) + "*.csv" + Chr$(0) + "すべてのファイル (*.*)" + Chr$(0) + "*.*" + Chr$(0) + Chr$(0)
+	ext = "csv"
+	FillMemory(VarPtr(ofn), SizeOf(OPENFILENAME), 0)
+	FillMemory(VarPtr(buf[0]), 4096, 0)
+	If Len(path) > 0 And Len(path) < 4000 Then memcpy(VarPtr(buf[0]), StrPtr(path), Len(path))
+	ofn.lStructSize = SizeOf(OPENFILENAME)
+	ofn.hwndOwner = hOwner
+	ofn.lpstrFilter = StrPtr(filt)
+	ofn.nFilterIndex = 1
+	ofn.lpstrFile = VarPtr(buf[0])
+	ofn.nMaxFile = 4096
+	ofn.lpstrDefExt = StrPtr(ext)
+	If saving <> 0 Then
+		ofn.Flags = OFN_PATHMUSTEXIST Or OFN_HIDEREADONLY Or OFN_EXPLORER Or OFN_OVERWRITEPROMPT
+		r = GetSaveFileName(ofn)
+	Else
+		ofn.Flags = OFN_FILEMUSTEXIST Or OFN_HIDEREADONLY Or OFN_EXPLORER
+		r = GetOpenFileName(ofn)
+	End If
+	If r = 0 Then Exit Function
+	path = MakeStr(VarPtr(buf[0]))
+	OsAskPath = 1
+End Function
+
+' 日本語入力の変換中の字を、カーソルの所に出す
+Sub OsPlaceIme(hWnd As HWND, x As Long, y As Long)
+	Dim h As HIMC, cf As COMPOSITIONFORM
+	h = ImmGetContext(hWnd)
+	If h = 0 Then Exit Sub
+	FillMemory(VarPtr(cf), SizeOf(COMPOSITIONFORM), 0)
+	cf.dwStyle = CFS_POINT
+	cf.ptCurrentPos.x = x
+	cf.ptCurrentPos.y = y
+	ImmSetCompositionWindow(h, cf)
+	ImmReleaseContext(hWnd, h)
+End Sub
+
+' パスの最後の名前
+Function OsBaseName(path As String) As String
+	Dim i As Long, k As Long
+	k = 0
+	For i = 0 To Len(path) - 1
+		If path[i] = &H5C Or path[i] = &H2F Then k = i + 1
+	Next
+	OsBaseName = Mid$(path, k + 1, Len(path) - k)
+End Function
+
+' === 右クリックのメニュー ===
+
+Dim osMenu As HMENU
+
+Sub OsMenuOpen()
+	osMenu = CreatePopupMenu()
+End Sub
+
+' id が 0 なら区切りの線。able が 0 なら選べない
+Sub OsMenuAdd(id As Long, s As String, able As Long)
+	Dim f As DWord
+	f = MF_STRING
+	If able = 0 Then f = f Or MF_GRAYED
+	If id = 0 Then f = MF_SEPARATOR
+	AppendMenu(osMenu, f, id, s)
+End Sub
+
+' 画面の (x, y) に出して、選んだ id を返す。やめたら 0
+Function OsMenuRun(hWnd As HWND, x As Long, y As Long) As Long
+	OsMenuRun = TrackPopupMenu(osMenu, TPM_RETURNCMD Or TPM_RIGHTBUTTON, x, y, 0, hWnd, 0)
+	DestroyMenu(osMenu)
+End Function
+
+' === クリップボード ===
+
+Sub OsSetClip(s As String)
+	Dim w As *Byte, h As HGLOBAL, p As *Byte, n As Long
+	If Len(s) = 0 Then Exit Sub
+	w = BasicWideOf(StrPtr(s), Len(s))
+	If w = 0 Then Exit Sub	'文字の途中で切れている
+	n = (BasicWideChars(w) + 1) * 2
+	h = GlobalAlloc(GMEM_MOVEABLE, n)
+	If h <> 0 Then
+		p = GlobalLock(h)
+		memcpy(p, w, n)
+		GlobalUnlock(h)
+		If OpenClipboard(0) <> 0 Then
+			EmptyClipboard()
+			If SetClipboardData(CF_UNICODETEXT, h) <> 0 Then h = 0	'渡せたら Windows のもの
+			CloseClipboard()
+		End If
+		If h <> 0 Then GlobalFree(h)
+	End If
+	free(w)
+End Sub
+
+Function OsGetClip() As String
+	Dim h As HANDLE, w As *Byte, u As *Byte
+	OsGetClip = ""
+	If OpenClipboard(0) = 0 Then Exit Function
+	h = GetClipboardData(CF_UNICODETEXT)
+	If h <> 0 Then
+		w = GlobalLock(h)
+		If w <> 0 Then
+			u = BasicUtf8OfWide(w)
+			If u <> 0 Then
+				OsGetClip = MakeStr(u)
+				free(u)
+			End If
+			GlobalUnlock(h)
+		End If
+	End If
+	CloseClipboard()
+End Function
+
+' コマンドラインの 1 つめの引数。無ければ空
+Function OsArg() As String
+	Dim s As String, i As Long, q As Long
+	s = MakeStr(GetCommandLine())
+	i = 0
+	q = 0
+	' プログラムの名前を飛ばす
+	While i < Len(s)
+		If s[i] = 34 Then q = 1 - q
+		If s[i] = 32 And q = 0 Then Exit While
+		i = i + 1
+	Wend
+	While HyAt(s, i) = 32
+		i = i + 1
+	Wend
+	s = Mid$(s, i + 1, Len(s) - i)
+	If HyAt(s, 0) = 34 Then
+		s = Mid$(s, 2, Len(s) - 1)
+		i = InStr(1, s, Chr$(34))
+		If i > 0 Then s = Left$(s, i - 1)
+	End If
+	OsArg = s
+End Function
