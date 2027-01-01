@@ -1,0 +1,349 @@
+' HyUi - 選択・編集・コピーの状態（画面には触らない。描くのは HyDraw、窓は hyou.abp）
+
+Const UI_COL_W = 88	'列の幅の初めの値
+Const UI_COL_MIN = 24
+
+Dim uiR As Long, uiC As Long	'今のセル
+Dim uiAR As Long, uiAC As Long	'選んだ範囲の、反対の角
+Dim uiTop As Long, uiLeft As Long	'左上に見えている行と列
+Dim uiColW[63] As Long
+Dim uiDirty As Long	'保存していない書き換えがあれば 1
+
+Dim uiEditing As Long	'1: 打ちこみ中（矢印で確定して動く） 2: 直し中（矢印は文字の間を動く）
+Dim uiText As String	'打ちこみ中の文字
+Dim uiCaret As Long	'カーソルの位置（バイト）
+Dim uiTouched As Long	'打ちこみで何か変えたら 1
+Dim uiRefAt As Long	'クリックで入れたセルの名前の位置。無ければ -1
+Dim uiRefLen As Long
+
+' コピーした中身（式を写すときにずらすので、元の位置も持つ）
+Class UiClip
+Public
+	dr As Long
+	dc As Long
+	raw As *Byte	'HyKeep
+	nxt As *UiClip
+	Sub ~UiClip()
+		free(raw)
+	End Sub
+End Class
+Dim uiClip As *UiClip
+Dim uiClipR As Long, uiClipC As Long
+Dim uiClipNR As Long, uiClipNC As Long	'0 なら空
+Dim uiClipCut As Long	'切り取りなら 1（式をずらさない）
+Dim uiClipText As String	'クリップボードに入れた文字。今の中身と違えば、ほかのソフトがコピーしたもの
+
+Sub UiInit()
+	Dim c As Long
+	For c = 0 To HY_COLS - 1
+		uiColW[c] = UI_COL_W
+	Next
+	uiR = 0 : uiC = 0 : uiAR = 0 : uiAC = 0
+	uiTop = 0 : uiLeft = 0
+	uiEditing = 0
+	uiText = ""
+	uiRefAt = -1
+	uiDirty = 0
+End Sub
+
+Function UiR1() As Long
+	UiR1 = Min(uiR, uiAR)
+End Function
+Function UiR2() As Long
+	UiR2 = Max(uiR, uiAR)
+End Function
+Function UiC1() As Long
+	UiC1 = Min(uiC, uiAC)
+End Function
+Function UiC2() As Long
+	UiC2 = Max(uiC, uiAC)
+End Function
+
+Function UiClamp(v As Long, lo As Long, hi As Long) As Long
+	UiClamp = Max(lo, Min(v, hi))
+End Function
+
+' === 選ぶ ===
+
+' (r, c) を今のセルに。範囲は 1 つのセルだけになる
+Sub UiGo(r As Long, c As Long)
+	uiR = UiClamp(r, 0, HY_ROWS - 1)
+	uiC = UiClamp(c, 0, HY_COLS - 1)
+	uiAR = uiR
+	uiAC = uiC
+End Sub
+
+' 今のセルはそのままで、範囲を (r, c) まで広げる
+Sub UiExtend(r As Long, c As Long)
+	uiAR = UiClamp(r, 0, HY_ROWS - 1)
+	uiAC = UiClamp(c, 0, HY_COLS - 1)
+End Sub
+
+Sub UiStep(dr As Long, dc As Long, extend As Long)
+	If extend <> 0 Then
+		UiExtend(uiAR + dr, uiAC + dc)
+	Else
+		UiGo(uiR + dr, uiC + dc)
+	End If
+End Sub
+
+' 中の大きさ viewW x viewH に、今動かしているほうの角が入るようにスクロールする
+Sub UiReveal(viewW As Long, viewH As Long, rowH As Long)
+	Dim n As Long, c As Long, w As Long
+	n = Max(1, viewH \ rowH)
+	If uiAR < uiTop Then uiTop = uiAR
+	If uiAR >= uiTop + n Then uiTop = uiAR - n + 1
+	If uiAC < uiLeft Then uiLeft = uiAC
+	' 右端の列から左へ、入るだけ数える
+	w = 0
+	c = uiAC
+	While c >= uiLeft
+		w = w + uiColW[c]
+		If w > viewW Then Exit While
+		c = c - 1
+	Wend
+	If c >= uiLeft Then uiLeft = Min(c + 1, uiAC)
+End Sub
+
+' === 打ちこみ ===
+
+' keep: 1 なら今の中身を直す、0 なら空から打つ
+Sub UiStartEdit(keep As Long)
+	uiText = ""
+	uiEditing = 1
+	If keep <> 0 Then
+		uiText = HyGetRaw(uiR, uiC)
+		uiEditing = 2
+	End If
+	uiCaret = Len(uiText)
+	uiTouched = 0
+	uiRefAt = -1
+End Sub
+
+Sub UiCancel()
+	uiEditing = 0
+	uiText = ""
+	uiRefAt = -1
+End Sub
+
+' 打ちこみを終えて書く。変えていなければ何もしない
+Sub UiCommit()
+	If uiEditing = 0 Then Exit Sub
+	If uiTouched <> 0 Then
+		If HyGetRaw(uiR, uiC) <> uiText Then
+			HyBeginEdit()
+			HyEdit(uiR, uiC, uiText)
+			HyRecalc()
+			uiDirty = 1
+		End If
+	End If
+	UiCancel()
+End Sub
+
+' at から n バイトを s に置き換え、カーソルをその後ろへ
+Sub UiReplace(at As Long, n As Long, s As String)
+	uiText = Left$(uiText, at) + s + Mid$(uiText, at + n + 1, Len(uiText) - at - n)
+	uiCaret = at + Len(s)
+	uiTouched = 1
+End Sub
+
+Sub UiInsert(s As String)
+	If uiEditing = 0 Then UiStartEdit(0)
+	uiRefAt = -1
+	UiReplace(uiCaret, 0, s)
+End Sub
+
+' at の 1 文字前 / 後ろの位置（UTF-8 の続きのバイトを飛ばす）
+Function UiPrev(at As Long) As Long
+	UiPrev = Max(at - 1, 0)
+	While UiPrev > 0 And (HyAt(uiText, UiPrev) And &HC0) = &H80
+		UiPrev = UiPrev - 1
+	Wend
+End Function
+
+Function UiNext(at As Long) As Long
+	UiNext = Min(at + 1, Len(uiText))
+	While UiNext < Len(uiText) And (HyAt(uiText, UiNext) And &HC0) = &H80
+		UiNext = UiNext + 1
+	Wend
+End Function
+
+Sub UiBackspace()
+	Dim a As Long
+	uiRefAt = -1
+	a = UiPrev(uiCaret)
+	If a < uiCaret Then UiReplace(a, uiCaret - a, "")
+End Sub
+
+Sub UiDelChar()
+	uiRefAt = -1
+	If uiCaret < Len(uiText) Then UiReplace(uiCaret, UiNext(uiCaret) - uiCaret, "")
+End Sub
+
+Sub UiCaretTo(at As Long)
+	uiRefAt = -1
+	uiCaret = at
+End Sub
+
+' 式を打っていて、カーソルの前が演算子か ( , : なら 1（クリックでセルの名前を入れられる）
+Function UiCanPoint() As Long
+	Dim i As Long, c As Long
+	UiCanPoint = 0
+	If uiEditing = 0 Or HyAt(uiText, 0) <> 61 Then Exit Function
+	UiCanPoint = 1
+	If uiRefAt >= 0 And uiCaret = uiRefAt + uiRefLen Then Exit Function	'入れ直し
+	i = uiCaret - 1
+	While i > 0 And HyAt(uiText, i) = 32
+		i = i - 1
+	Wend
+	c = HyAt(uiText, i)
+	If InStr(1, "=+-*/^&(,:<>", Chr$(c)) = 0 Then UiCanPoint = 0
+End Function
+
+' クリック（ドラッグ）した範囲の名前を式に入れる。続けて呼ぶと入れ直す
+Sub UiPoint(r1 As Long, c1 As Long, r2 As Long, c2 As Long)
+	Dim s As String
+	s = HyCellName(Min(r1, r2), Min(c1, c2))
+	If r1 <> r2 Or c1 <> c2 Then s = s + ":" + HyCellName(Max(r1, r2), Max(c1, c2))
+	If uiRefAt < 0 Then
+		uiRefAt = uiCaret
+		uiRefLen = 0
+	End If
+	UiReplace(uiRefAt, uiRefLen, s)
+	uiRefLen = Len(s)
+End Sub
+
+' === 消す・コピー・貼り付け ===
+
+' 範囲の終わりを、使っている所までに縮める（列や表の全体を選んだときのため）
+Sub UiUsedEnd(ByRef r2 As Long, ByRef c2 As Long)
+	Dim lastR As Long, lastC As Long
+	HyUsed(lastR, lastC)
+	r2 = Max(UiR1(), Min(UiR2(), lastR))
+	c2 = Max(UiC1(), Min(UiC2(), lastC))
+End Sub
+
+Sub UiEraseCells()
+	Dim r As Long, c As Long, r2 As Long, c2 As Long
+	UiUsedEnd(r2, c2)
+	For r = UiR1() To r2
+		For c = UiC1() To c2
+			HyEdit(r, c, "")
+		Next
+	Next
+End Sub
+
+Sub UiErase()
+	HyBeginEdit()
+	UiEraseCells()
+	HyRecalc()
+	uiDirty = 1
+End Sub
+
+Sub UiDropClip()
+	Dim p As *UiClip
+	While uiClip <> 0
+		p = uiClip->nxt
+		Delete uiClip
+		uiClip = p
+	Wend
+	uiClipNR = 0
+	uiClipNC = 0
+	uiClipText = ""
+End Sub
+
+' 選んだ範囲を覚え、クリップボードに入れる文字（計算した値、タブ区切り）を返す
+Function UiCopy(cut As Long) As String
+	Dim r As Long, c As Long, r2 As Long, c2 As Long, p As *UiClip
+	UiDropClip()
+	UiUsedEnd(r2, c2)
+	uiClipR = UiR1()
+	uiClipC = UiC1()
+	uiClipNR = r2 - uiClipR + 1
+	uiClipNC = c2 - uiClipC + 1
+	uiClipCut = cut
+	For r = uiClipR To r2
+		For c = uiClipC To c2
+			p = New UiClip()
+			p->dr = r - uiClipR
+			p->dc = c - uiClipC
+			p->raw = HyKeep(HyGetRaw(r, c))
+			p->nxt = uiClip
+			uiClip = p
+		Next
+	Next
+	uiClipText = HyTableOut(uiClipR, uiClipC, r2, c2, 9, 1)
+	UiCopy = uiClipText
+	If cut <> 0 Then UiErase()
+End Function
+
+Sub UiPasteOwn(r0 As Long, c0 As Long)
+	Dim p As *UiClip, s As String
+	p = uiClip
+	While p <> 0
+		s = HyKept(p->raw)
+		If uiClipCut = 0 Then s = HyShift(s, r0 - uiClipR, c0 - uiClipC)
+		HyTablePut(r0 + p->dr, c0 + p->dc, s, 1)
+		p = p->nxt
+	Wend
+End Sub
+
+' s はクリップボードの文字。自分のコピーなら式のまま、ほかのソフトのものなら文字として貼る
+Sub UiPaste(s As String)
+	Dim r As Long, c As Long, r1 As Long, c1 As Long, nr As Long, nc As Long, tr As Long, tc As Long
+	If Len(s) = 0 Then Exit Sub
+	r1 = UiR1()
+	c1 = UiC1()
+	HyBeginEdit()
+	If uiClipNR > 0 And s = uiClipText Then
+		nr = uiClipNR
+		nc = uiClipNC
+		' 選んだ範囲がコピーの整数倍なら、くり返して埋める
+		tr = 1
+		tc = 1
+		If (UiR2() - r1 + 1) Mod nr = 0 Then tr = (UiR2() - r1 + 1) \ nr
+		If (UiC2() - c1 + 1) Mod nc = 0 Then tc = (UiC2() - c1 + 1) \ nc
+		For r = 0 To tr - 1
+			For c = 0 To tc - 1
+				UiPasteOwn(r1 + r * nr, c1 + c * nc)
+			Next
+		Next
+		nr = nr * tr
+		nc = nc * tc
+	Else
+		HyTableIn(s, 9, r1, c1, 1, nr, nc)
+	End If
+	HyRecalc()
+	uiDirty = 1
+	UiGo(r1, c1)
+	UiExtend(r1 + nr - 1, c1 + nc - 1)
+End Sub
+
+' dir: -1 なら元に戻す、1 ならやり直す
+Sub UiUndo(dir As Long)
+	Dim ok As Long
+	If dir < 0 Then ok = HyUndoStep() Else ok = HyRedoStep()
+	If ok = 0 Then Exit Sub
+	UiGo(hyBackR, hyBackC)
+	uiDirty = 1
+End Sub
+
+' 下の帯に出す、選んだ範囲の合計など。数が 2 つ以上のときだけ
+Function UiSummary() As String
+	Dim r As Long, c As Long, r2 As Long, c2 As Long, n As Long, sum As Double, v As HyVal
+	UiSummary = ""
+	n = 0
+	sum = 0
+	UiUsedEnd(r2, c2)
+	For r = UiR1() To r2
+		For c = UiC1() To c2
+			HyGetVal(r, c, v)
+			If v.kind = HV_NUM Then
+				n = n + 1
+				sum = sum + v.num
+			End If
+		Next
+	Next
+	If n < 2 Then Exit Function
+	UiSummary = "合計 " + StrD$(sum) + "   平均 " + StrD$(sum / n) + "   個数 " + Str$(n)
+End Function

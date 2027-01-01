@@ -20,13 +20,13 @@ Sub HyUsed(ByRef lastR As Long, ByRef lastC As Long)
 	Next
 End Sub
 
-Sub HyCsvField(b As *HyBuf, s As String)
+Sub HyTableField(b As *HyBuf, s As String, sep As Long)
 	Dim i As Long, n As Long, c As Long, q As Long
 	n = Len(s)
 	q = 0
 	For i = 0 To n - 1
 		c = s[i]
-		If c = 34 Or c = 44 Or c = HY_LF Or c = HY_CR Then q = 1
+		If c = 34 Or c = sep Or c = HY_LF Or c = HY_CR Then q = 1
 	Next
 	If q = 0 Then
 		b->AddText(s)
@@ -41,48 +41,54 @@ Sub HyCsvField(b As *HyBuf, s As String)
 	b->AddByte(34)
 End Sub
 
+' (r1, c1)〜(r2, c2) を、sep（カンマかタブ）で区切った文字に
 ' showVal: 1 なら計算した値、0 なら打ちこんだ文字（式のまま。あとで読み直せる）
-Function HyToCsv(showVal As Long) As String
-	Dim b As *HyBuf, r As Long, c As Long, lastR As Long, lastC As Long
+Function HyTableOut(r1 As Long, c1 As Long, r2 As Long, c2 As Long, sep As Long, showVal As Long) As String
+	Dim b As *HyBuf, r As Long, c As Long
 	b = New HyBuf()
-	HyUsed(lastR, lastC)
-	For r = 0 To lastR
-		For c = 0 To lastC
-			If c > 0 Then b->AddByte(44)
+	For r = r1 To r2
+		For c = c1 To c2
+			If c > c1 Then b->AddByte(sep)
 			If showVal = 1 Then
-				HyCsvField(b, HyGetShow(r, c))
+				HyTableField(b, HyGetShow(r, c), sep)
 			Else
-				HyCsvField(b, HyGetRaw(r, c))
+				HyTableField(b, HyGetRaw(r, c), sep)
 			End If
 		Next
 		b->AddByte(HY_CR)
 		b->AddByte(HY_LF)
 	Next
-	HyToCsv = b->Text()
+	HyTableOut = b->Text()
 	Delete b
 End Function
 
-Sub HyCsvPut(r As Long, c As Long, s As String)
-	If Len(s) = 0 Then Exit Sub
+Function HyToCsv(showVal As Long) As String
+	Dim lastR As Long, lastC As Long
+	HyUsed(lastR, lastC)
+	HyToCsv = HyTableOut(0, 0, lastR, lastC, 44, showVal)
+End Function
+
+' undoable: 1 なら元に戻せる書き換え（空の欄でセルを消す）、0 なら書くだけ
+Sub HyTablePut(r As Long, c As Long, s As String, undoable As Long)
 	If HyInSheet(r, c) = 0 Then
-		hyCsvLost = hyCsvLost + 1
-		Exit Sub
+		If Len(s) > 0 Then hyCsvLost = hyCsvLost + 1
+	ElseIf undoable = 1 Then
+		HyEdit(r, c, s)
+	Else
+		HyPut(r, c, s)
 	End If
-	HyPut(r, c, s)
 End Sub
 
-' 今の表を捨てて読みこみ、再計算する。元に戻す記録も消える
-Sub HyFromCsv(s As String)
-	Dim i As Long, n As Long, ch As Long, r As Long, c As Long, quoted As Long
-	Dim b As *HyBuf
-	HyClearSheet()
+' sep で区切った文字 s を、左上 (r0, c0) から書く。行の数と一番長い行の列の数を返す
+Sub HyTableIn(s As String, sep As Long, r0 As Long, c0 As Long, undoable As Long, ByRef nr As Long, ByRef nc As Long)
+	Dim i As Long, n As Long, ch As Long, r As Long, c As Long, quoted As Long, b As *HyBuf
 	hyCsvLost = 0
 	b = New HyBuf()
 	n = Len(s)
 	i = 0
-	If HyAt(s, 0) = &HEF And HyAt(s, 1) = &HBB And HyAt(s, 2) = &HBF Then i = 3	'BOM
 	r = 0
 	c = 0
+	nc = 0
 	quoted = 0
 	While i < n
 		ch = s[i]
@@ -98,12 +104,12 @@ Sub HyFromCsv(s As String)
 			End If
 		ElseIf ch = 34 And b->n = 0 Then
 			quoted = 1
-		ElseIf ch = 44 Or ch = HY_LF Or ch = HY_CR Then
-			HyCsvPut(r, c, b->Text())
-			Delete b
-			b = New HyBuf()
+		ElseIf ch = sep Or ch = HY_LF Or ch = HY_CR Then
+			HyTablePut(r0 + r, c0 + c, b->Text(), undoable)
+			b->Clear()
 			c = c + 1
-			If ch <> 44 Then
+			If c > nc Then nc = c
+			If ch <> sep Then
 				If ch = HY_CR And HyAt(s, i) = HY_LF Then i = i + 1
 				r = r + 1
 				c = 0
@@ -112,7 +118,22 @@ Sub HyFromCsv(s As String)
 			b->AddByte(ch)
 		End If
 	Wend
-	HyCsvPut(r, c, b->Text())
+	' 最後の行に改行が無い
+	If c > 0 Or b->n > 0 Then
+		HyTablePut(r0 + r, c0 + c, b->Text(), undoable)
+		r = r + 1
+		If c + 1 > nc Then nc = c + 1
+	End If
+	nr = r
 	Delete b
+End Sub
+
+' 今の表を捨てて読みこみ、再計算する。元に戻す記録も消える
+Sub HyFromCsv(s As String)
+	Dim nr As Long, nc As Long, t As String
+	t = s
+	If HyAt(s, 0) = &HEF And HyAt(s, 1) = &HBB And HyAt(s, 2) = &HBF Then t = Mid$(s, 4, Len(s) - 3)	'BOM
+	HyClearSheet()
+	HyTableIn(t, 44, 0, 0, 0, nr, nc)
 	HyRecalc()
 End Sub

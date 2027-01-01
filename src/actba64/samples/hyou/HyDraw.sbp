@@ -1,0 +1,413 @@
+' HyDraw - 表の絵（裏画面 dwDC に描く）と、窓の中の場所
+
+Const DW_BAR_H = 36	'ボタンの帯
+Const DW_FX_H = 28	'セルの名前と中身の帯
+Const DW_TOP = 64	'DW_BAR_H + DW_FX_H
+Const DW_HEAD_H = 22	'列の名前
+Const DW_SIDE_W = 50	'行の番号
+Const DW_ROW_H = 22
+Const DW_STAT_H = 24
+Const DW_PAD = 4
+Const DW_BTN_N = 7
+Const DW_BTN_W = 84
+Const DW_NAME_W = 110
+
+Dim dwDC As HDC
+Dim dwBmp As HBITMAP
+Dim dwOldBmp As HANDLE
+Dim dwW As Long, dwH As Long	'窓の中の大きさ
+Dim dwFont As HFONT
+Dim dwBtnDown As Long	'押しているボタン（1 から）。無ければ 0
+Dim dwNote As String	'下の帯に出す知らせ
+Dim dwCaretX As Long, dwCaretY As Long	'カーソルを描いた場所（日本語入力の窓を出す所）
+
+Function DwFont(weight As Long) As HFONT
+	DwFont = CreateFont(-14, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, "Meiryo UI")
+End Function
+
+Sub DwBox(x As Long, y As Long, w As Long, h As Long, c As DWord)
+	Dim rc As RECT, br As HBRUSH
+	If w <= 0 Or h <= 0 Then Exit Sub
+	rc.left = x
+	rc.top = y
+	rc.right = x + w
+	rc.bottom = y + h
+	br = CreateSolidBrush(c)
+	FillRect(dwDC, rc, br)
+	DeleteObject(br)
+End Sub
+
+Sub DwFrame(x As Long, y As Long, w As Long, h As Long, t As Long, c As DWord)
+	DwBox(x, y, w, t, c)
+	DwBox(x, y + h - t, w, t, c)
+	DwBox(x, y, t, h, c)
+	DwBox(x + w - t, y, t, h, c)
+End Sub
+
+Function DwTextW(s As String) As Long
+	Dim sz As SIZE
+	DwTextW = 0
+	If Len(s) = 0 Then Exit Function
+	GetTextExtentPoint32(dwDC, StrPtr(s), Len(s), sz)
+	DwTextW = sz.cx
+End Function
+
+Sub DwText(x As Long, y As Long, s As String, c As DWord)
+	If Len(s) = 0 Then Exit Sub
+	SetTextColor(dwDC, c)
+	TextOut(dwDC, x, y, StrPtr(s), Len(s))
+End Sub
+
+Sub DwClip(x As Long, y As Long, w As Long, h As Long)
+	Dim rgn As HRGN
+	rgn = CreateRectRgn(x, y, x + Max(w, 0), y + Max(h, 0))
+	SelectClipRgn(dwDC, rgn)
+	DeleteObject(rgn)
+End Sub
+
+Sub DwNoClip()
+	SelectClipRgn(dwDC, 0)
+End Sub
+
+' === 場所 ===
+
+' 表の中（行と列の名前を除く）の大きさ
+Function DwGridW() As Long
+	DwGridW = Max(dwW - DW_SIDE_W, 1)
+End Function
+Function DwGridH() As Long
+	DwGridH = Max(dwH - DW_TOP - DW_HEAD_H - DW_STAT_H, 1)
+End Function
+
+' 列 c の左端。見えている範囲より左なら負になることもある
+Function DwColX(c As Long) As Long
+	Dim i As Long
+	DwColX = DW_SIDE_W
+	For i = uiLeft To c - 1
+		DwColX = DwColX + uiColW[i]
+	Next
+	For i = c To uiLeft - 1
+		DwColX = DwColX - uiColW[i]
+	Next
+End Function
+
+Function DwRowY(r As Long) As Long
+	DwRowY = DW_TOP + DW_HEAD_H + (r - uiTop) * DW_ROW_H
+End Function
+
+' x のある列（表の外なら端の列）
+Function DwColAt(x As Long) As Long
+	Dim c As Long, e As Long
+	DwColAt = uiLeft
+	If x < DW_SIDE_W Then DwColAt = Max(uiLeft - 1, 0) : Exit Function
+	e = DW_SIDE_W
+	For c = uiLeft To HY_COLS - 1
+		e = e + uiColW[c]
+		DwColAt = c
+		If x < e Then Exit Function
+	Next
+End Function
+
+Function DwRowAt(y As Long) As Long
+	If y < DW_TOP + DW_HEAD_H Then
+		DwRowAt = Max(uiTop - 1, 0)
+	Else
+		DwRowAt = Min(uiTop + (y - DW_TOP - DW_HEAD_H) \ DW_ROW_H, HY_ROWS - 1)
+	End If
+End Function
+
+' 列の名前の境い目（右端の前後 4 点）にいれば、その列。違えば -1
+Function DwColEdge(x As Long, y As Long) As Long
+	Dim c As Long, e As Long
+	DwColEdge = -1
+	If y < DW_TOP Or y >= DW_TOP + DW_HEAD_H Then Exit Function
+	e = DW_SIDE_W
+	For c = uiLeft To HY_COLS - 1
+		e = e + uiColW[c]
+		If Abs(x - e) <= 4 Then DwColEdge = c
+		If e > x + 4 Then Exit Function
+	Next
+End Function
+
+Function DwBtnName(i As Long) As String
+	Select Case i
+		Case 1
+			DwBtnName = "新規"
+		Case 2
+			DwBtnName = "開く"
+		Case 3
+			DwBtnName = "保存"
+		Case 4
+			DwBtnName = "別名保存"
+		Case 5
+			DwBtnName = "元に戻す"
+		Case 6
+			DwBtnName = "やり直す"
+		Case Else
+			DwBtnName = "値を書出し"
+	End Select
+End Function
+
+Function DwBtnX(i As Long) As Long
+	DwBtnX = 6 + (i - 1) * (DW_BTN_W + 4)
+	If i >= 5 Then DwBtnX = DwBtnX + 10
+	If i >= 7 Then DwBtnX = DwBtnX + 10
+End Function
+
+Function DwBtnAt(x As Long, y As Long) As Long
+	Dim i As Long
+	DwBtnAt = 0
+	If y < 5 Or y >= DW_BAR_H - 4 Then Exit Function
+	For i = 1 To DW_BTN_N
+		If x >= DwBtnX(i) And x < DwBtnX(i) + DW_BTN_W Then DwBtnAt = i
+	Next
+End Function
+
+' === 描く ===
+
+Sub DwBar()
+	Dim i As Long, x As Long, s As String, back As DWord, ink As DWord
+	DwBox(0, 0, dwW, DW_BAR_H, RGB(33, 115, 70))
+	For i = 1 To DW_BTN_N
+		x = DwBtnX(i)
+		s = DwBtnName(i)
+		back = RGB(60, 140, 95)
+		ink = RGB(255, 255, 255)
+		If dwBtnDown = i Then back = RGB(20, 85, 50)
+		If (i = 5 And hyUndo = 0) Or (i = 6 And hyRedo = 0) Then ink = RGB(140, 190, 160)
+		DwBox(x, 5, DW_BTN_W, DW_BAR_H - 9, back)
+		DwText(x + (DW_BTN_W - DwTextW(s)) \ 2, 9, s, ink)
+	Next
+End Sub
+
+' 打ちこみ中の文字とカーソル。カーソルが見えるよう、長ければ左へずらす
+Sub DwEditText(x As Long, y As Long, w As Long, showCaret As Long)
+	Dim cx As Long, off As Long
+	cx = DwTextW(Left$(uiText, uiCaret))
+	off = Max(0, cx - w + 6)
+	DwClip(x, y, w, DW_ROW_H)
+	DwText(x - off, y + 2, uiText, RGB(0, 0, 0))
+	If showCaret <> 0 Then
+		DwBox(x + cx - off, y + 2, 1, DW_ROW_H - 5, RGB(0, 0, 0))
+		dwCaretX = x + cx - off
+		dwCaretY = y + 2
+	End If
+	DwNoClip()
+End Sub
+
+Sub DwFx()
+	Dim s As String, x As Long
+	DwBox(0, DW_BAR_H, dwW, DW_FX_H, RGB(255, 255, 255))
+	DwBox(0, DW_TOP - 1, dwW, 1, RGB(200, 200, 200))
+	DwBox(DW_NAME_W, DW_BAR_H, 1, DW_FX_H, RGB(200, 200, 200))
+	s = HyCellName(uiR, uiC)
+	If uiR <> uiAR Or uiC <> uiAC Then s = HyCellName(UiR1(), UiC1()) + ":" + HyCellName(UiR2(), UiC2())
+	DwText(8, DW_BAR_H + 5, s, RGB(60, 60, 60))
+	x = DW_NAME_W + 8
+	If uiEditing <> 0 Then
+		DwEditText(x, DW_BAR_H + 3, dwW - x - 4, 0)
+	Else
+		DwClip(x, DW_BAR_H, dwW - x - 4, DW_FX_H - 1)
+		DwText(x, DW_BAR_H + 5, HyGetRaw(uiR, uiC), RGB(0, 0, 0))
+		DwNoClip()
+	End If
+End Sub
+
+' 幅 w に入るように数を短くする。入らなければ ####
+Function DwFitNum(s As String, d As Double, w As Long) As String
+	Dim k As Long, t As String
+	DwFitNum = s
+	If DwTextW(s) <= w Then Exit Function
+	If Abs(d) < 1E+15 And Abs(d) >= 0.001 Then
+		For k = 9 To 0 Step -1
+			t = StrD$(HyRound(d, k))
+			If DwTextW(t) <= w Then
+				DwFitNum = t
+				Exit Function
+			End If
+		Next
+	End If
+	DwFitNum = "####"
+End Function
+
+Sub DwCell(r As Long, c As Long, x As Long, y As Long, w As Long)
+	Dim v As HyVal, s As String, tx As Long, ink As DWord
+	HyGetVal(r, c, v)
+	If v.kind = HV_EMPTY Then Exit Sub
+	s = HvShow(v)
+	ink = RGB(20, 20, 20)
+	tx = x + DW_PAD
+	Select Case v.kind
+		Case HV_NUM
+			s = DwFitNum(s, v.num, w - DW_PAD * 2)
+			tx = x + w - DW_PAD - DwTextW(s)
+		Case HV_BOOL
+			tx = x + (w - DwTextW(s)) \ 2
+		Case HV_ERR
+			ink = RGB(200, 30, 30)
+			tx = x + (w - DwTextW(s)) \ 2
+	End Select
+	DwClip(x + 1, y, w - 2, DW_ROW_H)
+	DwText(Max(tx, x + 2), y + 2, s, ink)
+	DwNoClip()
+End Sub
+
+Sub DwHeads()
+	Dim c As Long, r As Long, x As Long, y As Long, s As String, back As DWord
+	DwBox(0, DW_TOP, dwW, DW_HEAD_H, RGB(238, 240, 242))
+	DwBox(0, DW_TOP, DW_SIDE_W, DwGridH() + DW_HEAD_H, RGB(238, 240, 242))
+	x = DW_SIDE_W
+	c = uiLeft
+	While c < HY_COLS And x < dwW
+		If c >= UiC1() And c <= UiC2() Then DwBox(x, DW_TOP, uiColW[c], DW_HEAD_H, RGB(200, 225, 210))
+		s = HyColName(c)
+		DwText(x + (uiColW[c] - DwTextW(s)) \ 2, DW_TOP + 2, s, RGB(70, 70, 70))
+		x = x + uiColW[c]
+		DwBox(x - 1, DW_TOP, 1, DW_HEAD_H, RGB(190, 190, 190))
+		c = c + 1
+	Wend
+	y = DW_TOP + DW_HEAD_H
+	r = uiTop
+	While r < HY_ROWS And y < dwH - DW_STAT_H
+		If r >= UiR1() And r <= UiR2() Then DwBox(0, y, DW_SIDE_W, DW_ROW_H, RGB(200, 225, 210))
+		s = Str$(r + 1)
+		DwText(DW_SIDE_W - 6 - DwTextW(s), y + 2, s, RGB(70, 70, 70))
+		y = y + DW_ROW_H
+		DwBox(0, y - 1, DW_SIDE_W, 1, RGB(210, 210, 210))
+		r = r + 1
+	Wend
+	DwBox(0, DW_TOP + DW_HEAD_H - 1, dwW, 1, RGB(170, 170, 170))
+	DwBox(DW_SIDE_W - 1, DW_TOP, 1, DwGridH() + DW_HEAD_H, RGB(170, 170, 170))
+End Sub
+
+' 選んだ範囲の色と枠。表の中だけに描く
+Sub DwSelect(x0 As Long, y0 As Long)
+	Dim x1 As Long, y1 As Long, x2 As Long, y2 As Long, ax As Long, ay As Long
+	x1 = DwColX(UiC1())
+	x2 = DwColX(UiC2() + 1)
+	y1 = DwRowY(UiR1())
+	y2 = DwRowY(UiR2() + 1)
+	' 画面の外まで大きく塗らない
+	x1 = Max(x1, x0 - 4)
+	y1 = Max(y1, y0 - 4)
+	x2 = Min(x2, dwW + 4)
+	y2 = Min(y2, dwH)
+	DwBox(x1, y1, x2 - x1 - 1, y2 - y1 - 1, RGB(222, 238, 228))
+	ax = DwColX(uiC)
+	ay = DwRowY(uiR)
+	DwBox(ax, ay, uiColW[uiC] - 1, DW_ROW_H - 1, RGB(255, 255, 255))
+End Sub
+
+Sub DwSelectFrame(x0 As Long, y0 As Long)
+	Dim x1 As Long, y1 As Long, x2 As Long, y2 As Long
+	x1 = Max(DwColX(UiC1()) - 1, x0 - 9)
+	x2 = Min(DwColX(UiC2() + 1), dwW + 9)
+	y1 = Max(DwRowY(UiR1()) - 1, y0 - 9)
+	y2 = Min(DwRowY(UiR2() + 1), dwH + 9)
+	DwFrame(x1, y1, x2 - x1, y2 - y1, 2, RGB(33, 115, 70))
+End Sub
+
+Sub DwGrid()
+	Dim r As Long, c As Long, x As Long, y As Long, y0 As Long, botY As Long
+	y0 = DW_TOP + DW_HEAD_H
+	botY = dwH - DW_STAT_H
+	DwBox(DW_SIDE_W, y0, DwGridW(), DwGridH(), RGB(255, 255, 255))
+	DwClip(DW_SIDE_W, y0, DwGridW(), DwGridH())
+	DwSelect(DW_SIDE_W, y0)
+	x = DW_SIDE_W
+	c = uiLeft
+	While c < HY_COLS And x < dwW
+		x = x + uiColW[c]
+		DwBox(x - 1, y0, 1, Min(DwGridH(), (HY_ROWS - uiTop) * DW_ROW_H), RGB(222, 222, 222))
+		c = c + 1
+	Wend
+	y = y0
+	r = uiTop
+	While r < HY_ROWS And y < botY
+		DwBox(DW_SIDE_W, y + DW_ROW_H - 1, x - DW_SIDE_W, 1, RGB(222, 222, 222))
+		y = y + DW_ROW_H
+		r = r + 1
+	Wend
+	DwNoClip()
+	y = y0
+	r = uiTop
+	While r < HY_ROWS And y < botY
+		x = DW_SIDE_W
+		c = uiLeft
+		While c < HY_COLS And x < dwW
+			DwCell(r, c, x, y, uiColW[c])
+			x = x + uiColW[c]
+			c = c + 1
+		Wend
+		y = y + DW_ROW_H
+		r = r + 1
+	Wend
+	DwClip(DW_SIDE_W, y0, DwGridW(), DwGridH())
+	DwSelectFrame(DW_SIDE_W, y0)
+	DwNoClip()
+End Sub
+
+' セルの上の打ちこみ欄。字が長ければ右へ広げる
+Sub DwEditBox()
+	Dim x As Long, y As Long, w As Long
+	If uiEditing = 0 Then Exit Sub
+	x = DwColX(uiC)
+	y = DwRowY(uiR)
+	w = Max(uiColW[uiC], DwTextW(uiText) + 14)
+	w = Min(w, dwW - x)
+	If y < DW_TOP + DW_HEAD_H Or x < DW_SIDE_W Or w < 8 Or y + DW_ROW_H > dwH - DW_STAT_H Then Exit Sub
+	DwBox(x - 1, y - 1, w + 2, DW_ROW_H + 2, RGB(255, 255, 255))
+	DwFrame(x - 2, y - 2, w + 4, DW_ROW_H + 3, 2, RGB(230, 140, 30))
+	DwEditText(x + 3, y, w - 6, 1)
+End Sub
+
+Sub DwStatus()
+	Dim y As Long, s As String
+	y = dwH - DW_STAT_H
+	DwBox(0, y, dwW, DW_STAT_H, RGB(238, 240, 242))
+	DwBox(0, y, dwW, 1, RGB(190, 190, 190))
+	DwText(8, y + 4, dwNote, RGB(70, 70, 70))
+	s = UiSummary()
+	DwText(dwW - 12 - DwTextW(s), y + 4, s, RGB(30, 90, 55))
+End Sub
+
+Sub DwAll()
+	SelectObject(dwDC, dwFont)
+	DwGrid()
+	DwHeads()
+	DwEditBox()
+	DwFx()
+	DwBar()
+	DwStatus()
+End Sub
+
+Sub DwOpen(hWnd As HWND)
+	Dim scr As HDC
+	scr = GetDC(hWnd)
+	dwDC = CreateCompatibleDC(scr)
+	ReleaseDC(hWnd, scr)
+	dwFont = DwFont(400)
+	dwBmp = 0
+	SetBkMode(dwDC, TRANSPARENT)
+End Sub
+
+' 窓の大きさに合わせて裏画面を作り直す
+Sub DwResize(hWnd As HWND, w As Long, h As Long)
+	Dim scr As HDC, bmp As HBITMAP, old As HANDLE
+	If w < 1 Or h < 1 Then Exit Sub	'最小化
+	dwW = w
+	dwH = h
+	scr = GetDC(hWnd)
+	bmp = CreateCompatibleBitmap(scr, w, h)
+	ReleaseDC(hWnd, scr)
+	old = SelectObject(dwDC, bmp)
+	If dwBmp = 0 Then dwOldBmp = old Else DeleteObject(dwBmp)
+	dwBmp = bmp
+End Sub
+
+Sub DwClose()
+	SelectObject(dwDC, dwOldBmp)
+	DeleteObject(dwBmp)
+	DeleteDC(dwDC)
+	DeleteObject(dwFont)
+End Sub
