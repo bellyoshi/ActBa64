@@ -32,7 +32,7 @@ node playground/build.mjs actba64.js playground/out
 - 左上の一覧で、`main.abp` と `#include` で読むファイルを切り替えて直せます。1 つしか無いときは、一覧は出ません。
 - 「ファイルを足す」で、`#include "名前"` で読むファイルを足せます。
 - 「実行」を押すと、いつも `main.abp` をコンパイルします。
-- サンプルが `#include` する同じフォルダーのファイルは、`build.mjs` が集めて入れます。`playground/samples` の外にあるサンプルは、`build.mjs` の `OUTSIDE` に書きます（今は [samples/badon](../samples/badon/badon.abp)）。
+- サンプルが `#include` する同じフォルダーのファイルは、`build.mjs` が集めて入れます。`playground/samples` の外にあるサンプルは、`build.mjs` の `OUTSIDE` に書きます（今は [samples/daifugo](../samples/daifugo/daifugo.abp)）。
 
 ## 手元のファイル
 

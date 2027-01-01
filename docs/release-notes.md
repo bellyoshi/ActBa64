@@ -8,6 +8,8 @@ N88-BASIC（`-pN88`）と ActiveBasic 2.62（`-pAB2`）のソースで、`RESTOR
 - `DATA` の文字列は、引用符が無くてもよくなりました（`DATA ABC, HELLO WORLD`）。何も書いていない項目（`DATA A,,B`）は空の文字列です。
 - **動きが変わるもの**: `DATA` の項目のうち、数 1 つだけでないもの（`1+2`、`12-30`、定数の名前）は、計算せず、書いたままの文字列になります。前は式として計算していました。前に 0 の付いた数（`007`）は、文字列の変数に読むと `007` のままです。
 - `src/actba64/playground-n88`: N88-BASIC と ActiveBasic 2.62 のプログラムを、ブラウザーの中でコンパイルして動かすページを足しました。図形・`INPUT`・`INKEY$` が使えます。
+- `src/actba64/playground`: 窓のサンプルを `samples/badon` から大富豪（`samples/daifugo`）に替えました。`samples/badon` はそのまま残っていて、`webgui` で単独の HTML にできます。
+- `src/actba64/webgui`: `TextOut` と `GetTextExtentPoint32`（A 版）を使えるようにしました。`UpdateWindow` を呼ばないプログラムで、最初の画面が描かれないことがあったのも直しました。
 - `Type` / `Class` のメンバーの配列の不具合を直しました。どれも AB4.24 と同じ動きになりました。
   - `s[3] As String` の要素を `Print v.s[2]` で出すと、文字列でなく番地の数になっていました。`v.s[1] + v.s[2]` は数の足し算に、`v.s[1] = v.s[2]` は番地の比較になっていました。
   - `d[3] As Double` / `Single` の要素を読むと 0 になっていました（`x = v.d[1]`）。`v.d[1] = 3` のように整数を入れたときも、正しい値が入っていませんでした。

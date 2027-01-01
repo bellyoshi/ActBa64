@@ -47,13 +47,14 @@ W.CreateWindowExW = function () {
 W.DefWindowProcW = W.TranslateMessage = W.DispatchMessageW = function () { ret32(0); };
 W.AdjustWindowRect = function () { ret32(1); };   // 枠は無い
 W.LoadCursorA = function () { ret32(1); };
-W.ShowWindow = function () { dirty = true; ret32(0); };
-W.UpdateWindow = function () { if (dirty) send(15, 0, 0); ret32(1); };
-W.InvalidateRect = function () {
+// 次に描けるときに WM_PAINT を送る
+function repaint() {
   dirty = true;
   if (!painting) { painting = true; requestAnimationFrame(function () { painting = false; if (dirty) post(15, 0, 0); }); }
-  ret32(1);
-};
+}
+W.ShowWindow = function () { repaint(); ret32(0); };
+W.UpdateWindow = function () { if (dirty) send(15, 0, 0); ret32(1); };
+W.InvalidateRect = function () { repaint(); ret32(1); };
 W.BeginPaint = function () {
   var p = dx;
   U8.fill(0, p, p + 72);
