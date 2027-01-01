@@ -43,6 +43,7 @@ ActBa64 は非公式のプロジェクトであり、ActiveBasic の開発元で
 | `actba_lang_ja.csv` | コンパイラのメッセージの日本語訳（消すと英語になります） |
 | `actba64_jsrt.js` | `-js` / `-wasm` が出力に埋め込む実行時ライブラリー |
 | `ProjectEditor_lang_*.csv`、`keywords.txt`、`setting.ini` | 表示言語、色分けするキーワード、設定 |
+| `readme.txt` | 説明書（動作環境、インストールとアンインストール、連絡先） |
 
 ### 青い画面（SmartScreen）が出たら
 

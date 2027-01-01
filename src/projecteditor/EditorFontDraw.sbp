@@ -1,0 +1,120 @@
+#ifndef _LINUX
+' EditorFontDraw - 設定で選んだフォントで本文を描く（標準の MS Gothic のときは使わない）。
+' 幅は Enc_ChWidth（半角 1 桁・全角 2 桁）で数えるので、字の送りを渡して同じ桁に置く。
+' 選んだフォントに無い字（Consolas の日本語など）は、同じ高さの MS Gothic で補う。
+
+Declare Function EditorGlyphs Lib "gdi32.dll" Alias "GetGlyphIndicesW" (ByVal hdc As HDC, ByVal s As VoidPtr, ByVal c As Long, ByVal gi As VoidPtr, ByVal fl As DWord) As DWord
+Declare Function EditorTextOutDx Lib "gdi32.dll" Alias "ExtTextOutW" (ByVal hdc As HDC, ByVal x As Long, ByVal y As Long, ByVal options As DWord, ByVal lprect As VoidPtr, ByVal s As VoidPtr, ByVal c As DWord, ByVal dx As VoidPtr) As Long
+Declare Function EditorTextFace Lib "gdi32.dll" Alias "GetTextFaceW" (ByVal hdc As HDC, ByVal c As Long, ByVal s As VoidPtr) As Long
+
+Const EDITOR_OBJ_FONT = 6
+
+Dim g_editorFontSub As HFONT        ' 無い字を補うフォント
+Dim g_editorFontAsc As Long         ' 選んだフォントの、上から文字の基準の線まで
+
+Sub EditorFontDraw_Free()
+    If g_editorFontSub <> 0 Then DeleteObject(g_editorFontSub)
+    g_editorFontSub = 0
+End Sub
+
+' フォントを作った後（g_a4Lf はそのフォントのまま）に、補うフォントを作る
+Sub EditorFontDraw_Init(hDC As HDC)
+    Dim tm As TEXTMETRIC
+    GetTextMetrics(hDC, tm)
+    g_editorFontAsc = tm.tmAscent
+    EditorFontDraw_Free()
+    g_editorFontSub = CreateFont(g_a4Lf.lfHeight, 0, 0, 0, g_a4Lf.lfWeight, g_a4Lf.lfItalic, 0, 0, 128, 3, 2, 1, 49, EDITOR_FONT_FACE)
+End Sub
+
+' hDC に今選ばれているのが、設定で選んだフォントか
+Function EditorFontDraw_Is(hDC As HDC) As Long
+    EditorFontDraw_Is = 0
+    If Len(g_editorFontSpec) = 0 Or g_editorFontMono = 0 Then Exit Function
+    If GetCurrentObject(hDC, EDITOR_OBJ_FONT) = g_editorFontMono Then EditorFontDraw_Is = 1
+End Function
+
+' 同じフォントで描ける続きの終わり。miss は i の字がフォントに無いか
+Function EditorFontDraw_RunEnd(gi As *Byte, ByVal i As Long, ByVal n As Long, ByVal miss As Long) As Long
+    While i < n
+        If EditorFontDraw_Miss(gi, i) <> miss Then Exit While
+        i = i + 1
+    Wend
+    EditorFontDraw_RunEnd = i
+End Function
+
+Function EditorFontDraw_Miss(gi As *Byte, ByVal i As Long) As Long
+    EditorFontDraw_Miss = 0
+    If Enc_AtWide(gi, i) = &HFFFF Then EditorFontDraw_Miss = 1
+End Function
+
+' n 文字を、dx の送りで基準の線をそろえて描く
+Sub EditorFontDraw_Run(hDC As HDC, ByVal x As Long, ByVal y As Long, s As VoidPtr, ByVal n As Long, dx As VoidPtr, ByVal miss As Long)
+    Dim old As HFONT
+    If miss <> 0 Then old = SelectObject(hDC, g_editorFontSub)
+    EditorTextOutDx(hDC, x, y + g_editorFontAsc, &H1000, 0, s, n, dx)
+    If miss <> 0 Then SelectObject(hDC, old)
+End Sub
+
+Sub EditorFontDraw_Runs(hDC As HDC, ByVal x As Long, ByVal y As Long, wide As *Byte, gi As *Byte, dx As *Long, ByVal n As Long)
+    Dim i As Long, e As Long, miss As Long
+    While i < n
+        miss = EditorFontDraw_Miss(gi, i)
+        e = EditorFontDraw_RunEnd(gi, i, n, miss)
+        EditorFontDraw_Run(hDC, x, y, VarPtr(wide[i * 2]), e - i, VarPtr(dx[i]), miss)
+        x = x + EditorFontDraw_Sum(dx, i, e)
+        i = e
+    Wend
+End Sub
+
+Function EditorFontDraw_Sum(dx As *Long, ByVal i As Long, ByVal e As Long) As Long
+    EditorFontDraw_Sum = 0
+    While i < e
+        EditorFontDraw_Sum = EditorFontDraw_Sum + dx[i]
+        i = i + 1
+    Wend
+End Function
+
+Sub EditorFontDraw_FillDx(hDC As HDC, wide As *Byte, dx As *Long, ByVal n As Long)
+    Dim i As Long, cell As Long, cy As Long
+    cell = Enc_CellCx(hDC, cy)
+    For i = 0 To n - 1
+        dx[i] = Enc_ChWidth(Enc_AtWide(wide, i), cell)
+    Next
+End Sub
+
+Sub EditorFontDraw_Wide(hDC As HDC, ByVal x As Long, ByVal y As Long, wide As *Byte, ByVal n As Long)
+    Dim dx As *Long, gi As *Byte, al As DWord
+    dx = malloc(n * 6) As *Long
+    If dx = 0 Then Exit Sub
+    gi = VarPtr(dx[n]) As *Byte
+    EditorFontDraw_FillDx(hDC, wide, dx, n)
+    EditorGlyphs(hDC, wide, n, gi, 1)
+    al = SetTextAlign(hDC, TA_BASELINE)
+    EditorFontDraw_Runs(hDC, x, y, wide, gi, dx, n)
+    SetTextAlign(hDC, al)
+    free(dx)
+End Sub
+
+Sub EditorFontDraw_Text(hDC As HDC, ByVal x As Long, ByVal y As Long, s As String)
+    Dim wide As *Byte, n As Long
+    wide = Enc_Utf8ToWide(s, n)
+    If wide = 0 Then Exit Sub
+    If n > 0 Then EditorFontDraw_Wide(hDC, x, y, wide, n)
+    free(wide)
+End Sub
+
+' 今のエディターのフォントの、Windows での名前（日本語版では MS Gothic が「ＭＳ ゴシック」。
+' フォントのダイアログの一覧はこの名前で並ぶ）
+Function EditorFontDraw_Face$(hFont As HFONT) As String
+    Dim buf(127) As Byte, hDC As HDC, old As HFONT, n As Long
+    hDC = Ui_GetDC(0)
+    old = SelectObject(hDC, hFont)
+    EditorTextFace(hDC, 64, VarPtr(buf[0]))
+    SelectObject(hDC, old)
+    Ui_ReleaseDC(0, hDC)
+    While n < 63 And Enc_AtWide(VarPtr(buf[0]), n) <> 0
+        n = n + 1
+    Wend
+    EditorFontDraw_Face$ = Enc_WideToUtf8$(VarPtr(buf[0]), n)
+End Function
+#endif

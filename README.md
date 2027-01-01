@@ -43,6 +43,7 @@ Get the latest build from [GitHub Releases](https://github.com/bellyoshi/ActBa64
 | `actba_lang_ja.csv` | Japanese compiler messages (delete it to get English) |
 | `actba64_jsrt.js` | Runtime library that `-js` and `-wasm` embed in their output |
 | `ProjectEditor_lang_*.csv`, `keywords.txt`, `setting.ini` | UI languages, highlight keywords, settings |
+| `readme.txt` | Readme in Japanese (requirements, install / uninstall, contact) |
 
 ### If a blue SmartScreen window appears
 
