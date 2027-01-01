@@ -2,7 +2,7 @@
 
 ActBa64 の文字列は UTF-8 です（[ActiveBasic との相違 §文字列の内部表現](./different.md#文字列の内部表現)）。Windows の A 版の API は文字列を CP932 として扱うので、そのまま渡すと文字化けします。標準ヘッダ（`Include\default`）の末尾に `A` の付かない API は、ここに挙げるラッパーが UTF-8 とワイド文字（UTF-16）のあいだを変換します。末尾 `A` の Declare は変換しません。
 
-実体は `Include\default` の `BasicUtf8.abp` / `BasicUtf8Msg.abp` / `BasicCmd.abp` / `BasicPath.abp` / `BasicFileW.abp` / `BasicFindW.abp` / `BasicSysW.abp` / `BasicShellW.abp` / `BasicShFolderW.abp` / `BasicRegW.abp` / `BasicOfnW.abp` / `BasicFontW.abp` / `BasicMiscW.abp` / `BasicCaseW.abp` / `BasicMciW.abp` / `BasicPrintW.abp` / `BasicPrintDlgW.abp` / `BasicFindTextW.abp` / `BasicInetW.abp` / `BasicSpiW.abp` / `BasicSbW.abp` / `BasicTipW.abp` / `BasicPropW.abp` と、各 `.sbp` の Declare です。`-linux` では A 版の代わり（`Include\linux`）へ UTF-8 のまま渡します。
+実体は `Include\default` の `BasicUtf8.abp` / `BasicUtf8Msg.abp` / `BasicLvGetW.abp` / `BasicCmd.abp` / `BasicPath.abp` / `BasicFileW.abp` / `BasicFindW.abp` / `BasicSysW.abp` / `BasicShellW.abp` / `BasicShFolderW.abp` / `BasicRegW.abp` / `BasicOfnW.abp` / `BasicFontW.abp` / `BasicMiscW.abp` / `BasicCaseW.abp` / `BasicMciW.abp` / `BasicPrintW.abp` / `BasicPrintDlgW.abp` / `BasicFindTextW.abp` / `BasicInetW.abp` / `BasicSpiW.abp` / `BasicSbW.abp` / `BasicTipW.abp` / `BasicPropW.abp` と、各 `.sbp` の Declare です。`-linux` では A 版の代わり（`Include\linux`）へ UTF-8 のまま渡します。
 
 <a id="sjis"></a>
 
@@ -89,6 +89,7 @@ actba64 prog.abp -sjis -o prog.exe
     直す前は `Case LVN_GETDISPINFO` だけで、ActBa64 では一度も当たらず何も出なかった。`-177` を足しただけで `lstrcpy` のままだと、ワイドのバッファに UTF-8 のバイトを入れることになり、文字が化ける。
   - 自分の窓手続きで決めるときは、`If dwMsg = WM_NOTIFYFORMAT Then` で `NFR_ANSI` か `NFR_UNICODE` を返す（`NF_REQUERY` = 4 は `DefWindowProc` へ渡す）。定数 `WM_NOTIFYFORMAT` / `NFR_ANSI` / `NFR_UNICODE` / `NF_QUERY` / `NF_REQUERY` は `Include\default`（`ab_wm_msg.sbp` / `ab_wm_nf.sbp`）にある。
 - ステータスバーへの `SendMessage` の `SB_SETTEXT` / `SB_SETTIPTEXT` は、UTF-8 をワイド文字にして `SB_SETTEXTW` / `SB_SETTIPTEXTW` で送る。`CreateStatusWindow` の窓は Unicode なので、A 版のままだと UTF-8 が CP932 として表示され文字化けするため。窓のクラスが `msctls_statusbar32` のときだけ変換し、ほかのコントロールの `WM_USER+1` などはそのまま。妥当な UTF-8 でなければ A 版のまま。`SB_GETTEXT` は A 版のままなので CP932 を返す。
+- リストビューへの `SendMessage` の `LVM_GETITEMTEXT`（`ListView_GetItemText`）/ `LVM_GETITEM` / `LVM_GETCOLUMN` は W 版で読み、`pszText` の受け皿へ UTF-8 で書く。`cchTextMax` は終わりの 0 を含めたバイト数で、入らなければ文字の境目で切る（日本語は 1 文字 3 バイトなので、AB4 の大きさのままでは切れることがある）。`LVM_GETITEMTEXT` の戻り値は書いたバイト数。`pszText` が 0 のときは A 版のまま。月のカレンダーと日付の欄は、同じ番号を別の意味で使うので変換しない。
 - `CreateFontIndirect` の `lfFaceName` は UTF-8 をワイド文字 API に渡す。呼び出し側の `LOGFONT` はそのまま。`GetObject` でフォントを読むと、W 版で読んで `lfFaceName` を UTF-8 で書く（32 バイトに入らなければ CP932、それも入らなければ文字の境目で切る）。フォントでない GDI オブジェクトは A 版。`ImmSetCompositionFont` も `lfFaceName` をワイドにして W 版に渡す。
 - `ChooseFont` は W 版で開き、選んだフォントの `LOGFONT`（`lfFaceName` は UTF-8）と `lpszStyle`（UTF-8）・`iPointSize`・`rgbColors`・`nFontType`・`Flags` を書き戻す。フック（`CF_ENABLEHOOK`）を使うときは A 版のまま。
 - `s[n]` は 0 始まりの 1 バイトです。
