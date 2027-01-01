@@ -33,7 +33,7 @@ function includes(dir, source, files) {
 }
 
 // playground/samples の外にあるサンプル
-const OUTSIDE = [{ name: '6-badon.abp', file: path.join(cc, 'samples', 'badon', 'badon.abp') }];
+const OUTSIDE = [{ name: '6-daifugo.abp', file: path.join(cc, 'samples', 'daifugo', 'daifugo.abp') }];
 
 // コンパイラーの隣に置くファイル
 export function compilerFiles() {

@@ -1,6 +1,6 @@
 # 窓のプログラムをブラウザーで動かす
 
-`actba64 -js` の出力に、窓・描画・入力・音・ファイルの代わりを足して、ブラウザーで開ける HTML を 1 つ作ります。今は [samples/badon](../samples/badon/badon.abp) を動かすための分だけがあります。
+`actba64 -js` の出力に、窓・描画・入力・音・ファイルの代わりを足して、ブラウザーで開ける HTML を 1 つ作ります。今は [samples/badon](../samples/badon/badon.abp) と [samples/daifugo](../samples/daifugo/daifugo.abp) を動かすための分だけがあります。
 
 ## 作り方
 
