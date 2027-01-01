@@ -1,0 +1,497 @@
+' Paint.sbp - 並べ終わったページ（Layout.sbp の LayBox* / LayFrag*）を DC に描く
+'   Style.sbp / Font.sbp / Form.sbp / Layout.sbp / Image.sbp を先に #include しておくこと。
+'   browser と browserBy2nd で共通。フォームの部品を描く PaintControl は、それぞれの側で用意する。
+'   画面の大きさ（g_viewW / g_viewH）とスクロールの位置（g_scrollY）も、それぞれの側の変数を使う。
+'
+'   PaintPage(dc)   見えているところを描く。層（LayBoxLayer / LayFragLayer）ごとに、
+'                   背景 → 枠線とリストの印 → 文字と画像 の順に重ねる
+'
+'   角の丸い背景・枠線・画像は、ふちがなめらかになるように GDI+ で描く。
+'   linear-gradient は、縦か横の 1px ずつの帯で塗る（ななめの角度は、近い方の向きにする）。
+
+Const PAINT_SMOOTH_AA = 4
+Const PAINT_INTERP_NEAREST = 5
+Const PAINT_PARGB = &H000E200B       ' PixelFormat32bppPARGB
+Const PAINT_UNIT_PIXEL = 2
+
+Declare Function PaintGdipSetSmoothingMode Lib "gdiplus.dll" Alias "GdipSetSmoothingMode" (graphics As VoidPtr, mode As Long) As Long
+Declare Function PaintGdipSetPixelOffsetMode Lib "gdiplus.dll" Alias "GdipSetPixelOffsetMode" (graphics As VoidPtr, mode As Long) As Long
+Declare Function PaintGdipCreatePath Lib "gdiplus.dll" Alias "GdipCreatePath" (fillMode As Long, ByRef path As VoidPtr) As Long
+Declare Function PaintGdipDeletePath Lib "gdiplus.dll" Alias "GdipDeletePath" (path As VoidPtr) As Long
+Declare Function PaintGdipAddPathArcI Lib "gdiplus.dll" Alias "GdipAddPathArcI" (path As VoidPtr, x As Long, y As Long, w As Long, h As Long, start As Single, sweep As Single) As Long
+Declare Function PaintGdipAddPathRectangleI Lib "gdiplus.dll" Alias "GdipAddPathRectangleI" (path As VoidPtr, x As Long, y As Long, w As Long, h As Long) As Long
+Declare Function PaintGdipClosePathFigure Lib "gdiplus.dll" Alias "GdipClosePathFigure" (path As VoidPtr) As Long
+Declare Function PaintGdipFillPath Lib "gdiplus.dll" Alias "GdipFillPath" (graphics As VoidPtr, brush As VoidPtr, path As VoidPtr) As Long
+Declare Function PaintGdipCreateSolidFill Lib "gdiplus.dll" Alias "GdipCreateSolidFill" (argb As DWord, ByRef brush As VoidPtr) As Long
+Declare Function PaintGdipDeleteBrush Lib "gdiplus.dll" Alias "GdipDeleteBrush" (brush As VoidPtr) As Long
+Declare Function PaintGdipCreateTexture Lib "gdiplus.dll" Alias "GdipCreateTexture" (image As VoidPtr, wrap As Long, ByRef brush As VoidPtr) As Long
+Declare Function PaintGdipCreateBitmap Lib "gdiplus.dll" Alias "GdipCreateBitmapFromScan0" (w As Long, h As Long, stride As Long, format As Long, scan0 As VoidPtr, ByRef bitmap As VoidPtr) As Long
+Declare Function PaintGdipGetImageGraphics Lib "gdiplus.dll" Alias "GdipGetImageGraphicsContext" (image As VoidPtr, ByRef graphics As VoidPtr) As Long
+
+' &HRRGGBB を GDI の色（&H00BBGGRR）にする
+Function ToColorRef(c As Long) As DWord
+    ToColorRef = ((c And &HFF) << 16) Or (c And &HFF00) Or ((c >> 16) And &HFF)
+End Function
+
+Sub FillBox(dc As HDC, x As Long, y As Long, w As Long, h As Long, rgbColor As Long)
+    Dim rc As RECT, br As HBRUSH
+    rc.left = x
+    rc.top = y
+    rc.right = x + w
+    rc.bottom = y + h
+    br = CreateSolidBrush(ToColorRef(rgbColor))
+    FillRect(dc, rc, br)
+    DeleteObject(br)
+End Sub
+
+' 背景の色（html か body に書いてあれば、画面全体をその色にする）
+Function CanvasColor() As Long
+    Dim b As Long, n As Long
+    CanvasColor = &HFFFFFF
+    For b = 1 To LayBoxCount
+        n = LayBoxNode[b]
+        If DomTag[n] = "html" Or DomTag[n] = "body" Then
+            If StyBg[n] <> STY_TRANSPARENT Then CanvasColor = StyBg[n]
+        Else
+            Exit Function
+        End If
+    Next b
+End Function
+
+' 幅 w、高さ h の箱 n の、角の丸みの半径（px）
+Function PaintRadius(n As Long, w As Long, h As Long) As Long
+    Dim m As Long
+    PaintRadius = 0
+    If StyRadius[n] = 0 Then Exit Function
+    m = w
+    If h < w Then m = h
+    PaintRadius = StyRadius[n]
+    If PaintRadius < 0 Then PaintRadius = (-PaintRadius * m) \ 100
+    If PaintRadius > m \ 2 Then PaintRadius = m \ 2
+End Function
+
+' 角の丸い四角を path に足す
+Sub PaintAddRound(path As VoidPtr, x As Long, y As Long, w As Long, h As Long, r As Long)
+    Dim d As Long
+    If w <= 0 Or h <= 0 Then Exit Sub
+    d = r * 2
+    If d <= 0 Then
+        PaintGdipAddPathRectangleI(path, x, y, w, h)
+        Exit Sub
+    End If
+    If d > w Then d = w
+    If d > h Then d = h
+    PaintGdipAddPathArcI(path, x, y, d, d, 180, 90)
+    PaintGdipAddPathArcI(path, x + w - d, y, d, d, 270, 90)
+    PaintGdipAddPathArcI(path, x + w - d, y + h - d, d, d, 0, 90)
+    PaintGdipAddPathArcI(path, x, y + h - d, d, d, 90, 90)
+    PaintGdipClosePathFigure(path)
+End Sub
+
+' 角の丸い四角を塗る。edge が 0 より大きければ、その太さの輪だけを塗る
+Sub PaintRound(dc As HDC, x As Long, y As Long, w As Long, h As Long, r As Long, rgbColor As Long, edge As Long)
+    Dim g As VoidPtr, path As VoidPtr, br As VoidPtr, argb As DWord, ri As Long
+    If ImgGdipCreateFromHDC(dc, g) <> 0 Then Exit Sub
+    PaintGdipSetSmoothingMode(g, PAINT_SMOOTH_AA)
+    PaintGdipSetPixelOffsetMode(g, 4)           ' ピクセルの境目をそろえる
+    argb = rgbColor
+    argb = argb Or &HFF000000
+    PaintGdipCreateSolidFill(argb, br)
+    PaintGdipCreatePath(0, path)                ' 重なったところは塗らない
+    PaintAddRound(path, x, y, w, h, r)
+    If edge > 0 Then
+        ri = r - edge
+        If ri < 0 Then ri = 0
+        PaintAddRound(path, x + edge, y + edge, w - edge * 2, h - edge * 2, ri)
+    End If
+    PaintGdipFillPath(g, br, path)
+    PaintGdipDeletePath(path)
+    PaintGdipDeleteBrush(br)
+    ImgGdipDeleteGraphics(g)
+End Sub
+
+' --- linear-gradient ---
+
+Const PAINT_MAX_STOPS = 16
+Dim g_gradColor[PAINT_MAX_STOPS] As Long
+Dim g_gradPos[PAINT_MAX_STOPS] As Double        ' 0〜1。-1 なら書いていない
+Dim g_gradCount As Long
+Dim g_gradAngle As Long
+
+Sub PaintAddStop(c As Long, p As Double)
+    If g_gradCount >= PAINT_MAX_STOPS Then Exit Sub
+    g_gradCount = g_gradCount + 1
+    g_gradColor[g_gradCount] = c
+    g_gradPos[g_gradCount] = p
+End Sub
+
+' linear-gradient(90deg, 色 場所 場所, ...) を読む。length は帯の並ぶ向きの長さ（px の場所のため）。
+' 読めたら 1
+Function PaintParseGrad(value As String, w As Long, h As Long) As Long
+    Dim s As String, p As Long, i As Long, depth As Long, c As String, part As String, c1 As Long, k As Long, length As Long, placed As Long, j As Long, m As Long
+    PaintParseGrad = 0
+    g_gradCount = 0
+    g_gradAngle = 180
+    s = Mid$(value, 17, Len(value) - 17) + ","
+    depth = 0
+    part = ""
+    For i = 1 To Len(s)
+        c = Mid$(s, i, 1)
+        If c = "(" Then depth = depth + 1
+        If c = ")" Then depth = depth - 1
+        If c = "," And depth = 0 Then
+            part = StyTrim(part)
+            If Right$(part, 3) = "deg" Then
+                g_gradAngle = ((Int(Val(part)) Mod 360) + 360) Mod 360
+            ElseIf Left$(part, 3) = "to " Then
+                If InStr(1, part, "top") > 0 Then g_gradAngle = 0
+                If InStr(1, part, "bottom") > 0 Then g_gradAngle = 180
+                If InStr(1, part, "right") > 0 Then g_gradAngle = 90
+                If InStr(1, part, "left") > 0 Then g_gradAngle = 270
+            Else
+                length = h
+                If (g_gradAngle >= 45 And g_gradAngle < 135) Or (g_gradAngle >= 225 And g_gradAngle < 315) Then length = w
+                StySplitValue(part)
+                If g_styPartCount < 1 Then Exit Function
+                If StyParseColor(g_styPart[1]) = 0 Then Exit Function
+                c1 = g_styValue
+                If c1 = STY_TRANSPARENT Then c1 = &HFFFFFF
+                placed = 0
+                For j = 2 To g_styPartCount
+                    k = StyParseLenPct(g_styPart[j], 16)
+                    If k = 0 Or length < 1 Then Exit Function
+                    PaintAddStop(c1, g_styValue / length + g_styPct / 10000)
+                    placed = 1
+                Next j
+                If placed = 0 Then PaintAddStop(c1, -1)
+            End If
+            part = ""
+        Else
+            part = part + c
+        End If
+    Next i
+    If g_gradCount < 1 Then Exit Function
+    ' 書いていない場所をうめる
+    If g_gradPos[1] < 0 Then g_gradPos[1] = 0
+    If g_gradPos[g_gradCount] < 0 Then g_gradPos[g_gradCount] = 1
+    For i = 2 To g_gradCount
+        If g_gradPos[i] < 0 Then
+            m = i
+            While g_gradPos[m] < 0
+                m = m + 1
+            Wend
+            g_gradPos[i] = g_gradPos[i - 1] + (g_gradPos[m] - g_gradPos[i - 1]) / (m - i + 1)
+        End If
+        If g_gradPos[i] < g_gradPos[i - 1] Then g_gradPos[i] = g_gradPos[i - 1]
+    Next i
+    PaintParseGrad = 1
+End Function
+
+Function PaintMix(a As Long, b As Long, t As Double) As Long
+    Dim r As Long, g As Long, u As Long
+    r = StyRound(((a >> 16) And 255) * (1 - t) + ((b >> 16) And 255) * t)
+    g = StyRound(((a >> 8) And 255) * (1 - t) + ((b >> 8) And 255) * t)
+    u = StyRound((a And 255) * (1 - t) + (b And 255) * t)
+    PaintMix = r * 65536 + g * 256 + u
+End Function
+
+' 場所 t（0〜1）の色
+Function PaintGradAt(t As Double) As Long
+    Dim i As Long
+    PaintGradAt = g_gradColor[g_gradCount]
+    If t <= g_gradPos[1] Then
+        PaintGradAt = g_gradColor[1]
+        Exit Function
+    End If
+    For i = 2 To g_gradCount
+        If t < g_gradPos[i] Then
+            PaintGradAt = PaintMix(g_gradColor[i - 1], g_gradColor[i], (t - g_gradPos[i - 1]) / (g_gradPos[i] - g_gradPos[i - 1]))
+            Exit Function
+        End If
+    Next i
+End Function
+
+Sub PaintGradient(dc As HDC, value As String, x As Long, y As Long, w As Long, h As Long)
+    Dim i As Long, start As Long, length As Long, across As Long, rev As Long, c As Long, last As Long, t As Double
+    If w < 1 Or h < 1 Then Exit Sub
+    If PaintParseGrad(value, w, h) = 0 Then Exit Sub
+    across = 0
+    rev = 0
+    If g_gradAngle >= 45 And g_gradAngle < 135 Then
+        across = 1
+    ElseIf g_gradAngle >= 225 And g_gradAngle < 315 Then
+        across = 1
+        rev = 1
+    ElseIf g_gradAngle < 45 Or g_gradAngle >= 315 Then
+        rev = 1
+    End If
+    length = h
+    If across Then length = w
+    start = 0
+    For i = 0 To length
+        If i < length Then
+            t = (i + 0.5) / length
+            If rev Then t = 1 - t
+            c = PaintGradAt(t)
+        End If
+        ' 同じ色の続くところは 1 つの四角で塗る
+        If i > 0 And (i = length Or c <> last) Then
+            If across Then
+                FillBox(dc, x + start, y, i - start, h, last)
+            Else
+                FillBox(dc, x, y + start, w, i - start, last)
+            End If
+            start = i
+        End If
+        last = c
+    Next i
+End Sub
+
+' --- ページ ---
+
+Sub PaintPage(dc As HDC)
+    Dim layer As Long
+
+    FillBox(dc, 0, 0, g_viewW, g_viewH, CanvasColor())
+    If g_doc = 0 Then Exit Sub
+    SetBkMode(dc, TRANSPARENT)
+    For layer = 0 To LayLayerCount
+        PaintLayer(dc, layer, PAGE_PAD - g_scrollY)
+    Next layer
+End Sub
+
+' 背景や枠線を描く箱か（html と body の背景は画面全体に塗ってある）
+Sub PaintBackground(dc As HDC, b As Long, x As Long, y As Long)
+    Dim n As Long, r As Long
+    n = LayBoxNode[b]
+    If StyBg[n] <> STY_TRANSPARENT And DomTag[n] <> "html" And DomTag[n] <> "body" Then
+        r = PaintRadius(n, LayBoxW[b], LayBoxH[b])
+        If r > 0 Then
+            PaintRound(dc, x, y, LayBoxW[b], LayBoxH[b], r, StyBg[n], 0)
+        Else
+            FillBox(dc, x, y, LayBoxW[b], LayBoxH[b], StyBg[n])
+        End If
+    End If
+    If StyBgGrad[n] > 0 Then PaintGradient(dc, StyStr[StyBgGrad[n]], x, y, LayBoxW[b], LayBoxH[b])
+End Sub
+
+Sub PaintLayer(dc As HDC, layer As Long, oy As Long)
+    Dim b As Long, f As Long, n As Long, t As Long, y As Long, s As String, sz As SIZE
+
+    ' 1. 背景
+    For b = 1 To LayBoxCount
+        n = LayBoxNode[b]
+        y = LayBoxY[b] + oy
+        If LayBoxLayer[b] = layer And y < g_viewH And y + LayBoxH[b] > 0 And StyHidden[n] = 0 Then PaintBackground(dc, b, LayBoxX[b] + PAGE_PAD, y)
+    Next b
+
+    ' 2. 枠線とリストの印
+    For b = 1 To LayBoxCount
+        n = LayBoxNode[b]
+        y = LayBoxY[b] + oy
+        If LayBoxLayer[b] = layer And y < g_viewH And y + LayBoxH[b] > 0 And StyHidden[n] = 0 Then
+            PaintBorder(dc, b, LayBoxX[b] + PAGE_PAD, y)
+            If DomTag[n] = "li" And StyListNone[n] = 0 And StyInner[n] = STY_FLOW And StyDisplay[n] = STY_BLOCK Then PaintListMarker(dc, b, oy)
+            If DomTag[n] = "summary" Then PaintSummaryMarker(dc, b, oy)
+        End If
+    Next b
+
+    ' 3. 文字と画像（見えるところだけ）
+    For f = 1 To LayFragCount
+        y = LayFragY[f] + oy
+        t = LayFragNode[f]
+        If LayFragLayer[f] = layer And y < g_viewH And y + LayFragH[f] > 0 And StyHidden[t] = 0 Then
+            If DomKind[t] = DOM_ELEMENT Then
+                If DomTag[t] = "img" Then
+                    PaintImage(dc, f, LayFragX[f] + PAGE_PAD, y)
+                Else
+                    PaintControl(dc, f, LayFragX[f] + PAGE_PAD, y)
+                End If
+                Continue For
+            End If
+            SelectObject(dc, FontGet(StyFontSize[t], StyFontFlags(t), StyUnderline[t]))
+            SetTextColor(dc, ToColorRef(StyColor[t]))
+            s = LayFragText(f)
+            GetTextExtentPoint32(dc, StrPtr(s), Len(s), sz)
+            ' 文字の高さを行の高さの真ん中に置く
+            TextOut(dc, LayFragX[f] + PAGE_PAD, y + (LayFragH[f] - sz.cy) \ 2, StrPtr(s), Len(s))
+        End If
+    Next f
+End Sub
+
+' 画像 i を (x, y, w, h) に、object-fit と角の丸みを効かせて描く
+Sub PaintPicture(dc As HDC, i As Long, n As Long, x As Long, y As Long, w As Long, h As Long, r As Long)
+    Dim bmp As VoidPtr, g As VoidPtr, out As VoidPtr, g2 As VoidPtr, br As VoidPtr, path As VoidPtr
+    If w < 1 Or h < 1 Then Exit Sub
+    If r <= 0 Then
+        ImgDrawFit(dc, 0, i, x, y, w, h, StyFit[n])
+        Exit Sub
+    End If
+    ' 1. 大きさを合わせた絵を作る  2. それを筆にして、丸い形を透明な絵に塗る  3. 画面に重ねる
+    If PaintGdipCreateBitmap(w, h, 0, PAINT_PARGB, 0, bmp) <> 0 Then Exit Sub
+    PaintGdipGetImageGraphics(bmp, g)
+    ImgDrawFit(0, g, i, 0, 0, w, h, StyFit[n])
+    ImgGdipDeleteGraphics(g)
+    If PaintGdipCreateBitmap(w, h, 0, PAINT_PARGB, 0, out) = 0 Then
+        PaintGdipGetImageGraphics(out, g2)
+        PaintGdipSetSmoothingMode(g2, PAINT_SMOOTH_AA)
+        PaintGdipSetPixelOffsetMode(g2, 4)
+        PaintGdipCreateTexture(bmp, 0, br)
+        PaintGdipCreatePath(0, path)
+        PaintAddRound(path, 0, 0, w, h, r)
+        PaintGdipFillPath(g2, br, path)
+        PaintGdipDeletePath(path)
+        PaintGdipDeleteBrush(br)
+        ImgGdipDeleteGraphics(g2)
+        If ImgGdipCreateFromHDC(dc, g) = 0 Then
+            ImgGdipSetInterpolationMode(g, PAINT_INTERP_NEAREST)
+            PaintGdipSetPixelOffsetMode(g, 4)
+            ImgGdipDrawImageRectI(g, out, x, y, w, h)
+            ImgGdipDeleteGraphics(g)
+        End If
+        ImgGdipDisposeImage(out)
+    End If
+    ImgGdipDisposeImage(bmp)
+End Sub
+
+' 画像のかたまり f を (x, y) に描く。読めなかった画像は、灰色の枠と alt の文字
+Sub PaintImage(dc As HDC, f As Long, x As Long, y As Long)
+    Dim n As Long, w As Long, h As Long, alt As String, sz As SIZE, rgn As HRGN, r As Long
+    n = LayFragNode[f]
+    w = LayFragW[f]
+    h = LayFragH[f]
+    If ImgOfNode[n] <> 0 Then
+        ' 角の丸みは枠線の外側の値なので、枠線と padding のぶん小さくする
+        r = PaintRadius(n, w + StyBorderL(n) + StyBorderR(n) + StyPL[n] + StyPR[n], h + StyBorderT(n) + StyBorderB(n) + StyPT[n] + StyPB[n])
+        If r > 0 Then r = r - StyBorderT(n) - StyPT[n]
+        PaintPicture(dc, ImgOfNode[n], n, x, y, w, h, r)
+        Exit Sub
+    End If
+    alt = DomGetAttr(n, "alt")
+    If w < 3 Or h < 3 Or (Len(alt) = 0 And DomHasAttr(n, "alt")) Then Exit Sub     ' alt="" はかざりの絵
+    FillBox(dc, x, y, w, 1, &HA0A0A0)
+    FillBox(dc, x, y + h - 1, w, 1, &HA0A0A0)
+    FillBox(dc, x, y, 1, h, &HA0A0A0)
+    FillBox(dc, x + w - 1, y, 1, h, &HA0A0A0)
+    If Len(alt) = 0 Then Exit Sub
+    ' 枠の中だけに文字を描く
+    rgn = CreateRectRgn(x + 1, y + 1, x + w - 1, y + h - 1)
+    SelectClipRgn(dc, rgn)
+    SelectObject(dc, FontGet(StyFontSize[n], StyFontFlags(n), 0))
+    SetTextColor(dc, ToColorRef(&H606060))
+    GetTextExtentPoint32(dc, StrPtr(alt), Len(alt), sz)
+    TextOut(dc, x + 4, y + (h - sz.cy) \ 2, StrPtr(alt), Len(alt))
+    SelectClipRgn(dc, 0)
+    DeleteObject(rgn)
+End Sub
+
+' 枠線の 1 辺。破線なら、太さの 3 倍の線とすきまをくり返す
+Sub PaintEdge(dc As HDC, x As Long, y As Long, w As Long, h As Long, c As Long, dash As Long)
+    Dim p As Long, unit As Long, d As Long
+    If dash = 0 Then
+        FillBox(dc, x, y, w, h, c)
+        Exit Sub
+    End If
+    unit = h * 3
+    If h > w Then unit = w * 3
+    p = 0
+    If w >= h Then
+        While p < w
+            d = unit
+            If p + d > w Then d = w - p
+            FillBox(dc, x + p, y, d, h, c)
+            p = p + unit * 2
+        Wend
+    Else
+        While p < h
+            d = unit
+            If p + d > h Then d = h - p
+            FillBox(dc, x, y + p, w, d, c)
+            p = p + unit * 2
+        Wend
+    End If
+End Sub
+
+' 箱 b の枠線（4 辺を、太さぶんの四角で塗る。角が丸ければ輪で塗る）
+Sub PaintBorder(dc As HDC, b As Long, x As Long, y As Long)
+    Dim n As Long, w As Long, h As Long, bt As Long, br As Long, bb As Long, bl As Long, r As Long, dash As Long
+    n = LayBoxNode[b]
+    bt = StyBorderT(n) : br = StyBorderR(n) : bb = StyBorderB(n) : bl = StyBorderL(n)
+    If bt + br + bb + bl = 0 Then Exit Sub
+    w = LayBoxW[b]
+    h = LayBoxH[b]
+    r = PaintRadius(n, w, h)
+    If r > 0 And bt = br And br = bb And bb = bl Then
+        If StyBorderColorSide(n, 1) <> STY_TRANSPARENT Then PaintRound(dc, x, y, w, h, r, StyBorderColorSide(n, 1), bt)
+        Exit Sub
+    End If
+    dash = StyBorderDash[n]
+    If bt > 0 And StyBorderColorSide(n, 1) <> STY_TRANSPARENT Then PaintEdge(dc, x, y, w, bt, StyBorderColorSide(n, 1), dash)
+    If bb > 0 And StyBorderColorSide(n, 3) <> STY_TRANSPARENT Then PaintEdge(dc, x, y + h - bb, w, bb, StyBorderColorSide(n, 3), dash)
+    If bl > 0 And StyBorderColorSide(n, 4) <> STY_TRANSPARENT Then PaintEdge(dc, x, y + bt, bl, h - bt - bb, StyBorderColorSide(n, 4), dash)
+    If br > 0 And StyBorderColorSide(n, 2) <> STY_TRANSPARENT Then PaintEdge(dc, x + w - br, y + bt, br, h - bt - bb, StyBorderColorSide(n, 2), dash)
+End Sub
+
+' 箱 b（要素 n）の最初の行の場所。なければ、文字 1 行ぶんがあるとして
+Dim g_firstY As Long
+Dim g_firstH As Long
+Sub PaintFirstLine(b As Long, n As Long)
+    Dim f As Long
+    g_firstY = LayBoxY[b] + StyBorderT(n) + StyPT[n]
+    g_firstH = StyLineHeight(n)
+    For f = 1 To LayFragCount
+        If DomKind[LayFragNode[f]] = DOM_TEXT Then
+            If DomIsInside(LayFragNode[f], n) Then
+                ' 文字の大きさがちがっても、真ん中はほぼ同じ高さ
+                g_firstY = LayFragY[f]
+                g_firstH = LayFragH[f]
+                Exit Sub
+            End If
+        End If
+    Next f
+End Sub
+
+' li の箱 b の左に、・か番号を描く（最初の行の高さにそろえる）
+Sub PaintListMarker(dc As HDC, b As Long, oy As Long)
+    Dim n As Long, parent As Long, c As Long, k As Long, marker As String, sz As SIZE, x As Long
+    Dim fs As Long, d As Long
+    n = LayBoxNode[b]
+    parent = DomParent[n]
+    fs = StyFontSize[n]
+    PaintFirstLine(b, n)
+    If DomTag[parent] <> "ol" Then
+        ' ・ は、フォントによらず同じ大きさの丸にする
+        d = (fs * 3) \ 8
+        If d < 3 Then d = 3
+        PaintRound(dc, LayBoxX[b] + PAGE_PAD - (fs * 7) \ 8, g_firstY + oy + (g_firstH - d + 1) \ 2, d, d, d \ 2 + 1, StyColor[n], 0)
+        Exit Sub
+    End If
+    ' 何番目の li か
+    k = 0
+    If LayAttrPx(parent, "start") >= 0 Then k = LayAttrPx(parent, "start") - 1
+    c = DomFirstChild[parent]
+    While c <> 0
+        If DomKind[c] = DOM_ELEMENT And DomTag[c] = "li" Then k = k + 1
+        If c = n Then Exit While
+        c = DomNext[c]
+    Wend
+    marker = StyNum$(k) + "."
+    SelectObject(dc, FontGet(fs, StyFontFlags(n), 0))
+    SetTextColor(dc, ToColorRef(StyColor[n]))
+    GetTextExtentPoint32(dc, StrPtr(marker), Len(marker), sz)
+    x = LayBoxX[b] + PAGE_PAD - sz.cx - fs \ 2
+    TextOut(dc, x, g_firstY + oy + (g_firstH - sz.cy) \ 2, StrPtr(marker), Len(marker))
+End Sub
+
+' <summary> の左に ▶（閉じている）か ▼（開いている）を描く
+Sub PaintSummaryMarker(dc As HDC, b As Long, oy As Long)
+    Dim n As Long, marker As String, sz As SIZE
+    n = LayBoxNode[b]
+    marker = "▶"
+    If DomHasAttr(DomParent[n], "open") Then marker = "▼"
+    PaintFirstLine(b, n)
+    SelectObject(dc, FontGet((StyFontSize[n] * 3) \ 4, 0, 0))
+    SetTextColor(dc, ToColorRef(StyColor[n]))
+    GetTextExtentPoint32(dc, StrPtr(marker), Len(marker), sz)
+    TextOut(dc, LayBoxX[b] + StyBorderL(n) + PAGE_PAD + 2, g_firstY + oy + (g_firstH - sz.cy) \ 2, StrPtr(marker), Len(marker))
+End Sub
