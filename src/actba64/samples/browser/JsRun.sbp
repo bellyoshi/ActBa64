@@ -49,6 +49,7 @@ Const JO_HOST = 9        ' Aux=JH_*（document・console・Math など）Off=要
 Const JO_I32 = 10        ' Int32Array: Aux=ArrayBuffer Off=はじめ（バイト） Len=要素の数
 Const JO_F64 = 11        ' Float64Array: 同じ
 Const JO_F32 = 12        ' Float32Array: 同じ
+Const JO_WMODULE = 13    ' WebAssembly.Module: Aux=番号（Wasm.sbp）
 
 ' ブラウザーなどのもの（JO_HOST の Aux）
 Const JH_DOCUMENT = 1
@@ -60,6 +61,8 @@ Const JH_URL = 6
 Const JH_JSON = 7
 Const JH_WINDOW = 8
 Const JH_DATE = 9
+Const JH_WASM = 10       ' WebAssembly
+Const JH_TEXTENC = 11    ' new TextEncoder()
 
 Const JS_POOL = 60000
 Const JS_SLOTS = 3000000
@@ -201,6 +204,7 @@ Dim g_jsStrCacheMap As *Long
 Dim g_jsStrCacheN As Long
 Dim g_jsStrCacheAscii As Long
 Dim g_jsStrCacheValid As Long
+Dim g_jsStrCachePtr As VoidPtr     ' g_jsStrCache の中身の場所（JsCharCodeOf が決める。0 ならわからない）
 
 ' 区切り（文・ループの条件など）ごとの印。抜けるとき、外から新しいものを指していなければ印まで巻き戻す
 '   g_fmHeap/Obj/Prop/Var/Sc[d]  入ったときの g_jsHeapTop・JsOCount・JsPCount・JsVarCount・JsScCount
@@ -270,7 +274,7 @@ Sub JsFramePop()
     If g_fmDirty[d] = 0 And g_jsAbort = 0 Then
         For o = g_fmObj[d] + 1 To JsOCount
             If (JsOKind[o] = JO_ABUF Or JsOKind[o] = JO_BLOB) And JsOPtr[o] <> 0 Then
-                If JsOPtr[o] <> JsDownloadPtr Then free(JsOPtr[o])
+                If JsOPtr[o] <> JsDownloadPtr Then JsFreeBuf(o)
                 JsOPtr[o] = 0
             End If
         Next o
@@ -658,10 +662,16 @@ Sub JsStrPrepare(s As String)
         If Len(s) = Len(g_jsStrCache) Then
             ' 文字列は代入でポインターを分け合うので、同じポインターなら同じ文字列（中身を比べない）
             If StrPtr(s) = StrPtr(g_jsStrCache) Then Exit Sub
-            If s = g_jsStrCache Then Exit Sub
+            If s = g_jsStrCache Then
+                ' 次からはポインターだけでわかるように、こちらを覚える
+                g_jsStrCache = s
+                g_jsStrCachePtr = 0
+                Exit Sub
+            End If
         End If
     End If
     g_jsStrCache = s
+    g_jsStrCachePtr = 0
     g_jsStrCacheValid = 1
     p = StrPtr(s)
     n = Len(s)
@@ -739,6 +749,29 @@ Function JsCharCode(s As String, i As Long) As Long
         JsCharCode = ((c And &H0F) << 12) Or ((p[o + 1] And &H3F) << 6) Or (p[o + 2] And &H3F)
     Else
         JsCharCode = ((c And &H07) << 18) Or ((p[o + 1] And &H3F) << 12) Or ((p[o + 2] And &H3F) << 6) Or (p[o + 3] And &H3F)
+    End If
+End Function
+
+' スロット sl の文字列の、文字の番号 i のコード。範囲の外なら -1
+'   同じ文字列を順に読むループのため、String を引数で渡さず、覚え書きを直に見る
+Function JsCharCodeOf(sl As Long, i As Long) As Long
+    Dim p As *Byte, c As Long, o As Long
+    p = StrPtr(JsSS[sl])
+    If g_jsStrCacheValid = 0 Or p <> g_jsStrCachePtr Then
+        JsStrPrepare(JsSS[sl])
+        g_jsStrCachePtr = StrPtr(JsSS[sl])
+    End If
+    JsCharCodeOf = -1
+    If i < 0 Or i >= g_jsStrCacheN Then Exit Function
+    o = i
+    If g_jsStrCacheAscii = 0 Then o = g_jsStrCacheMap[i]
+    c = p[o]
+    If c < &H80 Then
+        JsCharCodeOf = c
+    ElseIf c < &HE0 Then
+        JsCharCodeOf = ((c And &H1F) << 6) Or (p[o + 1] And &H3F)
+    Else
+        JsCharCodeOf = JsCharCode(JsSS[sl], i)
     End If
 End Function
 
@@ -1209,6 +1242,48 @@ Function JsFindOwnProp(o As Long, name As String) As Long
         p = JsPNext[p]
     Wend
 End Function
+
+' 自分のプロパティを消す
+Sub JsDeleteProp(o As Long, name As String)
+    Dim p As Long, q As Long
+    p = JsFindOwnProp(o, name)
+    If p = 0 Then Exit Sub
+    If JsOProps[o] = p Then
+        JsOProps[o] = JsPNext[p]
+        Exit Sub
+    End If
+    q = JsOProps[o]
+    While JsPNext[q] <> p
+        q = JsPNext[q]
+    Wend
+    JsPNext[q] = JsPNext[p]
+End Sub
+
+' delete 式。n は消すもの（a.b か a[b]）。配列の要素は undefined にするだけ
+Sub JsEvalDelete(n As Long)
+    Dim a As Long, name As String, i As Long
+    If JsNKind[n] <> JN_MEMBER And JsNKind[n] <> JN_INDEX Then
+        JsEval(n)
+        Exit Sub
+    End If
+    a = JsEval(JsNA[n])
+    If JsStop() Then Exit Sub
+    If JsNKind[n] = JN_MEMBER Then
+        name = JsStrTab[JsNText[n]]
+    Else
+        name = JsToString(JsEval(JsNB[n]))
+        If JsStop() Then Exit Sub
+    End If
+    If JsSK[a] <> JV_OBJ Then Exit Sub
+    If JsOKind[JsSR[a]] = JO_ARRAY Then
+        i = JsIndexOfName(name)
+        If i >= 0 Then
+            If i < JsOLen[JsSR[a]] Then JsCopy(JsOBase[JsSR[a]] + i, JsNewVal())
+            Exit Sub
+        End If
+    End If
+    JsDeleteProp(JsSR[a], name)
+End Sub
 
 ' プロパティを探す（プロトタイプもたどる）。見つかったらそのスロット、なければ 0
 Function JsFindPropSlot(o As Long, name As String) As Long
@@ -1814,6 +1889,9 @@ Function JsGlobalBuiltin(name As String) As Long
     Case "Float32Array": JsGlobalBuiltin = JsMakeNative(JF_FLOAT32ARRAY, 0)
     Case "ArrayBuffer": JsGlobalBuiltin = JsMakeNative(JF_ARRAYBUFFER, 0)
     Case "DataView": JsGlobalBuiltin = JsMakeNative(JF_DATAVIEW, 0)
+    Case "WebAssembly": JsGlobalBuiltin = JsMakeHost(JH_WASM, 0)
+    Case "TextEncoder": JsGlobalBuiltin = JsMakeNative(JF_TEXTENC, 0)
+    Case "atob": JsGlobalBuiltin = JsMakeNative(JF_ATOB, 0)
     Case "Blob": JsGlobalBuiltin = JsMakeNative(JF_BLOB, 0)
     Case "RegExp": JsGlobalBuiltin = JsMakeNative(JF_REGEXP, 0)
     Case "NaN": JsGlobalBuiltin = JsMakeNum(g_jsNaN)
@@ -2195,6 +2273,9 @@ Function JsGetNativeMember(obj As Long, name As String) As Long
         If name = "isInteger" Then JsGetNativeMember = JsMakeNative(JF_NUMBER_ISINTEGER, 0)
         If name = "isNaN" Then JsGetNativeMember = JsMakeNative(JF_IS_NAN, 0)
         If name = "MAX_SAFE_INTEGER" Then JsGetNativeMember = JsMakeNum(9007199254740991.0)
+    Case JF_W_MODULE
+        If name = "imports" Then JsGetNativeMember = JsMakeNative(JF_W_IMPORTS, 0)
+        If name = "exports" Then JsGetNativeMember = JsMakeNative(JF_W_EXPORTS, 0)
     Case JF_STRING
         If name = "fromCharCode" Then JsGetNativeMember = JsMakeNative(JF_STRING_FROMCHARCODE, 0)
     End Select
@@ -2316,6 +2397,12 @@ Function JsGetHostMember(o As Long, name As String) As Long
         Else
             JsGetHostMember = JsNewVal()
         End If
+    Case JH_WASM
+        JsGetHostMember = WasmHostMember(name)
+        If JsGetHostMember = 0 Then JsGetHostMember = JsNewVal()
+    Case JH_TEXTENC
+        JsGetHostMember = JsNewVal()
+        If name = "encode" Then JsGetHostMember = JsMakeNative(JF_ENCODE, 0)
     Case JH_JSON
         If name = "stringify" Then
             JsGetHostMember = JsMakeNative(JF_JSON_STRINGIFY, 0)
@@ -2508,6 +2595,12 @@ End Sub
 
 ' --- 演算 ---
 
+' x % y（商が 2^53 を越えても正しいように、C の fmod を使う）
+Declare Function JsFmod CDecl Lib "msvcrt.dll" Alias "fmod" (x As Double, y As Double) As Double
+Function JsMod(x As Double, y As Double) As Double
+    JsMod = JsFmod(x, y)
+End Function
+
 Function JsBinary(op As String, a As Long, b As Long) As Long
     Dim x As Double, y As Double, ia As Long, bx As Int64, by As Int64, sa As String, sb As String
     Select Case op
@@ -2648,7 +2741,7 @@ Function JsBinary(op As String, a As Long, b As Long) As Long
         ElseIf JsIsFinite(y) = 0 Then
             JsBinary = JsMakeNum(x)
         Else
-            JsBinary = JsMakeNum(x - Fix(x / y) * y)
+            JsBinary = JsMakeNum(JsMod(x, y))
         End If
     Case "**"
         JsBinary = JsMakeNum(x ^ y)
@@ -2930,6 +3023,11 @@ Function JsEval(n As Long) As Long
                 End If
                 Exit Function
             End If
+        End If
+        If op = "delete" Then
+            JsEvalDelete(JsNA[n])
+            JsEval = JsMakeBool(1)
+            Exit Function
         End If
         a = JsEval(JsNA[n])
         Select Case op
@@ -3250,7 +3348,7 @@ Sub JsConstruct(ctor As Long, thisObj As Long, args As Long)
 End Sub
 
 Function JsEvalNew(n As Long) As Long
-    Dim callee As Long, args As Long, o As Long, sl As Long, proto As Long
+    Dim callee As Long, args As Long
     callee = JsEval(JsNA[n])
     If JsStop() Then
         JsEvalNew = JsNewVal()
@@ -3261,13 +3359,19 @@ Function JsEvalNew(n As Long) As Long
         JsEvalNew = JsNewVal()
         Exit Function
     End If
+    JsEvalNew = JsNewWith(callee, args, n)
+End Function
+
+' callee と引数の配列 args から new する。n は new の式のノード（誤りの文に使う）
+Function JsNewWith(callee As Long, args As Long, n As Long) As Long
+    Dim o As Long, sl As Long, proto As Long
     If JsSK[callee] = JV_NATIVE Then
-        JsEvalNew = JsCallNative(callee, args, 1)
+        JsNewWith = JsCallNative(callee, args, 1)
         Exit Function
     End If
     If JsIsCallable(callee) = 0 Then
         JsThrowError(JsTreeText(JsNA[n]) + " は new できません")
-        JsEvalNew = JsNewVal()
+        JsNewWith = JsNewVal()
         Exit Function
     End If
     proto = g_jsObjectProto
@@ -3277,7 +3381,7 @@ Function JsEvalNew(n As Long) As Long
     End If
     o = JsNewObject(proto)
     JsConstruct(JsSR[callee], o, args)
-    JsEvalNew = JsMakeObjVal(o)
+    JsNewWith = JsMakeObjVal(o)
 End Function
 
 ' --- 組み込みの関数 ---
@@ -3303,7 +3407,7 @@ Function JsArgIndex(args As Long, i As Long, n As Long, dflt As Long) As Long
     End If
     x = JsArgNum(args, i)
     If JsIsNaN(x) Then x = 0
-    If x < 0 Then x = n + Fix(x)
+    If x < 0 Then x = n + JsTrunc(x)
     If x < 0 Then x = 0
     If x > n Then x = n
     JsArgIndex = Fix(x)
@@ -3419,7 +3523,7 @@ Function JsCallNative(fv As Long, args As Long, isNew As Long) As Long
     Case JF_ROUND
         JsCallNative = JsMakeNum(JsFloor(JsArgNum(args, 1) + 0.5))
     Case JF_TRUNC
-        JsCallNative = JsMakeNum(Fix(JsArgNum(args, 1)))
+        JsCallNative = JsMakeNum(JsTrunc(JsArgNum(args, 1)))
     Case JF_ABS
         x = JsArgNum(args, 1)
         If x < 0 Then x = -x
@@ -3681,6 +3785,8 @@ Function JsCallNative(fv As Long, args As Long, isNew As Long) As Long
             JsCallNative = JsCallStringNative(id, JsSS[thisVal], args)
         ElseIf id >= 130 And id < 160 Then
             JsCallNative = JsCallArrayNative(id, thisVal, args)
+        ElseIf id >= 200 Then
+            JsCallNative = WasmCallNative(id, thisVal, args)
         Else
             JsThrowError("この関数はまだ使えません")
         End If
@@ -5191,11 +5297,12 @@ Sub JsReset()
     g_jsNaN = JsMakeNaNValue()
     ' 前のページの ArrayBuffer と Blob のメモリーを返す
     For o = 1 To JsOCount
-        If (JsOKind[o] = JO_ABUF Or JsOKind[o] = JO_BLOB) And JsOPtr[o] <> 0 Then free(JsOPtr[o])
+        If (JsOKind[o] = JO_ABUF Or JsOKind[o] = JO_BLOB) And JsOPtr[o] <> 0 Then JsFreeBuf(o)
         JsOPtr[o] = 0
     Next o
     g_jsTop = 0
     g_jsHeapTop = JS_POOL
+    WasmReset()
     JsOCount = 0
     JsPCount = 0
     JsVarCount = 0
@@ -5233,6 +5340,7 @@ Sub JsReset()
     g_fmCallBase = 0
     g_jsFreedFrames = 0
     g_jsStrCacheValid = 0
+    g_jsStrCachePtr = 0
     g_jsRandSeed = GetTickCount() And &H7FFFFFFF
 End Sub
 
@@ -5407,3 +5515,4 @@ Function JsTimersPending() As Long
 End Function
 
 #include "JsVm.sbp"
+#include "Wasm.sbp"

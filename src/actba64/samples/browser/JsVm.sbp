@@ -95,6 +95,7 @@ Const VO_THROW = 53    ' B を投げる
 Const VO_JNN = 54      ' B が null / undefined でなければ pc ← A
 Const VO_MOVC = 55     ' A ← B（箱ならスロットを写す）
 Const VO_MATH = 56     ' A ← Math の関数 D (B)
+Const VO_NEW = 60      ' A ← new B(C から D 個)。E = new の式のノード
 
 Const VM_MATH_FLOOR = 1
 Const VM_MATH_TRUNC = 2
@@ -172,6 +173,7 @@ Dim g_vcLpKind[VM_LOOPS] As Long    ' 1 = ループ、2 = switch
 Dim g_vcLpBrk[VM_LOOPS] As Long     ' break の飛び先を待つ命令のつながり
 Dim g_vcLpCont[VM_LOOPS] As Long    ' continue の
 Dim g_vcLpN As Long
+Dim g_vcScope As Long           ' 0 でなければ、外の名前を探すスコープ（JsVmBind）
 
 ' ---------------------------------------------------------------
 ' 用意と片づけ
@@ -442,21 +444,55 @@ Function VmReady(fn As Long) As Long
     End If
 End Function
 
+' 閉包の関数オブジェクト fo を、このオブジェクトだけのバイトコードにする（外の変数の場所を、今のスコープで決める）
+'   wasm が取りこんだ関数のように、同じものを何度も呼ぶとき用。fo とそのスコープは捨てられないこと
+Sub JsVmBind(fo As Long)
+    Dim fn As Long, rec As Long, save As Long
+    If g_vmOff Or JsOScope[fo] = 1 Or JsOAux[fo] <> 0 Or (JsOFlags[fo] And 1) Then Exit Sub
+    VmInit()
+    If g_vmGen <> g_jsParseGen Then
+        If g_vmCsN <> 0 Then Exit Sub
+        VmReset()
+    End If
+    If g_vmRecN >= VM_FNREC - 1 Then Exit Sub
+    fn = JsOFn[fo]
+    g_vmRecN = g_vmRecN + 1
+    rec = g_vmRecN
+    save = JsNC[fn]
+    JsNC[fn] = rec
+    g_vcScope = JsOScope[fo]
+    g_vmFnState[rec] = VF_NO
+    If VmCompileFn(fn) Then
+        g_vmFnState[rec] = VF_OK
+        JsOAux[fo] = rec
+        JsOLen[fo] = g_jsParseGen
+    End If
+    g_vcScope = 0
+    JsNC[fn] = save
+End Sub
+
 Function JsVmCall(fo As Long, args As Long, result As Long) As Long
-    Dim fn As Long
+    Dim fn As Long, rec As Long
     JsVmCall = 0
     If g_vmOff Then Exit Function
-    If JsOScope[fo] <> 1 Then Exit Function
+    If JsOScope[fo] <> 1 And JsOAux[fo] = 0 Then Exit Function
     VmInit()
     If g_vmGen <> g_jsParseGen Then
         If g_vmCsN <> 0 Then Exit Function
         VmReset()
     End If
     fn = JsOFn[fo]
-    If VmReady(fn) = 0 Then Exit Function
+    If JsOAux[fo] Then
+        ' JsVmBind で作ったもの: このオブジェクトだけのバイトコード
+        If JsOLen[fo] <> g_jsParseGen Then Exit Function
+        rec = JsOAux[fo]
+    Else
+        If VmReady(fn) = 0 Then Exit Function
+        rec = JsNC[fn]
+    End If
     JsVmCall = 1
     g_jsCallDepth = g_jsCallDepth + 1
-    VmRun(fn, args, result)
+    VmRun(rec, args, result)
     g_jsCallDepth = g_jsCallDepth - 1
 End Function
 
@@ -545,7 +581,8 @@ Function VmI32Hi(x As Double) As Long
     VmI32Hi = JsToInt32(x)
 End Function
 
-Sub VmRun(fn0 As Long, args As Long, result As Long)
+' rec = 関数の記録の番号（g_vmFn* の添字）
+Sub VmRun(rec As Long, args As Long, result As Long)
     Dim pc As Long, op As Long, a As Long, b As Long, c As Long, d As Long, i As Long, n As Long
     Dim base As Long, frame As Long, nloc As Long, lsl As Long, ftop As Long
     Dim tb As Long, tc As Long, tr As Long, xb As Double, xc As Double, xr As Double
@@ -567,9 +604,8 @@ Sub VmRun(fn0 As Long, args As Long, result As Long)
     g_vmCalls = g_vmCalls + 1
 
 
-    fn = fn0
-    nloc = g_vmFnNLoc[JsNC[fn]]
-    frame = g_vmFnFrame[JsNC[fn]]
+    nloc = g_vmFnNLoc[rec]
+    frame = g_vmFnFrame[rec]
     base = g_vmRegTop
     lsl = g_vmSlotTop - nloc
     If base + frame >= VM_REGS Or lsl <= JS_SLOTS - VM_SLOTS Then
@@ -585,14 +621,14 @@ Sub VmRun(fn0 As Long, args As Long, result As Long)
     For i = 0 To nloc - 1
         g_vmT[base + i] = VT_UNDEF
     Next i
-    n = g_vmFnNPar[JsNC[fn]]
+    n = g_vmFnNPar[rec]
     If n > JsOLen[args] Then n = JsOLen[args]
     For i = 0 To n - 1
         VmPut(i, JsOBase[args] + i)
     Next i
     ftop = g_jsTop
     csEntry = g_vmCsN
-    pc = g_vmFnPc[JsNC[fn]]
+    pc = g_vmFnPc[rec]
     stopped = 0
 
     Do
@@ -1283,6 +1319,24 @@ Sub VmRun(fn0 As Long, args As Long, result As Long)
                     If g_vmE[pc] <> VM_NOREG Then thisv = VmBox(g_vmE[pc])
                 Else
                     thisv = VmBox(b)
+                    If d = 1 And JsSK[thisv] = JV_STR Then
+                        ' 文字列.charCodeAt(数) は、関数の値や引数の配列を作らずに済ませる
+                        xc = VmFetch(g_vmArg[c])
+                        If g_vmFT = VT_NUM Then
+                            If JsStrTab[JsNText[g_vmE[pc]]] = "charCodeAt" Then
+                                k = -1
+                                If xc >= 0 And 2147483647.0 >= xc Then
+                                    i = Fix(xc)
+                                    k = JsCharCodeOf(thisv, i)
+                                End If
+                                If k >= 0 And k < 65536 Then
+                                    VmSetTN(a, VT_NUM, k)
+                                    pc = pc + 1
+                                    Continue Do
+                                End If
+                            End If
+                        End If
+                    End If
                     depth = VmSlowBegin()
                     f = JsGetMember(thisv, JsStrTab[JsNText[g_vmE[pc]]])
                     f = VmSlowEnd(f, depth)
@@ -1643,13 +1697,13 @@ Sub VmRun(fn0 As Long, args As Long, result As Long)
                 If JsIsFinite(xb) Then
                     Select Case g_vmD[pc]
                     Case VM_MATH_FLOOR
-                        xb = Int(xb)
+                        xb = JsFloor(xb)         ' Int は 2^31 以上で正しくない
                     Case VM_MATH_CEIL
-                        xr = Int(xb)
+                        xr = JsFloor(xb)
                         If xb > xr Then xr = xr + 1
                         xb = xr
                     Case VM_MATH_TRUNC
-                        xb = Fix(xb)
+                        xb = JsTrunc(xb)
                     Case Else
                         If 0 > xb Then xb = 0 - xb
                     End Select
@@ -1669,8 +1723,14 @@ Sub VmRun(fn0 As Long, args As Long, result As Long)
                 VmPut(a, JsMakeStr(JsStrTab[JsNText[g_vmE[pc]]]))
             Case VO_GETM
                 thisv = VmBox(b)
-                ' 型付き配列・配列の length はここで
+                ' 型付き配列・配列・文字列の length はここで
                 v = 0
+                If JsSK[thisv] = JV_STR Then
+                    If JsStrTab[JsNText[g_vmE[pc]]] = "length" Then
+                        VmSetTN(a, VT_NUM, JsStrLen(JsSS[thisv]))
+                        v = 1
+                    End If
+                End If
                 If JsSK[thisv] = JV_OBJ Then
                     o = JsSR[thisv]
                     k = JsOKind[o]
@@ -1700,6 +1760,21 @@ Sub VmRun(fn0 As Long, args As Long, result As Long)
             Case VO_EVAL
                 depth = VmSlowBegin()
                 v = JsEval(g_vmE[pc])
+                v = VmSlowEnd(v, depth)
+                g_jsScope = 1
+                If JsStop() Then
+                    stopped = 1
+                    Exit Do
+                End If
+                VmPut(a, v)
+            Case VO_NEW
+                c = g_vmC[pc]
+                depth = VmSlowBegin()
+                argObj = JsNewArray(0)
+                For i = 0 To g_vmD[pc] - 1
+                    JsArrayPush(argObj, VmBox(g_vmArg[c + i]))
+                Next i
+                v = JsNewWith(VmBox(b), argObj, g_vmE[pc])
                 v = VmSlowEnd(v, depth)
                 g_jsScope = 1
                 If JsStop() Then
@@ -1866,7 +1941,16 @@ Function VmCell(nameNode As Long) As Long
     g_vmCellN = g_vmCellN + 1
     g_vmCellNode[g_vmCellN] = nameNode
     g_vmCellSlot[g_vmCellN] = 0
-    v = JsFindVarIn(1, JsStrTab[JsNText[nameNode]])
+    If g_vcScope Then
+        v = 0
+        i = g_vcScope
+        While v = 0 And i <> 0
+            v = JsFindVarIn(i, JsStrTab[JsNText[nameNode]])
+            i = JsScParent[i]
+        Wend
+    Else
+        v = JsFindVarIn(1, JsStrTab[JsNText[nameNode]])
+    End If
     If v <> 0 Then g_vmCellSlot[g_vmCellN] = JsVarSlot[v]
     VmCell = g_vmCellN
 End Function
@@ -2028,7 +2112,7 @@ End Function
 
 ' 式を JsEval に任せる（関数の変数を使わない式だけ）。だめなら関数をあきらめる
 Sub VmEvalOrFail(n As Long, dst As Long)
-    If VmTreeBad(n) Then
+    If g_vcScope <> 0 Or VmTreeBad(n) <> 0 Then
         g_vcFail = 1
         Exit Sub
     End If
@@ -2259,7 +2343,7 @@ Sub VmExprTo(n As Long, dst As Long)
             ra = VmProtect(ra, JsNB[n], 0)
             VmEmit(VO_LDX, dst, ra, VmExpr(JsNB[n]), 0)
         End If
-    Case JN_CALL
+    Case JN_CALL, JN_NEW
         VmCall(n, dst)
     Case Else
         VmEvalOrFail(n, dst)
@@ -2584,7 +2668,7 @@ Sub VmCall(n As Long, dst As Long)
     Wend
     If dst = VM_NOREG Then dst = VmTemp()
     ' Math.imul / floor / trunc / abs / ceil
-    If JsNKind[callee] = JN_MEMBER Then
+    If JsNKind[callee] = JN_MEMBER And JsNKind[n] = JN_CALL Then
         ob = JsNA[callee]
         If VmIsGlobalName(ob) Then
             If JsStrTab[JsNText[ob]] = "Math" And JsFindVarIn(1, "Math") = 0 Then
@@ -2609,7 +2693,10 @@ Sub VmCall(n As Long, dst As Long)
     End If
     thisReg = VM_NOREG
     mode = VO_CALL
-    If VmIsGlobalName(callee) Then
+    If JsNKind[n] = JN_NEW Then
+        mode = VO_NEW
+        rf = VmProtect(VmExpr(callee), first, 1)
+    ElseIf VmIsGlobalName(callee) Then
         mode = VO_CALLG
         cell = VmCell(callee)
     ElseIf JsNKind[callee] = JN_NAME Then
@@ -2649,6 +2736,8 @@ Sub VmCall(n As Long, dst As Long)
     Wend
     If mode = VO_CALLG Then
         VmEmit(VO_CALLG, dst, cell, ab, argc)
+    ElseIf mode = VO_NEW Then
+        VmEmitE(VO_NEW, dst, rf, ab, argc, n)
     ElseIf mode = VO_CALLM Then
         VmEmitE(VO_CALLM, dst, ro, ab, argc, callee)
     Else
