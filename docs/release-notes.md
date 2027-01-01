@@ -19,6 +19,8 @@ N88-BASIC（`-pN88`）と ActiveBasic 2.62（`-pAB2`）のソースで、`RESTOR
   - `p[i]` は指す先の要素、`v.a[i]` はメンバーの配列の要素のバイト数、`String` の変数の `z[i]` は 1 です。
   - `String` とポインターの配列の名前は、配列全体のバイト数です。メンバーの配列の名前だけ（`Len(v.a)`）は 0 です。
 - `New` したオブジェクトと、`malloc` / `calloc` / `realloc` した `Type` の中の `String` が、文字列の自動の回収で消えることがあったのを直しました。前は、一時の文字列をたくさん作ると、別の文字に化けるか落ちていました。AB4.24 と同じく、`Delete` / `free` するまで残ります（[string-gc.md](./string-gc.md) の 6.6）。オブジェクトが何十万個もあるプログラムでは、文字列を作り続ける所が少し遅くなります。
+- `ListView_GetItemText` と `LVM_GETITEMTEXT` / `LVM_GETITEM` / `LVM_GETCOLUMN` が、日本語を Shift_JIS のまま返していたのを直しました。UTF-8 で返すので、ソースの文字列とそのまま比べられます。受け皿の大きさ（`cchTextMax`）はバイト数で、入らなければ文字の境目で切ります。`-sjis` は今までどおりです。
+  - 日付の欄（`SysDateTimePick32`）へ `DTM_SETMCCOLOR` を送ると落ちることがあったのも直しました。リストビューの `LVM_SETITEM` と同じ番号なので、取り違えていました。
 
 ## v0.4.1（v0.4.0 からの変更点）
 

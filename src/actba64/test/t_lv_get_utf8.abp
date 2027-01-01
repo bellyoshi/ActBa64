@@ -1,0 +1,230 @@
+' Expect: 0
+' Target: actba64
+' リストビューの LVM_GETITEMTEXT / LVM_GETITEM / LVM_GETCOLUMN は UTF-8 で返す。受け皿に入らなければ文字の境目で切る。
+' pszText と cchTextMax は元のまま。pszText = 0、LPSTR_TEXTCALLBACK、番号が同じほかのコントロールのメッセージでも落ちない
+#console
+
+Dim g_hLv As HWND
+Dim g_ask As Long
+Dim buf[63] As Byte
+Dim it As LVITEM
+
+Sub OnNotify(p As *NMLVDISPINFO)
+    If p->hdr.hwndFrom <> g_hLv Or p->hdr.code <> -177 Then Exit Sub
+    If (p->item.mask And 1) = 0 Then Exit Sub
+    g_ask = g_ask + 1
+    MultiByteToWideChar(65001, 0, "呼び出し", -1, p->item.pszText As *Word, p->item.cchTextMax)
+End Sub
+
+Function ParentProc(hWnd As HWND, msg As DWord, wParam As WPARAM, lParam As LPARAM) As LRESULT
+    If msg = WM_NOTIFY Then OnNotify(lParam As *NMLVDISPINFO)
+    ParentProc = DefWindowProc(hWnd, msg, wParam, lParam)
+End Function
+
+Sub Ck(ok As Long, code As Long)
+    If ok <> 0 Then Exit Sub
+    Print "NG"; code; " ["; MakeStr(buf); "]"
+    ExitProcess(code)
+End Sub
+
+' 受け皿を "####…" にしておく
+Sub Fill()
+    FillMemory(buf, 63, &H23)
+    buf[63] = 0
+End Sub
+
+Sub Ask(mask As DWord, item As Long, subItem As Long, p As *Byte, size As Long)
+    Fill()
+    it.mask = mask
+    it.iItem = item
+    it.iSubItem = subItem
+    it.pszText = p
+    it.cchTextMax = size
+End Sub
+
+Sub PutSub(item As Long, s As *Byte)
+    it.mask = 1
+    it.iItem = item
+    it.iSubItem = 1
+    it.pszText = s
+    ListView_SetItem(g_hLv, it)
+End Sub
+
+Function Same(s As *Byte) As Long
+    Same = 0
+    If lstrcmp(buf, s) = 0 Then Same = 1
+End Function
+
+Sub AddColumn(col As Long, s As *Byte)
+    Dim lc As LVCOLUMN
+    lc.mask = 4 Or 2
+    lc.cx = 100
+    lc.pszText = s
+    ListView_InsertColumn(g_hLv, col, lc)
+End Sub
+
+Sub AddRow(item As Long, s As *Byte, sub1 As *Byte)
+    it.mask = 1
+    it.iItem = item
+    it.iSubItem = 0
+    it.pszText = s
+    ListView_InsertItem(g_hLv, it)
+    PutSub(item, sub1)
+End Sub
+
+Sub MakeList(hParent As HWND)
+    g_hLv = CreateWindowEx(0, "SysListView32", "", WS_CHILD Or LVS_REPORT, 0, 0, 300, 100, hParent, 1 As HMENU, GetModuleHandle(0), 0)
+    AddColumn(0, "名前")
+    AddColumn(1, "備考の列")
+    AddRow(0, "主の欄", "副の欄")
+    AddRow(1, "abc", (-1) As *Byte)
+End Sub
+
+Function MakeParent() As HWND
+    Dim wc As WNDCLASSEX
+    FillMemory(VarPtr(wc), Len(wc), 0)
+    wc.cbSize = Len(wc)
+    wc.hInstance = GetModuleHandle(0)
+    wc.lpfnWndProc = AddressOf(ParentProc)
+    wc.lpszClassName = "TLvGet"
+    RegisterClassEx(wc)
+    MakeParent = CreateWindowEx(0, "TLvGet", "", WS_OVERLAPPEDWINDOW, 0, 0, 300, 200, 0, 0, GetModuleHandle(0), 0)
+End Function
+
+Sub TestText()
+    Fill()
+    ListView_GetItemText(g_hLv, 0, 1, buf, 64)
+    Ck(Same("副の欄"), 1)
+    ListView_GetItemText(g_hLv, 0, 0, buf, 64)
+    Ck(Same("主の欄"), 2)
+    ListView_GetItemText(g_hLv, 1, 0, buf, 64)
+    Ck(Same("abc"), 3)
+End Sub
+
+Sub TestSurrogate()
+    ' CP932 に無い文字。戻り値は書いたバイト数
+    PutSub(0, "𠮷野")
+    Ask(0, 0, 1, buf, 64)
+    Ck(SendMessage(g_hLv, LVM_GETITEMTEXT, 0, VarPtr(it)) = 7, 4)
+    Ck(Same("𠮷野"), 5)
+    PutSub(0, "副の欄")
+End Sub
+
+' 9 バイトの文字列を size バイトの受け皿で読む。受け皿の外は書かない
+Sub CkSize(size As Long, want As *Byte, code As Long)
+    Fill()
+    ListView_GetItemText(g_hLv, 0, 1, buf, size)
+    Ck(Same(want) <> 0 And buf[size] = &H23, code)
+End Sub
+
+Sub TestSize()
+    CkSize(10, "副の欄", 10)
+    CkSize(9, "副の", 11)
+    CkSize(3, "", 12)
+    CkSize(1, "", 13)
+    Fill()
+    ListView_GetItemText(g_hLv, 0, 1, buf, 0)
+    Ck(buf[1] = &H23, 14)
+End Sub
+
+Sub TestItem()
+    Ask(1, 0, 1, buf, 64)
+    Ck(SendMessage(g_hLv, LVM_GETITEM, 0, VarPtr(it)) <> 0, 20)
+    Ck(Same("副の欄"), 21)
+    Ck(it.pszText = buf And it.cchTextMax = 64, 22)
+End Sub
+
+Sub TestItemNone()
+    ' 無い項目は失敗で、受け皿はそのまま
+    Ask(1, 99, 0, buf, 64)
+    Ck(SendMessage(g_hLv, LVM_GETITEM, 0, VarPtr(it)) = 0, 23)
+    Ck(buf[0] = &H23 And it.pszText = buf, 24)
+    ' 文字列を頼まないときは pszText を見ない
+    Ask(4, 0, 0, 1 As *Byte, 64)
+    Ck(SendMessage(g_hLv, LVM_GETITEM, 0, VarPtr(it)) <> 0, 25)
+End Sub
+
+Function GetColumn(ByRef lc As LVCOLUMN, p As *Byte) As Long
+    Fill()
+    lc.mask = 4 Or 2
+    lc.pszText = p
+    lc.cchTextMax = 64
+    GetColumn = SendMessage(g_hLv, LVM_GETCOLUMN, 1, VarPtr(lc)) As Long
+End Function
+
+Sub TestColumn()
+    Dim lc As LVCOLUMN
+    Ck(GetColumn(lc, buf) <> 0, 30)
+    Ck(Same("備考の列"), 31)
+    Ck(lc.pszText = buf And lc.cchTextMax = 64 And lc.cx = 100, 32)
+    GetColumn(lc, 0)
+    Ck(lc.pszText = 0, 33)
+End Sub
+
+Sub TestCallback()
+    ListView_GetItemText(g_hLv, 1, 1, buf, 64)
+    Ck(Same("呼び出し") <> 0 And g_ask = 1, 40)
+    Ask(1, 1, 1, buf, 64)
+    SendMessage(g_hLv, LVM_GETITEM, 0, VarPtr(it))
+    Ck(Same("呼び出し") <> 0 And it.pszText = buf, 41)
+End Sub
+
+Sub TestNoRecompute()
+    ' LVIF_NORECOMPUTE: 親に聞かず LPSTR_TEXTCALLBACK を返す
+    g_ask = 0
+    Ask(1 Or &H800, 1, 1, buf, 64)
+    SendMessage(g_hLv, LVM_GETITEM, 0, VarPtr(it))
+    Ck(it.pszText = (-1) As *Byte And g_ask = 0, 42)
+End Sub
+
+Sub TestNull()
+    ListView_GetItemText(g_hLv, 0, 1, 0, 64)
+    ListView_GetItemText(g_hLv, 1, 1, 0, 0)
+    Ask(1, 0, 1, 0, 64)
+    SendMessage(g_hLv, LVM_GETITEM, 0, VarPtr(it))
+    Ck(it.pszText = 0, 50)
+    Ask(1, 0, 1, (-1) As *Byte, 64)
+    SendMessage(g_hLv, LVM_GETITEM, 0, VarPtr(it))
+    SendMessage(g_hLv, LVM_GETITEM, 0, 0)
+End Sub
+
+' 月のカレンダーの MCM_GETSELRANGE は LVM_GETITEM と同じ番号
+Sub TestMonth(hParent As HWND)
+    Dim h As HWND
+    Dim st[1] As SYSTEMTIME
+    h = CreateWindowEx(0, "SysMonthCal32", "", WS_CHILD Or 2, 0, 0, 200, 200, hParent, 2 As HMENU, GetModuleHandle(0), 0)
+    FillMemory(VarPtr(st[0]), 32, 1)
+    Ck(SendMessage(h, &H1005, 0, VarPtr(st[0])) <> 0 And st[0].wYear > 2000 And st[1].wYear > 2000, 60)
+End Sub
+
+' 日付の欄の DTM_SETFORMAT / DTM_SETMCCOLOR は LVM_GETITEM / LVM_SETITEM と同じ番号
+Sub TestDate(hParent As HWND)
+    Dim h As HWND
+    h = CreateWindowEx(0, "SysDateTimePick32", "", WS_CHILD, 0, 0, 200, 30, hParent, 3 As HMENU, GetModuleHandle(0), 0)
+    Ck(SendMessage(h, &H1005, 0, "'y'yyyy") <> 0, 61)
+    GetWindowText(h, buf, 64)
+    Ck(buf[0] = &H79 And buf[1] = &H32, 62)
+    SendMessage(h, &H1006, 1, &H0000FF)
+    Ck(SendMessage(h, &H1007, 1, 0) = &H0000FF, 63)
+End Sub
+
+Dim ic As INITCOMMONCONTROLSEX
+Dim hParent As HWND
+ic.dwSize = Len(ic)
+ic.dwICC = 1 Or &H100
+InitCommonControlsEx(ic)
+hParent = MakeParent()
+MakeList(hParent)
+TestText()
+TestSurrogate()
+TestSize()
+TestItem()
+TestItemNone()
+TestColumn()
+TestCallback()
+TestNoRecompute()
+TestNull()
+TestMonth(hParent)
+TestDate(hParent)
+DestroyWindow(hParent)
+ExitProcess(0)
