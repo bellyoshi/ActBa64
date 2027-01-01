@@ -1,4 +1,4 @@
-// N88 プレイグラウンドのページ（index.html・page.js・data.js）を作る
+// N88 プレイグラウンドのページ（index.html・files.js・page.js・data.js）を作る
 //
 //   node build.mjs <actba64 -wasm の出力（コンパイラー自身）> [出力フォルダー]
 //   node build.mjs --serve <作ったフォルダー> [ポート]
@@ -27,5 +27,5 @@ else if (a[0]) {
   const out = a[1] || path.join(here, 'out');
   writeData(out, { worker: text(path.join(here, '..', 'playground', 'worker.js')), screen: text(path.join(here, 'screen.js')), run: text(path.join(here, 'run.js')),
     compiler: text(a[0]), files: compilerFiles(), samples: samples() });
-  for (const [f, to] of [['page.html', 'index.html'], ['page.js', 'page.js']]) fs.writeFileSync(path.join(out, to), text(path.join(here, f)));
+  for (const [f, to] of [['page.html', 'index.html'], ['../playground/files.js', 'files.js'], ['page.js', 'page.js']]) fs.writeFileSync(path.join(out, to), text(path.join(here, f)));
 } else { console.error('usage: node build.mjs <actba64.js> [outdir] | --serve <outdir> [port]'); process.exit(2); }

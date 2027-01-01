@@ -12,7 +12,7 @@ node playground-n88/build.mjs actba64.js playground-n88/out
 node playground-n88/build.mjs --serve playground-n88/out
 ```
 
-`out` に `index.html`・`page.js`・`data.js`（約 6 MB）ができます。
+`out` に `index.html`・`files.js`・`page.js`・`data.js`（約 6 MB）ができます。
 
 ## キー入力
 
@@ -24,6 +24,10 @@ node playground-n88/build.mjs --serve playground-n88/out
 
 - `index.html#2-graph` のように、サンプルの名前を付けるとそれを選んで開きます。
 - `index.html#code=` のあとへ `encodeURIComponent` したソースを付けると、そのソースが入った状態で開きます。`&mode=ab2` を足すと ActiveBasic 2.62 です。「実行」を押すまで動きません。
+
+## 手元のファイル
+
+「新規」で、空のプログラムから書き始めます。ソースの種類は今のままで、名前は N88-BASIC なら `new.bas`、ActiveBasic 2.62 なら `new.abp` です。「開く」（またはドラッグ）で 1 つ開き、「保存」（Ctrl + S）でダウンロードとして保存します。文字コードの扱いは[プレイグラウンド](../playground/README.md)と同じです（`../playground/files.js`）。開いたとき、行番号で始まれば N88-BASIC、`#console` などがあれば ActiveBasic 2.62 を選びます。
 
 ## しくみ
 
