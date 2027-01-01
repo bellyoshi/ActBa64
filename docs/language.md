@@ -332,7 +332,7 @@ TypeDef PADD = *Function(a As Long, b As Long) As Long
 ```
 
 メンバ参照: `x.field` / `p->field` / `a(i).field` / `a(i, j).field` / `p[i]`（組み合わせ可）。  
-メンバのポインタの配列の要素の指す先は `m.f[i][j]` で読み書きできる（`Layer[2] As DWordPtr` の `MapData.Layer[il][MapCell]`。要素は指す先の型の大きさ）。メンバの `DWordPtr` / `BytePtr` などのポインタの `TypeDef` は `*DWord` / `*Byte` と書いたときと同じで、`*HANDLE` などポインタ幅の型の指す先はポインタ幅。  
+メンバのポインタの配列の要素の指す先は `m.f[i][j]` で読み書きできる（`Layer[2] As DWordPtr` の `MapData.Layer[il][MapCell]`。要素は指す先の型の大きさ）。`pt[3] As *T` の要素の指す先の `Type` は `m.pt[i]->x`、`Class` は `m.pt[i]->M()`。`x[0] As T` は要素が 1 つの配列で、`m.x[0]` と書く。メンバの `DWordPtr` / `BytePtr` などのポインタの `TypeDef` は `*DWord` / `*Byte` と書いたときと同じで、`*HANDLE` などポインタ幅の型の指す先はポインタ幅。  
 `Type` とメンバの名前には、AB 4.24 と同じく `&` を書ける（`Type BITMAPINFO&HEADER`、`bi&Height As Long`。`0x` を `&H` に置き換えたヘッダーに出てくる）。`&` の前後の空白は名前に入らない。その名前は `Dim v As T&X`、`SizeOf(T&X)` などどこでも使える。  
 関数ポインタ型（`*Function` / `*Sub`）は [§5.2.1](#521-関数ポインタ型)。
 
@@ -674,7 +674,7 @@ AddressOf(手続き名)
 AddressOf(obj->Method)   ' obj のクラス（か継承元）のメソッド。obj.Method も可
 SizeOf(型名)
 SizeOf(*型名)            ' ポインタの幅（*Function も。64bit は 8、-actba32 は 4）
-Len(文字列 | UDT変数)     ' 文字列のバイト数 or 構造体サイズ
+Len(式)                  ' 文字列の長さ（バイト）。String 以外は変数・要素・式のバイト数
 Asc(s)
 Left$(s, n) / Right$(s, n) / Mid$(s, start[, len])
 Chr$(n) / Chr(n)
@@ -785,6 +785,8 @@ SetByte(p, n) / SetWord(p, n) / SetDWord(p, n) / SetSingle(p, sng) / SetDouble(p
 - `ChooseFont` / `FindText` / `PrintDlg` / `PageSetupDlg` は A 版のまま。ダイアログが呼び出し側の ANSI バッファへ書き戻す
 - 文字単位で数えるときは `#include <kstr.sbp>` と書き、`KLen(s)` / `KLeft$(s, n)` / `KRight$(s, n)` / `KMid$(s, start[, n])` / `KInStr(start, s, 探す文字列)` を使う（位置は 1 から）。既定の UTF-8 でも `-sjis` でも `KLen("日本語")` は 3。1 文字は Unicode の符号位置 1 つ。`-pAB2` では `#include` なしで使える
 - `Len(s)` はその長さを返す（`lstrlen` ではない）。`Chr$(0)` は長さ 1
+- `Len` は、ポインターの変数には大きさ（`*Byte` も。中の文字列の長さは `lstrlen(p)`）、`p[i]` には指す先の要素のバイト数、`String` の `z[i]` には 1、配列の名前には全体のバイト数を返す（AB 4.24 と同じ）
+- `Type` / `Class` のメンバーの `Len` は AB 4.24 と同じ。数・ポインター・入れ子の `Type` とその配列の要素（`Len(v.d[1])`）はバイト数、`String` は文字列の長さ、配列のメンバーの名前だけ（`Len(v.d)`）は 0
 - 末尾に WinAPI 用の NUL を付けるが、データ中の埋め込み NUL も有効
 - `StrPtr(s)` はデータ先頭（恒等）。`MakeStr(p)` は NUL 終端 `BytePtr` から長さ付き String を複製
 - 連結・`Left$` / `Mid$` 等は都度ヒープ確保
