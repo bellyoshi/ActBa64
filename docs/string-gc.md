@@ -25,7 +25,8 @@ C ランタイムや別 DLL は使わない。`HeapAlloc` / `HeapFree`（`kernel
 | `Function StrHeapAlloc(nbytes As Long) As VoidPtr` | HeapAlloc + `blocks[]` 登録。戻りは **ヘッダ先頭**（呼び出し側が +4） |
 | `Sub StrGcMarkPrecise(p As VoidPtr)` | precise マーク |
 | `Sub StrGcMarkCons(p As VoidPtr)` | conservative マーク（現行実装はタグ必須にしない） |
-| `Sub StrCollect()` | 回収する数に届いていれば（`StrGcDue`）、表を並べ → グローバル precise → `GcMarkUserBss` → `GcMarkStack` → sweep |
+| `Sub StrGcMarkHeap()` | `New` / `malloc` などの塊の中の conservative 走査（§6.6） |
+| `Sub StrCollect()` | 回収する数に届いていれば（`StrGcDue`）、表を並べ → グローバル precise → `GcMarkUserBss` → `GcMarkStack` → `StrGcMarkHeap` → sweep |
 
 コンパイラが注入する組込（AST 無し・`LowAddFunc`）:
 
@@ -106,11 +107,12 @@ ActiveBasic と同じレイアウト。
             グローバル precise ルート
             ユーザ BSS の conservative 走査
             スタックの conservative 走査
+            プロセスヒープの使用中の塊の conservative 走査
             未マーク塊を HeapFree、残りを前へ詰める（並びは崩さない）
             残した塊の marks[] を 0 に
 ```
 
-GC は **String ヒープだけ** を見る。`malloc` したバッファは対象外。UDT や `*Byte` もルートとしては登録しない。
+回収するのは **String の塊だけ**。`malloc` や `New` の塊は、回収はしないが、中にある String のポインタは印を付けるために調べる（§6.6）。UDT や `*Byte` は precise ルートとしては登録しない。
 
 ---
 
@@ -232,6 +234,18 @@ Collect フレーム内の RSP から、TEB の **StackBase**（x64: `gs:[8]`、
 - Collect 自身のフレームも含む（候補ポインタが一時的に積まれていれば拾える）。
 - 呼び出し元のフレームも、まだ return していなければ範囲に入る。
 
+### 6.6 Conservative: プロセスヒープ
+
+`StrGcMarkHeap` が `HeapWalk(GetProcessHeap())` で使用中の塊を全部たどり、中をポインタ幅刻みで見る。`New` したオブジェクト、`malloc` / `calloc` / `realloc` / `HeapAlloc` した `Type` の中の String はこれで残る（回帰: `t_gc_heap_str.abp`。以前は、大域とスタックから直に指されていない String が消えていた）。
+
+- 確保と解放の側は何も記録しない。遅くならず、別のスレッドで `malloc` しても困らない。たどる間は `HeapLock` する。
+- 塊がどこから指されているかは見ない。`Delete` / `free` するまで、中の String は生きているとみなす。
+- String の塊（頭が ヒープ印 + 長さ で、大きさが 長さ + 5）と、`blocks[]` / `marks[]` は飛ばす。
+- 値が `[lo, hi]` の外なら、関数を呼ばずに捨てる（`StrGcMarkRange`）。
+- 手間（String でない塊の数 × 2 + バイト数 / 128。Windows が起動のときから持つ塊のぶんの 4096 を引く）を `g_sgcWork` に覚え、次に回収する数の下限にする（§8）。大きなバッファがあるときに、回収のたびに全部読み直すのを抑える。
+- 見ないもの: `HeapCreate` した別のヒープ、`VirtualAlloc`、ポインタ幅にそろっていない場所（`Align(1)` の `Type`）の String。
+- `-linux` / `-mac` は `LxHeap.abp` の `Lx_HeapWalk`、`-js` / `-wasm` は `actba64_jsrt.js` の `HeapWalk` がたどる。
+
 ---
 
 ## 7. 掃き出しと marks クリア
@@ -258,6 +272,7 @@ CALL StrCollect                 ' Include（無ければ IR Collect）
 - 前回の回収で残った数の 2 倍（`g_sgcNext`）
 - `STRGC_MIN_COLLECT = 1024`
 - ユーザ BSS のバイト数の 1/32（大きな大域配列があると 1 回の走査が重いので、間を空ける）
+- 前回ヒープをたどった手間（`g_sgcWork`、§6.6）
 
 届いていなければ `StrCollect` は何もせず、`StrGcMarkPrecise`（ローカル precise ルート）も印を付けない。印を付けて回収しないと、その印が次の回収まで残るため。回収を飛ばすのは塊を長く持つだけで、安全側。以前は毎回回収していたので、生きた String が多いとループ 1 回ごとに表全体を走査し、全体で 2 乗の手間になっていた。
 
@@ -319,7 +334,7 @@ StrGcRegion / Globals / UserBssSize / InRange / GcMarkUserBss / GcMarkStack
    ループ先頭の Collect の直前に、結果が rax だけ、スタックにも precise スロットにも無い。
 
 2. **UDT の String メンバ**  
-   precise 未登録。その UDT がグローバルか、スタック上のワードとして conservative に見える必要がある。
+   precise 未登録。その UDT がグローバルか、スタックか、プロセスヒープの塊の中にあって、conservative に見える必要がある（§6.4〜6.6）。
 
 3. **ByRef String**  
    実体スロットは呼び出し元側。呼び出し先のフレームオフセットはルートにならない。
@@ -328,7 +343,7 @@ StrGcRegion / Globals / UserBssSize / InRange / GcMarkUserBss / GcMarkStack
    conservative はスキップ。precise ならマークする。確保とヘッダ書き込みの間にセーフポイントは挿入していない。
 
 5. **`malloc` と String の混同**  
-   `MakeStr` は複製する。元バッファは GC 対象外。`free` は手動。
+   `MakeStr` は複製する。元バッファは回収の対象外（中の String のポインタは見る）。`free` は手動。
 
 6. **4096 塊を超える確保（修正済）**  
    以前は表が 4096 個で満ち、超えた分はリークした。いまは表を倍にする。範囲 `[lo, hi]` の中のポインタは、Include の `StrGcMarkOne` では並べた表の二分探索で引く（IR のマークは今も線形探索）。
@@ -361,6 +376,7 @@ StrGcRegion / Globals / UserBssSize / InRange / GcMarkUserBss / GcMarkStack
 | `t_gc_trim_mid.abp` | `TrimCode$(Mid$(t, 10))` + `Chr$` 圧力でも `"ja"` が残る |
 | `t_gc_param.abp` | ByVal String 引数が callee 内ループ後も残る |
 | `t_gc_udt.abp` | UDT の String メンバ（precise 外）がグローバル/ローカルとも残る |
+| `t_gc_heap_str.abp` | `New` したオブジェクト、`malloc` / `calloc` / `realloc` した `Type`、1 MB を超える塊の中の String が残り、回収も効いている |
 | `t_gc_blocks.abp` | 3000 回 Cat 後も `StrGcGetCount` が回収を始める数（1024）ほどで止まり、掃き出しが効いている（`Skip32`: 32bit MAIN ループ Collect は未） |
 | `t_gc_concat.abp` | `+` の連結だけの `For` / `While` / `Do` でも、塊の数が回収を始める数（1024）ほどで止まり、配列の要素や Type のメンバの String が残る（`Skip32`） |
 | `t_strgc_bigarr.abp` | 5000 要素の大域 String 配列を MAIN のループで 3 周埋めても止まらず、値が残り、表も膨らまない（`Skip32`） |
