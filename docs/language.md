@@ -331,6 +331,8 @@ TypeDef PBYTE = *Byte
 TypeDef PADD = *Function(a As Long, b As Long) As Long
 ```
 
+`TypeDef B = A` の `A` が `Type` / `Class` なら、`B` は `A` と同じ型（メンバ・メソッド・`SizeOf`・`*B`・`New B`・`Inherits B`）。`A` は後ろで定義してもよい。
+
 メンバ参照: `x.field` / `p->field` / `a(i).field` / `a(i, j).field` / `p[i]`（組み合わせ可）。  
 メンバのポインタの配列の要素の指す先は `m.f[i][j]` で読み書きできる（`Layer[2] As DWordPtr` の `MapData.Layer[il][MapCell]`。要素は指す先の型の大きさ）。`pt[3] As *T` の要素の指す先の `Type` は `m.pt[i]->x`、`Class` は `m.pt[i]->M()`。`x[0] As T` は要素が 1 つの配列で、`m.x[0]` と書く。メンバの `DWordPtr` / `BytePtr` などのポインタの `TypeDef` は `*DWord` / `*Byte` と書いたときと同じで、`*HANDLE` などポインタ幅の型の指す先はポインタ幅。  
 `Type` とメンバの名前には、AB 4.24 と同じく `&` を書ける（`Type BITMAPINFO&HEADER`、`bi&Height As Long`。`0x` を `&H` に置き換えたヘッダーに出てくる）。`&` の前後の空白は名前に入らない。その名前は `Dim v As T&X`、`SizeOf(T&X)` などどこでも使える。  
