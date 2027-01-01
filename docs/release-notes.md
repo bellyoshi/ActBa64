@@ -19,6 +19,7 @@ N88-BASIC（`-pN88`）と ActiveBasic 2.62（`-pAB2`）のソースで、`RESTOR
   - `p[i]` は指す先の要素、`v.a[i]` はメンバーの配列の要素のバイト数、`String` の変数の `z[i]` は 1 です。
   - `String` とポインターの配列の名前は、配列全体のバイト数です。メンバーの配列の名前だけ（`Len(v.a)`）は 0 です。
 - `New` したオブジェクトと、`malloc` / `calloc` / `realloc` した `Type` の中の `String` が、文字列の自動の回収で消えることがあったのを直しました。前は、一時の文字列をたくさん作ると、別の文字に化けるか落ちていました。AB4.24 と同じく、`Delete` / `free` するまで残ります（[string-gc.md](./string-gc.md) の 6.6）。オブジェクトが何十万個もあるプログラムでは、文字列を作り続ける所が少し遅くなります。
+- `TypeDef` で付けた `Type` / `Class` の別名（`TypeDef B = A`、別名の別名も）が、元の型と同じに使えるようになりました。前は大きさしか引き継がず、`Dim t As TV_INSERTSTRUCT` の `t.hParent` が `no member 'hParent'` のエラーになっていました。変数・配列・`ByRef` の仮引数・`*B` の `->`・メンバーの型・`New B`・`Inherits B` のどれでも使え、`TypeDef` を元の `Type` より前に書くこともできます。`TypeDef F = *Function(...)` の別名（`TypeDef G = F`）の変数も `g(...)` と呼べます。
 
 ## v0.4.1（v0.4.0 からの変更点）
 
