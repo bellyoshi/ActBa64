@@ -263,6 +263,12 @@ CALL StrCollect                 ' Include（無ければ IR Collect）
 
 **MAIN ループは例外:** セーフポイントは本体 lower **前**に出すため、その時点ではまだ武装していないことがある。`LowMaybeLoopStrCollect` が AST 上で確保（Cat / Mid$ 等）を見つけたら、先に武装してから Collect を出す（出さないとループ内の一時 String が `blocks[]` 上限まで溜まる）。
 
+AST 上の見分け方（`LowAstNeedsStrGcHit`）: 文字列の `+` は構文解析の後も `BOP_ADD` のままで、`BOP_CAT` になるのは `&` だけなので、`BOP_ADD` は項の型（`LowIsStringExpr`）を見て連結かどうかを決める。以前は `BOP_CAT` だけを見ていたので、`a = b + "ABC"` だけのループでは回収されず、メモリーが増え続けた（回帰: `t_gc_concat.abp`）。数の足し算だけのループには、今までどおり何も足さない。
+
+回収されない形も残っている: 関数の呼び出しだけで String を作るループ（上の理由で呼び出しは見ない）と、`Goto` で回るだけのプログラム（ループの節が無い）。`Print` などの文を通れば、そこで回収される。通らないときは `StrCollect()` を自分で呼ぶ。
+
+**`New` したオブジェクトの `String` は根にならない（未修正）:** ヒープは走査しないので、`New` したオブジェクトのフィールドだけが指す String は、回収が走ると解放される。`&` や `Str$` のあるループ、`Print` の後と同じく、`+` のあるループでも起きる。大域の変数にも同じ String を入れておけば残る。
+
 挿入箇所:
 
 | 地点 | 理由 |
@@ -356,6 +362,7 @@ StrGcRegion / Globals / UserBssSize / InRange / GcMarkUserBss / GcMarkStack
 | `t_gc_param.abp` | ByVal String 引数が callee 内ループ後も残る |
 | `t_gc_udt.abp` | UDT の String メンバ（precise 外）がグローバル/ローカルとも残る |
 | `t_gc_blocks.abp` | 3000 回 Cat 後も `StrGcGetCount` が回収を始める数（1024）ほどで止まり、掃き出しが効いている（`Skip32`: 32bit MAIN ループ Collect は未） |
+| `t_gc_concat.abp` | `+` の連結だけの `For` / `While` / `Do` でも、塊の数が回収を始める数（1024）ほどで止まり、配列の要素や Type のメンバの String が残る（`Skip32`） |
 | `t_strgc_bigarr.abp` | 5000 要素の大域 String 配列を MAIN のループで 3 周埋めても止まらず、値が残り、表も膨らまない（`Skip32`） |
 | `t_gc_str_hdr.abp` | `Str$` の塊がヒープのゴミの上に取られても、あとの String の印を横取りしない |
 | `t_str_ret.abp` | String 戻りが、先行する Cat で有効になった Collect に潰されない |
