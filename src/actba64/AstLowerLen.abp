@@ -1,6 +1,7 @@
 ' AstLowerLen - Len の引数が文字列でないときのバイト数（ActiveBasic と同じ）
 ' 数値のスカラー変数は型のバイト数、数値の配列は配列全体、数値リテラルと数値の式は式の型のバイト数。
-' Byte 配列も配列のバイト数（AB 4.24 と同じ）。String / BytePtr / 関数呼び出しは文字列の長さ。
+' ポインタの変数はポインタの大きさ、p[i] は指す先の要素、String の変数の z[i] は 1 バイト、String やポインタの配列は全体。
+' どれも AB 4.24 と同じ。文字列の長さを数えるのは String の変数・要素・式と関数呼び出し（*Byte の中の文字列は lstrlen）。
 ' AB 4.20: Dim len(2) As Long : Len(len(0)) = 4、Len(len) = 12
 
 ' ローカル変数のバイト数（ctx の記号表と同じ添字）。LowAddSym が記録する
@@ -64,30 +65,58 @@ Function LowLenNumArr(ty As Long) As Long
     If ty = TY_LONG_ARR Or ty = TY_WORD_ARR Or ty = TY_INT16_ARR Or ty = TY_DOUBLE_ARR Or ty = TY_SINGLE_ARR Or ty = TY_UDT_ARR Then LowLenNumArr = 1
     ' Dim buf[16] As Byte の Len(buf) も配列のバイト数（17）。AB 4.24 と同じ。中の文字列の長さではない
     ' （FT-GBADumper の For i = 0 To Len(title)）。文字列の長さは lstrlen(buf)
-    If ty = TY_BYTE_ARR Then LowLenNumArr = 1
+    If ty = TY_BYTE_ARR Or ty = TY_STRING_ARR Or ty = TY_PTR_BYTE_ARR Then LowLenNumArr = 1
     If LowIsWideArr(ty) <> 0 Then LowLenNumArr = 1
 End Function
 
 Function LowLenNumScalar(ty As Long) As Long
     LowLenNumScalar = 0
     If ty = TY_LONG Or ty = TY_DOUBLE Or ty = TY_SINGLE Or ty = TY_BYTE Then LowLenNumScalar = 1
+    If ty = TY_PTR_BYTE Or ty = TY_PTR_LONG Or ty = TY_PTR_UDT Or ty = TY_PTR_FUNC Then LowLenNumScalar = 1
 End Function
 
 ' 数のスカラーのバイト数。Integer / Word は 2、Byte の仮引数は 1、Int64 / QWord は 8（枠の大きさではなく宣言の大きさ）
 Function LowLenScalarSize(ty As Long, ti As Long) As Long
     LowLenScalarSize = LowTyNbytes(ty)
+    If ty = TY_PTR_FUNC Then LowLenScalarSize = TyPtrSize()
     If ty <> TY_LONG Then Exit Function
     If ti = LOW_PTI_S16 Or ti = LOW_PTI_I16 Then LowLenScalarSize = 2
     If ti = LOW_PTI_I8 Then LowLenScalarSize = 1
     If LowTiWide(ti) <> 0 Then LowLenScalarSize = 8
-    If ti = LOW_PTI_VOID Then LowLenScalarSize = -1
-    If ti = LOW_PTI_PW Or ti = LOW_PTI_PWU Or ti = LOW_PTI_PWH Then LowLenScalarSize = TyPtrSize()
+    If LowTiPtrW(ti) <> 0 Then LowLenScalarSize = TyPtrSize()
 End Function
 
-' 数のメンバ t.n のバイト数。String・ポインタ・配列のメンバは文字列の長さ（-1）
+' メンバ t.m のバイト数（数・ポインタ・入れ子の Type）。String は文字列の長さ（-1）。
+' 配列のメンバの名前だけなら 0（AB 4.24 と同じ。配列の変数と違い、全体のバイト数にならない）
 Function LowLenMemberSize(ctx As *LowerCtx, idx As Long) As Long
+    Dim off As Long, sz As Long, cnt As Long, ft As Long
     LowLenMemberSize = -1
-    If LowMemberIsNum(ctx, idx) <> 0 Then LowLenMemberSize = LowMemberFieldSize(ctx, idx)
+    If Not LowResolveMemberField(ctx, idx, off, sz, cnt, ft) Then Exit Function
+    LowLenMemberSize = 0
+    If cnt <> 1 Then Exit Function
+    LowLenMemberSize = sz
+    If ft = FIELDTY_STRING Then LowLenMemberSize = -1
+End Function
+
+' t.m[i] のバイト数。String の配列の要素は文字列の長さ（-1）、String のメンバの添字は 1 バイト
+Function LowLenMemElemSize(ctx As *LowerCtx, mem As Long) As Long
+    Dim off As Long, sz As Long, cnt As Long, ft As Long
+    LowLenMemElemSize = -1
+    If Not LowResolveMemberField(ctx, mem, off, sz, cnt, ft) Then Exit Function
+    If cnt <> 1 And ft = FIELDTY_STRING Then Exit Function
+    LowLenMemElemSize = sz
+    If cnt <> 1 Then Exit Function
+    LowLenMemElemSize = LowPtrFieldElemSize(ft)
+    If LowFieldPtrUdtTi(ctx, mem) >= 0 Then LowLenMemElemSize = TySizeOfIdx(AccCtxTypes(ctx), LowFieldPtrUdtTi(ctx, mem))
+End Function
+
+' t.m[i] と、ポインタの配列の t.m[i][j]・a[i][j] のバイト数。その形でなければ -1
+Function LowLenMemIdxSize(ctx As *LowerCtx, idx As Long, base As Long) As Long
+    LowLenMemIdxSize = -1
+    If LowNodeKind(ctx, base) = AST_MEMBER Then LowLenMemIdxSize = LowLenMemElemSize(ctx, base)
+    If LowNodeKind(ctx, base) <> AST_INDEX Then Exit Function
+    If LowIdxOfBytePtrElem(ctx, idx) <> 0 Then LowLenMemIdxSize = 1
+    If LowNestPtrSize(ctx, idx) > 0 Then LowLenMemIdxSize = LowNestPtrSize(ctx, idx)
 End Function
 
 ' 変数のバイト数。文字列として扱うものは -1
@@ -116,7 +145,15 @@ Function LowLenExprSize(ctx As *LowerCtx, idx As Long, kind As Long, num As Long
     LowLenExprSize = LowLenNumSize(ctx, idx)
 End Function
 
-' 配列の要素 1 つのバイト数（Type 配列は Type の大きさ）。String 配列・ポインタの配列は -1
+' 変数の p[i]（*Long などの指す先の要素）と z[i]（String の 1 バイト）のバイト数。違えば -1
+Function LowLenPtrElemSize(ctx As *LowerCtx, ty As Long, ti As Long) As Long
+    LowLenPtrElemSize = -1
+    If ty = TY_PTR_BYTE Or ty = TY_STRING Then LowLenPtrElemSize = 1
+    If ty = TY_PTR_LONG Then LowLenPtrElemSize = LowPtrLongScale(ti)
+    If ty = TY_PTR_UDT And ti >= 0 Then LowLenPtrElemSize = TySizeOfIdx(AccCtxTypes(ctx), ti)
+End Function
+
+' 配列の要素 1 つのバイト数（Type 配列は Type の大きさ）。String 配列は -1
 Function LowLenElemSize(ctx As *LowerCtx, ty As Long, ti As Long) As Long
     Dim ast As *Ast
     LowLenElemSize = LowLenPrimElemSize(ty)
@@ -125,9 +162,10 @@ Function LowLenElemSize(ctx As *LowerCtx, ty As Long, ti As Long) As Long
     LowLenElemSize = TySizeOfIdx(ast->types, ti)
 End Function
 
-' 数の配列の要素の大きさ。String 配列・*Byte 配列などポインタの要素は、これまでどおり文字列の長さ（-1）
+' 数とポインタの配列の要素の大きさ。String 配列は文字列の長さ（-1）
 Function LowLenPrimElemSize(ty As Long) As Long
     LowLenPrimElemSize = -1
+    If ty = TY_PTR_BYTE_ARR Then LowLenPrimElemSize = TyPtrSize()
     If ty = TY_BYTE_ARR Then LowLenPrimElemSize = 1
     If ty = TY_WORD_ARR Or ty = TY_INT16_ARR Then LowLenPrimElemSize = 2
     If ty = TY_LONG_ARR Or ty = TY_SINGLE_ARR Then LowLenPrimElemSize = 4
@@ -146,12 +184,14 @@ Function LowLenIndexSize(ctx As *LowerCtx, idx As Long, kind As Long) As Long
     nodes = ast->nodes
     If kind = AST_INDEX Then
         base = nodes[idx].left
-        If nodes[base].kind <> AST_VAR Then Exit Function
+        If nodes[base].kind <> AST_VAR Then LowLenIndexSize = LowLenMemIdxSize(ctx, idx, base) : Exit Function
         AstCopyName(ast, base, VarPtr(name))
     Else
         AstCopyName(ast, idx, VarPtr(name))
     End If
     If Not LowLookupVar(ctx, VarPtr(name), VarPtr(off), VarPtr(ty), VarPtr(ti), VarPtr(br), VarPtr(gl)) Then Exit Function
+    ' F(1) の F は自分の戻り値の変数のこともあるので、ポインタと String は [ ] だけ
+    If kind = AST_INDEX And Not LowIsArrTy(ty) Then LowLenIndexSize = LowLenPtrElemSize(ctx, ty, ti)
     If Not LowIsArrTy(ty) Then Exit Function
     LowLenIndexSize = LowLenElemSize(ctx, ty, ti)
 End Function

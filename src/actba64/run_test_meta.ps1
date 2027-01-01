@@ -7,6 +7,8 @@
     $expectErrors = -1
     $stdin = @()
     $prebuild = ""
+    $need = ""
+    $needHint = ""
     $options = @()
     $runArgs = ""
     $base = [System.IO.Path]::GetFileName($path)
@@ -36,6 +38,11 @@
         if ($line -match '^\s*''\s*Prebuild\s*:\s*(\S+)\s*$') {
             $prebuild = $Matches[1]
         }
+        # ' Need: <src\actba64 からのパス> <用意のしかた>。無ければスキップ
+        if ($line -match '^\s*''\s*Need\s*:\s*(\S+)\s*(.*?)\s*$') {
+            $need = $Matches[1]
+            $needHint = $Matches[2]
+        }
         # ' Option: -pN88 など、コンパイラへ渡す追加オプション
         if ($line -match '^\s*''\s*Option\s*:\s*(\S+)\s*$') {
             $options += $Matches[1]
@@ -55,5 +62,5 @@
             $gui = 0
         }
     }
-    return @{ Expect = $expect; Gui = $gui; Target = $target; Skip32 = $skip32; Stdin = $stdin; CompileFail = $compileFail; ExpectErrors = $expectErrors; Prebuild = $prebuild; Options = $options; Args = $runArgs }
+    return @{ Expect = $expect; Gui = $gui; Target = $target; Skip32 = $skip32; Stdin = $stdin; CompileFail = $compileFail; ExpectErrors = $expectErrors; Prebuild = $prebuild; Need = $need; NeedHint = $needHint; Options = $options; Args = $runArgs }
 }
