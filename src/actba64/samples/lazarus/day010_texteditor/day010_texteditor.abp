@@ -1,0 +1,155 @@
+' シンプルテキストエディター（Lazarus チャレンジ day010 の作り直し）
+'   新規 Ctrl+N  開く Ctrl+O  保存 Ctrl+S  全部を選ぶ Ctrl+A
+'   変えて保存していないと、題に * が付く。閉じるときに保存するかを聞く
+'   UTF-8（BOM 付きも）と Shift_JIS を読み、保存も同じ文字コードと改行で書く。新しいファイルは UTF-8
+' ビルド（このフォルダーで）:
+'   actba64 day010_texteditor.abp -o day010_texteditor.exe
+' 確かめ: actba64 text_test.abp -o text_test.exe
+
+#include <Forms.sbp>
+#include "TextFile.sbp"
+#include "EditorParts.sbp"
+
+Const APP_NAME = "シンプルテキストエディター"
+
+Class EditorForm
+    Inherits Form
+Private
+    Memo1 As Memo
+    fname As String                 ' "" なら無題
+    dirty As Long                   ' 1 なら保存していない変更がある
+
+    Override Sub InitializeComponent()
+        Width = 656
+        Height = 514
+        Caption = APP_NAME
+        AddControl(Memo1)
+    End Sub
+
+    Sub UpdateCaption()
+        Dim s As String
+        s = "無題"
+        If fname <> "" Then s = ExtractFileName(fname)
+        If dirty <> 0 Then s = s + " *"
+        SetCaption(s + " - " + APP_NAME)
+    End Sub
+
+    Sub ShowError(s As String)
+        MessageBox(Handle, StrPtr(s), APP_NAME, MB_OK Or MB_ICONERROR)
+    End Sub
+
+    ' 本文を入れ替えたあと
+    Sub Loaded(path As String)
+        fname = path
+        dirty = 0
+        UpdateCaption()
+    End Sub
+
+    ' path へ書く。書けたら 1
+    Function SaveTo(path As String) As Long
+        Dim w As *Word, n As Long, r As Long
+        SaveTo = 0
+        w = Memo1.GetWide(n)
+        r = TextSave(path, w, n)
+        If r = TEXT_NG_CODE Then
+            If MessageBox(Handle, "Shift_JIS に無い文字があります。UTF-8 で保存しますか？", APP_NAME, MB_YESNO Or MB_ICONQUESTION) = IDYES Then
+                g_enc = ENC_UTF8
+                r = TextSave(path, w, n)
+            End If
+        End If
+        free(w)
+        If r = TEXT_NG_FILE Then ShowError("ファイルの保存に失敗しました: " + path)
+        If r <> TEXT_OK Then Exit Function
+        Loaded(path)
+        SaveTo = 1
+    End Function
+
+    Function SaveFileAs() As Long
+        Dim path As String
+        SaveFileAs = 0
+        path = fname
+        If AskPath(Handle, 1, path) <> 0 Then SaveFileAs = SaveTo(path)
+    End Function
+
+    Function SaveFile() As Long
+        If fname = "" Then SaveFile = SaveFileAs() Else SaveFile = SaveTo(fname)
+    End Function
+
+    ' 今の本文を捨ててよければ 1（変えていれば保存するか聞く）
+    Function CanDiscard() As Long
+        Dim r As Long
+        CanDiscard = 1
+        If dirty = 0 Then Exit Function
+        r = MessageBox(Handle, "変更が保存されていません。保存しますか？", APP_NAME, MB_YESNOCANCEL Or MB_ICONQUESTION)
+        If r = IDCANCEL Then CanDiscard = 0
+        If r = IDYES Then CanDiscard = SaveFile()
+    End Function
+
+    Sub NewClick()
+        If CanDiscard() = 0 Then Exit Sub
+        Memo1.SetCaption("")
+        TextReset()
+        Loaded("")
+    End Sub
+
+    Sub OpenClick()
+        Dim path As String
+        If CanDiscard() = 0 Then Exit Sub
+        If AskPath(Handle, 0, path) <> 0 Then LoadFile(path)
+    End Sub
+
+    Sub LoadFile(path As String)
+        Dim w As *Word, r As Long
+        r = TextLoad(path, w)
+        If r = TEXT_NG_FILE Then ShowError("ファイルの読み込みに失敗しました: " + path)
+        If r = TEXT_NG_BIG Then ShowError("64 MB より大きいファイルは開けません: " + path)
+        If r = TEXT_NG_CODE Then ShowError("UTF-8 でも Shift_JIS でもないので開けません: " + path)
+        If r <> TEXT_OK Then Exit Sub
+        Memo1.SetWide(w)
+        free(w)
+        Loaded(path)
+    End Sub
+
+    Sub MemoChanged()
+        If dirty <> 0 Then Exit Sub
+        dirty = 1
+        UpdateCaption()
+    End Sub
+
+    Sub OnCommand(id As Long)
+        If id = IDM_NEW Then NewClick()
+        If id = IDM_OPEN Then OpenClick()
+        If id = IDM_SAVE Then SaveFile()
+        If id = IDM_SAVEAS Then SaveFileAs()
+        If id = IDM_EXIT Then This.Close()
+        If id = IDM_SELALL Then SendMessage(Memo1.Handle, EM_SETSEL, 0, -1)
+    End Sub
+
+    Override Function WndProc(msg As DWord, wParam As WPARAM, lParam As LPARAM) As LRESULT
+        WndProc = 0
+        If msg = WM_CREATE Then SetMenu(Handle, EditorMenu())
+        If msg = WM_SIZE And wParam <> SIZE_MINIMIZED Then Memo1.SetBounds(0, 0, LOWORD(lParam), HIWORD(lParam))
+        If msg = WM_SETFOCUS Then SetFocus(Memo1.Handle) : Exit Function
+        If msg = WM_COMMAND And lParam = 0 Then OnCommand(LOWORD(wParam))
+        If msg = WM_COMMAND And lParam = Memo1.Handle And HIWORD(wParam) = EN_CHANGE Then MemoChanged()
+        If msg = WM_CLOSE Then
+            If CanDiscard() = 0 Then Exit Function
+        End If
+        WndProc = Super.WndProc(msg, wParam, lParam)
+    End Function
+End Class
+
+Dim editorForm As EditorForm
+Dim g_hAcc As HANDLE
+Dim g_msg As MSG
+
+TextReset()
+g_hAcc = EditorAccel()
+editorForm.Show()
+While GetMessage(g_msg, 0, 0, 0) > 0
+    StrCollect()                    ' 使い終わった文字列を回収する
+    If TranslateAccelerator(editorForm.Handle, g_hAcc, g_msg) = 0 Then
+        TranslateMessage(g_msg)
+        DispatchMessage(g_msg)
+    End If
+Wend

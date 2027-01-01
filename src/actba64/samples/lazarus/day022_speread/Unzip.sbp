@@ -1,0 +1,274 @@
+' Unzip.sbp - .zip（.xlsx も中身は .zip）から 1 つのファイルを取り出す。Deflate の展開も自前
+'   壊れたデータでも、メモリの外を読み書きしないように、どの位置も確かめてから使う
+
+Const UNZIP_MAX = 536870912         ' 広げたあと 512 MB まで
+
+Dim g_uz As *Byte                   ' .zip の全体
+Dim g_uzLen As Long
+Dim g_uzDir As Long                 ' 一覧の始まり
+Dim g_uzCount As Long
+
+Function UzWord(p As Long) As Long
+    UzWord = g_uz[p] Or (g_uz[p + 1] << 8)
+End Function
+
+Function UzLong(p As Long) As DWord
+    UzLong = (UzWord(p) As DWord) Or ((UzWord(p + 2) As DWord) << 16)
+End Function
+
+' 読み込んだ .zip を使い始める。.zip でなければ 0
+Function UnzipOpen(p As *Byte, n As Long) As Long
+    Dim i As Long
+    UnzipOpen = 0
+    g_uz = p
+    g_uzLen = n
+    For i = n - 22 To Max(n - 22 - 65535, 0) Step -1       ' 終わりの印を、後ろから探す
+        If UzLong(i) = &H06054B50 Then
+            g_uzCount = UzWord(i + 10)
+            g_uzDir = UzLong(i + 16) As Long
+            If g_uzDir >= 0 And g_uzDir <= i Then UnzipOpen = 1
+            Exit Function
+        End If
+    Next
+End Function
+
+' 名前の項目の位置（一覧の中）。無ければ -1。大文字と小文字は区別しない
+Function UnzipFind(fname As String) As Long
+    Dim i As Long, p As Long, n As Long, s As String
+    UnzipFind = -1
+    s = Lower$(fname)
+    p = g_uzDir
+    For i = 1 To g_uzCount
+        If p + 46 > g_uzLen Then Exit Function
+        If UzLong(p) <> &H02014B50 Then Exit Function
+        n = UzWord(p + 28)
+        If p + 46 + n > g_uzLen Then Exit Function
+        If n = Len(s) Then
+            If Lower$(FirstBytes(g_uz + p + 46, n)) = s Then UnzipFind = p : Exit Function
+        End If
+        p = p + 46 + n + UzWord(p + 30) + UzWord(p + 32)
+    Next
+End Function
+
+Function FirstBytes(p As *Byte, n As Long) As String
+    Dim b As *Byte
+    b = malloc(n + 1)
+    memcpy(b, p, n)
+    b[n] = 0
+    FirstBytes = MakeStr(b)
+    free(b)
+End Function
+
+' 取り出した中身（終わりに 0 が付く。使い終わったら free）。長さは n。無いか壊れていれば 0
+Function UnzipFile(fname As String, ByRef n As Long) As *Byte
+    Dim p As Long, q As Long, packed As Long, way As Long, d As *Byte, ok As Long
+    UnzipFile = 0
+    n = 0
+    p = UnzipFind(fname)
+    If p < 0 Then Exit Function
+    way = UzWord(p + 10)
+    packed = UzLong(p + 20) As Long
+    n = UzLong(p + 24) As Long
+    q = UzLong(p + 42) As Long
+    If (UzWord(p + 8) And 1) <> 0 Then Exit Function                    ' 暗号化されている
+    If packed < 0 Or n < 0 Or n > UNZIP_MAX Or q < 0 Or q > g_uzLen - 30 Then Exit Function
+    If UzLong(q) <> &H04034B50 Then Exit Function
+    q = q + 30 + UzWord(q + 26) + UzWord(q + 28)
+    If q > g_uzLen Or packed > g_uzLen - q Then Exit Function
+    d = malloc(n + 1)
+    If d = 0 Then Exit Function
+    If way = 0 And packed = n Then memcpy(d, g_uz + q, n) : ok = 1
+    If way = 8 Then ok = Inflate(g_uz + q, packed, d, n)
+    If ok <> 0 Then
+        If Crc32(d, n) <> UzLong(p + 16) Then ok = 0
+    End If
+    If ok = 0 Then free(d) : Exit Function
+    d[n] = 0
+    UnzipFile = d
+End Function
+
+' ---------- Deflate の展開
+
+Dim g_inP As *Byte
+Dim g_inN As Long
+Dim g_inPos As Long
+Dim g_inBuf As DWord
+Dim g_inBits As Long
+Dim g_inBad As Long                 ' 1 なら、データが足りないか壊れている
+
+Type HuffTree                       ' 長さごとの個数と、符号の順に並べた文字
+    count[15] As Long
+    symbol[287] As Long
+End Type
+
+Dim g_litTree As HuffTree
+Dim g_distTree As HuffTree
+Dim g_lens[319] As Byte
+
+Function InBits(n As Long) As Long
+    InBits = 0
+    While g_inBits < n
+        If g_inPos >= g_inN Then g_inBad = 1 : Exit Function
+        g_inBuf = g_inBuf Or ((g_inP[g_inPos] As DWord) << g_inBits)
+        g_inPos = g_inPos + 1
+        g_inBits = g_inBits + 8
+    Wend
+    InBits = g_inBuf And ((1 << n) - 1)
+    g_inBuf = g_inBuf >> n
+    g_inBits = g_inBits - n
+End Function
+
+' g_lens の from から n 個の長さで、木を作る
+Sub MakeTree(ByRef t As HuffTree, from As Long, n As Long)
+    Dim i As Long, offs[16] As Long, k As Long
+    For i = 0 To 15
+        t.count[i] = 0
+    Next
+    For i = 0 To n - 1
+        k = g_lens[from + i]
+        t.count[k] = t.count[k] + 1
+    Next
+    t.count[0] = 0
+    For i = 1 To 15
+        offs[i + 1] = offs[i] + t.count[i]
+    Next
+    For i = 0 To n - 1
+        k = g_lens[from + i]
+        If k <> 0 Then
+            t.symbol[offs[k]] = i
+            offs[k] = offs[k] + 1
+        End If
+    Next
+End Sub
+
+Function InSymbol(ByRef t As HuffTree) As Long
+    Dim code As Long, first As Long, idx As Long, k As Long, c As Long
+    InSymbol = 0
+    For k = 1 To 15
+        code = code Or InBits(1)
+        If g_inBad <> 0 Then Exit Function
+        c = t.count[k]
+        If code - c < first Then InSymbol = t.symbol[idx + code - first] : Exit Function
+        idx = idx + c
+        first = (first + c) << 1
+        code = code << 1
+    Next
+    g_inBad = 1
+End Function
+
+Sub FixedTrees()
+    Dim i As Long
+    For i = 0 To 287
+        g_lens[i] = 8
+        If i >= 144 And i <= 255 Then g_lens[i] = 9
+        If i >= 256 And i <= 279 Then g_lens[i] = 7
+    Next
+    MakeTree(g_litTree, 0, 288)
+    For i = 0 To 29
+        g_lens[i] = 5
+    Next
+    MakeTree(g_distTree, 0, 30)
+End Sub
+
+Sub DynamicTrees()
+    Dim nl As Long, nd As Long, nc As Long, i As Long, k As Long, prev As Long, rep As Long, order As *Byte
+    order = StrPtr("QRSAIHJGKFLEMDNCOBP")           ' 16 17 18 0 8 7 9 6 10 5 11 4 12 3 13 2 14 1 15
+    nl = InBits(5) + 257
+    nd = InBits(5) + 1
+    nc = InBits(4) + 4
+    If nl > 286 Or nd > 30 Then g_inBad = 1 : Exit Sub
+    FillMemory(VarPtr(g_lens[0]), 320, 0)
+    For i = 0 To nc - 1
+        g_lens[order[i] - 65] = InBits(3)
+    Next
+    MakeTree(g_litTree, 0, 19)
+    FillMemory(VarPtr(g_lens[0]), 320, 0)
+    i = 0
+    While i < nl + nd And g_inBad = 0
+        k = InSymbol(g_litTree)
+        rep = 1
+        If k < 16 Then prev = k
+        If k = 16 Then
+            If i = 0 Then g_inBad = 1
+            rep = 3 + InBits(2)
+        ElseIf k = 17 Then
+            prev = 0
+            rep = 3 + InBits(3)
+        ElseIf k = 18 Then
+            prev = 0
+            rep = 11 + InBits(7)
+        End If
+        If i + rep > nl + nd Then g_inBad = 1 : Exit While
+        While rep > 0
+            g_lens[i] = prev
+            i = i + 1
+            rep = rep - 1
+        Wend
+    Wend
+    If g_inBad <> 0 Then Exit Sub
+    MakeTree(g_distTree, nl, nd)
+    MakeTree(g_litTree, 0, nl)
+End Sub
+
+' src の nSrc バイトを広げて dst に。ちょうど nDst バイトになれば 1
+Function Inflate(src As *Byte, nSrc As Long, dst As *Byte, nDst As Long) As Long
+    Dim last As Long, kind As Long, o As Long, n As Long, k As Long, d As Long, e As Long
+    Inflate = 0
+    g_inP = src
+    g_inN = nSrc
+    g_inPos = 0
+    g_inBuf = 0
+    g_inBits = 0
+    g_inBad = 0
+    While last = 0 And g_inBad = 0
+        last = InBits(1)
+        kind = InBits(2)
+        If kind = 0 Then                                ' そのままの塊
+            g_inBuf = 0
+            g_inBits = 0
+            n = InBits(16)
+            If n + InBits(16) <> 65535 Then Exit Function
+            If n > nSrc - g_inPos Or n > nDst - o Then Exit Function
+            memcpy(dst + o, src + g_inPos, n)
+            g_inPos = g_inPos + n
+            o = o + n
+        ElseIf kind = 3 Then
+            Exit Function
+        Else
+            If kind = 1 Then FixedTrees() Else DynamicTrees()
+            While g_inBad = 0
+                k = InSymbol(g_litTree)
+                If g_inBad <> 0 Or k = 256 Then Exit While
+                If k < 256 Then
+                    If o >= nDst Then Exit Function
+                    dst[o] = k
+                    o = o + 1
+                Else
+                    k = k - 257
+                    If k > 28 Then Exit Function
+                    n = k + 3
+                    If k = 28 Then
+                        n = 258
+                    ElseIf k >= 8 Then
+                        e = k \ 4 - 1
+                        n = ((4 + (k And 3)) << e) + 3 + InBits(e)
+                    End If
+                    k = InSymbol(g_distTree)
+                    If k > 29 Then Exit Function
+                    d = k + 1
+                    If k >= 4 Then
+                        e = k \ 2 - 1
+                        d = ((2 + (k And 1)) << e) + 1 + InBits(e)
+                    End If
+                    If d > o Or n > nDst - o Then Exit Function
+                    While n > 0
+                        dst[o] = dst[o - d]
+                        o = o + 1
+                        n = n - 1
+                    Wend
+                End If
+            Wend
+        End If
+    Wend
+    If g_inBad = 0 And o = nDst Then Inflate = 1
+End Function

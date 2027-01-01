@@ -1,0 +1,644 @@
+' Xlsx.sbp - .xlsx を読んで、開いたときに見えるシート 1 枚をメモリに置く。数式は、保存されている答えを使う
+
+Const ROW_MAX = 1048576
+Const COL_MAX = 16384
+
+Type CellRec
+    row As Long                     ' 0 から
+    col As Long
+    text As *Byte                   ' 見せる文字。空なら 0
+    style As Long
+    right As Long                   ' 標準の寄せ方。0: 左  1: 中央（真偽と誤り）  2: 右（数）
+    color As Long                   ' 表示形式が決めた色。無ければ -1
+End Type
+
+Type FontRec
+    face As *Byte
+    size As Double                  ' ポイント
+    bold As Long
+    italic As Long
+    under As Long
+    color As Long
+    handle As HANDLE                ' 画面で使うときに作る
+End Type
+
+Type StyleRec                       ' 1 つのセルの見た目
+    fmt As *Byte
+    font As Long
+    fill As Long                    ' 塗る色。-1 なら塗らない
+    border As Long
+    horz As Long                    ' 0: 標準  1: 左  2: 中央  3: 右
+    vert As Long                    ' 0: 下  1: 中央  2: 上
+    wrap As Long
+End Type
+
+Type BorderRec                      ' 線の太さ。0 なら無い。左 右 上 下
+    width[3] As Long
+    color[3] As Long
+End Type
+
+Type MergeRec
+    r1 As Long
+    c1 As Long
+    r2 As Long
+    c2 As Long
+End Type
+
+' 増える配列
+Type Grow
+    p As *Byte
+    count As Long
+    cap As Long
+    size As Long
+End Type
+
+Function GrowAdd(ByRef g As Grow, size As Long) As VoidPtr
+    If g.count >= g.cap Then
+        g.cap = g.cap * 2 + 64
+        g.size = size
+        If g.p = 0 Then g.p = malloc(g.cap * size) Else g.p = realloc(g.p, g.cap * size)
+    End If
+    GrowAdd = g.p + g.count * size
+    FillMemory(GrowAdd, size, 0)
+    g.count = g.count + 1
+End Function
+
+Dim g_cells As Grow
+Dim g_strings As Grow               ' 共有の文字列（*Byte）
+Dim g_fonts As Grow
+Dim g_fills As Grow                 ' 色（Long）
+Dim g_borders As Grow
+Dim g_styles As Grow
+Dim g_merges As Grow
+Dim g_fmtIds As Grow                ' 番号（Long）
+Dim g_fmtTexts As Grow              ' その書き方（*Byte）
+Dim g_theme[11] As Long             ' テーマの色
+Dim g_date1904 As Long
+Dim g_colW[16384] As Long           ' 列の幅と行の高さ（ドット）
+Dim g_rowH[1048576] As Long
+Dim g_rows As Long                  ' 使っている行と列の数
+Dim g_cols As Long
+Dim g_activeRow As Long
+Dim g_activeCol As Long
+Dim g_sheetName As String
+Dim g_hash As *Long                 ' 行と列からセルを引く表（番号 + 1）
+Dim g_hashSize As Long
+
+Function KeepText(s As String) As *Byte
+    Dim b As *Byte
+    b = malloc(Len(s) + 1)
+    memcpy(b, StrPtr(s), Len(s) + 1)
+    KeepText = b
+End Function
+
+Function CellAt(i As Long) As *CellRec
+    CellAt = g_cells.p + i * SizeOf(CellRec)
+End Function
+
+Function StyleAt(i As Long) As *StyleRec
+    If i < 0 Or i >= g_styles.count Then i = 0
+    StyleAt = g_styles.p + i * SizeOf(StyleRec)
+End Function
+
+Function FontAt(i As Long) As *FontRec
+    If i < 0 Or i >= g_fonts.count Then i = 0
+    FontAt = g_fonts.p + i * SizeOf(FontRec)
+End Function
+
+Function BorderAt(i As Long) As *BorderRec
+    If i < 0 Or i >= g_borders.count Then i = 0
+    BorderAt = g_borders.p + i * SizeOf(BorderRec)
+End Function
+
+Function MergeAt(i As Long) As *MergeRec
+    MergeAt = g_merges.p + i * SizeOf(MergeRec)
+End Function
+
+Sub FreeTexts(ByRef g As Grow)
+    Dim i As Long, p As *VoidPtr
+    For i = 0 To g.count - 1
+        p = g.p + i * SizeOf(VoidPtr)
+        free(p[0])
+    Next
+    g.count = 0
+End Sub
+
+' 何も開いていない状態にする
+Sub SheetClear()
+    Dim i As Long, f As *FontRec, st As *StyleRec, c As *CellRec
+    For i = 0 To g_cells.count - 1
+        c = CellAt(i)
+        If c->text <> 0 Then free(c->text)
+    Next
+    For i = 0 To g_fonts.count - 1
+        f = FontAt(i)
+        If f->handle <> 0 Then DeleteObject(f->handle)
+        free(f->face)
+    Next
+    For i = 0 To g_styles.count - 1
+        st = StyleAt(i)
+        free(st->fmt)
+    Next
+    FreeTexts(g_strings)
+    FreeTexts(g_fmtTexts)
+    g_cells.count = 0
+    g_fonts.count = 0
+    g_styles.count = 0
+    g_fills.count = 0
+    g_borders.count = 0
+    g_merges.count = 0
+    g_fmtIds.count = 0
+    g_date1904 = 0
+    g_rows = 0
+    g_cols = 0
+    g_activeRow = 0
+    g_activeCol = 0
+    g_sheetName = ""
+    SetSizes(96, 22)
+    If g_hash <> 0 Then free(g_hash)
+    g_hash = 0
+    ' 番号 0 の見た目は、いつもある
+    f = GrowAdd(g_fonts, SizeOf(FontRec))
+    f->face = KeepText("Yu Gothic UI")
+    f->size = 11
+    GrowAdd(g_borders, SizeOf(BorderRec))
+    st = GrowAdd(g_styles, SizeOf(StyleRec))
+    st->fmt = KeepText("")
+    st->fill = -1
+End Sub
+
+Sub SetSizes(w As Long, h As Long)
+    Dim i As Long
+    For i = 0 To COL_MAX
+        g_colW[i] = w
+    Next
+    For i = 0 To ROW_MAX
+        g_rowH[i] = h
+    Next
+End Sub
+
+' ---------- 色
+
+Function MixTint(c As Long, tint As Double) As Long
+    Dim i As Long, v As Double, r As Long
+    For i = 16 To 0 Step -8
+        v = (c >> i) And 255
+        If tint < 0 Then v = v * (1 + tint) Else v = v + (255 - v) * tint
+        r = r * 256 + (Int(v + 0.5) As Long)
+    Next
+    MixTint = r
+End Function
+
+' "FF102030" → COLORREF
+Function ColorOf(s As String) As Long
+    Dim v As DWord
+    v = Val("&H" + Right$(s, 6)) As DWord
+    ColorOf = ((v >> 16) And 255) Or (v And &HFF00) Or ((v And 255) << 16)
+End Function
+
+' 今の <color> などのタグが表す色
+Function TagColor(def As Long) As Long
+    Dim s As String, k As Long
+    TagColor = def
+    s = XmlAttr("rgb", "")
+    If Len(s) >= 6 Then TagColor = ColorOf(s)
+    k = Val(XmlAttr("theme", "-1")) As Long
+    If k >= 0 And k <= 11 Then TagColor = g_theme[k]
+    k = Val(XmlAttr("indexed", "-1")) As Long
+    If k >= 8 And k <= 15 Then k = k - 8
+    If k >= 0 And k <= 7 Then TagColor = ColorOf(Mid$("000000FFFFFFFF000000FF000000FFFFFF00FF00FF00FFFF", k * 6 + 1, 6))
+    s = XmlAttr("tint", "")
+    If s <> "" And TagColor <> def Then TagColor = MixTint(TagColor, Val(s))
+End Function
+
+Sub ReadTheme()
+    Dim b As *Byte, n As Long, k As Long, i As Long, s As String
+    For i = 0 To 11                                 ' 無いときの色（Office の標準）
+        g_theme[i] = ColorOf(Mid$("FFFFFF000000EEECE11F497D4F81BDC0504D9BBB598064A24BACC6F796460000FF800080", i * 6 + 1, 6))
+    Next
+    b = UnzipFile("xl/theme/theme1.xml", n)
+    If b = 0 Then Exit Sub
+    XmlOpen(b)
+    i = -1
+    Do
+        k = XmlNext()
+        If k = XML_EOF Then Exit Do
+        If k = XML_END And g_xName = "clrScheme" Then Exit Do
+        If k = XML_START Then
+            If g_xName = "clrScheme" Then i = 0
+            s = ""
+            If g_xName = "srgbClr" Then s = XmlAttr("val", "")
+            If g_xName = "sysClr" Then s = XmlAttr("lastClr", "")
+            If i >= 0 And i <= 11 And Len(s) = 6 Then
+                If i < 4 Then g_theme[i Xor 1] = ColorOf(s) Else g_theme[i] = ColorOf(s)    ' 番号は 1 組ずつ入れ替わっている
+                i = i + 1
+            End If
+        End If
+    Loop
+    free(b)
+End Sub
+
+' ---------- 見た目
+
+Function FormatText(id As Long) As String
+    Dim i As Long, k As *Long, t As *VoidPtr
+    FormatText = BuiltinFormat(id)
+    k = g_fmtIds.p
+    t = g_fmtTexts.p
+    For i = 0 To g_fmtIds.count - 1
+        If k[i] = id Then FormatText = MakeStr(t[i])
+    Next
+End Function
+
+Function LineWidth(s As String) As Long
+    LineWidth = 1
+    If s = "" Or s = "none" Then LineWidth = 0
+    If Left$(s, 6) = "medium" Then LineWidth = 2
+    If s = "thick" Or s = "double" Then LineWidth = 3
+End Function
+
+Sub ReadStyles()
+    Dim b As *Byte, n As Long, k As Long, part As String, f As *FontRec, bd As *BorderRec, st As *StyleRec, pc As *Long, pt As *VoidPtr, side As Long, s As String
+    b = UnzipFile("xl/styles.xml", n)
+    If b = 0 Then Exit Sub
+    XmlOpen(b)
+    side = -1
+    Do
+        k = XmlNext()
+        If k = XML_EOF Then Exit Do
+        If k = XML_END And (g_xName = "fonts" Or g_xName = "fills" Or g_xName = "borders" Or g_xName = "cellXfs") Then part = ""
+        If k = XML_START Then
+            If g_xName = "numFmts" Or g_xName = "fonts" Or g_xName = "fills" Or g_xName = "borders" Or g_xName = "cellXfs" Or g_xName = "cellStyleXfs" Or g_xName = "dxfs" Then
+                part = g_xName
+                ' 初めから置いた番号 0 を、ファイルのもので置き換える
+                If part = "fonts" Then free(f0Face()) : g_fonts.count = 0
+                If part = "borders" Then g_borders.count = 0
+                If part = "cellXfs" Then st = StyleAt(0) : free(st->fmt) : g_styles.count = 0
+            End If
+            If part = "numFmts" And g_xName = "numFmt" Then
+                pc = GrowAdd(g_fmtIds, 4)
+                pc[0] = Val(XmlAttr("numFmtId", "0")) As Long
+                pt = GrowAdd(g_fmtTexts, SizeOf(VoidPtr))
+                pt[0] = KeepText(XmlAttr("formatCode", ""))
+            ElseIf part = "fonts" Then
+                If g_xName = "font" Then
+                    f = GrowAdd(g_fonts, SizeOf(FontRec))
+                    f->face = KeepText("Yu Gothic UI")
+                    f->size = 11
+                ElseIf f <> 0 And XmlAttr("val", "1") <> "0" And XmlAttr("val", "1") <> "false" Then
+                    If g_xName = "b" Then f->bold = 1
+                    If g_xName = "i" Then f->italic = 1
+                    If g_xName = "u" And XmlAttr("val", "") <> "none" Then f->under = 1
+                    If g_xName = "sz" Then f->size = Val(XmlAttr("val", "11"))
+                    If g_xName = "color" Then f->color = TagColor(0)
+                    If g_xName = "name" Then free(f->face) : f->face = KeepText(XmlAttr("val", ""))
+                End If
+            ElseIf part = "fills" Then
+                If g_xName = "fill" Then pc = GrowAdd(g_fills, 4) : pc[0] = -1
+                If g_xName = "patternFill" Then s = XmlAttr("patternType", "")
+                If g_xName = "fgColor" And s = "solid" And g_fills.count > 0 Then pc[0] = TagColor(-1)
+            ElseIf part = "borders" Then
+                If g_xName = "border" Then
+                    bd = GrowAdd(g_borders, SizeOf(BorderRec))
+                    side = -1
+                ElseIf g_xName = "color" Then
+                    If side >= 0 Then bd->color[side] = TagColor(0)
+                ElseIf bd <> 0 Then
+                    side = -1
+                    If g_xName = "left" Then side = 0
+                    If g_xName = "right" Then side = 1
+                    If g_xName = "top" Then side = 2
+                    If g_xName = "bottom" Then side = 3
+                    If side >= 0 Then bd->width[side] = LineWidth(XmlAttr("style", ""))
+                End If
+            ElseIf part = "cellXfs" Then
+                If g_xName = "xf" Then
+                    st = GrowAdd(g_styles, SizeOf(StyleRec))
+                    st->fmt = KeepText(FormatText(Val(XmlAttr("numFmtId", "0")) As Long))
+                    st->font = Val(XmlAttr("fontId", "0")) As Long
+                    st->border = Val(XmlAttr("borderId", "0")) As Long
+                    st->fill = -1
+                    n = Val(XmlAttr("fillId", "0")) As Long
+                    If n >= 0 And n < g_fills.count Then pc = g_fills.p + n * 4 : st->fill = pc[0]
+                ElseIf g_xName = "alignment" And g_styles.count > 0 Then
+                    s = XmlAttr("horizontal", "")
+                    If s = "left" Or s = "fill" Or s = "justify" Then st->horz = 1
+                    If s = "center" Or s = "centerContinuous" Then st->horz = 2
+                    If s = "right" Then st->horz = 3
+                    s = XmlAttr("vertical", "")
+                    If s = "center" Then st->vert = 1
+                    If s = "top" Or s = "justify" Then st->vert = 2
+                    s = XmlAttr("wrapText", "0")
+                    If s = "1" Or s = "true" Then st->wrap = 1
+                End If
+            End If
+        End If
+    Loop
+    free(b)
+    ' 書いていないファイルでも、番号 0 は用意する
+    If g_fonts.count = 0 Then f = GrowAdd(g_fonts, SizeOf(FontRec)) : f->face = KeepText("Yu Gothic UI") : f->size = 11
+    If g_borders.count = 0 Then GrowAdd(g_borders, SizeOf(BorderRec))
+    If g_styles.count = 0 Then st = GrowAdd(g_styles, SizeOf(StyleRec)) : st->fmt = KeepText("") : st->fill = -1
+End Sub
+
+Function f0Face() As *Byte
+    Dim f As *FontRec
+    f = FontAt(0)
+    f0Face = f->face
+End Function
+
+' ---------- 文字列
+
+' <si> か <is> の中の文字をつなぐ（読みがな <rPh> は除く）。終了タグまで読む
+Function ReadRichText(tag As String) As String
+    Dim k As Long, inT As Long, s As String
+    Do
+        k = XmlNext()
+        If k = XML_EOF Then Exit Do
+        If k = XML_START And g_xName = "rPh" Then XmlSkip() : k = -1
+        If k = XML_START And g_xName = "t" Then inT = 1
+        If k = XML_TEXT And inT <> 0 Then s = s + g_xText
+        If k = XML_END Then
+            If g_xName = tag Then Exit Do
+            If g_xName = "t" Then inT = 0
+        End If
+    Loop
+    ReadRichText = s
+End Function
+
+Function ReadStrings() As Long
+    Dim b As *Byte, n As Long, k As Long, pt As *VoidPtr
+    ReadStrings = 1
+    If UnzipFind("xl/sharedStrings.xml") < 0 Then Exit Function      ' 文字の無いファイルには無い
+    ReadStrings = 0
+    b = UnzipFile("xl/sharedStrings.xml", n)
+    If b = 0 Then Exit Function
+    XmlOpen(b)
+    Do
+        k = XmlNext()
+        If k = XML_EOF Then Exit Do
+        If k = XML_START And g_xName = "si" Then
+            pt = GrowAdd(g_strings, SizeOf(VoidPtr))
+            If g_xSelf <> 0 Then pt[0] = KeepText("") Else pt[0] = KeepText(ReadRichText("si"))
+        End If
+    Loop
+    free(b)
+    If g_xBad = 0 Then ReadStrings = 1
+End Function
+
+' ---------- シート
+
+' "BC12" → 行と列（0 から）。読めなければ 0
+Function ParseRef(s As String, ByRef row As Long, ByRef col As Long) As Long
+    Dim i As Long, c As Long
+    ParseRef = 0
+    row = 0
+    col = 0
+    i = 1
+    Do
+        c = ByteAt(s, i) Or 32
+        If c < 97 Or c > 122 Or col > COL_MAX Then Exit Do
+        col = col * 26 + c - 96
+        i = i + 1
+    Loop
+    While ByteAt(s, i) >= 48 And ByteAt(s, i) <= 57 And row <= ROW_MAX
+        row = row * 10 + ByteAt(s, i) - 48
+        i = i + 1
+    Wend
+    If row < 1 Or row > ROW_MAX Or col < 1 Or col > COL_MAX Then Exit Function
+    row = row - 1
+    col = col - 1
+    ParseRef = 1
+End Function
+
+Function ColName(c As Long) As String
+    ColName = ""
+    c = c + 1
+    While c > 0
+        ColName = Chr$(65 + (c - 1) Mod 26) + ColName
+        c = (c - 1) \ 26
+    Wend
+End Function
+
+' <c> を 1 つ読む。row・col は、番地（r）が書いていないときの位置
+Sub ReadCell(ByRef row As Long, ByRef col As Long)
+    Dim kind As String, style As Long, raw As String, k As Long, inV As Long, r As Long, c As Long, cell As *CellRec, st As *StyleRec, t As *VoidPtr, shade As Long, just As Long
+    If ParseRef(XmlAttr("r", ""), r, c) <> 0 Then row = r : col = c
+    kind = XmlAttr("t", "n")
+    style = Val(XmlAttr("s", "0")) As Long
+    If g_xSelf <> 0 Then
+        XmlNext()
+    Else
+        Do
+            k = XmlNext()
+            If k = XML_EOF Then Exit Sub
+            If k = XML_START And g_xName = "is" And g_xSelf = 0 Then raw = ReadRichText("is") : k = -1
+            If k = XML_START And g_xName = "v" Then inV = 1
+            If k = XML_TEXT And inV <> 0 Then raw = raw + g_xText
+            If k = XML_END Then
+                If g_xName = "v" Then inV = 0
+                If g_xName = "c" Then Exit Do
+            End If
+        Loop
+    End If
+    If row >= ROW_MAX Or col >= COL_MAX Then Exit Sub
+    shade = -1
+    If kind = "s" And raw <> "" Then
+        k = Val(raw) As Long
+        t = g_strings.p
+        If k >= 0 And k < g_strings.count Then raw = MakeStr(t[k]) Else raw = ""
+    ElseIf kind = "b" And raw <> "" Then
+        If raw = "1" Then raw = "TRUE" Else raw = "FALSE"
+        just = 1
+    ElseIf kind = "e" Then
+        just = 1
+    ElseIf kind = "n" And raw <> "" Then
+        st = StyleAt(style)
+        raw = FormatNumber(raw, MakeStr(st->fmt), g_date1904)
+        shade = g_nRed
+        just = 2
+        If lstrcmp(st->fmt, "@") = 0 Then just = 0
+    End If
+    cell = GrowAdd(g_cells, SizeOf(CellRec))
+    cell->row = row
+    cell->col = col
+    cell->style = style
+    cell->right = just
+    cell->color = shade
+    If raw <> "" Then cell->text = KeepText(raw)
+    g_rows = Max(g_rows, row + 1)
+    g_cols = Max(g_cols, col + 1)
+End Sub
+
+Sub ReadCols()
+    Dim a As Long, b As Long, w As Long, s As String
+    a = Val(XmlAttr("min", "1")) As Long
+    b = Min(Val(XmlAttr("max", "1")) As Long, COL_MAX)
+    s = XmlAttr("width", "")
+    If s = "" Then Exit Sub
+    w = Int(Val(s) * 8 + 0.5) As Long               ' 元のアプリと同じ、1 文字 8 ドット
+    If IsOn(XmlAttr("hidden", "0")) <> 0 Then w = 0
+    For a = Max(a, 1) To b
+        g_colW[a - 1] = Min(w, 2000)
+    Next
+End Sub
+
+Function IsOn(s As String) As Long
+    IsOn = (s = "1" Or s = "true")
+End Function
+
+Function PointToDot(s As String) As Long
+    PointToDot = Min(Int(Val(s) * 96 / 72 + 0.5) As Long, 2000)
+End Function
+
+Function ReadSheet(path As String) As Long
+    Dim b As *Byte, n As Long, k As Long, row As Long, col As Long, s As String, mg As *MergeRec, inData As Long, w As Long, h As Long
+    ReadSheet = 0
+    b = UnzipFile(path, n)
+    If b = 0 Then Exit Function
+    XmlOpen(b)
+    row = -1
+    Do
+        k = XmlNext()
+        If k = XML_EOF Then Exit Do
+        If k = XML_START Then
+            If g_xName = "c" And inData <> 0 Then
+                col = col + 1
+                ReadCell(row, col)
+            ElseIf g_xName = "row" And inData <> 0 Then
+                row = row + 1
+                s = XmlAttr("r", "")
+                If s <> "" Then row = Val(s) As Long - 1
+                If row < 0 Or row >= ROW_MAX Then Exit Do
+                col = -1
+                s = XmlAttr("ht", "")
+                If s <> "" Then g_rowH[row] = PointToDot(s)
+                If IsOn(XmlAttr("hidden", "0")) <> 0 Then g_rowH[row] = 0
+            ElseIf g_xName = "sheetData" Then
+                inData = 1
+            ElseIf g_xName = "sheetFormatPr" Then
+                w = 68                                          ' Excel の標準の 8.43 文字
+                h = 24
+                s = XmlAttr("defaultColWidth", "")
+                If s <> "" Then w = Int(Val(s) * 8 + 0.5) As Long
+                s = XmlAttr("defaultRowHeight", "")
+                If s <> "" Then h = PointToDot(s)
+                SetSizes(Min(w, 2000), h)
+            ElseIf g_xName = "col" Then
+                ReadCols()
+            ElseIf g_xName = "selection" Then
+                If ParseRef(XmlAttr("activeCell", "A1"), g_activeRow, g_activeCol) = 0 Then g_activeRow = 0 : g_activeCol = 0
+            ElseIf g_xName = "mergeCell" Then
+                s = XmlAttr("ref", "")
+                mg = GrowAdd(g_merges, SizeOf(MergeRec))
+                n = InStr(1, s, ":")
+                If n = 0 Or ParseRef(s, mg->r1, mg->c1) = 0 Or ParseRef(Mid$(s, n + 1, Len(s) - n), mg->r2, mg->c2) = 0 Then g_merges.count = g_merges.count - 1
+            End If
+        End If
+        If k = XML_END And g_xName = "sheetData" Then inData = 0
+    Loop
+    free(b)
+    If g_xBad = 0 And inData = 0 Then ReadSheet = 1
+End Function
+
+' ---------- 行と列からセルを引く
+
+Sub BuildHash()
+    Dim i As Long, h As Long, c As *CellRec
+    g_hashSize = 1024
+    While g_hashSize < g_cells.count * 2
+        g_hashSize = g_hashSize * 2
+    Wend
+    g_hash = calloc(g_hashSize * 4)
+    For i = 0 To g_cells.count - 1
+        c = CellAt(i)
+        h = HashSlot(c->row, c->col)
+        g_hash[h] = i + 1
+    Next
+End Sub
+
+' そのセルが入っている場所か、入れる場所
+Function HashSlot(row As Long, col As Long) As Long
+    Dim h As Long, c As *CellRec
+    h = (row * 37 + col) And (g_hashSize - 1)
+    While g_hash[h] <> 0
+        c = CellAt(g_hash[h] - 1)
+        If c->row = row And c->col = col Then Exit While
+        h = (h + 1) And (g_hashSize - 1)
+    Wend
+    HashSlot = h
+End Function
+
+' セル。無ければ 0
+Function FindCell(row As Long, col As Long) As *CellRec
+    Dim h As Long
+    FindCell = 0
+    If g_hash = 0 Then Exit Function
+    h = HashSlot(row, col)
+    If g_hash[h] <> 0 Then FindCell = CellAt(g_hash[h] - 1)
+End Function
+
+' ---------- 入り口
+
+' ブックの中で、開いたときに見えるシートのパス。無ければ ""
+Function ActiveSheetPath() As String
+    Dim b As *Byte, n As Long, k As Long, active As Long, i As Long, rid As String, s As String
+    ActiveSheetPath = ""
+    b = UnzipFile("xl/workbook.xml", n)
+    If b = 0 Then Exit Function
+    XmlOpen(b)
+    Do
+        k = XmlNext()
+        If k = XML_EOF Then Exit Do
+        If k = XML_START Then
+            If g_xName = "workbookPr" Then g_date1904 = -IsOn(XmlAttr("date1904", "0"))
+            If g_xName = "workbookView" Then active = Val(XmlAttr("activeTab", "0")) As Long
+            If g_xName = "sheet" Then
+                If i = active Or i = 0 Then rid = XmlAttr("id", "") : g_sheetName = XmlAttr("name", "")
+                i = i + 1
+            End If
+        End If
+    Loop
+    free(b)
+    b = UnzipFile("xl/_rels/workbook.xml.rels", n)
+    If b = 0 Then Exit Function
+    XmlOpen(b)
+    Do
+        k = XmlNext()
+        If k = XML_EOF Then Exit Do
+        If k = XML_START And g_xName = "Relationship" Then
+            If XmlAttr("Id", "") = rid Then
+                s = XmlAttr("Target", "")
+                If Left$(s, 1) = "/" Then s = Mid$(s, 2, Len(s) - 1) Else s = "xl/" + s
+                ActiveSheetPath = s
+            End If
+        End If
+    Loop
+    free(b)
+End Function
+
+' 読めたら ""、だめなら理由
+Function XlsxLoad(path As String) As String
+    Dim b As *Byte, n As Long, s As String
+    SheetClear()
+    n = ReadWhole(path, b)
+    If n < 0 Then XlsxLoad = "ファイルを読めません" : Exit Function
+    XlsxLoad = ""
+    If UnzipOpen(b, n) = 0 Then
+        XlsxLoad = ".xlsx の形ではありません"
+    Else
+        s = ActiveSheetPath()
+        ReadTheme()
+        ReadStyles()
+        If s = "" Then
+            XlsxLoad = "シートがありません"
+        ElseIf ReadStrings() = 0 Then
+            XlsxLoad = "文字列の部分が壊れています"
+        ElseIf ReadSheet(s) = 0 Then
+            XlsxLoad = "シートの部分が壊れています"
+        End If
+    End If
+    free(b)
+    If XlsxLoad <> "" Then SheetClear()
+    BuildHash()
+End Function

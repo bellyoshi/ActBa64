@@ -1,0 +1,508 @@
+' Deflate.sbp - Deflate（RFC 1951）の圧縮と CRC-32
+' 32 KB 前までの同じ並びを探し（LZ77）、よく出る記号ほど短い符号（ハフマン）で書く。
+' 塊ごとに、そのまま・決まった符号・作った符号のうち、いちばん短い形を選ぶ。
+
+Const DF_WIN = 32768
+Const DF_TOK = 32000                ' 1 つの塊に入れる記号の数
+Const DF_CHAIN = 64                 ' 同じ並びの候補を何個まで見るか
+
+Dim g_crcTab[255] As DWord
+
+Function Crc32(p As *Byte, n As Long) As DWord
+    Dim i As Long, k As Long, c As DWord
+    If g_crcTab[1] = 0 Then
+        For i = 0 To 255
+            c = i
+            For k = 1 To 8
+                If (c And 1) <> 0 Then c = (c >> 1) Xor &HEDB88320 Else c = c >> 1
+            Next
+            g_crcTab[i] = c
+        Next
+    End If
+    c = &HFFFFFFFF
+    For i = 0 To n - 1
+        c = g_crcTab[(c Xor p[i]) And 255] Xor (c >> 8)
+    Next
+    Crc32 = c Xor &HFFFFFFFF
+End Function
+
+' ---------- 書き出し（下の桁から詰める）
+
+Dim g_dfOut As *Byte
+Dim g_dfLen As Long
+Dim g_dfCap As Long
+Dim g_dfBuf As DWord                ' まだ書いていないビット
+Dim g_dfCnt As Long
+
+Sub DfByte(b As Long)
+    If g_dfLen >= g_dfCap Then
+        g_dfCap = g_dfCap * 2
+        g_dfOut = realloc(g_dfOut, g_dfCap)
+    End If
+    g_dfOut[g_dfLen] = b
+    g_dfLen = g_dfLen + 1
+End Sub
+
+' v の下 n ビット（16 まで）
+Sub DfBits(v As DWord, n As Long)
+    g_dfBuf = g_dfBuf Or (v << g_dfCnt)
+    g_dfCnt = g_dfCnt + n
+    While g_dfCnt >= 8
+        DfByte(g_dfBuf And 255)
+        g_dfBuf = g_dfBuf >> 8
+        g_dfCnt = g_dfCnt - 8
+    Wend
+End Sub
+
+Sub DfAlign()
+    If g_dfCnt > 0 Then DfBits(0, 8 - g_dfCnt)
+End Sub
+
+' ---------- 記号の表
+
+Dim g_lenBase[28] = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258] As Long
+Dim g_lenExtra[28] = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0] As Long
+Dim g_distBase[29] = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577] As Long
+Dim g_distExtra[29] = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13] As Long
+Dim g_clOrder[18] = [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15] As Long
+Dim g_lenCode[258] As Long          ' 長さ → 記号の番号（0 〜 28）
+
+Function DistCode(d As Long) As Long
+    Dim lo As Long, hi As Long, m As Long
+    lo = 0
+    hi = 29
+    While lo < hi
+        m = (lo + hi + 1) \ 2
+        If g_distBase[m] <= d Then lo = m Else hi = m - 1
+    Wend
+    DistCode = lo
+End Function
+
+Dim g_litFreq[287] As Long
+Dim g_litBits[287] As Long          ' 符号の長さ
+Dim g_litCode[287] As Long
+Dim g_disFreq[31] As Long
+Dim g_disBits[31] As Long
+Dim g_disCode[31] As Long
+Dim g_clFreq[18] As Long
+Dim g_clBits[18] As Long
+Dim g_clCode[18] As Long
+
+' ---------- ハフマン符号
+
+Dim g_hNode[575] As Long            ' 出た回数の和。使い終わったら 0
+Dim g_hParent[575] As Long
+Dim g_hFreq[287] As Long
+
+' freq（n 個）から、limit ビットまでの符号の長さを bits に作る
+Sub HuffLengths(freq As *Long, bits As *Long, n As Long, limit As Long)
+    Dim i As Long, longest As Long
+    For i = 0 To n - 1
+        g_hFreq[i] = freq[i]
+    Next
+    Do
+        longest = HuffTry(bits, n)
+        If longest <= limit Then Exit Do
+        ' 長すぎたら、回数の差を縮めて作り直す
+        For i = 0 To n - 1
+            If g_hFreq[i] > 0 Then g_hFreq[i] = (g_hFreq[i] + 1) \ 2
+        Next
+    Loop
+End Sub
+
+' いちばん小さい 2 つをまとめることを繰り返す。戻り値はいちばん長い符号
+Function HuffTry(bits As *Long, n As Long) As Long
+    Dim i As Long, top As Long, a As Long, b As Long, depth As Long
+    For i = 0 To n - 1
+        g_hNode[i] = g_hFreq[i]
+        g_hParent[i] = -1
+        bits[i] = 0
+    Next
+    top = n
+    Do
+        a = -1
+        b = -1
+        For i = 0 To top - 1
+            If g_hNode[i] > 0 Then
+                If a < 0 Then
+                    a = i
+                ElseIf g_hNode[i] < g_hNode[a] Then
+                    b = a
+                    a = i
+                ElseIf b < 0 Then
+                    b = i
+                ElseIf g_hNode[i] < g_hNode[b] Then
+                    b = i
+                End If
+            End If
+        Next
+        If b < 0 Then Exit Do
+        g_hNode[top] = g_hNode[a] + g_hNode[b]
+        g_hParent[top] = -1
+        g_hNode[a] = 0
+        g_hNode[b] = 0
+        g_hParent[a] = top
+        g_hParent[b] = top
+        top = top + 1
+    Loop
+    HuffTry = 0
+    For i = 0 To n - 1
+        If g_hFreq[i] > 0 Then
+            depth = 0
+            a = g_hParent[i]
+            While a >= 0
+                depth = depth + 1
+                a = g_hParent[a]
+            Wend
+            If depth = 0 Then depth = 1         ' 記号が 1 種類だけ
+            bits[i] = depth
+            If depth > HuffTry Then HuffTry = depth
+        End If
+    Next
+End Function
+
+' 長さから符号を決める。書き出しは下の桁からなので、並びを逆にしておく
+Sub HuffCodes(bits As *Long, codes As *Long, n As Long)
+    Dim cnt[15] As Long, nextCode[16] As Long, i As Long, k As Long, c As Long, r As Long
+    For i = 0 To 15
+        cnt[i] = 0
+    Next
+    For i = 0 To n - 1
+        cnt[bits[i]] = cnt[bits[i]] + 1
+    Next
+    cnt[0] = 0
+    c = 0
+    For i = 1 To 15
+        c = (c + cnt[i - 1]) << 1
+        nextCode[i] = c
+    Next
+    For i = 0 To n - 1
+        If bits[i] > 0 Then
+            c = nextCode[bits[i]]
+            nextCode[bits[i]] = c + 1
+            r = 0
+            For k = 1 To bits[i]
+                r = (r << 1) Or (c And 1)
+                c = c >> 1
+            Next
+            codes[i] = r
+        End If
+    Next
+End Sub
+
+' ---------- 塊
+
+Dim g_tokLen As *Word               ' 文字そのもの、または並びの長さ
+Dim g_tokDist As *Word              ' 0 なら文字
+Dim g_tokCount As Long
+
+Sub DfToken(v As Long, d As Long)
+    g_tokLen[g_tokCount] = v
+    g_tokDist[g_tokCount] = d
+    g_tokCount = g_tokCount + 1
+    If d = 0 Then
+        g_litFreq[v] = g_litFreq[v] + 1
+    Else
+        g_litFreq[257 + g_lenCode[v]] = g_litFreq[257 + g_lenCode[v]] + 1
+        d = DistCode(d)
+        g_disFreq[d] = g_disFreq[d] + 1
+    End If
+End Sub
+
+Sub DfClearFreq()
+    Dim i As Long
+    g_tokCount = 0
+    For i = 0 To 287
+        g_litFreq[i] = 0
+    Next
+    For i = 0 To 31
+        g_disFreq[i] = 0
+    Next
+    g_litFreq[256] = 1              ' 塊の終わりの記号
+End Sub
+
+' 今の長さの表で、記号をすべて書いたときのビット数（追加のビットは別）
+Function DfTokenBits() As Long
+    Dim i As Long
+    DfTokenBits = 0
+    For i = 0 To 285
+        DfTokenBits = DfTokenBits + g_litFreq[i] * g_litBits[i]
+    Next
+    For i = 0 To 29
+        DfTokenBits = DfTokenBits + g_disFreq[i] * g_disBits[i]
+    Next
+End Function
+
+Sub DfFixedLengths()
+    Dim i As Long
+    For i = 0 To 287
+        g_litBits[i] = 8
+        If i > 143 Then g_litBits[i] = 9
+        If i > 255 Then g_litBits[i] = 7
+        If i > 279 Then g_litBits[i] = 8
+    Next
+    For i = 0 To 31
+        g_disBits[i] = 5
+    Next
+End Sub
+
+Sub DfWriteTokens()
+    Dim i As Long, v As Long, d As Long, k As Long
+    HuffCodes(VarPtr(g_litBits[0]), VarPtr(g_litCode[0]), 288)
+    HuffCodes(VarPtr(g_disBits[0]), VarPtr(g_disCode[0]), 32)
+    For i = 0 To g_tokCount - 1
+        v = g_tokLen[i]
+        d = g_tokDist[i]
+        If d = 0 Then
+            DfBits(g_litCode[v], g_litBits[v])
+        Else
+            k = g_lenCode[v]
+            DfBits(g_litCode[257 + k], g_litBits[257 + k])
+            DfBits(v - g_lenBase[k], g_lenExtra[k])
+            k = DistCode(d)
+            DfBits(g_disCode[k], g_disBits[k])
+            DfBits(d - g_distBase[k], g_distExtra[k])
+        End If
+    Next
+    DfBits(g_litCode[256], g_litBits[256])
+End Sub
+
+' ---------- 作った符号の表も、続く同じ長さをまとめ、ハフマン符号で書く
+
+Dim g_clSym[319] As Long            ' 0 〜 18
+Dim g_clArg[319] As Long
+Dim g_clCount As Long
+
+Sub ClAdd(s As Long, a As Long)
+    g_clSym[g_clCount] = s
+    g_clArg[g_clCount] = a
+    g_clCount = g_clCount + 1
+    g_clFreq[s] = g_clFreq[s] + 1
+End Sub
+
+Sub ClBuild(nLit As Long, nDis As Long)
+    Dim all[319] As Long, i As Long, n As Long, k As Long, v As Long
+    For i = 0 To nLit - 1
+        all[i] = g_litBits[i]
+    Next
+    For i = 0 To nDis - 1
+        all[nLit + i] = g_disBits[i]
+    Next
+    For i = 0 To 18
+        g_clFreq[i] = 0
+    Next
+    n = nLit + nDis
+    g_clCount = 0
+    i = 0
+    While i < n
+        v = all[i]
+        k = 1
+        While i + k < n
+            If all[i + k] <> v Then Exit While
+            k = k + 1
+        Wend
+        i = i + k
+        If v <> 0 Then ClAdd(v, 0) : k = k - 1
+        While k > 0
+            If v = 0 And k >= 11 Then
+                ClAdd(18, Min(k, 138) - 11)
+                k = k - Min(k, 138)
+            ElseIf v = 0 And k >= 3 Then
+                ClAdd(17, k - 3)
+                k = 0
+            ElseIf v <> 0 And k >= 3 Then
+                ClAdd(16, Min(k, 6) - 3)
+                k = k - Min(k, 6)
+            Else
+                ClAdd(v, 0)
+                k = k - 1
+            End If
+        Wend
+    Wend
+End Sub
+
+Function ClExtra(s As Long) As Long
+    ClExtra = 0
+    If s = 16 Then ClExtra = 2
+    If s = 17 Then ClExtra = 3
+    If s = 18 Then ClExtra = 7
+End Function
+
+' ---------- 塊を 1 つ書く。src の n バイトが、たまっている記号にあたる
+
+Sub DfFlush(src As *Byte, n As Long, last As Long)
+    Dim extra As Long, dynBits As Long, fixBits As Long, i As Long, nLit As Long, nDis As Long, nCl As Long, used As Long
+    For i = 0 To 28
+        extra = extra + g_litFreq[257 + i] * g_lenExtra[i]
+    Next
+    For i = 0 To 29
+        extra = extra + g_disFreq[i] * g_distExtra[i]
+        If g_disFreq[i] > 0 Then used = used + 1
+    Next
+    DfFixedLengths()
+    fixBits = DfTokenBits() + extra
+    ' 距離の符号は 2 つ以上にする（1 つだけの表を受け付けない展開もあるため）
+    If used < 2 Then g_disFreq[0] = g_disFreq[0] + 1 : g_disFreq[1] = g_disFreq[1] + 1
+    HuffLengths(VarPtr(g_litFreq[0]), VarPtr(g_litBits[0]), 286, 15)
+    HuffLengths(VarPtr(g_disFreq[0]), VarPtr(g_disBits[0]), 30, 15)
+    g_litBits[286] = 0 : g_litBits[287] = 0 : g_disBits[30] = 0 : g_disBits[31] = 0
+    nLit = 286
+    While nLit > 257 And g_litBits[nLit - 1] = 0
+        nLit = nLit - 1
+    Wend
+    nDis = 30
+    While nDis > 1 And g_disBits[nDis - 1] = 0
+        nDis = nDis - 1
+    Wend
+    ClBuild(nLit, nDis)
+    HuffLengths(VarPtr(g_clFreq[0]), VarPtr(g_clBits[0]), 19, 7)
+    nCl = 19
+    While nCl > 4 And g_clBits[g_clOrder[nCl - 1]] = 0
+        nCl = nCl - 1
+    Wend
+    dynBits = DfTokenBits() + extra + 14 + nCl * 3
+    For i = 0 To 18
+        dynBits = dynBits + g_clFreq[i] * (g_clBits[i] + ClExtra(i))
+    Next
+    If n * 8 + 40 * (n \ 65535 + 1) < Min(dynBits, fixBits) Then
+        DfStored(src, n, last)
+    ElseIf fixBits <= dynBits Then
+        DfBits(last, 1)
+        DfBits(1, 2)
+        DfFixedLengths()
+        DfWriteTokens()
+    Else
+        DfBits(last, 1)
+        DfBits(2, 2)
+        DfBits(nLit - 257, 5)
+        DfBits(nDis - 1, 5)
+        DfBits(nCl - 4, 4)
+        For i = 0 To nCl - 1
+            DfBits(g_clBits[g_clOrder[i]], 3)
+        Next
+        HuffCodes(VarPtr(g_clBits[0]), VarPtr(g_clCode[0]), 19)
+        For i = 0 To g_clCount - 1
+            DfBits(g_clCode[g_clSym[i]], g_clBits[g_clSym[i]])
+            DfBits(g_clArg[i], ClExtra(g_clSym[i]))
+        Next
+        DfWriteTokens()
+    End If
+    DfClearFreq()
+End Sub
+
+' 縮まないときは、そのまま書く（1 つの塊は 65535 バイトまで）
+Sub DfStored(src As *Byte, n As Long, last As Long)
+    Dim i As Long, k As Long, p As Long, fin As Long
+    Do
+        k = Min(n - p, 65535)
+        fin = 0
+        If last <> 0 And p + k = n Then fin = 1
+        DfBits(fin, 1)
+        DfBits(0, 2)
+        DfAlign()
+        DfBits(k, 16)
+        DfBits(k Xor &HFFFF, 16)
+        For i = 0 To k - 1
+            DfByte(src[p + i])
+        Next
+        p = p + k
+    Loop While p < n
+End Sub
+
+' ---------- 圧縮
+
+Dim g_dfHead As *Long               ' 3 バイトの値 → 最後に出た位置 + 1
+Dim g_dfPrev As *Long               ' 位置 And 32767 → その前に出た位置 + 1
+
+Function DfHash(p As *Byte) As Long
+    DfHash = ((p[0] << 10) Xor (p[1] << 5) Xor p[2]) And 32767
+End Function
+
+Sub DfInsert(src As *Byte, i As Long, n As Long)
+    Dim h As Long
+    If i + 2 >= n Then Exit Sub
+    h = DfHash(src + i)
+    g_dfPrev[i And 32767] = g_dfHead[h]
+    g_dfHead[h] = i + 1
+End Sub
+
+' i から始まる並びと同じものを前から探す。長さ（無ければ 0）を返し、距離を dist に
+Function DfFind(src As *Byte, i As Long, n As Long, ByRef dist As Long) As Long
+    Dim best As Long, far As Long, p As Long, k As Long, most As Long, tries As Long
+    DfFind = 0
+    If i + 2 >= n Then Exit Function
+    most = Min(258, n - i)
+    p = g_dfHead[DfHash(src + i)] - 1
+    While p >= 0 And tries < DF_CHAIN
+        If i - p > DF_WIN Then Exit While
+        If best = 0 Or src[p + best] = src[i + best] Then
+            k = 0
+            While k < most
+                If src[p + k] <> src[i + k] Then Exit While
+                k = k + 1
+            Wend
+            If k > best Then best = k : far = i - p
+            If best = most Then Exit While
+        End If
+        p = g_dfPrev[p And 32767] - 1
+        tries = tries + 1
+    Wend
+    If best < 3 Then Exit Function
+    dist = far
+    DfFind = best
+End Function
+
+' src の n バイトを圧縮する。戻り値は結果（使い終わったら free）、長さは outLen
+Function DeflateAll(src As *Byte, n As Long, ByRef outLen As Long) As *Byte
+    Dim i As Long, top As Long, m As Long, d As Long, m2 As Long, d2 As Long, k As Long, fin As Long
+    For i = 0 To 28
+        For k = g_lenBase[i] To 258
+            g_lenCode[k] = i
+        Next
+    Next
+    If g_dfHead = 0 Then
+        g_dfHead = malloc(DF_WIN * 4)
+        g_dfPrev = malloc(DF_WIN * 4)
+        g_tokLen = malloc(DF_TOK * 2)
+        g_tokDist = malloc(DF_TOK * 2)
+    End If
+    FillMemory(g_dfHead, DF_WIN * 4, 0)
+    FillMemory(g_dfPrev, DF_WIN * 4, 0)
+    g_dfCap = n \ 2 + 1024
+    g_dfOut = malloc(g_dfCap)
+    g_dfLen = 0
+    g_dfBuf = 0
+    g_dfCnt = 0
+    DfClearFreq()
+    i = 0
+    m = DfFind(src, 0, n, d)
+    While i < n
+        DfInsert(src, i, n)
+        m2 = 0
+        If m < 32 Then m2 = DfFind(src, i + 1, n, d2)
+        If m > 0 And m2 <= m Then
+            DfToken(m, d)
+            For k = i + 1 To i + m - 1
+                DfInsert(src, k, n)
+            Next
+            i = i + m
+            m = DfFind(src, i, n, d)
+        Else
+            ' 次の位置からのほうが長いので、ここは 1 文字だけ書く
+            DfToken(src[i], 0)
+            i = i + 1
+            m = m2
+            d = d2
+        End If
+        If g_tokCount >= DF_TOK Then
+            fin = 0
+            If i >= n Then fin = 1
+            DfFlush(src + top, i - top, fin)
+            If fin <> 0 Then top = -1 Else top = i
+        End If
+    Wend
+    If top >= 0 Then DfFlush(src + top, n - top, 1)
+    DfAlign()
+    outLen = g_dfLen
+    DeflateAll = g_dfOut
+End Function

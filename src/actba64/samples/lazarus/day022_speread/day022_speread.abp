@@ -1,0 +1,251 @@
+' スプレッドシートビューワー（Lazarus チャレンジ day022 の作り直し）
+'   ファイル → 読み込み で .xlsx を選ぶと、開いたときに見えるシートを表で見せる（書き換えはできない）
+'   矢印・PageUp・PageDown・Home・End（Ctrl と一緒なら表の端まで）、クリック、ホイールで動く
+'   数式は計算しない。ファイルに保存されている答えを見せる
+' ビルド（このフォルダーで）:
+'   actba64 day022_speread.abp -o day022_speread.exe
+' 確かめ: actba64 xlsx_test.abp -o xlsx_test.exe
+
+#include <Forms.sbp>
+#include "..\day019_Menu100\ProcRun.sbp"
+#include "..\day009_CreateZip\Deflate.sbp"
+#include "..\day009_CreateZip\ZipWrite.sbp"
+#include "Unzip.sbp"
+#include "XmlRead.sbp"
+#include "NumFormat.sbp"
+#include "DateFormat.sbp"
+#include "Xlsx.sbp"
+#include "SheetDraw.sbp"
+
+Const APP_NAME = "day022_speread - スプレッドシートビューワー"
+Const IDM_LOAD = 101
+Const IDM_QUIT = 102
+
+Class SheetForm
+    Inherits Form
+Private
+    lastPath As String
+
+    Override Sub InitializeComponent()
+        Width = 816
+        Height = 539
+        Caption = APP_NAME
+    End Sub
+
+    Sub BuildMenu()
+        Dim bar As HMENU, m As HMENU
+        bar = CreateMenu()
+        m = CreatePopupMenu()
+        AppendMenu(m, MF_STRING, IDM_LOAD, "読み込み(&O)")
+        AppendMenu(m, MF_STRING, IDM_QUIT, "終了(&X)")
+        AppendMenu(bar, MF_POPUP, m As ULONG_PTR, "ファイル(&F)")
+        SetMenu(Handle, bar)
+    End Sub
+
+    Sub Say(s As String, icon As DWord)
+        MessageBox(Handle, StrPtr(s), "day022_speread", MB_OK Or icon)
+    End Sub
+
+    Sub LoadClick()
+        Dim d As OpenFileDialog, r As String
+        d.Filter = "Excel ブック (*.xlsx;*.xlsm)|*.xlsx;*.xlsm|すべてのファイル (*.*)|*.*"
+        d.FileName = lastPath
+        If d.Execute(Handle) = 0 Then Exit Sub
+        If IsFile(d.FileName) = 0 Then Say("ファイルが見つかりません: " + d.FileName, 0) : Exit Sub
+        lastPath = d.FileName
+        SetCursor(LoadCursor(0, IDC_WAIT))
+        r = XlsxLoad(lastPath)
+        SetCursor(LoadCursor(0, IDC_ARROW))
+        g_topRow = 0
+        g_leftCol = 0
+        g_selRow = g_activeRow
+        g_selCol = g_activeCol
+        MoveTo(g_selRow, g_selCol)
+        If r <> "" Then Say("読み込みに失敗しました: " + r, MB_ICONERROR) Else Say("読み込みました", 0)
+    End Sub
+
+    Sub Refresh()
+        Dim si As SCROLLINFO, rc As RECT
+        GetClientRect(Handle, rc)
+        si.cbSize = SizeOf(SCROLLINFO)
+        si.fMask = SIF_RANGE Or SIF_PAGE Or SIF_POS
+        si.nMax = RowTotal() - 1
+        si.nPage = Max(RowsShown(rc.bottom), 1)
+        si.nPos = g_topRow
+        SetScrollInfo(Handle, SB_VERT, si, TRUE)
+        si.nMax = ColTotal() - 1
+        si.nPage = Max(ColsShown(rc.right), 1)
+        si.nPos = g_leftCol
+        SetScrollInfo(Handle, SB_HORZ, si, TRUE)
+        InvalidateRect(Handle, ByVal 0, FALSE)
+    End Sub
+
+    ' 今の左上から、全部見えている行と列の数
+    Function RowsShown(h As Long) As Long
+        Dim y As Long, r As Long
+        y = HEAD_H
+        r = g_topRow
+        While r < RowTotal()
+            y = y + g_rowH[r]
+            If y > h Then Exit While
+            r = r + 1
+        Wend
+        RowsShown = r - g_topRow
+    End Function
+
+    Function ColsShown(w As Long) As Long
+        Dim x As Long, c As Long
+        x = HEAD_W
+        c = g_leftCol
+        While c < ColTotal()
+            x = x + g_colW[c]
+            If x > w Then Exit While
+            c = c + 1
+        Wend
+        ColsShown = c - g_leftCol
+    End Function
+
+    ' 選んでいるセルを動かして、見えるところまで送る
+    Sub MoveTo(r As Long, c As Long)
+        Dim rc As RECT
+        g_selRow = Min(Max(r, 0), RowTotal() - 1)
+        g_selCol = Min(Max(c, 0), ColTotal() - 1)
+        GetClientRect(Handle, rc)
+        If g_selRow < g_topRow Then g_topRow = g_selRow
+        If g_selCol < g_leftCol Then g_leftCol = g_selCol
+        While g_topRow < g_selRow And g_selRow >= g_topRow + RowsShown(rc.bottom)
+            g_topRow = g_topRow + 1
+        Wend
+        While g_leftCol < g_selCol And g_selCol >= g_leftCol + ColsShown(rc.right)
+            g_leftCol = g_leftCol + 1
+        Wend
+        Refresh()
+    End Sub
+
+    ' 隠した行と列（大きさ 0）を飛ばして 1 つ動く
+    Sub StepBy(dr As Long, dc As Long)
+        Dim r As Long, c As Long
+        r = g_selRow + dr
+        c = g_selCol + dc
+        While r > 0 And r < RowTotal() - 1 And dr <> 0
+            If g_rowH[r] > 0 Then Exit While
+            r = r + dr
+        Wend
+        While c > 0 And c < ColTotal() - 1 And dc <> 0
+            If g_colW[c] > 0 Then Exit While
+            c = c + dc
+        Wend
+        MoveTo(r, c)
+    End Sub
+
+    Sub KeyDown(k As Long)
+        Dim rc As RECT, page As Long, ctrl As Long
+        GetClientRect(Handle, rc)
+        page = Max(RowsShown(rc.bottom), 1)
+        ctrl = (GetKeyState(VK_CONTROL) < 0)
+        If k = VK_UP Then StepBy(-1, 0)
+        If k = VK_DOWN Then StepBy(1, 0)
+        If k = VK_LEFT Then StepBy(0, -1)
+        If k = VK_RIGHT Then StepBy(0, 1)
+        If k = VK_PRIOR Then g_topRow = Max(g_topRow - page, 0) : MoveTo(g_selRow - page, g_selCol)
+        If k = VK_NEXT Then g_topRow = Min(g_topRow + page, RowTotal() - 1) : MoveTo(g_selRow + page, g_selCol)
+        If k = VK_HOME Then
+            If ctrl <> 0 Then MoveTo(0, 0) Else MoveTo(g_selRow, 0)
+        End If
+        If k = VK_END Then
+            If ctrl <> 0 Then MoveTo(g_rows - 1, g_cols - 1) Else MoveTo(g_selRow, g_cols - 1)
+        End If
+    End Sub
+
+    Sub ScrollTo(r As Long, c As Long)
+        g_topRow = Min(Max(r, 0), RowTotal() - 1)
+        g_leftCol = Min(Max(c, 0), ColTotal() - 1)
+        Refresh()
+    End Sub
+
+    Sub OnScroll(bar As Long, code As Long)
+        Dim si As SCROLLINFO, p As Long
+        si.cbSize = SizeOf(SCROLLINFO)
+        si.fMask = SIF_ALL
+        GetScrollInfo(Handle, bar, si)
+        p = si.nPos
+        If code = SB_LINEUP Then p = p - 1
+        If code = SB_LINEDOWN Then p = p + 1
+        If code = SB_PAGEUP Then p = p - si.nPage
+        If code = SB_PAGEDOWN Then p = p + si.nPage
+        If code = SB_THUMBTRACK Or code = SB_THUMBPOSITION Then p = si.nTrackPos
+        p = Min(p, Max(si.nMax - si.nPage + 1, 0))
+        If bar = SB_VERT Then ScrollTo(p, g_leftCol) Else ScrollTo(g_topRow, p)
+    End Sub
+
+    Sub Clicked(x As Long, y As Long)
+        Dim r As Long, c As Long, px As Long, py As Long, m As *MergeRec
+        If x < HEAD_W Or y < HEAD_H Then Exit Sub
+        py = HEAD_H
+        r = g_topRow
+        While r < RowTotal() - 1 And py + g_rowH[r] <= y
+            py = py + g_rowH[r]
+            r = r + 1
+        Wend
+        px = HEAD_W
+        c = g_leftCol
+        While c < ColTotal() - 1 And px + g_colW[c] <= x
+            px = px + g_colW[c]
+            c = c + 1
+        Wend
+        m = MergeOf(r, c)
+        If m <> 0 Then r = m->r1 : c = m->c1
+        MoveTo(r, c)
+    End Sub
+
+    Sub Paint()
+        Dim ps As PAINTSTRUCT, rc As RECT, hdc As HDC, mem As HDC, bmp As HBITMAP, old As HANDLE
+        hdc = BeginPaint(Handle, ps)
+        GetClientRect(Handle, rc)
+        mem = CreateCompatibleDC(hdc)
+        bmp = CreateCompatibleBitmap(hdc, Max(rc.right, 1), Max(rc.bottom, 1))
+        old = SelectObject(mem, bmp)
+        DrawSheet(mem, rc.right, rc.bottom)
+        BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY)
+        SelectObject(mem, GetStockObject(SYSTEM_FONT))
+        SelectObject(mem, old)
+        DeleteObject(bmp)
+        DeleteDC(mem)
+        EndPaint(Handle, ps)
+    End Sub
+
+    Override Function WndProc(msg As DWord, wParam As WPARAM, lParam As LPARAM) As LRESULT
+        WndProc = 0
+        If msg = WM_CREATE Then BuildMenu()
+        If msg = WM_PAINT Then Paint() : Exit Function
+        If msg = WM_ERASEBKGND Then WndProc = 1 : Exit Function
+        If msg = WM_SIZE And wParam <> SIZE_MINIMIZED Then Refresh()
+        If msg = WM_VSCROLL Then OnScroll(SB_VERT, LOWORD(wParam)) : Exit Function
+        If msg = WM_HSCROLL Then OnScroll(SB_HORZ, LOWORD(wParam)) : Exit Function
+        If msg = WM_MOUSEWHEEL Then OnWheel(wParam) : Exit Function
+        If msg = WM_KEYDOWN Then KeyDown(wParam As Long)
+        If msg = WM_LBUTTONDOWN Then Clicked(LOWORD(lParam), HIWORD(lParam))
+        If msg = WM_COMMAND And lParam = 0 Then
+            If LOWORD(wParam) = IDM_LOAD Then LoadClick()
+            If LOWORD(wParam) = IDM_QUIT Then This.Close()
+        End If
+        WndProc = Super.WndProc(msg, wParam, lParam)
+    End Function
+
+    Sub OnWheel(wParam As WPARAM)
+        If (wParam And &H80000000) <> 0 Then OnScroll(SB_VERT, SB_LINEDOWN) : OnScroll(SB_VERT, SB_LINEDOWN) : OnScroll(SB_VERT, SB_LINEDOWN)
+        If (wParam And &H80000000) = 0 Then OnScroll(SB_VERT, SB_LINEUP) : OnScroll(SB_VERT, SB_LINEUP) : OnScroll(SB_VERT, SB_LINEUP)
+    End Sub
+End Class
+
+Dim sheetForm As SheetForm
+Dim g_msg As MSG
+
+SheetClear()
+BuildHash()
+sheetForm.Show()
+While GetMessage(g_msg, 0, 0, 0) > 0
+    StrCollect()                    ' 使い終わった文字列を回収する
+    TranslateMessage(g_msg)
+    DispatchMessage(g_msg)
+Wend
