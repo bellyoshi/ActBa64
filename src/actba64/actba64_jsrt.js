@@ -229,14 +229,15 @@ function latin1ToStr(s) { var b = []; for (var i = 0; i < s.length; i++) b.push(
 function strToLatin1(s) { return bytesToLatin1(utf8Encode(s)); }
 
 // ---- ヒープ ----
-// 塊の前の 16 バイトに [種類, 頼まれた大きさ, 塊の大きさ, 0]。種類は小さい塊なら 16 バイト単位の番号、大きい塊は -1
+// 塊の前の 16 バイトに [種類, 頼まれた大きさ, 塊の大きさ, 使用中なら 1]。HeapWalk は HEAPB から塊の大きさずつたどる。種類は小さい塊なら 16 バイト単位の番号、大きい塊は -1
 // 小さい塊（4 KB まで）は大きさごとの空きリスト。大きい塊はアドレス順の空きリストから最初に合うものを取り、
 // 返すときは隣と合わせる。いちばん上の塊が空けばヒープの天井を下げる
 var heapTop = 0, liveBytes = 0, allocCalls = 0;
 var smallFree = [];
 var bigFree = [];   // [addr, size, addr, size, ...]（アドレス順。addr は塊の頭 = ヘッダーの位置）
 var SMALL_MAX = 4096;
-function hdrSet(h, kind, n, size) { var i = h >> 2; I32[i] = kind; I32[i + 1] = n; I32[i + 2] = size; I32[i + 3] = 0; }
+function hdrSet(h, kind, n, size) { var i = h >> 2; I32[i] = kind; I32[i + 1] = n; I32[i + 2] = size; I32[i + 3] = 1; }
+function hdrFree(h, size) { var i = h >> 2; I32[i + 2] = size; I32[i + 3] = 0; }
 function heapOom(n) { throw new Error('actba64 -js: out of memory (heap) top=' + heapTop + ' ask=' + n + ' live=' + liveBytes); }
 function bump(size, n) {
   if (heapTop + size > HEAPEND) heapOom(n);
@@ -256,7 +257,7 @@ function halloc(n, zero) {
       if (bigFree[i + 1] >= size) {
         h = bigFree[i];
         var rest = bigFree[i + 1] - size;
-        if (rest >= SMALL_MAX) { bigFree[i] = h + size; bigFree[i + 1] = rest; }
+        if (rest >= SMALL_MAX) { bigFree[i] = h + size; bigFree[i + 1] = rest; hdrFree(h + size, rest); }
         else { size = bigFree[i + 1]; bigFree.splice(i, 2); }
         break;
       }
@@ -278,6 +279,7 @@ function bigInsert(h, size) {
   // 前と合わせる
   if (i >= 2 && bigFree[i - 2] + bigFree[i - 1] === h) { h = bigFree[i - 2]; size += bigFree[i - 1]; bigFree.splice(i - 2, 2); i -= 2; }
   if (h + size === heapTop) { heapTop = h; return; }
+  hdrFree(h, size);
   bigFree.splice(i, 0, h, size);
 }
 function hfree(p) {
@@ -285,9 +287,21 @@ function hfree(p) {
   var h = p - 16, k = I32[h >> 2], size = I32[(h >> 2) + 2];
   liveBytes -= size;
   if (k >= 0) {
+    hdrFree(h, size);
     if (!smallFree[k]) smallFree[k] = [];
     smallFree[k].push(h);
   } else bigInsert(h, size);
+}
+// PROCESS_HEAP_ENTRY の番地 e を次の塊に進める。終わりなら 0
+function hwalk(e) {
+  var p = I32[e >> 2], h = HEAPB;
+  if (p !== 0) { h = p - 16; h += I32[(h >> 2) + 2]; }
+  if (h >= heapTop) return 0;
+  var i = h >> 2;
+  I32[e >> 2] = h + 16; I32[(e >> 2) + 1] = 0;
+  I32[(e >> 2) + 2] = I32[i + 1];
+  I32[(e >> 2) + 3] = (I32[i + 3] !== 0 ? 4 : 0) << 16;
+  return 1;
 }
 function hsize(p) { return I32[((p - 16) >> 2) + 1]; }
 function hrealloc(p, n, zero) {
@@ -375,6 +389,8 @@ W.GetProcessHeap = function () { ret32(0x1000); };
 W.HeapAlloc = function () { ret32(halloc(r8, (dx & 8) !== 0)); };
 W.HeapFree = function () { hfree(r8); ret32(1); };
 W.HeapReAlloc = function () { var p = r8; ret32(p === 0 ? 0 : hrealloc(p, r9, (dx & 8) !== 0)); };
+W.HeapLock = W.HeapUnlock = function () { ret32(1); };
+W.HeapWalk = function () { ret32(hwalk(dx)); };
 W.HeapSize = function () { ret32(hsize(r8)); };
 W.lstrlenA = function () { ret32(cstrlen(cx)); };
 W.lstrcpyA = function () { var d = cx, s = dx, n = cstrlen(s); U8.copyWithin(d, s, s + n + 1); ret32(d); };

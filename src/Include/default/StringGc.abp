@@ -8,6 +8,7 @@
 ' 見出しは各 8 バイト枠（32/64 共通）。blocks[]（8 バイト枠）と marks[]（1 バイト）は
 ' ヒープに置き、満ちたら StrGcGrow が倍にする（数の上限は無い）。
 ' conservative 走査（BSS/スタック）は IR スタブ（stdcall 安定・軽量）。
+' New / malloc / calloc / realloc / HeapAlloc の塊の中は、回収のときに HeapWalk でたどる（StrGcMarkHeap）。
 
 Const STRGC_INIT_CAP = 1024
 Const STRGC_SLOT = 8
@@ -27,6 +28,33 @@ Const STRGC_MIN_COLLECT = 1024
 Dim g_sgcSorted As Long
 ' 前回の回収で残った数の 2 倍。これに届くまで回収しない
 Dim g_sgcNext As Long
+' 前回の回収でヒープをたどった手間（StrGcMarkHeap）。これに届くまで回収しない
+Dim g_sgcWork As Long
+
+' アドレスの大小は、符号の付かない幅で比べる（64bit のユーザー空間は Int64 の正の範囲）
+#ifdef _WIN64
+TypeDef StrGcAddr = Int64
+Const STRGC_WORD = 8
+#else
+TypeDef StrGcAddr = DWord
+Const STRGC_WORD = 4
+#endif
+
+' PROCESS_HEAP_ENTRY。最後の共用体は使わないので、足りる大きさだけ取る
+Type StrGcHeapEntry
+    lpData As VoidPtr
+    cbData As DWord
+    cbOverhead As Byte
+    iRegionIndex As Byte
+    wFlags As Word
+    rest[3] As VoidPtr
+End Type
+Const STRGC_HEAP_BUSY = 4   ' PROCESS_HEAP_ENTRY_BUSY
+Const STRGC_BASE_WORK = 4096
+
+Declare Function StrGcHeapWalk Lib "kernel32.dll" Alias "HeapWalk" (ByVal heap As HANDLE, ByVal entry As VoidPtr) As Long
+Declare Function StrGcHeapLock Lib "kernel32.dll" Alias "HeapLock" (ByVal heap As HANDLE) As Long
+Declare Function StrGcHeapUnlock Lib "kernel32.dll" Alias "HeapUnlock" (ByVal heap As HANDLE) As Long
 
 Type StrGcSlot
     p As VoidPtr
@@ -247,7 +275,8 @@ Sub StrGcSortBlocks()
 End Sub
 
 ' 回収するときか。戻り値 1 : する  0 : しない
-' 塊が 前回残った数の 2 倍・STRGC_MIN_COLLECT・ユーザー BSS の 1/32（バイト）のどれにも届いたら回収する。
+' 塊が 前回残った数の 2 倍・STRGC_MIN_COLLECT・ユーザー BSS の 1/32（バイト）・ヒープをたどる手間（g_sgcWork）の
+' どれにも届いたら回収する。
 ' 回収は 生きた数 と 走査する語数 に比例するので、毎回のセーフポイントで回すと
 ' 大きな String 配列を埋めるループが 2 乗で遅くなる
 Function StrGcDue() As Long
@@ -258,6 +287,7 @@ Function StrGcDue() As Long
     If t < STRGC_MIN_COLLECT Then t = STRGC_MIN_COLLECT
     b = StrGcUserBssSize() \ 32
     If t < b Then t = b
+    If t < g_sgcWork Then t = g_sgcWork
     If StrGcGetCount() >= t Then StrGcDue = 1
 End Function
 
@@ -334,6 +364,57 @@ Sub StrGcMarkPrecRoots()
     Wend
 End Sub
 
+' p から n バイトの中のポインタに印を付ける。表の範囲の外の値は、関数を呼ばずに捨てる
+Sub StrGcMarkRange(p As VoidPtr, n As Long)
+    Dim a As *StrGcAddr
+    Dim lo As StrGcAddr, hi As StrGcAddr, v As StrGcAddr
+    Dim i As Long, words As Long
+    a = p
+    lo = StrGcHdrPtr(STRGC_HDR_LO) As StrGcAddr
+    hi = StrGcHdrPtr(STRGC_HDR_HI) As StrGcAddr
+    words = n \ STRGC_WORD
+    For i = 0 To words - 1
+        v = a[i]
+        If v >= lo Then
+            If v <= hi Then StrGcMarkOne(v As VoidPtr)
+        End If
+    Next
+End Sub
+
+' プロセスヒープの使用中の塊の中を調べる（New したオブジェクトや malloc した Type の String のため）。
+' 塊が生きているかは free / Delete で決まるので、どこから指されているかは見ない。
+' 文字列の塊（頭が ヒープ印 + 長さ で、大きさが 長さ + 5）と回収の表は、中を見ない。
+' 手間（文字列でない塊の数 × 2 + バイト数 / 128）は、次に回収する数の下限にする。
+' Windows が起動のときから持っている塊のぶん（STRGC_BASE_WORK）は引く
+Sub StrGcMarkHeap()
+    Dim e As StrGcHeapEntry
+    Dim heap As HANDLE
+    Dim tb As VoidPtr, tm As VoidPtr
+    Dim h As *DWord
+    Dim work As Long
+    heap = GetProcessHeap()
+    tb = StrGcHdrPtr(STRGC_HDR_BLOCKS)
+    tm = StrGcHdrPtr(STRGC_HDR_MARKS)
+    work = 0
+    e.lpData = 0
+    If StrGcHeapLock(heap) = 0 Then Exit Sub
+    While StrGcHeapWalk(heap, VarPtr(e)) <> 0
+        If (e.wFlags And STRGC_HEAP_BUSY) <> 0 Then
+            If e.cbData >= STRGC_WORD Then
+                h = e.lpData
+                If h[0] <> (&H80000000 Or (e.cbData - 5)) Then
+                    If h <> tb And h <> tm Then
+                        work = work + 2 + (e.cbData >> 7)
+                        StrGcMarkRange(h, e.cbData)
+                    End If
+                End If
+            End If
+        End If
+    Wend
+    StrGcHeapUnlock(heap)
+    g_sgcWork = work - STRGC_BASE_WORK
+End Sub
+
 ' 印の無い塊を解放し、残りを前へ詰める（並びは崩さない）。残した塊の印も消す
 Sub StrGcSweep()
     Dim i As Long
@@ -388,5 +469,6 @@ Sub StrCollect()
     StrGcMarkPrecRoots()
     GcMarkUserBss()
     GcMarkStack()
+    StrGcMarkHeap()
     StrGcSweep()
 End Sub
