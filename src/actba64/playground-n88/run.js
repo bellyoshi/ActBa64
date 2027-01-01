@@ -7,7 +7,7 @@
 'use strict';
 var PUMP = { pump: true }, HWND = 0x100, WM_CHAR = 0x102, WM_KEYDOWN = 0x100;
 var ctl = null;           // { keys: Int32Array | null, lines: [...] }
-var events = {}, nextEvent = 0x9000, proc = 0;
+var events = {}, nextEvent = 0x9000, closedEv = 0, proc = 0;   // events[h] = { on, manual }
 var caret = null, caretX = 0, caretY = 0, lastFrame = 0, lastCaret = '';
 
 // ---- 画面を送る ----
@@ -62,28 +62,47 @@ W.GetDC = W.BeginPaint = function () { ret32(SCR.dc); };
 W.GetClientRect = function () { st32(dx, 0); st32(dx + 4, 0); st32(dx + 8, SCR.W); st32(dx + 12, SCR.H); ret32(1); };
 W.PostMessageA = W.PostMessageW = function () { send(dx, r8); ret32(1); };
 W.GetMessageA = W.GetMessageW = function () { throw PUMP; };
-W.PeekMessageA = function () { tick(); feed(); pump(); ret32(0); };
-W.CreateEventA = function () { events[++nextEvent] = r8 !== 0; ret32(nextEvent); };
-W.SetEvent = function () { events[cx] = true; ret32(1); };
+// Include の Sleep は、待ったあとに PeekMessageA を呼ぶ。そこではキーを渡さず、読むところ（Inkey$・Input$・Input）まで取っておく
+var slept = false, msgWait = W.MsgWaitForMultipleObjects;
+W.MsgWaitForMultipleObjects = function () { msgWait(); slept = true; };
+// 呼ばれるたびに 1 つ渡す。Input$ は 1 つずつ受け取り、Inkey$ は 0 が返るまで呼んで最後のキーを使う
+W.PeekMessageA = function () {
+  var sent = false, m;
+  tick();
+  if (slept) slept = false;
+  else if (proc) {
+    feed();
+    while (!sent && (m = take())) { send(m[0], m[1]); sent = m[0] === WM_KEYDOWN; }
+  }
+  ret32(sent ? 1 : 0);
+};
+W.CreateEventA = function () { events[++nextEvent] = { on: r8 !== 0, manual: dx !== 0 }; ret32(nextEvent); };
+W.SetEvent = function () { if (events[cx]) events[cx].on = true; ret32(1); };
 // Input が始まるところ。それまでに打ったキーは、Windows と同じく Input には入れない
-W.ResetEvent = function () { events[cx] = false; while (take()); ret32(1); };
+W.ResetEvent = function () { if (events[cx]) events[cx].on = false; while (take()); ret32(1); };
 W.CreateThread = function () {
   var sp0 = sp, bp0 = bp, f = r8;
   cx = r9; ch = r9h; sp = ((sp - 256) & ~15) - 8;
   try { callp(f); } catch (e) { if (e !== PUMP) throw e; }
   sp = sp0; bp = bp0;
+  // N88 の窓ができた。直前に作ったイベントは、順に 準備・閉じた・1 行（n88thread.abp の N88_OpenEvents）
+  if (proc && !closedEv) closedEv = nextEvent - 1;
   ret32(0x8000);
 };
 W.WaitForSingleObject = function () {
-  var h = cx;
-  while (!events[h]) {
-    // カーソルが出ていなければ Input ではなく、終わって窓が閉じられるのを待つところ
-    if (!caret) { show(); throw EXIT; }
+  var h = cx, ms = dx >>> 0, e = events[h];
+  if (!e) { ret32(0); return; }   // スレッド。CreateThread の中で終わりまで動いている
+  while (!e.on) {
     show();
+    if (h === closedEv) throw EXIT;   // プログラムが終わって、窓が閉じられるのを待つところ
+    if (!caret) {                     // Input ではない。待っている間に SetEvent する人はいない
+      if (ms === 0xffffffff) throw new Error('WaitForSingleObject: SetEvent されないイベントを待っています。');
+      HOST_OVERRIDE.sleep(ms); ret32(0x102); return;
+    }
     if (ctl.keys) { waitKey(); pump(); }
     else (nextLine() + '\r').split('').forEach(function (c) { send(WM_CHAR, c.charCodeAt(0)); });
   }
-  events[h] = false;
+  if (!e.manual) e.on = false;
   ret32(0);
 };
 W.CreateCaret = function () { caret = true; ret32(1); };
@@ -142,10 +161,9 @@ function print(s) {
   });
 }
 function conCaret(on) { caret = on || null; caretX = col * SCR.CW; caretY = row * SCR.CH; show(); }
-// 1 行打つ。Backspace で 1 文字消す
+// 1 行打つ。Backspace で 1 文字消す。始まる前に打ってあったキーも、Windows のコンソールと同じく使う
 function editLine() {
   var s = [], m;
-  while (take());
   for (;;) {
     conCaret(true);
     waitKey();
@@ -165,12 +183,16 @@ function erase(w) {
 }
 
 var H = HOST_OVERRIDE, fileRead = H.read, stdin = new Uint8Array(0);
+// ReadFile は HOST.read の例外を「0 バイト読めた」にするので、入力が足りないエラーは外で投げ直す
+var readError = null, readFile = W.ReadFile;
+W.ReadFile = function () { readFile(); var e = readError; readError = null; if (e) throw e; };
 H.screen = function () { return { cols: COLS, rows: ROWS }; };
 H.write = function (fd, bytes) { print(dec.decode(bytes, { stream: true })); tick(); };
 H.read = function (fd, buf, n) {
   if (fd !== 0) return fileRead(fd, buf, n);
   if (stdin.length === 0) {
-    var s = ctl.keys ? editLine() : nextLine();
+    var s;
+    try { s = ctl.keys ? editLine() : nextLine(); } catch (e) { readError = e; throw e; }
     if (!ctl.keys) print(s + '\r\n');
     stdin = new TextEncoder().encode(s + '\r\n');
   }

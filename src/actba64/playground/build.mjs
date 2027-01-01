@@ -78,7 +78,8 @@ export function serve(dir, port) {
   }).listen(port, '127.0.0.1', () => console.log(`http://localhost:${port}/`));
 }
 
-const a = path.resolve(process.argv[1]) === fileURLToPath(import.meta.url) ? process.argv.slice(2) : null;
+// リンク（ジャンクションなど）越しに起動されても分かるよう、実際の場所で比べる
+const a = process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url)) ? process.argv.slice(2) : null;
 if (a === null) { /* playground-n88 が読んだだけ */ }
 else if (a[0] === '--serve' && a[1]) serve(a[1], Number(a[2] || 8064));
 else if (a[0]) build(a[0], a[1] || path.join(here, 'out'));
