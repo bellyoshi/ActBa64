@@ -1,0 +1,310 @@
+' ============================================================
+' QuantumUnit.sbp - 量子将棋の規則（窓を使わない部分。
+' 元の quantum_shogi_logic.pas と、quantum_shogi.pas の動かし方）
+'
+' 初めは、どの駒も 8 種類のどれでもありうる。動かすたびに、その動きが
+' できない種類の可能性が消える。1 種類に決まった駒が、初めの持ち主の
+' 20 枚の中の枚数（歩 9、香桂銀金 2、角飛王 1）に届いたら、
+' 同じ組のほかの駒からその種類の可能性を消す。
+'
+' 可能性は、種類ごとの 1 ビット（QB_*）を足した数で持つ。
+' 元と同じく、成り・二歩・勝ち負けの判定は無い
+' 消した結果 1 種類に決まった駒では、枚数を数え直さない（元と同じ）。
+' そのため、金が 3 枚以上になることもある
+' ============================================================
+
+Const QT_PAWN = 0
+Const QT_LANCE = 1
+Const QT_KNIGHT = 2
+Const QT_SILVER = 3
+Const QT_GOLD = 4
+Const QT_BISHOP = 5
+Const QT_ROOK = 6
+Const QT_KING = 7
+
+Const QB_PAWN = 1
+Const QB_LANCE = 2
+Const QB_KNIGHT = 4
+Const QB_SILVER = 8
+Const QB_GOLD = 16
+Const QB_BISHOP = 32
+Const QB_ROOK = 64
+Const QB_KING = 128
+Const QB_ALL = 255
+
+Const Q_LAST = 39                   ' 駒は 40 枚
+Const Q_NONE = -1
+
+Class QuantumGame
+Public
+    Sub QuantumGame()
+        InitBoard()
+    End Sub
+
+    ' 駒を何も置かない
+    Sub Clear()
+        Dim i As Long
+        For i = 0 To 99
+            board[i] = Q_NONE
+        Next
+        pieceCount = 0
+        standCount[0] = 0
+        standCount[1] = 0
+        turn = 0
+    End Sub
+
+    ' 初めの形（将棋と同じ並び。先手が下）
+    Sub InitBoard()
+        Dim x As Long
+        Clear()
+        For x = 1 To 9
+            AddPiece(x, 9, 0, 0, QB_ALL)
+            AddPiece(x, 7, 0, 0, QB_ALL)
+            AddPiece(x, 1, 1, 1, QB_ALL)
+            AddPiece(x, 3, 1, 1, QB_ALL)
+        Next
+        For x = 2 To 8 Step 6
+            AddPiece(x, 8, 0, 0, QB_ALL)
+            AddPiece(x, 2, 1, 1, QB_ALL)
+        Next
+    End Sub
+
+    ' 駒を作って (x, y) に置き、番号を返す
+    Function AddPiece(x As Long, y As Long, side As Long, grp As Long, bits As Long) As Long
+        owner[pieceCount] = side
+        group[pieceCount] = grp
+        poss[pieceCount] = bits
+        board[y * 10 + x] = pieceCount
+        AddPiece = pieceCount
+        pieceCount = pieceCount + 1
+    End Function
+
+    ' (x, y) の駒の番号。無ければ Q_NONE
+    Function PieceAt(x As Long, y As Long) As Long
+        PieceAt = board[y * 10 + x]
+    End Function
+
+    Function OwnerOf(id As Long) As Long
+        OwnerOf = owner[id]
+    End Function
+
+    Function PossOf(id As Long) As Long
+        PossOf = poss[id]
+    End Function
+
+    Sub SetPoss(id As Long, bits As Long)
+        poss[id] = bits
+    End Sub
+
+    Function StandSize(side As Long) As Long
+        StandSize = standCount[side]
+    End Function
+
+    ' 駒台の i 番目（0 から）の駒の番号
+    Function StandPiece(side As Long, i As Long) As Long
+        StandPiece = stands[side * 40 + i]
+    End Function
+
+    Function CurrentPlayer() As Long
+        CurrentPlayer = turn
+    End Function
+
+    ' 1 つの組に、その種類が何枚あるか
+    Function InitialCount(kind As Long) As Long
+        Select Case kind
+            Case QT_PAWN
+                InitialCount = 9
+            Case QT_BISHOP, QT_ROOK, QT_KING
+                InitialCount = 1
+            Case Else
+                InitialCount = 2
+        End Select
+    End Function
+
+    ' 組 grp の中で、種類 kind に決まった駒の数（盤と駒台）
+    Function CountFixed(grp As Long, kind As Long) As Long
+        Dim i As Long, n As Long
+        n = 0
+        For i = 0 To pieceCount - 1
+            If group[i] = grp And poss[i] = (1 << kind) Then n = n + 1
+        Next
+        CountFixed = n
+    End Function
+
+    ' 駒 id の可能性を bits にすると、決まった種類の枚数が多すぎるか
+    Function WouldExceed(id As Long, bits As Long) As Long
+        Dim kind As Long, n As Long
+        WouldExceed = 0
+        kind = FixedKind(bits)
+        If kind = Q_NONE Then Exit Function
+        n = CountFixed(group[id], kind)
+        If poss[id] <> bits Then n = n + 1
+        If n > InitialCount(kind) Then WouldExceed = 1
+    End Function
+
+    ' 組 grp の、まだ決まっていない駒から種類 kind の可能性を消す（駒 except は除く）
+    Sub RemoveFromGroup(grp As Long, kind As Long, except As Long)
+        Dim i As Long, bit As Long
+        bit = 1 << kind
+        For i = 0 To pieceCount - 1
+            If group[i] = grp And i <> except And poss[i] <> bit Then poss[i] = poss[i] And (QB_ALL - bit)
+        Next
+    End Sub
+
+    ' あいだ（縦・横・斜め）に駒が無いか
+    Function IsPathClear(fx As Long, fy As Long, tx As Long, ty As Long) As Long
+        Dim x As Long, y As Long, dx As Long, dy As Long
+        IsPathClear = 1
+        dx = Sign(tx - fx)
+        dy = Sign(ty - fy)
+        If dx = 0 And dy = 0 Then Exit Function
+        x = fx + dx
+        y = fy + dy
+        While x >= 1 And x <= 9 And y >= 1 And y <= 9
+            If x = tx And y = ty Then Exit Function
+            If PieceAt(x, y) <> Q_NONE Then
+                IsPathClear = 0
+                Exit Function
+            End If
+            x = x + dx
+            y = y + dy
+        Wend
+    End Function
+
+    ' 飛・角・香は、あいだに駒があると動けない（桂は飛び越える）
+    Function IsBlocked(fx As Long, fy As Long, tx As Long, ty As Long, bits As Long) As Long
+        IsBlocked = 0
+        If (bits And (QB_ROOK Or QB_BISHOP Or QB_LANCE)) = 0 Then Exit Function
+        If IsPathClear(fx, fy, tx, ty) = 0 Then IsBlocked = 1
+    End Function
+
+    ' side の種類 kind の駒が (dx, dy) だけ動けるか
+    Function CanStep(kind As Long, dx As Long, dy As Long, side As Long) As Long
+        Dim ax As Long, ay As Long, ok As Long
+        If side = 1 Then
+            dx = -dx                ' 後手は、先手の向きに直して調べる
+            dy = -dy
+        End If
+        ax = dx * Sign(dx)
+        ay = dy * Sign(dy)
+        ok = 0
+        Select Case kind
+            Case QT_PAWN
+                If dx = 0 And dy = -1 Then ok = 1
+            Case QT_LANCE
+                If dx = 0 And dy < 0 Then ok = 1
+            Case QT_KNIGHT
+                If ax = 1 And dy = -2 Then ok = 1
+            Case QT_SILVER
+                If ax <= 1 And (dy = -1 Or (dy = 1 And ax = 1)) Then ok = 1
+            Case QT_GOLD
+                If ax <= 1 And ay <= 1 And (dy = 1 And ax = 1) = 0 Then ok = 1
+            Case QT_BISHOP
+                If ax = ay Then ok = 1
+            Case QT_ROOK
+                If dx = 0 Or dy = 0 Then ok = 1
+            Case QT_KING
+                If ax <= 1 And ay <= 1 Then ok = 1
+        End Select
+        If ax = 0 And ay = 0 Then ok = 0
+        CanStep = ok
+    End Function
+
+    ' (fx, fy) の駒が (tx, ty) へ動いたあとに残る可能性。動けないなら 0
+    Function BitsAfterMove(fx As Long, fy As Long, tx As Long, ty As Long) As Long
+        Dim id As Long, kind As Long, bits As Long, t As Long
+        BitsAfterMove = 0
+        id = PieceAt(fx, fy)
+        t = PieceAt(tx, ty)
+        If id = Q_NONE Then Exit Function
+        If t <> Q_NONE Then
+            If owner[t] = owner[id] Then Exit Function
+        End If
+        bits = 0
+        For kind = 0 To 7
+            If (poss[id] And (1 << kind)) <> 0 Then
+                If CanStep(kind, tx - fx, ty - fy, owner[id]) Then bits = bits Or (1 << kind)
+            End If
+        Next
+        If bits = 0 Then Exit Function
+        If WouldExceed(id, bits) Then Exit Function
+        If IsBlocked(fx, fy, tx, ty, bits) Then Exit Function
+        BitsAfterMove = bits
+    End Function
+
+    ' 動かして手番を替える。取った駒は、可能性を残したまま自分の駒台へ。動かせたら 1
+    Function MovePiece(fx As Long, fy As Long, tx As Long, ty As Long) As Long
+        Dim id As Long, bits As Long, t As Long
+        MovePiece = 0
+        bits = BitsAfterMove(fx, fy, tx, ty)
+        If bits = 0 Then Exit Function
+        id = PieceAt(fx, fy)
+        Observe(id, bits)
+        t = PieceAt(tx, ty)
+        If t <> Q_NONE Then
+            owner[t] = owner[id]
+            stands[owner[id] * 40 + standCount[owner[id]]] = t
+            standCount[owner[id]] = standCount[owner[id]] + 1
+        End If
+        board[ty * 10 + tx] = id
+        board[fy * 10 + fx] = Q_NONE
+        turn = 1 - turn
+        MovePiece = 1
+    End Function
+
+    ' 手番の側の駒台の i 番目を (tx, ty) へ打つ。いちばん奥では、歩と香の可能性が消える。打てたら 1
+    Function DropPiece(i As Long, tx As Long, ty As Long) As Long
+        Dim id As Long, bits As Long, k As Long, farRow As Long
+        DropPiece = 0
+        If PieceAt(tx, ty) <> Q_NONE Or i < 0 Or i >= standCount[turn] Then Exit Function
+        id = StandPiece(turn, i)
+        bits = poss[id]
+        farRow = 1
+        If turn = 1 Then farRow = 9
+        If ty = farRow Then bits = bits And (QB_ALL - QB_PAWN - QB_LANCE)
+        If bits = 0 Then Exit Function
+        If WouldExceed(id, bits) Then Exit Function
+        Observe(id, bits)
+        board[ty * 10 + tx] = id
+        For k = i To standCount[turn] - 2
+            stands[turn * 40 + k] = stands[turn * 40 + k + 1]
+        Next
+        standCount[turn] = standCount[turn] - 1
+        turn = 1 - turn
+        DropPiece = 1
+    End Function
+
+Private
+    board[99] As Long               ' 駒の番号。(x, y) は y * 10 + x（1〜9）
+    owner[Q_LAST] As Long           ' 今の持ち主（0 先手、1 後手）
+    group[Q_LAST] As Long           ' 初めの持ち主
+    poss[Q_LAST] As Long            ' 可能性
+    pieceCount As Long
+    stands[79] As Long              ' 駒台。先手が 0〜39、後手が 40〜79
+    standCount[1] As Long
+    turn As Long
+
+    Function Sign(n As Long) As Long
+        Sign = 0
+        If n > 0 Then Sign = 1
+        If n < 0 Then Sign = -1
+    End Function
+
+    ' 可能性が 1 種類だけなら、その種類。そうでなければ Q_NONE
+    Function FixedKind(bits As Long) As Long
+        Dim kind As Long
+        FixedKind = Q_NONE
+        For kind = 0 To 7
+            If bits = (1 << kind) Then FixedKind = kind
+        Next
+    End Function
+
+    ' 駒 id の可能性を bits に絞る。種類が決まって枚数に届いたら、組のほかの駒から消す
+    Sub Observe(id As Long, bits As Long)
+        Dim kind As Long
+        poss[id] = bits
+        kind = FixedKind(bits)
+        If kind = Q_NONE Then Exit Sub
+        If CountFixed(group[id], kind) >= InitialCount(kind) Then RemoveFromGroup(group[id], kind, id)
+    End Sub
+End Class

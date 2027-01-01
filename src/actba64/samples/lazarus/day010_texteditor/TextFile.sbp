@@ -1,0 +1,142 @@
+' TextFile.sbp - テキストファイルの読み書き（文字コードと改行の直し）
+' 本文は UTF-16、改行は CR LF で持つ（EDIT の部品と同じ）。
+' 開いたときの文字コードと改行を覚えていて、同じ形で書く。
+
+Const ENC_UTF8 = 0
+Const ENC_UTF8BOM = 1
+Const ENC_SJIS = 2                  ' Shift_JIS（CP932）
+
+Const TEXT_OK = 0
+Const TEXT_NG_FILE = 1              ' 開けない・読めない・書けない
+Const TEXT_NG_BIG = 2               ' 大きすぎる
+Const TEXT_NG_CODE = 3              ' 読む: テキストに見えない　書く: Shift_JIS に無い字がある
+
+Const TEXT_MAX = 67108864           ' 64 MB
+
+Dim g_enc As Long
+Dim g_lf As Long                    ' 1 なら改行は LF だけ
+
+Sub TextReset()
+    g_enc = ENC_UTF8
+    g_lf = 0
+End Sub
+
+' 読む
+
+' path を読み、w に本文（0 で終わる。使い終わったら free）を入れる
+Function TextLoad(path As String, ByRef w As *Word) As Long
+    Dim h As HANDLE, n As Long, hi As DWord, got As DWord, b As *Byte, ok As Long
+    TextLoad = TEXT_NG_FILE
+    h = CreateFile(StrPtr(path), GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0)
+    If h = INVALID_HANDLE_VALUE Then Exit Function
+    n = GetFileSize(h, VarPtr(hi))
+    If hi <> 0 Or n < 0 Or n > TEXT_MAX Then
+        CloseHandle(h)
+        TextLoad = TEXT_NG_BIG
+        Exit Function
+    End If
+    b = calloc(n + 1)
+    ok = ReadFile(h, b, n, VarPtr(got), ByVal 0)
+    CloseHandle(h)
+    If ok <> 0 And got = n Then TextLoad = TextDecode(b, n, w)
+    free(b)
+End Function
+
+' b の n バイトを本文に直す。BOM か、正しい UTF-8 なら UTF-8、そうでなければ Shift_JIS とみる
+Function TextDecode(b As *Byte, n As Long, ByRef w As *Word) As Long
+    Dim i As Long, raw As *Word, enc As Long, skip As Long
+    TextDecode = TEXT_NG_CODE
+    For i = 0 To n - 1
+        If b[i] = 0 Then Exit Function      ' 絵や .exe、UTF-16 など
+    Next
+    enc = ENC_UTF8
+    If n >= 3 Then
+        If b[0] = &HEF And b[1] = &HBB And b[2] = &HBF Then enc = ENC_UTF8BOM : skip = 3
+    End If
+    raw = TextToWide(CP_UTF8, b + skip, n - skip)
+    If raw = 0 And enc = ENC_UTF8 Then
+        enc = ENC_SJIS
+        raw = TextToWide(932, b, n)
+    End If
+    If raw = 0 Then Exit Function
+    g_enc = enc
+    w = TextAddCr(raw)
+    free(raw)
+    TextDecode = TEXT_OK
+End Function
+
+' 正しくないバイトがあれば 0
+Function TextToWide(cp As DWord, b As *Byte, n As Long) As *Word
+    Dim k As Long, w As *Word
+    TextToWide = 0
+    k = 0
+    If n > 0 Then
+        k = MultiByteToWideChar(cp, 8, b, n, 0, 0)      ' 8 は MB_ERR_INVALID_CHARS
+        If k = 0 Then Exit Function
+    End If
+    w = calloc((k + 1) * 2)
+    If k > 0 Then MultiByteToWideChar(cp, 8, b, n, w, k)
+    TextToWide = w
+End Function
+
+' LF だけの改行を CR LF にした写しを返す。CR LF が 1 つも無ければ g_lf を 1 に
+Function TextAddCr(src As *Word) As *Word
+    Dim i As Long, k As Long, n As Long, prev As Long, bare As Long, crlf As Long, d As *Word
+    While src[n] <> 0
+        If src[n] = 10 And prev = 13 Then crlf = crlf + 1
+        If src[n] = 10 And prev <> 13 Then bare = bare + 1
+        prev = src[n]
+        n = n + 1
+    Wend
+    d = calloc((n + bare + 1) * 2)
+    prev = 0
+    For i = 0 To n - 1
+        If src[i] = 10 And prev <> 13 Then d[k] = 13 : k = k + 1
+        d[k] = src[i]
+        k = k + 1
+        prev = src[i]
+    Next
+    g_lf = 0
+    If bare > 0 And crlf = 0 Then g_lf = 1
+    TextAddCr = d
+End Function
+
+' 書く
+
+' 本文 w の n 文字を、覚えている文字コードと改行で path へ書く
+Function TextSave(path As String, w As *Word, n As Long) As Long
+    Dim b As *Byte, size As Long, h As HANDLE, done As DWord, ok As Long
+    TextSave = TEXT_NG_CODE
+    b = TextEncode(w, n, size)
+    If b = 0 Then Exit Function
+    TextSave = TEXT_NG_FILE
+    h = CreateFile(StrPtr(path), GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0)
+    If h <> INVALID_HANDLE_VALUE Then
+        ok = WriteFile(h, b, size, VarPtr(done), ByVal 0)
+        CloseHandle(h)
+        If ok <> 0 And done = size Then TextSave = TEXT_OK
+    End If
+    free(b)
+End Function
+
+' ファイルに書くバイト列（使い終わったら free）。長さは size。Shift_JIS に無い字があれば 0
+Function TextEncode(w As *Word, n As Long, ByRef size As Long) As *Byte
+    Dim d As *Word, i As Long, k As Long, b As *Byte, cap As Long, head As Long, used As Long
+    TextEncode = 0
+    d = calloc((n + 1) * 2)
+    For i = 0 To n - 1                      ' w[n] は 0 なので、次の字を見てよい
+        If g_lf = 0 Or w[i] <> 13 Or w[i + 1] <> 10 Then d[k] = w[i] : k = k + 1
+    Next
+    cap = k * 3 + 4                         ' UTF-16 の 1 つは UTF-8 で 3 バイトまで
+    b = calloc(cap)
+    If g_enc = ENC_UTF8BOM Then b[0] = &HEF : b[1] = &HBB : b[2] = &HBF : head = 3
+    size = head
+    If k > 0 And g_enc = ENC_SJIS Then size = WideCharToMultiByte(932, &H400, d, k, b, cap, 0, VarPtr(used))   ' &H400 は WC_NO_BEST_FIT_CHARS
+    If k > 0 And g_enc <> ENC_SJIS Then size = head + WideCharToMultiByte(CP_UTF8, 0, d, k, b + head, cap - head, 0, 0)
+    free(d)
+    If used <> 0 Then
+        free(b)
+        Exit Function
+    End If
+    TextEncode = b
+End Function

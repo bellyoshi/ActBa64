@@ -1,0 +1,213 @@
+' 月間カレンダー - 月齢とメモ（Lazarus チャレンジ day008 の作り直し）
+'   日付をクリック（または矢印キー）で、月の説明とその日のメモを出す。前月・次月のボタンで月を変える
+'   メモは書いて 2 秒後と、日を変えるとき、終わるときに、できた .exe と同じフォルダーの
+'   mooncalendar_data.ini へ保存する
+'   薄い黄色は今日、薄い青は新月と満月のころ
+' ビルド（このフォルダーで）:
+'   actba64 day008_MoonCalendar.abp -o day008_MoonCalendar.exe
+' 確かめ: actba64 moon_test.abp -o moon_test.exe
+
+#include <Forms.sbp>
+#include "MoonAge.sbp"
+#include "MemoStore.sbp"
+#include "CalendarDraw.sbp"
+
+Const APP_NAME = "月間カレンダー - 月齢とメモ"
+Const DATA_FILE = "mooncalendar_data.ini"
+Const TIMER_SAVE = 1
+
+' この .exe のあるフォルダー（最後に \ が付く）
+Function ExeFolder() As String
+    Dim buf[1039] As Byte, path As String
+    GetModuleFileName(0, VarPtr(buf[0]), 1040)
+    path = MakeStr(VarPtr(buf[0]))
+    ExeFolder = Left$(path, Len(path) - Len(ExtractFileName(path)))
+End Function
+
+' 複数行の入力欄。Forms に無いので、Control を継承して作る
+Class Memo
+    Inherits Control
+Public
+    Override Sub CreateHandle(parent As HWND)
+        Handle = CreateWindowEx(WS_EX_CLIENTEDGE, "EDIT", "", WS_CHILD Or WS_VISIBLE Or WS_VSCROLL Or ES_MULTILINE Or ES_AUTOVSCROLL, Left, Top, Width, Height, parent, 0, GetModuleHandle(0), 0)
+        AfterCreate()
+    End Sub
+
+    Function GetText() As String
+        GetText = FormsWndText(Handle, "")
+    End Function
+End Class
+
+Class MoonForm
+    Inherits Form
+Private
+    MonthLabel As Label
+    PrevMonthBtn As Button
+    NextMonthBtn As Button
+    MoonInfoLabel As Label
+    MemoLabel As Label
+    MemoEdit As Memo
+    v As CalendarView
+    selY As Long                    ' 選んだ日。メモはこの日のもの
+    selM As Long
+    selD As Long
+    dirty As Long                   ' 1 なら保存していないメモがある
+    loading As Long                 ' 1 ならプログラムがメモを入れ替えている
+
+    Sub Place(ByRef c As Control, x As Long, y As Long, w As Long, h As Long, s As String)
+        c.Left = x
+        c.Top = y
+        c.Width = w
+        c.Height = h
+        c.Caption = s
+        AddControl(c)
+    End Sub
+
+    Override Sub InitializeComponent()
+        Dim rc As RECT
+        rc.right = 700
+        rc.bottom = 600
+        AdjustWindowRect(rc, WS_OVERLAPPEDWINDOW, FALSE)
+        Width = rc.right - rc.left
+        Height = rc.bottom - rc.top
+        Caption = APP_NAME
+        Place(PrevMonthBtn, 120, 6, 70, 28, "← 前月")
+        Place(MonthLabel, 240, 10, 130, 23, "")
+        Place(NextMonthBtn, 410, 6, 70, 28, "次月 →")
+        Place(MoonInfoLabel, 20, 470, 560, 45, "日付をクリックして月齢情報を表示")
+        Place(MemoLabel, 20, 530, 300, 15, "")
+        Place(MemoEdit, 20, 548, 560, 44, "")
+    End Sub
+
+    Sub Create()
+        Dim t As SYSTEMTIME
+        v.fontDay = CalendarFont(15, FW_BOLD)
+        v.fontAge = CalendarFont(11, FW_NORMAL)
+        SendMessage(MonthLabel.Handle, WM_SETFONT, CalendarFont(19, FW_BOLD) As WPARAM, 0)
+        MemoOpen(ExeFolder() + DATA_FILE)
+        GetLocalTime(VarPtr(t))
+        SelectDate(t.wYear, t.wMonth, t.wDay)
+        ShowMonth(t.wYear, t.wMonth)
+    End Sub
+
+    Sub ShowMonth(y As Long, m As Long)
+        If m < 1 Then y = y - 1 : m = 12
+        If m > 12 Then y = y + 1 : m = 1
+        If y < 1 Or y > 9999 Then Exit Sub
+        v.y = y
+        v.m = m
+        MonthLabel.SetCaption(Str$(y) + "年" + Str$(m) + "月")
+        Redraw()
+    End Sub
+
+    Sub Redraw()
+        Dim rc As RECT
+        rc.left = GRID_X
+        rc.top = GRID_Y
+        rc.right = GRID_X + GRID_W + 1
+        rc.bottom = GRID_Y + GRID_H + 1
+        InvalidateRect(Handle, VarPtr(rc), FALSE)
+    End Sub
+
+    ' 日を選ぶ。前の日のメモを保存してから、その日のメモを出す
+    Sub SelectDate(y As Long, m As Long, d As Long)
+        SaveMemo()
+        selY = y
+        selM = m
+        selD = d
+        loading = 1
+        MemoEdit.SetCaption(MemoGet(DateKey(y, m, d)))
+        loading = 0
+        MemoLabel.SetCaption("体調・気分メモ (" + DateKey(y, m, d) + "):")
+        Redraw()
+    End Sub
+
+    Sub PickDay(d As Long)
+        If d < 1 Or d > DaysInMonth(v.y, v.m) Then Exit Sub
+        SelectDate(v.y, v.m, d)
+        MoonInfoLabel.SetCaption(MoonDescription(MoonAge(v.y, v.m, d)))
+    End Sub
+
+    Sub GridClick(x As Long, y As Long)
+        SetFocus(Handle)
+        If x < GRID_X Or y < GRID_Y Then Exit Sub
+        PickDay(DayAt(v.y, v.m, (x - GRID_X) \ CELL_W, (y - GRID_Y) \ CELL_H))
+    End Sub
+
+    ' 矢印キー。出している月に選んだ日が無ければ 1 日から
+    Sub GridKey(vk As Long)
+        Dim move As Long
+        If vk = VK_LEFT Then move = -1
+        If vk = VK_RIGHT Then move = 1
+        If vk = VK_UP Then move = -7
+        If vk = VK_DOWN Then move = 7
+        If move = 0 Then Exit Sub
+        If SelectedHere() = 0 Then PickDay(1) Else PickDay(selD + move)
+    End Sub
+
+    ' 選んだ日が出している月にあれば、その日。無ければ 0
+    Function SelectedHere() As Long
+        SelectedHere = 0
+        If selY = v.y And selM = v.m Then SelectedHere = selD
+    End Function
+
+    Sub MemoChanged()
+        If loading <> 0 Then Exit Sub
+        dirty = 1
+        SetTimer(Handle, TIMER_SAVE, 2000, 0)   ' 書いているあいだは延びる
+    End Sub
+
+    Sub SaveMemo()
+        KillTimer(Handle, TIMER_SAVE)
+        If dirty = 0 Then Exit Sub
+        dirty = 0
+        If MemoPut(DateKey(selY, selM, selD), MemoEdit.GetText()) = 0 Then MessageBox(Handle, "メモを保存できませんでした: " + g_memoPath, APP_NAME, MB_OK Or MB_ICONERROR)
+    End Sub
+
+    ' ちらつかないように、裏の絵に描いてから写す
+    Sub Paint()
+        Dim ps As PAINTSTRUCT, hdc As HDC, dc2 As HDC, bmp As HBITMAP, old As HANDLE, t As SYSTEMTIME
+        GetLocalTime(VarPtr(t))
+        v.today = 0
+        If t.wYear = v.y And t.wMonth = v.m Then v.today = t.wDay
+        v.selDay = SelectedHere()
+        hdc = BeginPaint(Handle, ps)
+        dc2 = CreateCompatibleDC(hdc)
+        bmp = CreateCompatibleBitmap(hdc, GRID_W + 1, GRID_H + 1)
+        old = SelectObject(dc2, bmp)
+        DrawCalendar(dc2, v)
+        BitBlt(hdc, GRID_X, GRID_Y, GRID_W + 1, GRID_H + 1, dc2, 0, 0, SRCCOPY)
+        SelectObject(dc2, old)
+        DeleteObject(bmp)
+        DeleteDC(dc2)
+        EndPaint(Handle, ps)
+    End Sub
+
+    Sub OnCommand(from As LPARAM, code As Long)
+        If from = PrevMonthBtn.Handle Then ShowMonth(v.y, v.m - 1)
+        If from = NextMonthBtn.Handle Then ShowMonth(v.y, v.m + 1)
+        If from = MemoEdit.Handle And code = EN_CHANGE Then MemoChanged()
+    End Sub
+
+    Override Function WndProc(msg As DWord, wParam As WPARAM, lParam As LPARAM) As LRESULT
+        WndProc = 0
+        If msg = WM_PAINT Then Paint() : Exit Function
+        If msg = WM_CREATE Then Create()
+        If msg = WM_LBUTTONDOWN Then GridClick(LOWORD(lParam), HIWORD(lParam))
+        If msg = WM_KEYDOWN Then GridKey(wParam As Long)
+        If msg = WM_COMMAND And lParam <> 0 Then OnCommand(lParam, HIWORD(wParam))
+        If msg = WM_TIMER Then SaveMemo()
+        If msg = WM_CLOSE Or msg = WM_ENDSESSION Then SaveMemo()
+        WndProc = Super.WndProc(msg, wParam, lParam)
+    End Function
+End Class
+
+Dim moonForm As MoonForm
+Dim g_msg As MSG
+
+moonForm.Show()
+While GetMessage(g_msg, 0, 0, 0) > 0
+    StrCollect()                    ' 使い終わった文字列を回収する
+    TranslateMessage(g_msg)
+    DispatchMessage(g_msg)
+Wend

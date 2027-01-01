@@ -1,0 +1,129 @@
+' crypt_test.abp - 暗号の部品を、公表されている値と比べる
+' ビルド: actba64 crypt_test.abp -bounds -o crypt_test.exe
+' 使い方:
+'   crypt_test.exe                             部品の試験
+'   crypt_test.exe d ファイル.crypt パスワード   復号して標準出力へ（元のアプリのファイルとの突き合わせ用）
+'   crypt_test.exe e ファイル.crypt パスワード 文   暗号化して書く
+#console
+#include <Forms.sbp>
+#include "..\day019_Menu100\ProcRun.sbp"
+#include "..\day010_texteditor\TextFile.sbp"
+#include "Crypt.sbp"
+
+Declare Function CommandLineToArgvW Lib "shell32.dll" (cmd As VoidPtr, ByRef n As Long) As *VoidPtr
+
+Dim g_fails As Long
+
+Sub Check(name As String, ok As Long)
+    If ok <> 0 Then Print "ok " + name : Exit Sub
+    Print "NG " + name
+    g_fails = g_fails + 1
+End Sub
+
+Function HexOf(p As *Byte, n As Long) As String
+    Dim i As Long
+    HexOf = ""
+    For i = 0 To n - 1
+        HexOf = HexOf + Lower$(Right$("0" + Hex$(p[i]), 2))
+    Next
+End Function
+
+' 16 進の文字列をバイト列に
+Function Bytes(s As String) As *Byte
+    Dim i As Long, b As *Byte
+    b = malloc(Len(s) \ 2 + 1)
+    For i = 0 To Len(s) \ 2 - 1
+        b[i] = Val("&H" + Mid$(s, i * 2 + 1, 2)) As Byte
+    Next
+    Bytes = b
+End Function
+
+Function ShaOf(s As String) As String
+    Dim d[31] As Byte
+    Sha256(StrPtr(s), Len(s), VarPtr(d[0]))
+    ShaOf = HexOf(VarPtr(d[0]), 32)
+End Function
+
+Function Arg(argv As *VoidPtr, i As Long) As String
+    Dim b[4095] As Byte
+    WideCharToMultiByte(CP_UTF8, 0, argv[i] As *Word, -1, VarPtr(b[0]), 4096, 0, 0)
+    Arg = MakeStr(VarPtr(b[0]))
+End Function
+
+Function RoundTrip(s As String, pw As String) As Long
+    Dim e As String, d As *Byte
+    RoundTrip = 0
+    e = EncryptText(StrPtr(s), Len(s), pw)
+    d = DecryptText(StrPtr(e), pw)
+    If d = 0 Then Exit Function
+    If MakeStr(d) = s Then RoundTrip = 1
+    free(d)
+End Function
+
+Dim argc As Long, argv As *VoidPtr, s As String, b As *Byte, w As *Word, n As Long, done As DWord
+argv = CommandLineToArgvW(GetCommandLineW(), argc)
+If argc = 4 Then
+    n = TextLoad(Arg(argv, 2), w)
+    b = TextEncode(w, lstrlenW(w), n)
+    b = DecryptText(b, Arg(argv, 3))
+    If b = 0 Then ExitProcess(1)
+    WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), b, lstrlen(b), VarPtr(done), ByVal 0)
+    ExitProcess(0)
+End If
+If argc = 5 Then
+    s = Arg(argv, 4)
+    s = EncryptText(StrPtr(s), Len(s), Arg(argv, 3)) + Chr$(13) + Chr$(10)
+    w = ToWide(s)
+    TextSave(Arg(argv, 2), w, Len(s))
+    ExitProcess(0)
+End If
+
+' FIPS 180-4 の例
+Check("SHA-256 abc", ShaOf("abc") = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+Check("SHA-256 空", ShaOf("") = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+Check("SHA-256 56 文字", ShaOf("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+
+Dim key As *Byte, iv As *Byte, src As *Byte, dst[63] As Byte, ok As Long
+' FIPS 197 の付録 C.3（IV を 0 にした 1 ブロックは、AES そのもの）
+key = Bytes("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+iv = Bytes("00000000000000000000000000000000")
+src = Bytes("00112233445566778899aabbccddeeff")
+ok = AesCbc(1, key, iv, src, 16, VarPtr(dst[0]))
+Check("AES-256 FIPS 197 C.3", ok = 1 And HexOf(VarPtr(dst[0]), 16) = "8ea2b7ca516745bfeafc49904b496089")
+' NIST SP 800-38A の F.2.5・F.2.6（CBC-AES256）
+key = Bytes("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4")
+iv = Bytes("000102030405060708090a0b0c0d0e0f")
+s = "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710"
+src = Bytes(s)
+ok = AesCbc(1, key, iv, src, 64, VarPtr(dst[0]))
+Check("CBC 暗号化 SP 800-38A F.2.5", ok = 1 And HexOf(VarPtr(dst[0]), 64) = "f58c4c04d6e5f1ba779eabfb5f7bfbd69cfc4e967edb808d679f777bc6702c7d39f23369a9d9bacfa530e26304231461b2eb05e2c39be9fcda6c19078c6a9d1b")
+ok = AesCbc(0, key, iv, VarPtr(dst[0]), 64, VarPtr(dst[0]))
+Check("CBC 復号 SP 800-38A F.2.6", ok = 1 And HexOf(VarPtr(dst[0]), 64) = s)
+
+' RFC 4648 の例
+Check("Base64", Base64Encode(StrPtr("f"), 1) = "Zg==" And Base64Encode(StrPtr("fo"), 2) = "Zm8=" And Base64Encode(StrPtr("foobar"), 6) = "Zm9vYmFy")
+s = "Zm9v" + Chr$(13) + Chr$(10) + "YmE=" + Chr$(10)
+b = Base64Decode(StrPtr(s), n)
+Check("Base64 改行入りを戻す", n = 5 And HexOf(b, 5) = "666f6f6261")
+s = "Zm9*"
+b = Base64Decode(StrPtr(s), n)
+Check("Base64 でない字", n = -1 And b = 0)
+
+Dim i As Long, bad As Long
+s = ""
+For i = 0 To 50                         ' どの長さでも、改行で終わっても戻る
+    If RoundTrip(s, "p") = 0 Or RoundTrip(s + Chr$(13) + Chr$(10), "合言葉") = 0 Then bad = bad + 1
+    s = s + Chr$(1 + (i Mod 16))
+Next
+Check("往復 0 〜 50 バイト", bad = 0)
+s = "あいう" + Chr$(13) + Chr$(10)
+For i = 1 To 16
+    s = s + s
+Next
+Check("往復 " + Str$(Len(s)) + " バイト", RoundTrip(s, "p") = 1)
+s = EncryptText(StrPtr("abc"), 3, "p")
+Check("違うパスワード", DecryptText(StrPtr(s), "q") = 0)
+Check("途中で切れたデータ", DecryptText(StrPtr(Left$(s, 12)), "p") = 0)
+Check("空のデータ", DecryptText(StrPtr(""), "p") = 0)
+Print "fails=" + Str$(g_fails)
+ExitProcess(g_fails)

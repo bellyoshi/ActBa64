@@ -1,0 +1,422 @@
+' Json.sbp - JSON を読んで木にし、元と同じ見た目で書く（day003 LazManager も使う）
+' 節（ノード）は番号で持つ。0 は「無い」。知らない項目もそのまま残る。
+
+Const JS_NULL = 0
+Const JS_BOOL = 1                   ' g_jsVal は "true" か "false"
+Const JS_NUM = 2                    ' g_jsVal は書いてあったままの文字
+Const JS_STR = 3
+Const JS_ARR = 4
+Const JS_OBJ = 5
+
+Const JS_MAX = 8191
+
+Dim g_jsKind[JS_MAX] As Long
+Dim g_jsKey[JS_MAX] As String
+Dim g_jsVal[JS_MAX] As String
+Dim g_jsChild[JS_MAX] As Long       ' 最初の子
+Dim g_jsNext[JS_MAX] As Long        ' 次の兄弟
+Dim g_jsCount As Long
+Dim g_jsFree As Long                ' 使わなくなった節の列（g_jsNext でつなぐ）
+
+Dim g_jsSrc As *Byte                ' 読んでいる文字
+Dim g_jsPos As Long
+Dim g_jsErr As Long                 ' 1 なら文法の誤り
+
+Function JsonNew(kind As Long, s As String) As Long
+    JsonNew = 0
+    Dim k As Long
+    k = g_jsFree
+    If k <> 0 Then
+        g_jsFree = g_jsNext[k]
+    Else
+        If g_jsCount >= JS_MAX Then g_jsErr = 1 : Exit Function
+        g_jsCount = g_jsCount + 1
+        k = g_jsCount
+    End If
+    g_jsKind[k] = kind
+    g_jsKey[k] = ""
+    g_jsVal[k] = s
+    g_jsChild[k] = 0
+    g_jsNext[k] = 0
+    JsonNew = k
+End Function
+
+' node の子（子の子は無いもの）をすべて外し、節を使い回せるようにする
+Sub JsonClear(node As Long)
+    Dim c As Long, follow As Long
+    c = g_jsChild[node]
+    While c <> 0
+        follow = g_jsNext[c]
+        g_jsVal[c] = ""
+        g_jsNext[c] = g_jsFree
+        g_jsFree = c
+        c = follow
+    Wend
+    g_jsChild[node] = 0
+End Sub
+
+' ---------- 読む
+
+' text を読んで、根の番号を返す。誤りがあれば 0（位置は g_jsPos）
+Function JsonParse(text As String) As Long
+    Dim root As Long
+    g_jsCount = 0
+    g_jsFree = 0
+    g_jsErr = 0
+    g_jsPos = 0
+    g_jsSrc = StrPtr(text)
+    If Len(text) >= 3 And Left$(text, 3) = Chr$(&HEF) + Chr$(&HBB) + Chr$(&HBF) Then g_jsPos = 3
+    root = JsonValue()
+    JsonSkip()
+    If g_jsSrc[g_jsPos] <> 0 Then g_jsErr = 1
+    JsonParse = root
+    If g_jsErr <> 0 Then JsonParse = 0
+End Function
+
+Sub JsonSkip()
+    While g_jsSrc[g_jsPos] = 32 Or g_jsSrc[g_jsPos] = 9 Or g_jsSrc[g_jsPos] = 10 Or g_jsSrc[g_jsPos] = 13
+        g_jsPos = g_jsPos + 1
+    Wend
+End Sub
+
+Function JsonValue() As Long
+    Dim c As Long
+    JsonSkip()
+    c = g_jsSrc[g_jsPos]
+    JsonValue = 0
+    If g_jsErr <> 0 Then Exit Function
+    If c = Asc("{") Then
+        JsonValue = JsonList(JS_OBJ, Asc("}"))
+    ElseIf c = Asc("[") Then
+        JsonValue = JsonList(JS_ARR, Asc("]"))
+    ElseIf c = 34 Then
+        JsonValue = JsonNew(JS_STR, JsonString())
+    Else
+        JsonValue = JsonWord()
+    End If
+End Function
+
+' { } か [ ] の中身
+Function JsonList(kind As Long, closeCh As Long) As Long
+    Dim node As Long, child As Long, last As Long, itemKey As String
+    node = JsonNew(kind, "")
+    JsonList = node
+    g_jsPos = g_jsPos + 1
+    JsonSkip()
+    If g_jsSrc[g_jsPos] = closeCh Then g_jsPos = g_jsPos + 1 : Exit Function
+    Do
+        itemKey = ""
+        If kind = JS_OBJ Then
+            JsonSkip()
+            If g_jsSrc[g_jsPos] <> 34 Then g_jsErr = 1 : Exit Function
+            itemKey = JsonString()
+            JsonSkip()
+            If g_jsSrc[g_jsPos] <> Asc(":") Then g_jsErr = 1 : Exit Function
+            g_jsPos = g_jsPos + 1
+        End If
+        child = JsonValue()
+        If g_jsErr <> 0 Then Exit Function
+        g_jsKey[child] = itemKey
+        If last = 0 Then g_jsChild[node] = child Else g_jsNext[last] = child
+        last = child
+        JsonSkip()
+        If g_jsSrc[g_jsPos] = closeCh Then g_jsPos = g_jsPos + 1 : Exit Function
+        If g_jsSrc[g_jsPos] <> Asc(",") Then g_jsErr = 1 : Exit Function
+        g_jsPos = g_jsPos + 1
+    Loop
+End Function
+
+' true / false / null / 数
+Function JsonWord() As Long
+    Dim top As Long, s As String, c As Long
+    top = g_jsPos
+    c = g_jsSrc[g_jsPos]
+    While (c >= 48 And c <= 57) Or (c >= 97 And c <= 122) Or c = 43 Or c = 45 Or c = 46 Or c = 69
+        g_jsPos = g_jsPos + 1
+        c = g_jsSrc[g_jsPos]
+    Wend
+    s = BytesToStr(g_jsSrc + top, g_jsPos - top)
+    JsonWord = 0
+    If s = "true" Or s = "false" Then
+        JsonWord = JsonNew(JS_BOOL, s)
+    ElseIf s = "null" Then
+        JsonWord = JsonNew(JS_NULL, s)
+    ElseIf s <> "" And InStr(1, "-0123456789", Left$(s, 1)) > 0 Then
+        JsonWord = JsonNew(JS_NUM, s)
+    Else
+        g_jsErr = 1
+    End If
+End Function
+
+Function BytesToStr(p As *Byte, n As Long) As String
+    Dim b As *Byte
+    b = calloc(n + 1)
+    If n > 0 Then memcpy(b, p, n)
+    BytesToStr = MakeStr(b)
+    free(b)
+End Function
+
+' " で始まる文字列を読み、\ の書き方を直して返す
+Function JsonString() As String
+    Dim b As *Byte, i As Long, k As Long, c As Long
+    JsonString = ""
+    g_jsPos = g_jsPos + 1
+    i = g_jsPos
+    While g_jsSrc[i] <> 0 And g_jsSrc[i] <> 34
+        If g_jsSrc[i] = &H5C And g_jsSrc[i + 1] <> 0 Then i = i + 1
+        i = i + 1
+    Wend
+    If g_jsSrc[i] = 0 Then g_jsErr = 1 : Exit Function
+    b = calloc(i - g_jsPos + 1)             ' 直すと短くなるか同じ
+    While g_jsPos < i
+        c = g_jsSrc[g_jsPos]
+        g_jsPos = g_jsPos + 1
+        If c = &H5C Then
+            k = JsonEscape(b, k)
+        Else
+            b[k] = c
+            k = k + 1
+        End If
+    Wend
+    g_jsPos = i + 1
+    JsonString = MakeStr(b)
+    free(b)
+End Function
+
+' \ の次の 1 文字を b[k] から書き、次の k を返す
+Function JsonEscape(b As *Byte, k As Long) As Long
+    Dim c As Long, u As Long, lo As Long
+    c = g_jsSrc[g_jsPos]
+    g_jsPos = g_jsPos + 1
+    Select Case c
+        Case 98                                 ' b
+            c = 8
+        Case 102                                ' f
+            c = 12
+        Case 110                                ' n
+            c = 10
+        Case 114                                ' r
+            c = 13
+        Case 116                                ' t
+            c = 9
+        Case 117                                ' uXXXX
+            u = JsonHex4()
+            If u >= &HD800 And u < &HDC00 And g_jsSrc[g_jsPos] = &H5C And g_jsSrc[g_jsPos + 1] = 117 Then
+                g_jsPos = g_jsPos + 2
+                lo = JsonHex4()
+                u = &H10000 + (u - &HD800) * 1024 + lo - &HDC00
+            End If
+            JsonEscape = JsonPutUtf8(b, k, u)
+            Exit Function
+        Case Else
+            If c <> 34 And c <> 47 And c <> &H5C Then g_jsErr = 1
+    End Select
+    b[k] = c
+    JsonEscape = k + 1
+End Function
+
+Function JsonHex4() As Long
+    Dim i As Long, c As Long, d As Long
+    JsonHex4 = 0
+    For i = 1 To 4
+        c = g_jsSrc[g_jsPos]
+        d = -1
+        If c >= 48 And c <= 57 Then d = c - 48
+        If c >= 65 And c <= 70 Then d = c - 55
+        If c >= 97 And c <= 102 Then d = c - 87
+        If d < 0 Then g_jsErr = 1 : Exit Function
+        JsonHex4 = JsonHex4 * 16 + d
+        g_jsPos = g_jsPos + 1
+    Next
+End Function
+
+Function JsonPutUtf8(b As *Byte, k As Long, u As Long) As Long
+    If u < &H80 Then
+        b[k] = u
+        JsonPutUtf8 = k + 1
+    ElseIf u < &H800 Then
+        b[k] = &HC0 Or (u >> 6)
+        b[k + 1] = &H80 Or (u And &H3F)
+        JsonPutUtf8 = k + 2
+    ElseIf u < &H10000 Then
+        b[k] = &HE0 Or (u >> 12)
+        b[k + 1] = &H80 Or ((u >> 6) And &H3F)
+        b[k + 2] = &H80 Or (u And &H3F)
+        JsonPutUtf8 = k + 3
+    Else
+        b[k] = &HF0 Or (u >> 18)
+        b[k + 1] = &H80 Or ((u >> 12) And &H3F)
+        b[k + 2] = &H80 Or ((u >> 6) And &H3F)
+        b[k + 3] = &H80 Or (u And &H3F)
+        JsonPutUtf8 = k + 4
+    End If
+End Function
+
+' ---------- 調べる・変える
+
+' 項目 itemKey の番号。無ければ 0
+Function JsonGet(node As Long, itemKey As String) As Long
+    Dim c As Long
+    JsonGet = 0
+    If node = 0 Then Exit Function
+    c = g_jsChild[node]
+    While c <> 0
+        If g_jsKey[c] = itemKey Then JsonGet = c : Exit Function
+        c = g_jsNext[c]
+    Wend
+End Function
+
+Function JsonStr(node As Long, itemKey As String, def As String) As String
+    Dim c As Long
+    JsonStr = def
+    c = JsonGet(node, itemKey)
+    If c = 0 Then Exit Function
+    If g_jsKind[c] = JS_STR Then JsonStr = g_jsVal[c]
+End Function
+
+Function JsonIsTrue(node As Long, itemKey As String) As Long
+    Dim c As Long
+    JsonIsTrue = 0
+    c = JsonGet(node, itemKey)
+    If c = 0 Then Exit Function
+    If g_jsKind[c] = JS_BOOL And g_jsVal[c] = "true" Then JsonIsTrue = 1
+End Function
+
+' node の最後に子を足す
+Sub JsonAdd(node As Long, itemKey As String, child As Long)
+    Dim c As Long
+    If child = 0 Then Exit Sub
+    g_jsKey[child] = itemKey
+    c = g_jsChild[node]
+    If c = 0 Then g_jsChild[node] = child : Exit Sub
+    While g_jsNext[c] <> 0
+        c = g_jsNext[c]
+    Wend
+    g_jsNext[c] = child
+End Sub
+
+' 文字列の項目を入れる。無ければ足す
+Sub JsonSetStr(node As Long, itemKey As String, s As String)
+    Dim c As Long
+    c = JsonGet(node, itemKey)
+    If c = 0 Then JsonAdd(node, itemKey, JsonNew(JS_STR, s)) : Exit Sub
+    g_jsKind[c] = JS_STR
+    g_jsVal[c] = s
+End Sub
+
+' ---------- 書く
+
+Dim g_jsOut As *Byte                ' JsonFormat のあとは、できた文字（0 で終わる）
+Dim g_jsOutLen As Long
+Dim g_jsOutCap As Long
+
+Sub JsonPut(s As String)
+    Dim n As Long
+    n = Len(s)
+    If g_jsOutLen + n + 1 > g_jsOutCap Then
+        g_jsOutCap = (g_jsOutLen + n + 1) * 2
+        g_jsOut = realloc(g_jsOut, g_jsOutCap)
+    End If
+    memcpy(g_jsOut + g_jsOutLen, StrPtr(s), n)
+    g_jsOutLen = g_jsOutLen + n
+    g_jsOut[g_jsOutLen] = 0
+End Sub
+
+Sub JsonPutString(s As String)
+    Dim i As Long, c As Long, top As Long
+    JsonPut(Chr$(34))
+    top = 0
+    For i = 0 To Len(s) - 1
+        c = s[i]
+        If c < 32 Or c = 34 Or c = &H5C Then
+            If i > top Then JsonPut(Mid$(s, top + 1, i - top))
+            top = i + 1
+            JsonPutControl(c)
+        End If
+    Next
+    If Len(s) > top Then JsonPut(Mid$(s, top + 1, Len(s) - top))
+    JsonPut(Chr$(34))
+End Sub
+
+Sub JsonPutControl(c As Long)
+    Select Case c
+        Case 34
+            JsonPut("\" + Chr$(34))
+        Case &H5C
+            JsonPut("\\")
+        Case 8
+            JsonPut("\b")
+        Case 9
+            JsonPut("\t")
+        Case 10
+            JsonPut("\n")
+        Case 12
+            JsonPut("\f")
+        Case 13
+            JsonPut("\r")
+        Case Else
+            JsonPut("\u" + Right$("000" + Hex$(c), 4))
+    End Select
+End Sub
+
+' root を 2 文字ずつ字下げして g_jsOut に書く（Lazarus の FormatJSON と同じ形）。改行は CR LF
+Sub JsonFormat(root As Long)
+    g_jsOutCap = 4096
+    g_jsOutLen = 0
+    If g_jsOut <> 0 Then free(g_jsOut)
+    g_jsOut = malloc(g_jsOutCap)
+    g_jsOut[0] = 0
+    JsonPutNode(root, 0)
+    JsonPut(Chr$(13) + Chr$(10))
+End Sub
+
+Sub JsonPutNode(node As Long, depth As Long)
+    Dim c As Long, kind As Long
+    kind = g_jsKind[node]
+    If kind = JS_STR Then JsonPutString(g_jsVal[node]) : Exit Sub
+    If kind <> JS_OBJ And kind <> JS_ARR Then JsonPut(g_jsVal[node]) : Exit Sub
+    If kind = JS_OBJ Then JsonPut("{") Else JsonPut("[")
+    JsonPut(Chr$(13) + Chr$(10))
+    c = g_jsChild[node]
+    While c <> 0
+        JsonPut(Space$(depth * 2 + 2))
+        If kind = JS_OBJ Then
+            JsonPutString(g_jsKey[c])
+            JsonPut(" : ")
+        End If
+        JsonPutNode(c, depth + 1)
+        c = g_jsNext[c]
+        If c <> 0 Then JsonPut(",")
+        JsonPut(Chr$(13) + Chr$(10))
+    Wend
+    JsonPut(Space$(depth * 2))
+    If kind = JS_OBJ Then JsonPut("}") Else JsonPut("]")
+End Sub
+
+' ---------- ファイル
+
+' path を読む。根の番号。無い・読めない・誤りなら 0
+Function JsonLoad(path As String) As Long
+    Dim h As HANDLE, n As Long, got As DWord, b As *Byte, ok As Long
+    JsonLoad = 0
+    h = CreateFile(StrPtr(path), GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0)
+    If h = INVALID_HANDLE_VALUE Then Exit Function
+    n = GetFileSize(h, 0)
+    b = calloc(n + 1)
+    ok = ReadFile(h, b, n, VarPtr(got), ByVal 0)
+    CloseHandle(h)
+    If ok <> 0 And got = n Then JsonLoad = JsonParse(MakeStr(b))
+    free(b)
+End Function
+
+' path へ書く。書けたら 1
+Function JsonSave(path As String, root As Long) As Long
+    Dim h As HANDLE, done As DWord, ok As Long
+    JsonSave = 0
+    JsonFormat(root)
+    h = CreateFile(StrPtr(path), GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0)
+    If h = INVALID_HANDLE_VALUE Then Exit Function
+    ok = WriteFile(h, g_jsOut, g_jsOutLen, VarPtr(done), ByVal 0)
+    CloseHandle(h)
+    If ok <> 0 And done = g_jsOutLen Then JsonSave = 1
+End Function

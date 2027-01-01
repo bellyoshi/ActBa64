@@ -1,0 +1,336 @@
+' ============================================================
+' InterCore.sbp - 小さな BASIC のインタープリタ（画面には触らない）
+'
+'   文 = 変数 "=" 式 | PRINT 式 | WHILE 式 … WEND | IF 式 [THEN] 文 [ELSE 文]（文は代入・PRINT・IF）
+'   式 = 項 { (+|-) 項 }    項 = 因数 { (*|/) 因数 }    因数 = 数 | 変数 | ( 式 ) | (+|-) 因数
+'
+' 初めにソースを字句の表に直し、ItStep が 1 文ずつ動かす。1 文ごとに戻るので、終わらない
+' WHILE も外から止められる。PRINT のたびに、使う側の ItPrint(s) を呼ぶ。
+' ============================================================
+
+Const IT_TOK_MAX = 19999
+Const IT_VAR_MAX = 999
+Const IT_LOOP_MAX = 99
+Const IT_DEPTH_MAX = 500
+
+' 字句の種類。記号は、その字の番号のまま
+Const TK_END = 0
+Const TK_NUM = 256
+Const TK_VAR = 257
+Const TK_PRINT = 258
+Const TK_IF = 259
+Const TK_THEN = 260
+Const TK_ELSE = 261
+Const TK_WHILE = 262
+Const TK_WEND = 263
+
+Dim itKind[IT_TOK_MAX] As Long
+Dim itNum[IT_TOK_MAX] As Double         ' TK_NUM の値
+Dim itVar[IT_TOK_MAX] As Long           ' TK_VAR の番号
+Dim itLine[IT_TOK_MAX] As Long          ' 何行目か
+Dim itTokN As Long
+Dim itName[IT_VAR_MAX] As String
+Dim itValue[IT_VAR_MAX] As Double
+Dim itVarN As Long
+Dim itPos As Long                       ' 次に読む字句
+Dim itAt As Long                        ' 今の文の初めの字句（誤りの行を出すため）
+Dim itLoop[IT_LOOP_MAX] As Long         ' 動いている WHILE の位置
+Dim itLoopN As Long
+Dim itSkip As Long                      ' 読み飛ばしている間 1（計算の誤りを数えない）
+Dim itDepth As Long
+Dim itError As String                   ' 空でなければ止まった
+
+Sub ItFail(s As String)
+    If Len(itError) > 0 Then Exit Sub
+    itError = Str$(itLine[itAt]) + " 行目: " + s
+End Sub
+
+' ---------- 字句に分ける ----------
+
+Function ItIsName(c As Long) As Long
+    ItIsName = 0
+    If (c >= &H41 And c <= &H5A) Or (c >= &H61 And c <= &H7A) Or c = &H5F Then ItIsName = 1
+End Function
+
+Function ItIsNum(c As Long) As Long
+    ItIsNum = 0
+    If (c >= &H30 And c <= &H39) Or c = &H2E Then ItIsNum = 1
+End Function
+
+' 変数の番号。無ければ作る。大文字と小文字は区別しない
+Function ItVarIndex(name As String) As Long
+    Dim i As Long, s As String
+    s = Lower$(name)
+    For i = 0 To itVarN - 1
+        If itName[i] = s Then
+            ItVarIndex = i
+            Exit Function
+        End If
+    Next
+    ItVarIndex = 0
+    If itVarN > IT_VAR_MAX Then
+        ItFail("変数が多すぎます")
+        Exit Function
+    End If
+    itName[itVarN] = s
+    itValue[itVarN] = 0
+    ItVarIndex = itVarN
+    itVarN = itVarN + 1
+End Function
+
+Sub ItAddName(s As String)
+    Select Case s
+        Case "PRINT"
+            itKind[itTokN] = TK_PRINT
+        Case "IF"
+            itKind[itTokN] = TK_IF
+        Case "THEN"
+            itKind[itTokN] = TK_THEN
+        Case "ELSE"
+            itKind[itTokN] = TK_ELSE
+        Case "WHILE"
+            itKind[itTokN] = TK_WHILE
+        Case "WEND"
+            itKind[itTokN] = TK_WEND
+        Case Else
+            itKind[itTokN] = TK_VAR
+            itVar[itTokN] = ItVarIndex(s)
+    End Select
+End Sub
+
+' 数の形なら値を入れる（点が 2 つある、点だけ、は誤り）
+Sub ItAddNum(s As String)
+    Dim i As Long, dot As Long
+    dot = 0
+    For i = 0 To Len(s) - 1
+        If s[i] = &H2E Then dot = dot + 1
+    Next
+    itKind[itTokN] = TK_NUM
+    itNum[itTokN] = Val(s)
+    If dot > 1 Or dot = Len(s) Then ItFail("数の形が違います: " + s)
+End Sub
+
+Sub ItTokenize(src As String)
+    Dim i As Long, start As Long, c As Long, ln As Long
+    ln = 1
+    i = 0
+    While i < Len(src) And Len(itError) = 0
+        c = src[i]
+        itLine[itTokN] = ln
+        itAt = itTokN
+        If itTokN >= IT_TOK_MAX Then
+            ItFail("プログラムが長すぎます")
+        ElseIf c <= &H20 Then
+            If c = 10 Then ln = ln + 1
+            i = i + 1
+        Else
+            start = i
+            i = i + 1
+            If ItIsName(c) <> 0 Then
+                While i < Len(src) AndAlso (ItIsName(src[i]) <> 0 Or (src[i] >= &H30 And src[i] <= &H39))
+                    i = i + 1
+                Wend
+                ItAddName(Mid$(src, start + 1, i - start))
+            ElseIf ItIsNum(c) <> 0 Then
+                While i < Len(src) AndAlso ItIsNum(src[i]) <> 0
+                    i = i + 1
+                Wend
+                ItAddNum(Mid$(src, start + 1, i - start))
+            Else
+                itKind[itTokN] = c
+            End If
+            itTokN = itTokN + 1
+        End If
+    Wend
+    itKind[itTokN] = TK_END
+    itLine[itTokN] = ln
+End Sub
+
+' ---------- 式 ----------
+
+Function ItFactor() As Double
+    Dim v As Double, k As Long
+    ItFactor = 0
+    If Len(itError) > 0 Then Exit Function
+    itDepth = itDepth + 1
+    k = itKind[itPos]
+    If itDepth > IT_DEPTH_MAX Then
+        ItFail("かっこが深すぎます")
+    ElseIf k = TK_NUM Then
+        ItFactor = itNum[itPos]
+        itPos = itPos + 1
+    ElseIf k = TK_VAR Then
+        ItFactor = itValue[itVar[itPos]]
+        itPos = itPos + 1
+    ElseIf k = &H28 Then                ' (
+        itPos = itPos + 1
+        v = ItExpr()
+        If itKind[itPos] <> &H29 Then ItFail(") がありません") Else itPos = itPos + 1
+        ItFactor = v
+    ElseIf k = &H2D Then                ' -
+        itPos = itPos + 1
+        v = ItFactor()
+        ItFactor = -v
+    ElseIf k = &H2B Then                ' +
+        itPos = itPos + 1
+        v = ItFactor()
+        ItFactor = v
+    Else
+        ItFail("式がありません")
+    End If
+    itDepth = itDepth - 1
+End Function
+
+Function ItTerm() As Double
+    Dim r As Double, v As Double, k As Long
+    r = ItFactor()
+    k = itKind[itPos]
+    While (k = &H2A Or k = &H2F) And Len(itError) = 0       ' * /
+        itPos = itPos + 1
+        v = ItFactor()
+        If k = &H2A Then
+            r = r * v
+        ElseIf v <> 0 Then
+            r = r / v
+        ElseIf itSkip = 0 Then
+            ItFail("0 では割れません")
+        End If
+        k = itKind[itPos]
+    Wend
+    ItTerm = r
+End Function
+
+Function ItExpr() As Double
+    Dim r As Double, v As Double, k As Long
+    r = ItTerm()
+    k = itKind[itPos]
+    While (k = &H2B Or k = &H2D) And Len(itError) = 0       ' + -
+        itPos = itPos + 1
+        v = ItTerm()
+        If k = &H2B Then r = r + v Else r = r - v
+        k = itKind[itPos]
+    Wend
+    ItExpr = r
+End Function
+
+' ---------- 文 ----------
+
+' 今の WHILE の次から、対になる WEND の次まで飛ばす
+Sub ItSkipLoop()
+    Dim n As Long
+    n = 1
+    While n > 0
+        If itKind[itPos] = TK_END Then
+            ItFail("WHILE に対する WEND がありません")
+            Exit Sub
+        End If
+        If itKind[itPos] = TK_WHILE Then n = n + 1
+        If itKind[itPos] = TK_WEND Then n = n - 1
+        itPos = itPos + 1
+    Wend
+End Sub
+
+' 代入・PRINT・IF を 1 つ。run が 0 なら、読むだけで動かさない
+Sub ItSimple(run As Long)
+    Dim old As Long, v As Double, at As Long
+    old = itSkip
+    itAt = itPos
+    If run = 0 Then itSkip = 1
+    Select Case itKind[itPos]
+        Case TK_VAR
+            at = itVar[itPos]
+            itPos = itPos + 1
+            If itKind[itPos] <> &H3D Then
+                ItFail("変数のあとに = がありません")
+            Else
+                itPos = itPos + 1
+                v = ItExpr()
+                If itSkip = 0 And Len(itError) = 0 Then itValue[at] = v
+            End If
+        Case TK_PRINT
+            itPos = itPos + 1
+            v = ItExpr()
+            If itSkip = 0 And Len(itError) = 0 Then ItPrint(Str$(v))
+        Case TK_IF
+            ItIf()
+        Case TK_WHILE
+            ItFail("IF の中に WHILE は書けません")
+        Case Else
+            ItFail("文がありません")
+    End Select
+    itSkip = old
+End Sub
+
+' 式が 0 でなければ 1 つ目の文、0 なら ELSE の文
+Sub ItIf()
+    Dim v As Double
+    itPos = itPos + 1
+    itDepth = itDepth + 1
+    If itDepth > IT_DEPTH_MAX Then ItFail("IF が深すぎます")
+    v = ItExpr()
+    If itKind[itPos] = TK_THEN Then itPos = itPos + 1
+    If Len(itError) = 0 Then
+        If v <> 0 Then ItSimple(1) Else ItSimple(0)
+    End If
+    If itKind[itPos] = TK_ELSE And Len(itError) = 0 Then
+        itPos = itPos + 1
+        If v = 0 Then ItSimple(1) Else ItSimple(0)
+    End If
+    itDepth = itDepth - 1
+End Sub
+
+Sub ItWhile()
+    Dim at As Long, v As Double
+    at = itPos
+    itAt = at
+    itPos = itPos + 1
+    v = ItExpr()
+    If Len(itError) > 0 Then Exit Sub
+    If v = 0 Then
+        ItSkipLoop()
+    ElseIf itLoopN > IT_LOOP_MAX Then
+        ItFail("WHILE が深すぎます")
+    Else
+        itLoop[itLoopN] = at
+        itLoopN = itLoopN + 1
+    End If
+End Sub
+
+' ---------- 外から呼ぶ ----------
+
+Sub ItStart(src As String)
+    itTokN = 0
+    itVarN = 0
+    itPos = 0
+    itLoopN = 0
+    itSkip = 0
+    itDepth = 0
+    itError = ""
+    ItTokenize(src)
+    If Len(itError) = 0 Then itPos = 0
+End Sub
+
+' 1 文動かす。まだ続きがあれば 1、終わったか誤りで止まったら 0
+Function ItStep() As Long
+    ItStep = 0
+    If Len(itError) > 0 Then Exit Function
+    Select Case itKind[itPos]
+        Case TK_END
+            If itLoopN = 0 Then Exit Function
+            itAt = itLoop[itLoopN - 1]
+            ItFail("WHILE に対する WEND がありません")
+        Case TK_WHILE
+            ItWhile()
+        Case TK_WEND
+            If itLoopN = 0 Then
+                itAt = itPos
+                ItFail("WEND に対する WHILE がありません")
+            Else
+                itLoopN = itLoopN - 1
+                itPos = itLoop[itLoopN]
+            End If
+        Case Else
+            ItSimple(1)
+    End Select
+    If Len(itError) = 0 Then ItStep = 1
+End Function

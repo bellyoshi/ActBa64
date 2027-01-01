@@ -1,0 +1,151 @@
+' Zip圧縮ツール（Lazarus チャレンジ day009 の作り直し）
+'   圧縮フォルダと保存先フォルダを決めて「Zipに圧縮」を押すと、保存先に「フォルダー名.zip」ができる
+'   実行ファイル（.exe .dll .so .dylib .app .bat .cmd .com .scr）は入れない
+'   保存先は、できた .exe と同じフォルダーの config.ini に覚えておく
+' ビルド（このフォルダーで）:
+'   actba64 day009_CreateZip.abp -o day009_CreateZip.exe
+' 確かめ: actba64 zip_test.abp -o zip_test.exe
+
+#include <Forms.sbp>
+#include "..\day019_Menu100\ProcRun.sbp"
+#include "..\day003_LazManager\FolderDlg.sbp"
+#include "Deflate.sbp"
+#include "ZipWrite.sbp"
+
+Const APP_NAME = "Zip圧縮ツール"
+
+Class ZipForm
+    Inherits Form
+Private
+    Label1 As Label
+    Label2 As Label
+    EditSource As EditBox
+    EditDest As EditBox
+    BtnSource As Button
+    BtnDest As Button
+    BtnZip As Button
+    LabelStatus As Label
+
+    Sub Place(ByRef c As Control, x As Long, y As Long, w As Long, h As Long, s As String)
+        c.Left = x
+        c.Top = y
+        c.Width = w
+        c.Height = h
+        c.Caption = s
+        AddControl(c)
+    End Sub
+
+    Override Sub InitializeComponent()
+        Width = 516
+        Height = 299
+        Caption = APP_NAME
+        Place(Label1, 16, 20, 200, 16, "圧縮フォルダ名:")
+        Place(EditSource, 16, 40, 360, 23, "")
+        Place(BtnSource, 384, 39, 96, 25, "フォルダを開く")
+        Place(Label2, 16, 84, 200, 16, "保存先フォルダ:")
+        Place(EditDest, 16, 104, 360, 23, "")
+        Place(BtnDest, 384, 103, 96, 25, "フォルダを開く")
+        Place(BtnZip, 200, 160, 120, 40, "Zipに圧縮")
+        Place(LabelStatus, 16, 220, 464, 16, "")
+    End Sub
+
+    Function ConfigPath() As String
+        ConfigPath = ExeFolder() + "config.ini"
+    End Function
+
+    Sub LoadSettings()
+        Dim b As *Byte, n As Long, s As String, p As Long, q As Long
+        n = ReadWhole(ConfigPath(), b)
+        If n < 0 Then Exit Sub
+        b[n] = 0
+        s = MakeStr(b) + Chr$(10)
+        free(b)
+        p = InStr(1, s, "DestFolder=")
+        If p = 0 Then Exit Sub
+        q = InStr(p, s, Chr$(10))
+        s = Mid$(s, p + 11, q - p - 11)
+        If Right$(s, 1) = Chr$(13) Then s = Left$(s, Len(s) - 1)
+        EditDest.SetText(s)
+    End Sub
+
+    Sub SaveSettings()
+        Dim h As HANDLE, s As String, done As DWord, path As String
+        s = "[Settings]" + Chr$(13) + Chr$(10) + "DestFolder=" + EditDest.GetText() + Chr$(13) + Chr$(10)
+        path = ConfigPath()
+        h = CreateFile(StrPtr(path), GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0)
+        If h = INVALID_HANDLE_VALUE Then Exit Sub
+        WriteFile(h, StrPtr(s), Len(s), VarPtr(done), ByVal 0)
+        CloseHandle(h)
+    End Sub
+
+    Sub PickClick(ByRef e As EditBox)
+        Dim path As String
+        path = e.GetText()
+        If AskFolder(Handle, "フォルダを選択", path) <> 0 Then e.SetText(path)
+    End Sub
+
+    Sub Say(s As String, icon As DWord)
+        MessageBox(Handle, StrPtr(s), APP_NAME, MB_OK Or icon)
+    End Sub
+
+    Sub ZipClick()
+        Dim src As String, dest As String, zipPath As String, folderName As String, r As String
+        src = CleanPath(EditSource.GetText())
+        dest = CleanPath(EditDest.GetText())
+        If src = "" Then Say("圧縮フォルダを選択してください。", 0) : Exit Sub
+        If IsFolder(src) = 0 Then Say("圧縮フォルダが存在しません。", 0) : Exit Sub
+        If dest = "" Then Say("保存先フォルダを選択してください。", 0) : Exit Sub
+        If MakeFolders(dest) = 0 Then Say("保存先フォルダを作成できませんでした。", 0) : Exit Sub
+        folderName = ExtractFileName(src)
+        If folderName = "" Then folderName = "Archive"      ' C:\ など
+        zipPath = WithSlash(dest) + folderName + ".zip"
+        BtnZip.SetEnabled(FALSE)
+        r = ZipFolder(src, zipPath, LabelStatus.Handle)
+        BtnZip.SetEnabled(TRUE)
+        LabelStatus.SetCaption("")
+        If r <> "" Then Say("圧縮できませんでした。" + Chr$(10) + r, MB_ICONERROR) : Exit Sub
+        r = "圧縮が完了しました。" + Chr$(10) + zipPath
+        If g_ziSkipped > 0 Then r = r + Chr$(10) + "入れなかった実行ファイル: " + Str$(g_ziSkipped) + " 個"
+        If g_ziLinks > 0 Then r = r + Chr$(10) + "入れなかったリンク: " + Str$(g_ziLinks) + " 個"
+        Say(r, 0)
+    End Sub
+
+    Override Function WndProc(msg As DWord, wParam As WPARAM, lParam As LPARAM) As LRESULT
+        If msg = WM_CREATE Then LoadSettings()
+        If msg = WM_COMMAND And lParam <> 0 And HIWORD(wParam) = BN_CLICKED Then
+            If lParam = BtnSource.Handle Then PickClick(EditSource)
+            If lParam = BtnDest.Handle Then PickClick(EditDest) : SaveSettings()
+            If lParam = BtnZip.Handle Then ZipClick()
+        End If
+        If msg = WM_CLOSE Then SaveSettings()
+        WndProc = Super.WndProc(msg, wParam, lParam)
+    End Function
+End Class
+
+' 前後の空白と最後の \ を取り、完全なパスにする。"C:\" は "C:" になる
+Function CleanPath(s As String) As String
+    Dim b[4095] As Byte, part As VoidPtr
+    CleanPath = ""
+    While Left$(s, 1) = " "
+        s = Mid$(s, 2, Len(s) - 1)
+    Wend
+    While Right$(s, 1) = " "
+        s = Left$(s, Len(s) - 1)
+    Wend
+    If s = "" Then Exit Function
+    If GetFullPathName(StrPtr(s), 4096, VarPtr(b[0]), VarPtr(part)) <> 0 Then s = MakeStr(VarPtr(b[0]))
+    While Right$(s, 1) = "\"
+        s = Left$(s, Len(s) - 1)
+    Wend
+    CleanPath = s
+End Function
+
+Dim zipForm As ZipForm
+Dim g_msg As MSG
+
+zipForm.Show()
+While GetMessage(g_msg, 0, 0, 0) > 0
+    StrCollect()                    ' 使い終わった文字列を回収する
+    TranslateMessage(g_msg)
+    DispatchMessage(g_msg)
+Wend
