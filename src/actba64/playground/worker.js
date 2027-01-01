@@ -158,7 +158,7 @@ onmessage = function (ev) {
     sources.forEach(function (k) { delete vfs[k]; });   // 前のサンプルのファイルを #include できてしまわないように
     sources = Object.keys(m.files).map(function (f) { vfs[norm(f)] = new TextEncoder().encode(m.files[f]); return norm(f); });
     delete vfs[norm('main.js')];
-    argv = ['main.abp', '-js', '-X', '-o', 'main.js'];
+    argv = ['main.abp'].concat(m.options || [], ['-js', '-X', '-o', 'main.js']);   // options は playground-n88 の -pN88 / -pAB2
     r = runMain();
     postMessage({ type: 'compiled', js: vfs[norm('main.js')] || null, code: r.code, error: r.error });
   } else if (m.type === 'run') {
