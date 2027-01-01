@@ -1,0 +1,113 @@
+' wasm_test.abp - Wasm.sbp と WasmJit.sbp（WebAssembly）を確かめる
+'   小さなモジュールを JavaScript から動かして、値・止まり方・JavaScript との行き来を期待と比べる
+'   あわせて、wasm を使うページのために足した JavaScript の機能（atob・TextEncoder・delete など）も見る
+' Build:
+'   actba64.exe samples\browser\wasm_test.abp -o samples\browser\wasm_test.exe
+
+#include "Url.sbp"
+#include "Http.sbp"
+#include "HtmlToken.sbp"
+#include "Dom.sbp"
+#include "Form.sbp"
+#include "JsParse.sbp"
+#include "JsRegex.sbp"
+#include "JsRun.sbp"
+
+Dim g_fails As Long
+Dim g_setup As String
+
+Sub CheckStr(name As String, expected As String, actual As String)
+    If expected <> actual Then
+        Print "  NG " + name
+        Print "    期待: " + expected
+        Print "    実際: " + actual
+        g_fails = g_fails + 1
+    End If
+End Sub
+
+' code を実行して、console の出力（行は | でつなぐ）を比べる
+Sub CheckOut(title As String, code As String, expected As String)
+    Dim actual As String, i As Long, c As String
+    Print "test 実行 " + title
+    DomParse("")
+    FormScan(1)
+    JsReset()
+    JsRunScript(code)
+    actual = ""
+    For i = 1 To Len(JsConsole)
+        c = Mid$(JsConsole, i, 1)
+        If c = Chr$(10) Then
+            If i < Len(JsConsole) Then actual = actual + "|"
+        Else
+            actual = actual + c
+        End If
+    Next i
+    CheckStr("console", expected, actual)
+End Sub
+
+' 式 e を、テスト用のモジュール X のある所で計算する。期待が ! で始まれば RuntimeError、? で始まればほかの例外の文
+Sub CheckW(title As String, e As String, expected As String)
+    Dim w As String
+    w = expected
+    If Left$(w, 1) = "!" Then w = "ERR RuntimeError: " + Mid$(w, 2)
+    If Left$(w, 1) = "?" Then w = "ERR " + Mid$(w, 2)
+    CheckOut(title, g_setup + "try{console.log(String(" + e + "));}catch(e){console.log('ERR '+e.message);}", w)
+End Sub
+
+g_setup = "var s=atob('"
+g_setup = g_setup + "AGFzbQEAAAABKQhgAX8AYAF+AX5gAn9/AX9gAX8Bf2AAAGACfHwBfGADf39/AGABfwF+AgcBAW0BZgAA"
+g_setup = g_setup + "Aw4NAQIDBAIDAAUGBgQDBwQEAXAAAwUDAQABBgYBfwFBBQsHZA8DZmFjAAEDZGl2AAIEbG9hZAADBHN0"
+g_setup = g_setup + "b3AABANpbmQABQNkYmwABgRjYWxsAAcDaHlwAAgEZmlsbAAJBGNvcHkACgRkZWVwAAsFY291bnQADARi"
+g_setup = g_setup + "aXRzAA0DbWVtAgADdGFiAQAJCAEAQQELAgYECpQBDRUAIABQBH5CAQUgACAAQgF9EAF+CwsHACAAIAFt"
+g_setup = g_setup + "CwcAIAAoAgALAwAACwkAIAEgABEDAAsHACAAQQF0CwYAIAAQAAsOACAAIACiIAEgAaKgnwsLACAAIAEg"
+g_setup = g_setup + "AvwLAAsMACAAIAEgAvwKAAALBAAQCwscAQF/A0AjAEEBaiQAIAFBAWoiASAASA0ACyMACwUAIACsCwsK"
+g_setup = g_setup + "AQBBCAsEQUJDRA=="
+g_setup = g_setup + "'),b=new Uint8Array(s.length),G=[];for(var i=0;i<s.length;i++)b[i]=s.charCodeAt(i);"
+g_setup = g_setup + "var M=new WebAssembly.Module(b);"
+g_setup = g_setup + "var X=new WebAssembly.Instance(M,{m:{f:function(a){if(a===99)throw new Error('だめ');G.push(a);if(a===7)X.call(14);}}}).exports;"
+g_setup = g_setup + "var U=new Uint8Array(X.mem.buffer);"
+
+CheckW("再帰と i64", "X.fac(20n)", "2432902008176640000")
+CheckW("i32 の割り算", "[X.div(-7,2),X.div(7,-2),X.div(4000000000,2)].join(' ')", "-3 -3 -147483648")
+CheckW("0 で割る", "X.div(1,0)", "!divide by zero")
+CheckW("割り算のあふれ", "X.div(-2147483648,-1)", "!divide result unrepresentable")
+CheckW("data と読みこみ", "X.load(8)", "1145258561")
+CheckW("メモリーの外", "X.load(65533)", "!memory access out of bounds")
+CheckW("メモリーの外（番地が負）", "X.load(-4)", "!memory access out of bounds")
+CheckW("unreachable", "X.stop()", "!unreachable")
+CheckW("call_indirect", "X.ind(1,21)", "42")
+CheckW("call_indirect の型ちがい", "X.ind(2,21)", "!table index is out of bounds or signature mismatch")
+CheckW("call_indirect の空", "X.ind(0,21)", "!table index is out of bounds or signature mismatch")
+CheckW("call_indirect の範囲の外", "X.ind(3,21)", "!table index is out of bounds or signature mismatch")
+CheckW("JavaScript の関数を呼ぶ", "(X.call(5),G.join(','))", "5")
+CheckW("JavaScript の例外が wasm を通りぬける", "X.call(99)", "?だめ")
+CheckW("JavaScript から wasm へ入れ子", "(X.call(7),G.join(','))", "7,14")
+CheckW("f64", "X.hyp(3,4)", "5")
+CheckW("深すぎる再帰", "X.deep()", "!stack overflow")
+CheckW("止まったあとも動く", "X.div(9,3)", "3")
+CheckW("global とループ", "[X.count(10),X.count(1)].join(' ')", "15 16")
+CheckW("i32 → i64", "X.bits(-3)", "-3")
+CheckW("memory.fill", "(X.fill(100,7,3),[U[99],U[100],U[102],U[103]].join(' '))", "0 7 7 0")
+CheckW("memory.fill の外", "X.fill(65530,1,10)", "!memory access out of bounds")
+CheckW("はみ出す fill は何も書かない", "U[65535]", "0")
+CheckW("memory.copy（重なり）", "(X.copy(9,8,4),[U[8],U[9],U[10],U[11],U[12]].join(' '))", "65 65 66 67 68")
+CheckW("table の get", "[X.tab.length,X.tab.get(0),X.tab.get(1)(4)].join(' ')", "3  8")
+CheckW("BigInt でない値", "X.fac(1)", "?TypeError: BigInt にできません")
+CheckW("Module.imports", "WebAssembly.Module.imports(M).map(function(x){return x.module+x.name+x.kind;}).join()", "mffunction")
+CheckW("Module.exports", "WebAssembly.Module.exports(M).length", "15")
+CheckW("取りこむものがない", "new WebAssembly.Instance(M,{})", "?LinkError: WebAssembly.Instance: 取りこむものがありません: m.f")
+CheckW("wasm でないバイト列", "new WebAssembly.Module(new Uint8Array(9))", "?CompileError: WebAssembly.Module: wasm ではありません")
+CheckW("Memory", "new WebAssembly.Memory({initial:2,maximum:2}).buffer.byteLength", "131072")
+
+CheckOut("delete", "var o={a:1,b:2,c:3};delete o.b;delete o['a'];console.log(Object.keys(o).join(),o.b===undefined);", "c true")
+CheckOut("TextEncoder", "console.log(Array.from(new TextEncoder().encode('aあ')).join());", "97,227,129,130")
+CheckOut("関数の中の new", "function P(x){this.x=x;}function f(n){var p=new P(n+1),b=new Uint8Array(n);return p.x+b.length;}console.log(f(3));", "7")
+CheckOut("大きい数の切り捨て", "function f(v){return [Math.floor(v),Math.ceil(v),Math.trunc(v),v%7].join(' ');}console.log(f(3999999876.5),f(-3999999876.5));", "3999999876 3999999877 3999999876 5.5 -3999999877 -3999999876 -3999999876 -5.5")
+
+Print ""
+If g_fails = 0 Then
+    Print "OK: すべて通りました"
+Else
+    Print "NG: " + Str$(g_fails) + " 件"
+    ExitProcess(1)
+End If

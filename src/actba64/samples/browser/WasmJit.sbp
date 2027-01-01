@@ -1,0 +1,2118 @@
+' WasmJit.sbp - wasm の関数を x64 の機械語にする
+'   Wasm.sbp の終わりで #include する。モジュールの中身（型・関数・グローバル）は Wasm.sbp が読んである。
+'
+'   1 回なめるだけの作り方。wasm の式のスタックを「まだ計算していない値」の並びで持ち
+'   （定数・ローカル・レジスター・フラグ・置き場所）、使うときにはじめて命令にする。
+'
+'   レジスター
+'     r15                          メモリーの先頭。アドレスは [r15 + 32 ビットの番地 + offset]
+'     rbx rbp rsi rdi r12 r13 r14  よく使うローカル 7 個まで（関数が使う分だけ、入口で積んで出口で戻す）
+'     rax rcx rdx r8 - r11         計算の途中の値
+'     xmm0 xmm1                    小数の計算の間だけ。f32 / f64 の値は、ビットのまま整数のレジスターで持つ
+'   呼び出し
+'     引数は rcx rdx r8 r9 r10 r11、7 個目からは [rsp]。戻り値は rax
+'   スタックの枠（rsp から上へ）
+'     7 個目からの引数 / call_indirect の飛び先 / ローカル / 式のスタック
+'   ブロックの入口では、式のスタックの値を全部、枠の中の決まった場所に置く。
+'     だから、どこから飛んで来ても値の場所は同じ。ブロックの結果は rax
+'
+'   i32 の値は、レジスターの上の 32 ビットが 0 とは限らないことがある（g_wjD = 1）。番地に使うときに 0 にする。
+'   メモリーの範囲は調べない。64 ビットの番地を 8 GB 予約してあり、外を読むと例外になる（WasmVeh が受ける）。
+
+' 関数から見る共通の場所（機械語の先頭。機械語からは rip からの差で読む）
+Const WCX_OSRSP = 0        ' BASIC のスタックの rsp
+Const WCX_ENTRY = 8        ' いちばん内側の入口で覚えた rsp
+Const WCX_WSP = 16         ' wasm のスタックの rsp
+Const WCX_LIMIT = 24       ' wasm のスタックの下の端
+Const WCX_TAB = 32         ' テーブル（16 バイトずつ: 機械語の番地、型）
+Const WCX_TABN = 40
+Const WCX_TRAP = 48        ' 0 でなければ止まる（-1 = JavaScript の例外、ほかは例外のコード）
+Const WCX_HANDLER = 56     ' WasmImportCall の番地
+Const WCX_MEM = 64
+Const WCX_MEMLEN = 72     ' メモリーの大きさ（バイト。fill と copy が先に調べる）
+Const WCX_GLOB = 256       ' グローバル（8 バイトずつ）
+
+Const WK_CONST = 1
+Const WK_LOCAL = 2
+Const WK_REG = 3
+Const WK_STK = 4
+Const WK_FLAGS = 5
+
+Const WJ_MAXV = 20000
+Const WJ_MAXC = 20000
+Const WJ_MAXFX = 400000
+Const WJ_MAXLOC = 20000
+Const WJ_PINS = 7
+
+Const WJ_TRAP_STACK = 1    ' 自分で付ける止まり方の番号（例外のコードと重ならない数）
+Const WJ_TRAP_CALL = 2
+Const WJ_TRAP_MEM = 3
+
+Dim g_wm As *Byte              ' 機械語
+Dim g_wn As Long               ' 次に書く場所
+Dim g_wcap As Long
+Dim g_wp As *Byte              ' wasm のバイト列
+Dim g_wi As Long               ' 次に読む場所
+Dim g_wjErr As String
+
+Dim g_wjN As Long              ' 式のスタックの高さ
+Dim g_wjMaxN As Long
+Dim g_wjK As *Long             ' 種類 WK_*
+Dim g_wjT As *Long             ' 型 0 = i32、1 = i64、2 = f32、3 = f64（奇数なら 64 ビット）
+Dim g_wjD As *Long             ' 1 なら、i32 の上の 32 ビットがごみかもしれない
+Dim g_wjV As *Int64            ' 定数・ローカルの番号・レジスター・条件・置き場所の番号
+Dim g_wjUse[16] As Long        ' レジスターを持つ値の番号 + 1
+Dim g_wjLock[16] As Long       ' 1 なら、今の命令で使っているので空けない
+Dim g_wjPool[7] As Long
+Dim g_wjArgR[6] As Long
+Dim g_wjPinR[WJ_PINS] As Long
+
+Dim g_wjNLoc As Long
+Dim g_wjLT As *Long            ' ローカルの型
+Dim g_wjLPin As *Long          ' ローカルを置くレジスター（-1 なら枠の中）
+Dim g_wjLCnt As *Long
+Dim g_wjOut As Long            ' 7 個目からの引数の場所（バイト）
+Dim g_wjL0 As Long             ' ローカルの場所のはじめ
+Dim g_wjS0 As Long             ' 式のスタックの場所のはじめ
+
+Dim g_wjC As Long              ' 入れ子の深さ
+Dim g_wjCKind As *Long         ' 0 = 関数、1 = block、2 = loop、3 = if、4 = else
+Dim g_wjCH As *Long
+Dim g_wjCA As *Long            ' 結果の数
+Dim g_wjCT As *Long            ' 結果の型
+Dim g_wjCChain As *Long
+Dim g_wjCStart As *Long
+Dim g_wjCElse As *Long
+
+Dim g_wfAt As *Long            ' 直す場所
+Dim g_wfBase As *Long          ' 差の数えはじめ
+Dim g_wfNext As *Long
+Dim g_wfN As Long
+
+Dim g_wjTrapStack As Long
+Dim g_wjTrapCall As Long
+Dim g_wjTrapMem As Long
+Dim g_wjTrapExit As Long
+Dim g_wjFill As Long
+Dim g_wjCopy As Long
+Dim g_wjSat32 As Long
+Dim g_wjSat64 As Long
+
+' ---------------------------------------------------------------
+' 読む
+' ---------------------------------------------------------------
+
+Function WjU() As Long
+    Dim c As Long, r As Long, s As Long
+    c = g_wp[g_wi]
+    g_wi = g_wi + 1
+    If c < &H80 Then
+        WjU = c
+        Exit Function
+    End If
+    r = c And &H7F
+    s = 7
+    Do
+        c = g_wp[g_wi]
+        g_wi = g_wi + 1
+        r = r Or ((c And &H7F) << s)
+        s = s + 7
+    Loop While c >= &H80 And s < 35
+    WjU = r
+End Function
+
+Function WjS64() As Int64
+    Dim c As Long, r As Int64, s As Long, k As Int64
+    r = 0
+    s = 0
+    Do
+        c = g_wp[g_wi]
+        g_wi = g_wi + 1
+        k = c And &H7F
+        r = r Or (k << s)
+        s = s + 7
+    Loop While c >= &H80 And s < 70
+    If s < 64 And (c And &H40) <> 0 Then
+        k = -1
+        r = r Or (k << s)
+    End If
+    WjS64 = r
+End Function
+
+' 命令 op の続きを読みとばす
+Sub WjSkip(op As Long)
+    Dim n As Long
+    If op >= &H28 And op <= &H3E Then
+        WjU()
+        WjU()
+        Exit Sub
+    End If
+    Select Case op
+    Case &H20, &H21, &H22, &H23, &H24, &H0C, &H0D, &H10, &HD2, &H3F, &H40
+        WjU()
+    Case &H41, &H42, 2, 3, 4
+        WjS64()
+    Case &H43
+        g_wi = g_wi + 4
+    Case &H44
+        g_wi = g_wi + 8
+    Case &H11, &H25, &H26
+        WjU()
+        If op = &H11 Then WjU()
+    Case &H0E
+        n = WjU()
+        While n >= 0
+            WjU()
+            n = n - 1
+        Wend
+    Case &H1C
+        n = WjU()
+        g_wi = g_wi + n
+    Case &HD0
+        g_wi = g_wi + 1
+    Case &HFC
+        n = WjU()
+        If n = 8 Or n = 10 Or n = 12 Or n = 14 Then
+            WjU()
+            WjU()
+        ElseIf n > 7 Then
+            WjU()
+        End If
+    Case &HFD, &HFE, &HFB
+        WjFail("この命令はまだ使えません: " + Hex$(op))
+    End Select
+End Sub
+
+Sub WjFail(msg As String)
+    If g_wjErr = "" Then g_wjErr = msg
+End Sub
+
+' ---------------------------------------------------------------
+' 書く
+' ---------------------------------------------------------------
+
+Sub WjB(b As Long)
+    g_wm[g_wn] = b
+    g_wn = g_wn + 1
+End Sub
+
+Sub WjD(v As Long)
+    Dim p As *Long
+    p = g_wm + g_wn
+    p[0] = v
+    g_wn = g_wn + 4
+End Sub
+
+Sub WjQ(v As Int64)
+    Dim p As *Int64
+    p = g_wm + g_wn
+    p[0] = v
+    g_wn = g_wn + 8
+End Sub
+
+Sub WjPutD(at As Long, v As Long)
+    Dim p As *Long
+    p = g_wm + at
+    p[0] = v
+End Sub
+
+' "48 89 C8" のような 16 進の並びを書く（決まった手続き用）
+Sub WjHex(s As String)
+    Dim i As Long
+    For i = 1 To Len(s) Step 3
+        WjB(Val("&H" + Mid$(s, i, 2)))
+    Next i
+End Sub
+
+Sub WjOpc(op As Long)
+    If op >= &H100 Then
+        g_wm[g_wn] = &H0F
+        g_wn = g_wn + 1
+    End If
+    g_wm[g_wn] = op
+    g_wn = g_wn + 1
+End Sub
+
+' op reg, rm（どちらもレジスター）。op が 1xxh なら 0F xx
+Sub WjRR(w As Long, op As Long, reg As Long, rm As Long)
+    Dim x As Long
+    x = &H40 Or (w << 3) Or ((reg >> 3) << 2) Or (rm >> 3)
+    If x <> &H40 Then
+        g_wm[g_wn] = x
+        g_wn = g_wn + 1
+    End If
+    WjOpc(op)
+    g_wm[g_wn] = &HC0 Or ((reg And 7) << 3) Or (rm And 7)
+    g_wn = g_wn + 1
+End Sub
+
+' op reg, [rsp + off]
+Sub WjRS(w As Long, op As Long, reg As Long, off As Long)
+    Dim x As Long
+    x = &H40 Or (w << 3) Or ((reg >> 3) << 2)
+    If x <> &H40 Then WjB(x)
+    WjOpc(op)
+    If off < 128 Then
+        WjB(&H44 Or ((reg And 7) << 3))
+        WjB(&H24)
+        WjB(off)
+    Else
+        WjB(&H84 Or ((reg And 7) << 3))
+        WjB(&H24)
+        WjD(off)
+    End If
+End Sub
+
+' op reg, [base + idx + disp]。idx < 0 ならなし。b8 = 1 なら必ず REX を付ける（sil などのため）
+Sub WjRX(w As Long, op As Long, reg As Long, bas As Long, idx As Long, disp As Long, b8 As Long)
+    Dim x As Long, m As Long
+    x = &H40 Or (w << 3) Or ((reg >> 3) << 2) Or (bas >> 3)
+    If idx >= 8 Then x = x Or 2
+    If x <> &H40 Or b8 <> 0 Then WjB(x)
+    WjOpc(op)
+    m = &H80
+    If disp >= -128 And disp <= 127 Then m = &H40
+    If disp = 0 And (bas And 7) <> 5 Then m = 0
+    If idx >= 0 Then
+        WjB(m Or ((reg And 7) << 3) Or 4)
+        WjB(((idx And 7) << 3) Or (bas And 7))
+    ElseIf (bas And 7) = 4 Then
+        WjB(m Or ((reg And 7) << 3) Or 4)
+        WjB(&H24)
+    Else
+        WjB(m Or ((reg And 7) << 3) Or (bas And 7))
+    End If
+    If m = &H40 Then WjB(disp)
+    If m = &H80 Then WjD(disp)
+End Sub
+
+' op reg, [共通の場所 + off]。immN はこのあとに続く定数のバイト数
+Sub WjCx(w As Long, op As Long, reg As Long, off As Long, immN As Long)
+    Dim x As Long
+    x = &H40 Or (w << 3) Or ((reg >> 3) << 2)
+    If x <> &H40 Then WjB(x)
+    WjOpc(op)
+    WjB(5 Or ((reg And 7) << 3))
+    WjD(off - (g_wn + 4 + immN))
+End Sub
+
+' 決まった場所へ飛ぶ。cc < 0 なら jmp、-2 なら call
+Sub WjGoto(cc As Long, target As Long)
+    If cc = -2 Then
+        WjB(&HE8)
+    ElseIf cc < 0 Then
+        WjB(&HE9)
+    Else
+        WjB(&H0F)
+        WjB(&H80 Or cc)
+    End If
+    WjD(target - (g_wn + 4))
+End Sub
+
+' あとで決まる場所への 4 バイト。chain につなぐ（chain の新しい先頭を返す）
+Function WjFix(chain As Long, bas As Long) As Long
+    g_wfN = g_wfN + 1
+    If g_wfN >= WJ_MAXFX Then
+        WjFail("関数が大きすぎます")
+        g_wfN = 1
+    End If
+    g_wfAt[g_wfN] = g_wn
+    g_wfBase[g_wfN] = bas
+    If bas < 0 Then g_wfBase[g_wfN] = g_wn + 4
+    g_wfNext[g_wfN] = chain
+    WjD(0)
+    WjFix = g_wfN
+End Function
+
+Sub WjPatch(chain As Long)
+    Dim c As Long
+    c = chain
+    While c <> 0
+        WjPutD(g_wfAt[c], g_wn - g_wfBase[c])
+        c = g_wfNext[c]
+    Wend
+End Sub
+
+' ---------------------------------------------------------------
+' 値
+' ---------------------------------------------------------------
+
+Function WjSlot(i As Long) As Long
+    WjSlot = g_wjS0 + i * 8
+End Function
+
+Sub WjUnlock()
+    Dim i As Long
+    For i = 0 To 11
+        g_wjLock[i] = 0
+    Next i
+End Sub
+
+' 番号 i の値のレジスターを、置き場所へ移す（フラグは変えない）
+Sub WjSpill(i As Long)
+    Dim r As Long
+    r = g_wjV[i]
+    WjRS(1, &H89, r, WjSlot(i))
+    g_wjUse[r] = 0
+    g_wjK[i] = WK_STK
+    g_wjV[i] = i
+End Sub
+
+' 空いているレジスターを 1 つもらう（フラグは変えない）
+Function WjAlloc() As Long
+    Dim i As Long, r As Long
+    For i = 0 To 6
+        r = g_wjPool[i]
+        If g_wjUse[r] = 0 And g_wjLock[r] = 0 Then
+            g_wjLock[r] = 1
+            WjAlloc = r
+            Exit Function
+        End If
+    Next i
+    For i = 0 To g_wjN - 1
+        If g_wjK[i] = WK_REG Then
+            r = g_wjV[i]
+            If g_wjLock[r] = 0 Then
+                WjSpill(i)
+                g_wjLock[r] = 1
+                WjAlloc = r
+                Exit Function
+            End If
+        End If
+    Next i
+    WjFail("レジスターが足りません")
+    WjAlloc = 0
+End Function
+
+' 決まったレジスター r を空ける（持っている値は、ほかへ移す）
+Sub WjTake(r As Long)
+    Dim i As Long, t As Long
+    i = g_wjUse[r] - 1
+    g_wjLock[r] = 1
+    If i >= 0 Then
+        t = WjAlloc()
+        WjRR(1, &H8B, t, r)
+        g_wjUse[r] = 0
+        g_wjUse[t] = i + 1
+        g_wjV[i] = t
+        g_wjLock[t] = 0
+    End If
+End Sub
+
+Sub WjMovImm(r As Long, v As Int64)
+    Dim lo As Long
+    lo = v
+    If (v >> 32) = 0 Then
+        If r >= 8 Then WjB(&H41)
+        WjB(&HB8 Or (r And 7))
+        WjD(lo)
+    ElseIf v = lo Then
+        WjRR(1, &HC7, 0, r)
+        WjD(lo)
+    Else
+        WjB(&H48 Or (r >> 3))
+        WjB(&HB8 Or (r And 7))
+        WjQ(v)
+    End If
+End Sub
+
+' 番号 i の値を、レジスター r に読む（i はそのまま。フラグは変えない）
+Sub WjLoad(i As Long, r As Long)
+    Dim w As Long, v As Long
+    w = g_wjT[i] And 1
+    Select Case g_wjK[i]
+    Case WK_CONST
+        WjMovImm(r, g_wjV[i])
+    Case WK_LOCAL
+        v = g_wjV[i]
+        If g_wjLPin[v] >= 0 Then
+            WjRR(w, &H8B, r, g_wjLPin[v])
+        Else
+            WjRS(w, &H8B, r, g_wjL0 + v * 8)
+        End If
+    Case WK_REG
+        v = g_wjV[i]
+        If v <> r Then WjRR(w, &H8B, r, v)
+    Case WK_STK
+        v = g_wjV[i]
+        WjRS(w, &H8B, r, WjSlot(v))
+    Case WK_FLAGS
+        v = g_wjV[i]
+        WjRR(0, &H190 Or v, 0, r)            ' setcc r8b（r は rax rcx rdx r8 - r11）
+        WjRR(0, &H1B6, r, r)                 ' movzx r32, r8b
+    End Select
+End Sub
+
+Sub WjSetReg(i As Long, r As Long, t As Long, dirty As Long)
+    g_wjK[i] = WK_REG
+    g_wjV[i] = r
+    g_wjT[i] = t
+    g_wjD[i] = dirty
+    g_wjUse[r] = i + 1
+End Sub
+
+' 値 i を、読むだけのレジスターに（ローカルのレジスターならそのまま）
+Function WjRegOf(i As Long) As Long
+    Dim r As Long, k As Long
+    k = g_wjK[i]
+    If k = WK_REG Then
+        r = g_wjV[i]
+        g_wjLock[r] = 1
+        WjRegOf = r
+        Exit Function
+    End If
+    If k = WK_LOCAL Then
+        r = g_wjLPin[g_wjV[i]]
+        If r >= 0 Then
+            WjRegOf = r
+            Exit Function
+        End If
+    End If
+    r = WjAlloc()
+    WjLoad(i, r)
+    WjSetReg(i, r, g_wjT[i], 0)
+    WjRegOf = r
+End Function
+
+' 値 i を、書きかえてよいレジスターに
+Function WjWritable(i As Long) As Long
+    Dim r As Long
+    If g_wjK[i] = WK_REG Then
+        r = g_wjV[i]
+        g_wjLock[r] = 1
+    Else
+        r = WjAlloc()
+        WjLoad(i, r)
+        WjSetReg(i, r, g_wjT[i], 0)
+    End If
+    WjWritable = r
+End Function
+
+' 番地に使う値 i: 上の 32 ビットが 0 のレジスター
+Function WjAddrReg(i As Long) As Long
+    Dim r As Long, p As Long
+    If g_wjD[i] = 0 Or (g_wjK[i] <> WK_LOCAL And g_wjK[i] <> WK_REG) Then
+        WjAddrReg = WjRegOf(i)
+        Exit Function
+    End If
+    If g_wjK[i] = WK_REG Then
+        r = g_wjV[i]
+        g_wjLock[r] = 1
+        WjRR(0, &H8B, r, r)
+        g_wjD[i] = 0
+        WjAddrReg = r
+    Else
+        WjAddrReg = WjWritable(i)
+    End If
+End Function
+
+' いちばん上の値を捨てる
+Sub WjDrop()
+    Dim r As Long
+    g_wjN = g_wjN - 1
+    If g_wjK[g_wjN] = WK_REG Then
+        r = g_wjV[g_wjN]
+        g_wjUse[r] = 0
+    End If
+End Sub
+
+Sub WjPush(k As Long, t As Long, v As Int64, dirty As Long)
+    If g_wjN >= WJ_MAXV - 2 Then
+        WjFail("式のスタックが深すぎます")
+        Exit Sub
+    End If
+    g_wjK[g_wjN] = k
+    g_wjT[g_wjN] = t
+    g_wjV[g_wjN] = v
+    g_wjD[g_wjN] = dirty
+    g_wjN = g_wjN + 1
+    If g_wjN > g_wjMaxN Then g_wjMaxN = g_wjN
+End Sub
+
+Sub WjPushReg(r As Long, t As Long, dirty As Long)
+    WjPush(WK_REG, t, r, dirty)
+    g_wjUse[r] = g_wjN
+End Sub
+
+' 番号 0 から n-1 までの値を、置き場所に置く（フラグは変えない）
+Sub WjFlush(n As Long)
+    Dim i As Long, k As Long, r As Long, lo As Long
+    For i = 0 To n - 1
+        k = g_wjK[i]
+        If k <> WK_STK Then
+            lo = g_wjV[i]
+            If k = WK_CONST And lo >= 0 And g_wjV[i] = lo Then
+                WjRS(1, &HC7, 0, WjSlot(i))
+                WjD(lo)
+                g_wjK[i] = WK_STK
+                g_wjV[i] = i
+            Else
+                If k <> WK_REG Then
+                    r = WjAlloc()
+                    WjLoad(i, r)
+                    WjSetReg(i, r, g_wjT[i], 0)
+                    g_wjLock[r] = 0
+                End If
+                WjSpill(i)
+            End If
+        End If
+    Next i
+End Sub
+
+' 定数として命令に入れられるか
+Function WjImmOk(i As Long, w As Long) As Long
+    Dim lo As Long
+    WjImmOk = 0
+    If g_wjK[i] <> WK_CONST Then Exit Function
+    lo = g_wjV[i]
+    If w = 0 Or g_wjV[i] = lo Then WjImmOk = 1
+End Function
+
+' op reg, 値 i（枠の中にあれば、そこから直に読む）
+Sub WjRV(w As Long, op As Long, reg As Long, i As Long)
+    Dim v As Long
+    If g_wjK[i] = WK_STK Then
+        v = g_wjV[i]
+        WjRS(w, op, reg, WjSlot(v))
+        Exit Sub
+    End If
+    If g_wjK[i] = WK_LOCAL Then
+        v = g_wjV[i]
+        If g_wjLPin[v] < 0 Then
+            WjRS(w, op, reg, g_wjL0 + v * 8)
+            Exit Sub
+        End If
+    End If
+    WjRR(w, op, reg, WjRegOf(i))
+End Sub
+
+Sub WjSwapTop()
+    Dim a As Long, b As Long, x As Long, q As Int64, r As Long
+    a = g_wjN - 2
+    b = g_wjN - 1
+    x = g_wjK[a]
+    g_wjK[a] = g_wjK[b]
+    g_wjK[b] = x
+    x = g_wjT[a]
+    g_wjT[a] = g_wjT[b]
+    g_wjT[b] = x
+    x = g_wjD[a]
+    g_wjD[a] = g_wjD[b]
+    g_wjD[b] = x
+    q = g_wjV[a]
+    g_wjV[a] = g_wjV[b]
+    g_wjV[b] = q
+    If g_wjK[a] = WK_REG Then
+        r = g_wjV[a]
+        g_wjUse[r] = a + 1
+    End If
+    If g_wjK[b] = WK_REG Then
+        r = g_wjV[b]
+        g_wjUse[r] = b + 1
+    End If
+End Sub
+
+Function WjPinned(i As Long) As Long
+    WjPinned = -1
+    If g_wjK[i] = WK_LOCAL Then WjPinned = g_wjLPin[g_wjV[i]]
+End Function
+
+' ---------------------------------------------------------------
+' 命令ごと
+' ---------------------------------------------------------------
+
+' ext: 0 = add、1 = or、4 = and、5 = sub、6 = xor
+Sub WjAlu(ext As Long, t As Long)
+    Dim a As Long, b As Long, w As Long, r As Long, im As Long, p As Long, q As Long
+    a = g_wjN - 2
+    b = g_wjN - 1
+    w = t And 1
+    If ext <> 5 Then
+        If g_wjK[a] = WK_CONST Then
+            WjSwapTop()
+        ElseIf g_wjK[a] <> WK_REG And g_wjK[b] = WK_REG Then
+            WjSwapTop()
+        End If
+    End If
+    p = WjPinned(a)
+    If WjImmOk(b, w) Then
+        im = g_wjV[b]
+        If (ext = 0 Or ext = 5) And p >= 0 And im <> &H80000000 Then
+            If ext = 5 Then im = -im
+            r = WjAlloc()
+            WjRX(w, &H8D, r, p, -1, im, 0)
+        Else
+            r = WjWritable(a)
+            If im >= -128 And im <= 127 Then
+                WjRR(w, &H83, ext, r)
+                WjB(im)
+            Else
+                WjRR(w, &H81, ext, r)
+                WjD(im)
+            End If
+        End If
+    Else
+        q = WjPinned(b)
+        If ext = 0 And p >= 0 And q >= 0 Then
+            r = WjAlloc()
+            WjRX(w, &H8D, r, p, q, 0, 0)
+        Else
+            r = WjWritable(a)
+            WjRV(w, &H03 + ext * 8, r, b)
+        End If
+    End If
+    WjDrop()
+    WjSetReg(a, r, t, 0)
+End Sub
+
+Sub WjMul(t As Long)
+    Dim a As Long, b As Long, w As Long, r As Long, im As Long, k As Long
+    a = g_wjN - 2
+    b = g_wjN - 1
+    w = t And 1
+    If g_wjK[a] = WK_CONST Or (g_wjK[a] <> WK_REG And g_wjK[b] = WK_REG) Then WjSwapTop()
+    r = WjWritable(a)
+    If WjImmOk(b, w) Then
+        im = g_wjV[b]
+        k = -1
+        If im > 0 Then
+            If (im And (im - 1)) = 0 Then
+                k = 0
+                While (1 << k) <> im
+                    k = k + 1
+                Wend
+            End If
+        End If
+        If k >= 0 Then
+            WjRR(w, &HC1, 4, r)
+            WjB(k)
+        Else
+            WjRR(w, &H69, r, r)
+            WjD(im)
+        End If
+    Else
+        WjRV(w, &H1AF, r, b)
+    End If
+    WjDrop()
+    WjSetReg(a, r, t, 0)
+End Sub
+
+' ext: 0 = rol、1 = ror、4 = shl、5 = shr、7 = sar
+Sub WjShift(ext As Long, t As Long)
+    Dim a As Long, b As Long, w As Long, r As Long, k As Long
+    a = g_wjN - 2
+    b = g_wjN - 1
+    w = t And 1
+    If g_wjK[b] = WK_CONST Then
+        k = g_wjV[b]
+        If w Then
+            k = k And 63
+        Else
+            k = k And 31
+        End If
+        r = WjWritable(a)
+        If k Then
+            WjRR(w, &HC1, ext, r)
+            WjB(k)
+        ElseIf w = 0 Then
+            WjRR(0, &H8B, r, r)
+        End If
+    Else
+        k = -1
+        If g_wjK[b] = WK_REG Then k = g_wjV[b]
+        If k <> 1 Then
+            WjTake(1)
+            WjLoad(b, 1)
+            If g_wjK[b] = WK_REG Then g_wjUse[g_wjV[b]] = 0
+            WjSetReg(b, 1, g_wjT[b], 0)
+        End If
+        g_wjLock[1] = 1
+        r = WjWritable(a)
+        WjRR(w, &HD3, ext, r)
+    End If
+    WjDrop()
+    WjSetReg(a, r, t, 0)
+End Sub
+
+' sgn = 1 なら符号つき。rmd = 1 なら余り
+Sub WjDiv(sgn As Long, rmd As Long, t As Long)
+    Dim a As Long, b As Long, w As Long, r As Long, f1 As Long, f2 As Long, res As Long
+    a = g_wjN - 2
+    b = g_wjN - 1
+    w = t And 1
+    WjTake(0)
+    WjTake(2)
+    r = WjRegOf(b)
+    WjLoad(a, 0)
+    If g_wjK[a] = WK_REG Then g_wjUse[g_wjV[a]] = 0
+    WjSetReg(a, 0, t, 0)
+    f1 = 0
+    If sgn Then
+        If rmd Then
+            ' -1 で割った余りは 0（idiv は最小の数のとき例外になる）
+            WjRR(w, &H83, 7, r)
+            WjB(&HFF)
+            WjB(&HBA)
+            WjD(0)                              ' mov edx, 0
+            WjB(&H74)
+            f1 = g_wn
+            WjB(0)
+        End If
+        If w Then WjB(&H48)
+        WjB(&H99)                               ' cdq / cqo
+        WjRR(w, &HF7, 7, r)
+        If f1 Then g_wm[f1] = g_wn - f1 - 1
+    Else
+        WjRR(0, &H31, 2, 2)
+        WjRR(w, &HF7, 6, r)
+    End If
+    WjDrop()
+    g_wjUse[0] = 0
+    res = 0
+    If rmd Then res = 2
+    WjSetReg(a, res, t, 0)
+End Sub
+
+Function WjSwapCc(cc As Long) As Long
+    WjSwapCc = cc
+    Select Case cc
+    Case &HC: WjSwapCc = &HF
+    Case &HF: WjSwapCc = &HC
+    Case 2: WjSwapCc = 7
+    Case 7: WjSwapCc = 2
+    Case &HE: WjSwapCc = &HD
+    Case &HD: WjSwapCc = &HE
+    Case 6: WjSwapCc = 3
+    Case 3: WjSwapCc = 6
+    End Select
+End Function
+
+Sub WjCmp(cc0 As Long, w As Long)
+    Dim a As Long, b As Long, r As Long, im As Long, cc As Long
+    cc = cc0
+    a = g_wjN - 2
+    b = g_wjN - 1
+    If g_wjK[a] = WK_CONST And g_wjK[b] <> WK_CONST Then
+        WjSwapTop()
+        cc = WjSwapCc(cc)
+    End If
+    r = WjRegOf(a)
+    If WjImmOk(b, w) Then
+        im = g_wjV[b]
+        If im = 0 Then
+            WjRR(w, &H85, r, r)
+        ElseIf im >= -128 And im <= 127 Then
+            WjRR(w, &H83, 7, r)
+            WjB(im)
+        Else
+            WjRR(w, &H81, 7, r)
+            WjD(im)
+        End If
+    Else
+        WjRV(w, &H3B, r, b)
+    End If
+    WjDrop()
+    WjDrop()
+    WjPush(WK_FLAGS, 0, cc, 0)
+End Sub
+
+' いちばん上の値を条件にする（0 でなければ真）。cc を返し、値を捨てる
+'   返したあと、フラグを変えない命令（mov）だけを続けてよい
+Function WjCond() As Long
+    Dim i As Long, r As Long
+    i = g_wjN - 1
+    If g_wjK[i] = WK_FLAGS Then
+        WjCond = g_wjV[i]
+    Else
+        r = WjRegOf(i)
+        WjRR(0, &H85, r, r)
+        WjCond = 5
+    End If
+    WjDrop()
+End Function
+
+Sub WjEqz(w As Long)
+    Dim i As Long, r As Long
+    i = g_wjN - 1
+    If g_wjK[i] = WK_FLAGS Then
+        g_wjV[i] = g_wjV[i] Xor 1
+        g_wjT[i] = 0
+        Exit Sub
+    End If
+    r = WjRegOf(i)
+    WjRR(w, &H85, r, r)
+    WjDrop()
+    WjPush(WK_FLAGS, 0, 4, 0)
+End Sub
+
+' 番地 i と offset を g_wjIdx（-1 ならなし）と g_wjDisp にする
+Dim g_wjIdx As Long
+Dim g_wjDisp As Long
+Sub WjAddr(i As Long, off As Long)
+    Dim q As Int64, u As Int64, r As Long, t As Long, m As Int64
+    m = &H7FFFFFFF
+    u = off
+    If off < 0 Then u = u + (m + 1) * 2
+    If g_wjK[i] = WK_CONST Then
+        q = g_wjV[i] + u
+        If q <= m Then
+            g_wjIdx = -1
+            g_wjDisp = q
+            Exit Sub
+        End If
+    End If
+    r = WjAddrReg(i)
+    If off < 0 Then
+        t = WjAlloc()
+        WjMovImm(t, u)
+        WjRR(1, &H03, t, r)
+        g_wjIdx = t
+        g_wjDisp = 0
+    Else
+        g_wjIdx = r
+        g_wjDisp = off
+    End If
+End Sub
+
+Sub WjMemLoad(op As Long, w As Long, t As Long)
+    Dim i As Long, r As Long, off As Long
+    WjU()
+    off = WjU()
+    i = g_wjN - 1
+    WjAddr(i, off)
+    If g_wjK[i] = WK_REG Then
+        r = g_wjV[i]
+    Else
+        r = WjAlloc()
+    End If
+    WjRX(w, op, r, 15, g_wjIdx, g_wjDisp, 0)
+    WjSetReg(i, r, t, 0)
+End Sub
+
+' sz: 1 / 2 / 4 / 8 バイト
+Sub WjMemStore(sz As Long)
+    Dim a As Long, b As Long, off As Long, r As Long, im As Long, w As Long
+    WjU()
+    off = WjU()
+    a = g_wjN - 2
+    b = g_wjN - 1
+    w = 0
+    If sz = 8 Then w = 1
+    If WjImmOk(b, w) Then
+        im = g_wjV[b]
+        WjAddr(a, off)
+        If sz = 2 Then WjB(&H66)
+        If sz = 1 Then
+            WjRX(0, &HC6, 0, 15, g_wjIdx, g_wjDisp, 0)
+            WjB(im)
+        Else
+            WjRX(w, &HC7, 0, 15, g_wjIdx, g_wjDisp, 0)
+            If sz = 2 Then
+                WjB(im)
+                WjB(im >> 8)
+            Else
+                WjD(im)
+            End If
+        End If
+    Else
+        r = WjRegOf(b)
+        WjAddr(a, off)
+        If sz = 2 Then WjB(&H66)
+        If sz = 1 Then
+            WjRX(0, &H88, r, 15, g_wjIdx, g_wjDisp, 1)
+        Else
+            WjRX(w, &H89, r, 15, g_wjIdx, g_wjDisp, 0)
+        End If
+    End If
+    WjDrop()
+    WjDrop()
+End Sub
+
+' ローカル n に、いちばん上の値を入れる（値は残す）
+Sub WjLocalStore(n As Long)
+    Dim i As Long, top As Long, r As Long, p As Long, w As Long, lo As Long
+    top = g_wjN - 1
+    For i = 0 To top - 1
+        If g_wjK[i] = WK_LOCAL Then
+            If g_wjV[i] = n Then
+                WjWritable(i)
+                WjUnlock()
+            End If
+        End If
+    Next i
+    If g_wjK[top] = WK_LOCAL And g_wjV[top] = n And g_wjD[top] = 0 Then Exit Sub
+    p = g_wjLPin[n]
+    w = g_wjLT[n] And 1
+    If p >= 0 Then
+        WjLoad(top, p)
+        ' i32 のローカルは、上の 32 ビットをいつも 0 にしておく（WjLoad は 32 ビットの mov で読む）
+    Else
+        lo = g_wjV[top]
+        If g_wjK[top] = WK_CONST And (w = 0 Or g_wjV[top] = lo) Then
+            WjRS(w, &HC7, 0, g_wjL0 + n * 8)
+            WjD(lo)
+        Else
+            r = WjRegOf(top)
+            WjRS(w, &H89, r, g_wjL0 + n * 8)
+        End If
+    End If
+End Sub
+
+' --- 飛ぶ ---
+
+' いちばん上の値を rax に（値は残す。フラグは変えない）
+Sub WjTopToRax(i As Long)
+    Dim r As Long
+    If g_wjK[i] = WK_REG Then
+        r = g_wjV[i]
+        If r = 0 Then Exit Sub
+    End If
+    WjTake(0)
+    WjLoad(i, 0)
+    If g_wjK[i] = WK_REG Then g_wjUse[g_wjV[i]] = 0
+    WjSetReg(i, 0, g_wjT[i], 1)
+End Sub
+
+' 入れ子 c へ飛ぶ命令。cc < 0 なら無条件
+Sub WjJump(c As Long, cc As Long)
+    If g_wjCKind[c] = 2 Then
+        WjGoto(cc, g_wjCStart[c])
+    Else
+        If cc < 0 Then
+            WjB(&HE9)
+        Else
+            WjB(&H0F)
+            WjB(&H80 Or cc)
+        End If
+        g_wjCChain[c] = WjFix(g_wjCChain[c], -1)
+    End If
+End Sub
+
+Sub WjOpen(kind As Long)
+    Dim bt As Long, t As Long, a As Long
+    bt = WjS64()
+    a = 1
+    Select Case bt
+    Case -64
+        a = 0
+    Case -1
+        t = 0
+    Case -2
+        t = 1
+    Case -3
+        t = 2
+    Case -4
+        t = 3
+    Case Else
+        WjFail("引数のあるブロックはまだ使えません")
+    End Select
+    g_wjC = g_wjC + 1
+    If g_wjC >= WJ_MAXC Then
+        WjFail("ブロックの入れ子が深すぎます")
+        g_wjC = 1
+    End If
+    g_wjCKind[g_wjC] = kind
+    g_wjCA[g_wjC] = a
+    g_wjCT[g_wjC] = t
+    g_wjCH[g_wjC] = g_wjN
+    g_wjCChain[g_wjC] = 0
+    g_wjCStart[g_wjC] = g_wn
+    g_wjCElse[g_wjC] = 0
+End Sub
+
+' 枝や終わりのあと: 式のスタックを高さ h に戻す
+Sub WjCut(h As Long)
+    While g_wjN > h
+        WjDrop()
+    Wend
+End Sub
+
+' --- 呼び出し ---
+
+' いちばん上から n 個の引数を、呼び出しの決まりの場所に置いて、スタックから取る
+Sub WjArgs(n As Long)
+    Dim i As Long, b As Long, e As Long, r As Long, moved As Long, left As Long, t As Long, j As Long
+    b = g_wjN - n
+    ' 引数より下の値は、レジスターに置いておけない
+    For i = 0 To b - 1
+        If g_wjK[i] = WK_REG Then WjSpill(i)
+    Next i
+    For i = 6 To n - 1
+        WjUnlock()
+        r = WjRegOf(b + i)
+        WjRS(1, &H89, r, (i - 6) * 8)
+        If g_wjK[b + i] = WK_REG Then
+            g_wjUse[r] = 0
+            g_wjK[b + i] = WK_CONST        ' もう使わない
+        End If
+    Next i
+    WjUnlock()
+    e = n
+    If e > 6 Then e = 6
+    Do
+        moved = 0
+        left = -1
+        For i = 0 To e - 1
+            If g_wjK[b + i] = WK_REG Then
+                r = g_wjV[b + i]
+                t = g_wjArgR[i]
+                If r <> t Then
+                    If g_wjUse[t] = 0 Then
+                        WjRR(1, &H8B, t, r)
+                        g_wjUse[r] = 0
+                        g_wjUse[t] = b + i + 1
+                        g_wjV[b + i] = t
+                        moved = 1
+                    Else
+                        left = i
+                    End If
+                End If
+            End If
+        Next i
+        If moved = 0 And left >= 0 Then
+            ' 輪になっている: 入れかえる
+            r = g_wjV[b + left]
+            t = g_wjArgR[left]
+            j = g_wjUse[t] - 1
+            WjRR(1, &H87, t, r)
+            g_wjV[b + left] = t
+            g_wjV[j] = r
+            g_wjUse[t] = b + left + 1
+            g_wjUse[r] = j + 1
+            moved = 1
+        End If
+    Loop While moved
+    For i = 0 To e - 1
+        If g_wjK[b + i] <> WK_REG Then WjLoad(b + i, g_wjArgR[i])
+    Next i
+    WjCut(b)
+End Sub
+
+' 型 ty の関数の結果を積む
+Sub WjCallResult(ty As Long)
+    If g_wtRet[ty] >= 0 Then WjPushReg(0, g_wtRet[ty], 1)
+End Sub
+
+Sub WjCallFn(f As Long)
+    Dim ty As Long
+    ty = g_wfType[f]
+    WjArgs(g_wtN[ty])
+    WjB(&HE8)
+    If g_wfCode[f] Then
+        WjD(g_wfCode[f] - (g_wn + 4))
+    Else
+        g_wcfAt[g_wcfN] = g_wn
+        g_wcfFn[g_wcfN] = f
+        g_wcfN = g_wcfN + 1
+        WjD(0)
+    End If
+    WjCallResult(ty)
+End Sub
+
+Sub WjCallInd(ty As Long)
+    Dim r As Long, i As Long
+    i = g_wjN - 1
+    r = WjWritable(i)
+    WjCx(0, &H3B, r, WCX_TABN, 0)               ' cmp r32, [個数]
+    WjGoto(3, g_wjTrapCall)
+    WjRR(0, &H8B, r, r)
+    WjRR(1, &HC1, 4, r)
+    WjB(4)
+    WjCx(1, &H03, r, WCX_TAB, 0)
+    WjRX(0, &H81, 7, r, -1, 8, 0)               ' cmp dword [r + 8], 型
+    WjD(g_wtCanon[ty])
+    WjGoto(5, g_wjTrapCall)
+    WjRX(1, &H8B, r, r, -1, 0, 0)
+    WjRS(1, &H89, r, g_wjOut)
+    WjDrop()
+    WjUnlock()
+    WjArgs(g_wtN[ty])
+    WjRS(0, &HFF, 2, g_wjOut)                   ' call [rsp + 場所]
+    WjCallResult(ty)
+End Sub
+
+Sub WjBrTable()
+    Dim n As Long, i As Long, r As Long, t As Long, tbl As Long, c As Long, d As Long, p0 As Long
+    n = WjU()
+    p0 = g_wi
+    For i = 1 To n
+        WjU()
+    Next i
+    d = g_wjC - WjU()
+    i = g_wjN - 1
+    If g_wjCA[d] <> 0 And g_wjCKind[d] <> 2 Then
+        WjTopToRax(i - 1)
+        g_wjLock[0] = 1
+    End If
+    r = WjWritable(i)
+    WjRR(0, &H8B, r, r)
+    WjRR(0, &H81, 7, r)
+    WjD(n)
+    WjJump(d, 3)
+    If n > 0 Then
+        t = WjAlloc()
+        WjB(&H48 Or ((t >> 3) << 2))
+        WjB(&H8D)
+        WjB(5 Or ((t And 7) << 3))
+        tbl = g_wn
+        WjD(0)
+        WjB(&H48 Or ((r >> 3) << 2) Or ((r >> 3) << 1) Or (t >> 3))
+        WjB(&H63)                               ' movsxd r, [t + r * 4]
+        WjB(4 Or ((r And 7) << 3))
+        WjB(&H80 Or ((r And 7) << 3) Or (t And 7))
+        WjRR(1, &H03, r, t)
+        WjRR(0, &HFF, 4, r)
+        WjPutD(tbl, g_wn - (tbl + 4))
+        tbl = g_wn
+        g_wi = p0
+        For i = 1 To n
+            c = g_wjC - WjU()
+            If g_wjCKind[c] = 2 Then
+                WjD(g_wjCStart[c] - tbl)
+            Else
+                g_wjCChain[c] = WjFix(g_wjCChain[c], tbl)
+            End If
+        Next i
+        WjU()
+    End If
+End Sub
+
+' --- 小数（ビットを整数のレジスターで持つ）---
+
+' 値 i を xmmX に
+Sub WjToX(i As Long, x As Long)
+    Dim r As Long
+    r = WjRegOf(i)
+    WjB(&H66)
+    WjRR(g_wjT[i] And 1, &H16E, x, r)
+End Sub
+
+' xmm0 を r に
+Sub WjFromX(r As Long, t As Long)
+    WjB(&H66)
+    WjRR(t And 1, &H17E, 0, r)
+End Sub
+
+Function WjFPre(t As Long) As Long
+    WjFPre = &HF2
+    If t = 2 Then WjFPre = &HF3
+End Function
+
+Sub WjFBin(op As Long, t As Long)
+    Dim a As Long, r As Long
+    a = g_wjN - 2
+    WjToX(a, 0)
+    WjToX(a + 1, 1)
+    WjB(WjFPre(t))
+    WjRR(0, op, 0, 1)
+    WjDrop()
+    WjDrop()
+    r = WjAlloc()
+    WjFromX(r, t)
+    WjPushReg(r, t, 0)
+End Sub
+
+' pred: 0 = 等しい、1 = <、2 = <=、4 = 等しくない。swp なら左右を入れかえる
+Sub WjFCmp(pred As Long, swp As Long, t As Long)
+    Dim a As Long, r As Long
+    a = g_wjN - 2
+    WjToX(a, swp)
+    WjToX(a + 1, 1 - swp)
+    WjB(WjFPre(t))
+    WjRR(0, &H1C2, 0, 1)
+    WjB(pred)
+    WjDrop()
+    WjDrop()
+    r = WjAlloc()
+    WjFromX(r, 0)
+    WjRR(0, &H83, 4, r)
+    WjB(1)
+    WjPushReg(r, 0, 0)
+End Sub
+
+' 小数 1 つの計算。kind: 0 = ceil、1 = floor、2 = trunc、3 = nearest、4 = sqrt
+Sub WjFUn(kind As Long, t As Long)
+    Dim r As Long
+    WjToX(g_wjN - 1, 0)
+    WjDrop()
+    If kind = 4 Then
+        WjB(WjFPre(t))
+        WjRR(0, &H151, 0, 0)
+    Else
+        WjHex("66 0F 3A")
+        WjB(&H0A + (t And 1))
+        WjB(&HC0)
+        Select Case kind
+        Case 0: WjB(&H0A)
+        Case 1: WjB(&H09)
+        Case 2: WjB(&H0B)
+        Case 3: WjB(&H08)
+        End Select
+    End If
+    r = WjAlloc()
+    WjFromX(r, t)
+    WjPushReg(r, t, 0)
+End Sub
+
+' 整数 → 小数。w = 1 なら 64 ビットから（符号なし 32 ビットも、上を 0 にして 64 ビットから）
+Sub WjI2F(w As Long, uns As Long, t As Long)
+    Dim i As Long, r As Long
+    i = g_wjN - 1
+    If uns Then
+        r = WjWritable(i)
+        WjRR(0, &H8B, r, r)
+    Else
+        r = WjRegOf(i)
+    End If
+    WjHex("0F 57 C0")                           ' xorps xmm0, xmm0
+    WjB(WjFPre(t))
+    WjRR(w Or uns, &H12A, 0, r)
+    WjDrop()
+    r = WjAlloc()
+    WjFromX(r, t)
+    WjPushReg(r, t, 0)
+End Sub
+
+Sub WjFConv(fromT As Long, toT As Long)
+    Dim r As Long
+    WjToX(g_wjN - 1, 0)
+    WjDrop()
+    WjB(WjFPre(fromT))
+    WjRR(0, &H15A, 0, 0)
+    r = WjAlloc()
+    WjFromX(r, toT)
+    WjPushReg(r, toT, 0)
+End Sub
+
+' 符号のビットを消す（bt = 6）/ 反す（bt = 7）
+Sub WjSignBit(bt As Long, t As Long)
+    Dim r As Long
+    r = WjWritable(g_wjN - 1)
+    WjRR(t And 1, &H1BA, bt, r)
+    If t And 1 Then
+        WjB(63)
+    Else
+        WjB(31)
+    End If
+End Sub
+
+' 符号を広げる・0 で広げる
+Sub WjExt(op As Long, w As Long, t As Long)
+    Dim i As Long, r As Long, s As Long
+    i = g_wjN - 1
+    s = WjRegOf(i)
+    If g_wjK[i] = WK_REG Then
+        r = s
+    Else
+        r = WjAlloc()
+    End If
+    If op >= &H100 Then
+        WjRX8(w, op, r, s)
+    Else
+        WjRR(w, op, r, s)
+    End If
+    WjSetReg(i, r, t, 0)
+End Sub
+
+' 8 ビットのレジスターを読む命令（sil などのために、必ず REX を付ける）
+Sub WjRX8(w As Long, op As Long, reg As Long, rm As Long)
+    WjB(&H40 Or (w << 3) Or ((reg >> 3) << 2) Or (rm >> 3))
+    WjOpc(op)
+    WjB(&HC0 Or ((reg And 7) << 3) Or (rm And 7))
+End Sub
+
+' --- メモリーをまとめて ---
+
+' 定数の長さを 0 で埋めるなら、その場に書く。できたら 1
+Function WjFillInline() As Long
+    Dim a As Long, n As Long, q As Int64, i As Long
+    WjFillInline = 0
+    a = g_wjN - 3
+    If g_wjK[a + 1] <> WK_CONST Or g_wjK[a + 2] <> WK_CONST Then Exit Function
+    q = g_wjV[a + 2]
+    If (g_wjV[a + 1] And 255) <> 0 Or q > 256 Or q < 1 Then Exit Function
+    n = q
+    WjAddr(a, 0)
+    If n >= 16 Then
+        WjHex("0F 57 C0")
+        ' 後ろの端から書く（はみ出すなら、何も書かないうちに止まる）
+        WjRX(0, &H111, 0, 15, g_wjIdx, g_wjDisp + n - 16, 0)
+        i = 0
+        While i + 16 < n
+            WjRX(0, &H111, 0, 15, g_wjIdx, g_wjDisp + i, 0)
+            i = i + 16
+        Wend
+    Else
+        ' 短いものも、後ろの端から
+        i = n
+        While i > 0
+            If i >= 8 Then
+                i = i - 8
+                WjRX(1, &HC7, 0, 15, g_wjIdx, g_wjDisp + i, 0)
+                WjD(0)
+            ElseIf i >= 4 Then
+                i = i - 4
+                WjRX(0, &HC7, 0, 15, g_wjIdx, g_wjDisp + i, 0)
+                WjD(0)
+            Else
+                i = i - 1
+                WjRX(0, &HC6, 0, 15, g_wjIdx, g_wjDisp + i, 0)
+                WjB(0)
+            End If
+        Wend
+    End If
+    WjCut(a)
+    WjFillInline = 1
+End Function
+
+Sub WjPrefixFc()
+    Dim s As Long
+    s = WjU()
+    Select Case s
+    Case 2, 6
+        WjTopToRax(g_wjN - 1)
+        If s = 2 Then
+            WjGoto(-2, g_wjSat32)
+            WjSetReg(g_wjN - 1, 0, 0, 0)
+        Else
+            WjGoto(-2, g_wjSat64)
+            WjSetReg(g_wjN - 1, 0, 1, 0)
+        End If
+    Case 10
+        WjU()
+        WjU()
+        WjArgs(3)
+        WjGoto(-2, g_wjCopy)
+    Case 11
+        WjU()
+        If WjFillInline() = 0 Then
+            WjArgs(3)
+            WjGoto(-2, g_wjFill)
+        End If
+    Case Else
+        WjFail("この命令はまだ使えません: FC " + Str$(s))
+    End Select
+End Sub
+
+' ---------------------------------------------------------------
+' 決まった手続き
+' ---------------------------------------------------------------
+
+Sub WjStubs()
+    Dim i As Long, p As Long
+    g_wn = (g_wn + 15) And (Not 15)
+    ' 止まる: 番号を WCX_TRAP に入れて、いちばん内側の入口から BASIC に戻る
+    g_wjTrapStack = g_wn
+    WjB(&HB9)
+    WjD(WJ_TRAP_STACK)
+    WjB(&HEB)
+    WjB(12)
+    g_wjTrapMem = g_wn
+    WjB(&HB9)
+    WjD(WJ_TRAP_MEM)
+    WjB(&HEB)
+    WjB(5)
+    g_wjTrapCall = g_wn
+    WjB(&HB9)
+    WjD(WJ_TRAP_CALL)
+    g_wjTrapAt = g_wn                           ' ここには例外の受け手も来る（ecx = 番号）
+    WjCx(0, &H89, 1, WCX_TRAP, 0)
+    g_wjTrapExit = g_wn
+    WjB(&HFC)                                   ' cld
+    WjCx(1, &H8B, 4, WCX_ENTRY, 0)              ' mov rsp, [ENTRY]
+    WjCx(0, &H8F, 0, WCX_WSP, 0)                ' pop [...]
+    WjCx(0, &H8F, 0, WCX_ENTRY, 0)
+    WjCx(0, &H8F, 0, WCX_OSRSP, 0)
+    WjHex("41 5F 41 5E 41 5D 41 5C 5F 5E 5D 5B C3")
+    g_wn = (g_wn + 15) And (Not 15)
+
+    ' 入口: Function(rcx = 機械語, rdx = 引数の並び, r8 = 引数の数)
+    g_wjEnterAt = g_wn
+    WjHex("53 55 56 57 41 54 41 55 41 56 41 57")
+    WjCx(0, &HFF, 6, WCX_OSRSP, 0)              ' push [...]
+    WjCx(0, &HFF, 6, WCX_ENTRY, 0)
+    WjCx(0, &HFF, 6, WCX_WSP, 0)
+    WjCx(1, &H89, 4, WCX_OSRSP, 0)
+    WjCx(1, &H89, 4, WCX_ENTRY, 0)
+    WjHex("48 89 C8 48 89 D6 44 89 C7")         ' rax = 機械語、rsi = 引数、edi = 数
+    WjCx(1, &H8B, 4, WCX_WSP, 0)
+    WjHex("48 83 E4 F0")                        ' and rsp, -16
+    WjHex("48 81 EC 00 04 00 00")               ' sub rsp, 1024（引数は 128 個まで）
+    WjCx(1, &H8B, 15, WCX_MEM, 0)
+    WjHex("89 F9 83 E9 06 7E 10")               ' ecx = edi - 6。0 以下ならとばす
+    p = g_wn
+    WjHex("4C 8B 44 CE 28")                     ' mov r8, [rsi + rcx * 8 + 40]
+    WjHex("4C 89 44 CC F8")                     ' mov [rsp + rcx * 8 - 8], r8
+    WjHex("FF C9 75 F2")                        ' dec ecx ; jnz
+    If g_wn <> p + 14 Then WjFail("内部の誤り（入口）")
+    g_wm[p - 1] = 14
+    WjHex("48 8B 0E 48 8B 56 08 4C 8B 46 10 4C 8B 4E 18 4C 8B 56 20 4C 8B 5E 28")
+    WjHex("FF D0")
+    WjGoto(-1, g_wjTrapExit)
+    g_wn = (g_wn + 15) And (Not 15)
+
+    ' memory.fill: ecx = はじめ、dl = 値、r8d = 長さ
+    g_wjFill = g_wn
+    WjHex("89 C9 45 89 C0 49 8D 04 08")         ' rax = はじめ + 長さ
+    WjCx(1, &H3B, 0, WCX_MEMLEN, 0)
+    WjGoto(7, g_wjTrapMem)
+    WjHex("57 49 8D 3C 0F 44 89 C1 89 D0 F3 AA 5F C3")
+    ' memory.copy: ecx = 先、edx = 元、r8d = 長さ
+    g_wjCopy = g_wn
+    WjHex("89 C9 89 D2 45 89 C0 49 8D 04 08")
+    WjCx(1, &H3B, 0, WCX_MEMLEN, 0)
+    WjGoto(7, g_wjTrapMem)
+    WjHex("49 8D 04 10")
+    WjCx(1, &H3B, 0, WCX_MEMLEN, 0)
+    WjGoto(7, g_wjTrapMem)
+    WjHex("56 57 49 8D 3C 0F 49 8D 34 17 44 89 C1 48 89 F8 48 29 F0 48 39 C8 72 05")
+    WjHex("F3 A4 5F 5E C3")
+    WjHex("48 8D 7C 0F FF 48 8D 74 0E FF FD F3 A4 FC 5F 5E C3")
+
+    ' f64 → i32 / i64（はみ出したら端の値、NaN は 0）: rax → rax
+    For i = 0 To 1
+        If i = 0 Then
+            g_wjSat32 = g_wn
+        Else
+            g_wjSat64 = g_wn
+        End If
+        WjHex("66 48 0F 6E C0")                 ' movq xmm0, rax
+        WjHex("66 0F 2E C0 7A 00")              ' ucomisd xmm0, xmm0 ; jp zero
+        p = g_wn
+        WjB(&HF2)
+        WjRR(i, &H12C, 0, 0)                    ' cvttsd2si
+        WjRR(i, &H83, 7, 0)
+        WjB(1)                                  ' cmp rax, 1 → 最小の数のときだけ OF
+        WjHex("70 01 C3")                       ' jo +1 ; ret
+        WjHex("0F 57 C9 66 0F 2E C1 77 01 C3")  ' xorps xmm1 ; ucomisd xmm0, xmm1 ; ja +1 ; ret
+        If i = 0 Then
+            WjHex("B8 FF FF FF 7F C3")
+        Else
+            WjHex("48 B8 FF FF FF FF FF FF FF 7F C3")
+        End If
+        g_wm[p - 1] = g_wn - p
+        WjHex("31 C0 C3")
+    Next i
+    g_wn = (g_wn + 15) And (Not 15)
+End Sub
+
+' 取りこんだ関数 k（番号 id、引数 n 個）: 引数を並べ、BASIC のスタックに移って WasmImportCall を呼ぶ
+Function WjImportStub(id As Long, n As Long) As Long
+    Dim i As Long, sz As Long
+    g_wn = (g_wn + 15) And (Not 15)
+    WjImportStub = g_wn
+    sz = n * 8 + 8
+    WjRR(1, &H81, 5, 4)
+    WjD(sz)
+    For i = 0 To n - 1
+        If i < 6 Then
+            WjRS(1, &H89, g_wjArgR[i], i * 8)
+        Else
+            WjRS(1, &H8B, 0, sz + 8 + (i - 6) * 8)
+            WjRS(1, &H89, 0, i * 8)
+        End If
+    Next i
+    WjHex("48 89 E2")                           ' mov rdx, rsp
+    WjCx(1, &H89, 4, WCX_WSP, 0)
+    WjCx(1, &H8B, 4, WCX_OSRSP, 0)
+    WjHex("48 83 EC 20")
+    WjB(&HB9)
+    WjD(id)
+    WjCx(0, &HFF, 2, WCX_HANDLER, 0)            ' call [HANDLER]
+    WjCx(1, &H8B, 4, WCX_WSP, 0)
+    WjCx(0, &H83, 7, WCX_TRAP, 1)
+    WjB(0)
+    WjGoto(5, g_wjTrapExit)
+    WjRR(1, &H81, 0, 4)
+    WjD(sz)
+    WjB(&HC3)
+End Function
+
+' ---------------------------------------------------------------
+' 関数
+' ---------------------------------------------------------------
+
+Sub WjInit()
+    Dim i As Long
+    If g_wjK <> 0 Then Exit Sub
+    g_wjK = calloc((WJ_MAXV + 2) * 4)
+    g_wjT = calloc((WJ_MAXV + 2) * 4)
+    g_wjD = calloc((WJ_MAXV + 2) * 4)
+    g_wjV = calloc((WJ_MAXV + 2) * 8)
+    g_wjLT = calloc((WJ_MAXLOC + 2) * 4)
+    g_wjLPin = calloc((WJ_MAXLOC + 2) * 4)
+    g_wjLCnt = calloc((WJ_MAXLOC + 2) * 4)
+    g_wjCKind = calloc((WJ_MAXC + 2) * 4)
+    g_wjCH = calloc((WJ_MAXC + 2) * 4)
+    g_wjCA = calloc((WJ_MAXC + 2) * 4)
+    g_wjCT = calloc((WJ_MAXC + 2) * 4)
+    g_wjCChain = calloc((WJ_MAXC + 2) * 4)
+    g_wjCStart = calloc((WJ_MAXC + 2) * 4)
+    g_wjCElse = calloc((WJ_MAXC + 2) * 4)
+    g_wfAt = calloc((WJ_MAXFX + 2) * 4)
+    g_wfBase = calloc((WJ_MAXFX + 2) * 4)
+    g_wfNext = calloc((WJ_MAXFX + 2) * 4)
+    g_wjPool[0] = 0
+    g_wjPool[1] = 1
+    g_wjPool[2] = 2
+    For i = 3 To 6
+        g_wjPool[i] = i + 5
+    Next i
+    g_wjArgR[0] = 1
+    g_wjArgR[1] = 2
+    g_wjArgR[2] = 8
+    g_wjArgR[3] = 9
+    g_wjArgR[4] = 10
+    g_wjArgR[5] = 11
+    g_wjPinR[0] = 3
+    g_wjPinR[1] = 6
+    g_wjPinR[2] = 7
+    g_wjPinR[3] = 5
+    g_wjPinR[4] = 14
+    g_wjPinR[5] = 12
+    g_wjPinR[6] = 13
+End Sub
+
+' ローカルの使われる回数を数え、多いものから 7 個にレジスターを決める。決めた数を返す
+Function WjChoosePins(endAt As Long) As Long
+    Dim op As Long, n As Long, i As Long, k As Long, best As Long, save As Long
+    For i = 0 To g_wjNLoc - 1
+        g_wjLCnt[i] = 0
+        g_wjLPin[i] = -1
+    Next i
+    save = g_wi
+    While g_wi < endAt And g_wjErr = ""
+        op = g_wp[g_wi]
+        g_wi = g_wi + 1
+        If op >= &H20 And op <= &H22 Then
+            n = WjU()
+            g_wjLCnt[n] = g_wjLCnt[n] + 1
+        ElseIf (op < &H45 Or op > &HC4) Then
+            WjSkip(op)
+        End If
+    Wend
+    g_wi = save
+    WjChoosePins = 0
+    For k = 0 To WJ_PINS - 1
+        best = -1
+        For i = 0 To g_wjNLoc - 1
+            If g_wjLPin[i] < 0 And g_wjLCnt[i] >= 3 Then
+                If best < 0 Then
+                    best = i
+                ElseIf g_wjLCnt[i] > g_wjLCnt[best] Then
+                    best = i
+                End If
+            End If
+        Next i
+        If best < 0 Then Exit For
+        g_wjLPin[best] = g_wjPinR[k]
+        WjChoosePins = k + 1
+    Next k
+End Function
+
+' 関数 f を機械語にする。中身は g_wp の at から endAt まで
+Sub WjCompile(f As Long, at As Long, endAt As Long)
+    Dim op As Long, ty As Long, n As Long, i As Long, k As Long, t As Long, c As Long, cc As Long, r As Long, b As Long
+    Dim nPar As Long, nPin As Long, patchSub As Long, patchAdd As Long, dead As Long, nest As Long, frame As Long
+    Dim q As Int64, lo As Long, p4 As *Long
+    ty = g_wfType[f]
+    nPar = g_wtN[ty]
+    g_wi = at
+    g_wjNLoc = nPar
+    For i = 0 To nPar - 1
+        g_wjLT[i] = g_wtPar[g_wtFirst[ty] + i]
+    Next i
+    k = WjU()
+    While k > 0
+        n = WjU()
+        t = WasmTypeOf(g_wp[g_wi])
+        g_wi = g_wi + 1
+        If n < 0 Or g_wjNLoc + n > WJ_MAXLOC Then
+            WjFail("ローカルが多すぎます")
+            Exit Sub
+        End If
+        For i = 1 To n
+            g_wjLT[g_wjNLoc] = t
+            g_wjNLoc = g_wjNLoc + 1
+        Next i
+        k = k - 1
+    Wend
+    nPin = WjChoosePins(endAt)
+    If g_wjErr <> "" Then Exit Sub
+
+    g_wjL0 = g_wjOut + 8
+    g_wjS0 = g_wjL0 + g_wjNLoc * 8
+    g_wjN = 0
+    g_wjMaxN = 0
+    g_wfN = 0
+    For i = 0 To 15
+        g_wjUse[i] = 0
+        g_wjLock[i] = 0
+    Next i
+
+    ' 入口
+    g_wn = (g_wn + 15) And (Not 15)
+    g_wfCode[f] = g_wn
+    For i = 0 To nPin - 1
+        r = g_wjPinR[i]
+        If r >= 8 Then WjB(&H41)
+        WjB(&H50 Or (r And 7))
+    Next i
+    If nPar > 6 Then WjRS(1, &H8D, 0, nPin * 8 + 8)     ' lea rax, [7 個目の引数]
+    WjRR(1, &H81, 5, 4)
+    patchSub = g_wn
+    WjD(0)
+    WjCx(1, &H3B, 4, WCX_LIMIT, 0)
+    WjGoto(2, g_wjTrapStack)
+    For i = 0 To nPar - 1
+        r = g_wjLPin[i]
+        If i < 6 Then
+            If r >= 0 Then
+                WjRR(g_wjLT[i] And 1, &H8B, r, g_wjArgR[i])
+            Else
+                WjRS(1, &H89, g_wjArgR[i], g_wjL0 + i * 8)
+            End If
+        ElseIf r >= 0 Then
+            WjRX(g_wjLT[i] And 1, &H8B, r, 0, -1, (i - 6) * 8, 0)
+        Else
+            WjRX(1, &H8B, 1, 0, -1, (i - 6) * 8, 0)
+            WjRS(1, &H89, 1, g_wjL0 + i * 8)
+        End If
+    Next i
+    For i = nPar To g_wjNLoc - 1
+        r = g_wjLPin[i]
+        If r >= 0 Then
+            WjRR(0, &H31, r, r)
+        ElseIf g_wjLCnt[i] > 0 Then
+            WjRS(1, &HC7, 0, g_wjL0 + i * 8)
+            WjD(0)
+        End If
+    Next i
+
+    g_wjC = 0
+    g_wjCKind[0] = 0
+    g_wjCH[0] = 0
+    g_wjCA[0] = 0
+    If g_wtRet[ty] >= 0 Then
+        g_wjCA[0] = 1
+        g_wjCT[0] = g_wtRet[ty]
+    End If
+    g_wjCChain[0] = 0
+    dead = 0
+    nest = 0
+
+    While g_wi < endAt
+        If g_wjErr <> "" Then Exit Sub
+        If g_wn > g_wcap - 65536 Then
+            WjFail("機械語の場所が足りません")
+            Exit Sub
+        End If
+        op = g_wp[g_wi]
+        g_wi = g_wi + 1
+        If dead Then
+            ' 来られないところ: 対応する else / end まで読みとばす
+            If op = 2 Or op = 3 Or op = 4 Then
+                nest = nest + 1
+                WjSkip(op)
+                Continue While
+            End If
+            If nest > 0 Then
+                If op = &H0B Then
+                    nest = nest - 1
+                Else
+                    WjSkip(op)
+                End If
+                Continue While
+            End If
+            If op <> &H0B And op <> 5 Then
+                WjSkip(op)
+                Continue While
+            End If
+        Else
+            For i = 0 To 11
+                g_wjLock[i] = 0
+            Next i
+            If g_wjN > 0 Then
+                If g_wjK[g_wjN - 1] = WK_FLAGS Then
+                    ' 条件は、すぐ使う命令のときだけフラグのまま渡す
+                    If op <> &H0D And op <> &H45 And op <> 4 And op <> &H50 And op <> &HAD And op <> &H1B Then
+                        r = WjAlloc()
+                        WjLoad(g_wjN - 1, r)
+                        WjSetReg(g_wjN - 1, r, g_wjT[g_wjN - 1], 0)
+                        g_wjLock[r] = 0
+                    End If
+                End If
+            End If
+        End If
+
+        ' よく出る命令
+        If op = &H20 Then
+            n = WjU()
+            WjPush(WK_LOCAL, g_wjLT[n], n, 0)
+            Continue While
+        End If
+        If op = &H21 Then
+            WjLocalStore(WjU())
+            WjDrop()
+            Continue While
+        End If
+        If op = &H41 Then
+            q = WjS64()
+            lo = q
+            q = 0
+            p4 = VarPtr(q)
+            p4[0] = lo                          ' 上の 32 ビットは 0 にしておく
+            WjPush(WK_CONST, 0, q, 0)
+            Continue While
+        End If
+        If op = &H42 Then
+            WjPush(WK_CONST, 1, WjS64(), 0)
+            Continue While
+        End If
+        If op = &HA7 Then                       ' i32.wrap_i64
+            i = g_wjN - 1
+            g_wjT[i] = 0
+            If g_wjK[i] = WK_CONST Then
+                lo = g_wjV[i]
+                q = 0
+                p4 = VarPtr(q)
+                p4[0] = lo
+                g_wjV[i] = q
+            Else
+                g_wjD[i] = 1
+            End If
+            Continue While
+        End If
+        If op >= &H46 And op <= &H5A And op <> &H50 Then
+            ' 整数の比べ
+            If op >= &H51 Then
+                WjCmp(g_wjCcOf[op - &H51], 1)
+            Else
+                WjCmp(g_wjCcOf[op - &H46], 0)
+            End If
+            Continue While
+        End If
+        Select Case op
+        Case &H37, &H39
+            WjMemStore(8)
+        Case &H36, &H38, &H3E
+            WjMemStore(4)
+        Case &H3A, &H3C
+            WjMemStore(1)
+        Case &H3B, &H3D
+            WjMemStore(2)
+        Case &H29
+            WjMemLoad(&H8B, 1, 1)
+        Case &H28
+            WjMemLoad(&H8B, 0, 0)
+        Case &H6A
+            WjAlu(0, 0)
+        Case &H6B
+            WjAlu(5, 0)
+        Case &H22
+            n = WjU()
+            WjLocalStore(n)
+            If g_wjLPin[n] >= 0 Then
+                WjDrop()
+                WjPush(WK_LOCAL, g_wjLT[n], n, 0)
+            End If
+        Case &H0B
+            ' end
+            c = g_wjC
+            If dead = 0 And g_wjCA[c] <> 0 Then WjTopToRax(g_wjN - 1)
+            WjCut(g_wjCH[c])
+            If dead <> 0 And g_wjCKind[c] <> 2 And g_wjCChain[c] <> 0 Then dead = 0
+            If g_wjCKind[c] <> 2 Then WjPatch(g_wjCChain[c])
+            If g_wjCKind[c] = 3 Then
+                WjPatch(g_wjCElse[c])
+                dead = 0
+            End If
+            If c = 0 Then Exit While
+            g_wjC = c - 1
+            If dead = 0 And g_wjCA[c] <> 0 Then WjPushReg(0, g_wjCT[c], 1)
+        Case &H10
+            WjCallFn(WjU())
+        Case &HAD                               ' i64.extend_i32_u
+            i = g_wjN - 1
+            k = g_wjK[i]
+            If k = WK_CONST Or k = WK_FLAGS Then
+                g_wjT[i] = 1
+            ElseIf g_wjD[i] = 0 And (k = WK_REG Or WjPinned(i) >= 0) Then
+                g_wjT[i] = 1
+            ElseIf k = WK_REG Then
+                WjAddrReg(i)
+                g_wjT[i] = 1
+            Else
+                WjWritable(i)
+                g_wjT[i] = 1
+            End If
+        Case 2
+            WjFlush(g_wjN)
+            WjOpen(1)
+        Case 3
+            WjFlush(g_wjN)
+            WjOpen(2)
+        Case 4
+            i = g_wjN - 1
+            If g_wjK[i] <> WK_FLAGS Then WjRegOf(i)
+            WjFlush(i)
+            cc = WjCond()
+            WjOpen(3)
+            WjB(&H0F)
+            WjB(&H80 Or (cc Xor 1))
+            g_wjCElse[g_wjC] = WjFix(0, -1)
+        Case 5
+            c = g_wjC
+            If dead = 0 Then
+                If g_wjCA[c] Then WjTopToRax(g_wjN - 1)
+                WjCut(g_wjCH[c])
+                WjJump(c, -1)
+            End If
+            WjCut(g_wjCH[c])
+            WjPatch(g_wjCElse[c])
+            g_wjCElse[c] = 0
+            g_wjCKind[c] = 4
+            dead = 0
+        Case &H0C, &H0F
+            c = 0
+            If op = &H0C Then c = g_wjC - WjU()
+            If g_wjCA[c] <> 0 And g_wjCKind[c] <> 2 Then WjTopToRax(g_wjN - 1)
+            WjJump(c, -1)
+            WjCut(g_wjCH[g_wjC])
+            dead = 1
+        Case &H0D
+            c = g_wjC - WjU()
+            If g_wjCA[c] <> 0 And g_wjCKind[c] <> 2 Then
+                If g_wjK[g_wjN - 1] <> WK_FLAGS Then WjRegOf(g_wjN - 1)
+                WjTopToRax(g_wjN - 2)
+            End If
+            cc = WjCond()
+            WjJump(c, cc)
+        Case &H0E
+            WjBrTable()
+            WjCut(g_wjCH[g_wjC])
+            dead = 1
+        Case 0
+            WjB(&H0F)
+            WjB(&H0B)
+            WjCut(g_wjCH[g_wjC])
+            dead = 1
+        Case 1
+        Case &H11
+            n = WjU()
+            WjU()
+            WjCallInd(n)
+        Case &H1A
+            WjDrop()
+        Case &H1B
+            i = g_wjN - 3
+            r = WjWritable(i)
+            b = WjRegOf(i + 1)
+            If g_wjK[i + 2] <> WK_FLAGS Then WjRegOf(i + 2)
+            cc = WjCond()
+            WjRR(1, &H140 Or (cc Xor 1), r, b)
+            WjDrop()
+            g_wjD[i] = 1
+        Case &H23
+            n = WjU()
+            If g_wgMut[n] = 0 Then
+                WjPush(WK_CONST, g_wgType[n], g_wgVal[n], 0)
+            Else
+                r = WjAlloc()
+                WjCx(g_wgType[n] And 1, &H8B, r, WCX_GLOB + n * 8, 0)
+                WjPushReg(r, g_wgType[n], 0)
+            End If
+        Case &H24
+            n = WjU()
+            r = WjRegOf(g_wjN - 1)
+            WjCx(1, &H89, r, WCX_GLOB + n * 8, 0)
+            WjDrop()
+        ' 整数の比べ
+        Case &H45
+            WjEqz(0)
+        Case &H50
+            WjEqz(1)
+        ' 整数の計算
+        Case &H7C
+            WjAlu(0, 1)
+        Case &H7D
+            WjAlu(5, 1)
+        Case &H71
+            WjAlu(4, 0)
+        Case &H72
+            WjAlu(1, 0)
+        Case &H73
+            WjAlu(6, 0)
+        Case &H83
+            WjAlu(4, 1)
+        Case &H84
+            WjAlu(1, 1)
+        Case &H85
+            WjAlu(6, 1)
+        Case &H6C
+            WjMul(0)
+        Case &H7E
+            WjMul(1)
+        Case &H74
+            WjShift(4, 0)
+        Case &H75
+            WjShift(7, 0)
+        Case &H76
+            WjShift(5, 0)
+        Case &H77
+            WjShift(0, 0)
+        Case &H78
+            WjShift(1, 0)
+        Case &H86
+            WjShift(4, 1)
+        Case &H87
+            WjShift(7, 1)
+        Case &H88
+            WjShift(5, 1)
+        Case &H89
+            WjShift(0, 1)
+        Case &H8A
+            WjShift(1, 1)
+        Case &H6D
+            WjDiv(1, 0, 0)
+        Case &H6E
+            WjDiv(0, 0, 0)
+        Case &H6F
+            WjDiv(1, 1, 0)
+        Case &H70
+            WjDiv(0, 1, 0)
+        Case &H7F
+            WjDiv(1, 0, 1)
+        Case &H80
+            WjDiv(0, 0, 1)
+        Case &H81
+            WjDiv(1, 1, 1)
+        Case &H82
+            WjDiv(0, 1, 1)
+        ' メモリー
+        Case &H35
+            WjMemLoad(&H8B, 0, 1)
+        Case &H2A
+            WjMemLoad(&H8B, 0, 2)
+        Case &H2B
+            WjMemLoad(&H8B, 1, 3)
+        Case &H2C
+            WjMemLoad(&H1BE, 0, 0)
+        Case &H2D
+            WjMemLoad(&H1B6, 0, 0)
+        Case &H2E
+            WjMemLoad(&H1BF, 0, 0)
+        Case &H2F
+            WjMemLoad(&H1B7, 0, 0)
+        Case &H30
+            WjMemLoad(&H1BE, 1, 1)
+        Case &H31
+            WjMemLoad(&H1B6, 0, 1)
+        Case &H32
+            WjMemLoad(&H1BF, 1, 1)
+        Case &H33
+            WjMemLoad(&H1B7, 0, 1)
+        Case &H34
+            WjMemLoad(&H63, 1, 1)
+        Case &H3F
+            WjU()
+            WjPush(WK_CONST, 0, g_wxPages, 0)
+        ' 型を変える
+        Case &HAC
+            WjExt(&H63, 1, 1)
+        Case &HC0
+            WjExt(&H1BE, 0, 0)
+        Case &HC1
+            WjExt(&H1BF, 0, 0)
+        Case &HC2
+            WjExt(&H1BE, 1, 1)
+        Case &HC3
+            WjExt(&H1BF, 1, 1)
+        Case &HC4
+            WjExt(&H63, 1, 1)
+        Case &HBC
+            g_wjT[g_wjN - 1] = 0
+        Case &HBE
+            g_wjT[g_wjN - 1] = 2
+        Case &HBD
+            g_wjT[g_wjN - 1] = 1
+        Case &HBF
+            g_wjT[g_wjN - 1] = 3
+        Case &HB2
+            WjI2F(0, 0, 2)
+        Case &HB3
+            WjI2F(0, 1, 2)
+        Case &HB4
+            WjI2F(1, 0, 2)
+        Case &HB6
+            WjFConv(3, 2)
+        Case &HB7
+            WjI2F(0, 0, 3)
+        Case &HB8
+            WjI2F(0, 1, 3)
+        Case &HB9
+            WjI2F(1, 0, 3)
+        Case &HBB
+            WjFConv(2, 3)
+        ' 小数
+        Case &H43
+            p4 = g_wp + g_wi
+            q = 0
+            lo = p4[0]
+            p4 = VarPtr(q)
+            p4[0] = lo
+            g_wi = g_wi + 4
+            WjPush(WK_CONST, 2, q, 0)
+        Case &H44
+            memcpy(VarPtr(q), g_wp + g_wi, 8)
+            g_wi = g_wi + 8
+            WjPush(WK_CONST, 3, q, 0)
+        Case &H5B, &H61
+            WjFCmp(0, 0, 2 + (op \ &H61))
+        Case &H5C, &H62
+            WjFCmp(4, 0, 2 + (op \ &H61))
+        Case &H5D, &H63
+            WjFCmp(1, 0, 2 + (op \ &H61))
+        Case &H5E, &H64
+            WjFCmp(1, 1, 2 + (op \ &H61))
+        Case &H5F, &H65
+            WjFCmp(2, 0, 2 + (op \ &H61))
+        Case &H60, &H66
+            WjFCmp(2, 1, 2 + (op \ &H61))
+        Case &H8B, &H99
+            WjSignBit(6, 2 + (op \ &H99))
+        Case &H8C, &H9A
+            WjSignBit(7, 2 + (op \ &H99))
+        Case &H8D, &H8E, &H8F, &H90, &H91
+            WjFUn(op - &H8D, 2)
+        Case &H9B, &H9C, &H9D, &H9E, &H9F
+            WjFUn(op - &H9B, 3)
+        Case &H92, &HA0
+            WjFBin(&H158, 2 + (op \ &HA0))
+        Case &H93, &HA1
+            WjFBin(&H15C, 2 + (op \ &HA0))
+        Case &H94, &HA2
+            WjFBin(&H159, 2 + (op \ &HA0))
+        Case &H95, &HA3
+            WjFBin(&H15E, 2 + (op \ &HA0))
+        Case &HFC
+            WjPrefixFc()
+        Case Else
+            WjFail("この命令はまだ使えません: " + Hex$(op))
+        End Select
+    Wend
+
+    ' 出口
+    WjRR(1, &H81, 0, 4)
+    patchAdd = g_wn
+    WjD(0)
+    For i = nPin - 1 To 0 Step -1
+        r = g_wjPinR[i]
+        If r >= 8 Then WjB(&H41)
+        WjB(&H58 Or (r And 7))
+    Next i
+    WjB(&HC3)
+    frame = g_wjS0 + g_wjMaxN * 8
+    WjPutD(patchSub, frame)
+    WjPutD(patchAdd, frame)
+End Sub

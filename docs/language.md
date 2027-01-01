@@ -331,6 +331,8 @@ TypeDef PBYTE = *Byte
 TypeDef PADD = *Function(a As Long, b As Long) As Long
 ```
 
+`TypeDef B = A` の `A` が `Type` / `Class` なら、`B` は `A` と同じ型（メンバ・メソッド・`SizeOf`・`*B`・`New B`・`Inherits B`）。`A` は後ろで定義してもよい。
+
 メンバ参照: `x.field` / `p->field` / `a(i).field` / `a(i, j).field` / `p[i]`（組み合わせ可）。  
 メンバのポインタの配列の要素の指す先は `m.f[i][j]` で読み書きできる（`Layer[2] As DWordPtr` の `MapData.Layer[il][MapCell]`。要素は指す先の型の大きさ）。`pt[3] As *T` の要素の指す先の `Type` は `m.pt[i]->x`、`Class` は `m.pt[i]->M()`。`x[0] As T` は要素が 1 つの配列で、`m.x[0]` と書く。メンバの `DWordPtr` / `BytePtr` などのポインタの `TypeDef` は `*DWord` / `*Byte` と書いたときと同じで、`*HANDLE` などポインタ幅の型の指す先はポインタ幅。  
 `Type` とメンバの名前には、AB 4.24 と同じく `&` を書ける（`Type BITMAPINFO&HEADER`、`bi&Height As Long`。`0x` を `&H` に置き換えたヘッダーに出てくる）。`&` の前後の空白は名前に入らない。その名前は `Dim v As T&X`、`SizeOf(T&X)` などどこでも使える。  
@@ -370,6 +372,7 @@ Dim h As COFF_HEADER
 - `Dim v = [式, ...] As T`（`T` は `Type`）は、値をメンバへ書いた順に入れる（AB 4.24 と同じ。`Dim v = [0, 2, -4] As D3DVECTOR`）。`Type` の配列は要素ごとに `[ ]` で書く（`Dim vs[1] = [[0, 1, 2], [3, 4, 5]] As D3DVECTOR`）。値はメンバの型（`Byte` / `Integer` / `Long` / `Int64` / `Single` / `Double` / ポインタ）へ変えて入れ、`BytePtr` のメンバには文字列リテラルも書ける。値の足りないメンバは 0（ローカルも）、多すぎるとエラー。`String` のメンバには書けない
 - 入れ子の `Type` のメンバと配列のメンバ（`arr[2] As Integer`）の値は `[ ]` で書く（`Dim q = [1, [2, 3.5], [-4, 5, 6]] As Q`）。これは ActBa64 の拡張で、AB 4.24 では値が壊れるかコンパイラが落ちる。AB 4.24 はメンバの間の詰め物（アラインメント）を数えずに詰めて書くので、AB 4.24 でも使うソースでは `Long` と `Double` を混ぜるときに詰め物の出ない並びにする
 - `Dim name[n] As *T`（`*Long`、`*Type`、`TypeDef F = *Function(...)` の `F` も）は要素がポインタ幅の配列。`name[i]->x` で `T` のメンバを読み書きできる
+- `Dim q As **T` はポインタのポインタ。`q[i]` は `*T` の値で、`q[i]->x`・`q[i]->M()`・`Delete q[i]` と、`**Long` などの `q[i][j]` も書ける。仮引数（値渡し）、`Type` / `Class` のメンバ（`m.q[i]->x`）、`TypeDef PP = **T`、`TypeDef P = *T` を使った `As *P` も同じ。`***T` の `q[i]` はポインタ幅の値。`Function` の戻り値の型と、式の `As **T` には書けない（AB 4.24 も同じ）。自作の `Sub` / `Function` ではなく `Declare` の仮引数の `**T` は `ByRef p As *T` と同じ
 - `Include\default` で組み込み定数を自動導入
 
 ### 3.2 手続き

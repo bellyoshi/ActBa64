@@ -153,25 +153,35 @@ function useFont(ctx, f) {
   ctx.font = (f.italic ? 'italic ' : '') + f.weight + ' ' + f.size + "px '" + f.face.replace(/['\\]/g, '') + "', " + FALLBACK;
   if (!f.squeeze) f.squeeze = f.face === 'Meiryo UI' ? Math.min(1, MEIRYO_WIDTH[f.weight] * f.size / ctx.measureText(SAMPLE).width) : 1;
 }
-W.GetTextExtentPoint32W = function () {
+// W 版と A 版は、字の読み方だけが違う
+function measure(s) {
   var dc = obj(cx), ctx = picture(cx).ctx, f = obj(dc.font), out = r9;
   useFont(ctx, f);
-  st32(out, Math.round(ctx.measureText(wstrN(dx, r8)).width * f.squeeze));
+  st32(out, Math.round(ctx.measureText(s).width * f.squeeze));
   st32(out + 4, Math.round(f.size * HEIGHT));
   ret32(1);
-};
+}
+W.GetTextExtentPoint32W = function () { measure(wstrN(dx, r8)); };
+W.GetTextExtentPoint32A = function () { measure(strN(dx, r8)); };
 function wstrN(p, n) {
   var s = '';
   for (var i = 0; i < n; i++) s += String.fromCharCode(U8[p + 2 * i] | (U8[p + 2 * i + 1] << 8));
   return s;
 }
-W.TextOutW = function () {
-  var dc = obj(cx), ctx = target(cx), f = obj(dc.font), x = dx, y = r8, s = wstrN(r9, argL(4));
+function strN(p, n) {
+  var s = '';
+  for (var i = 0; i < n; i++) s += String.fromCharCode(U8[p + i]);
+  return latin1ToStr(s);
+}
+W.TextOutW = function () { textOut(wstrN(r9, argL(4))); };
+W.TextOutA = function () { textOut(strN(r9, argL(4))); };
+function textOut(s) {
+  var dc = obj(cx), ctx = target(cx), f = obj(dc.font), x = dx, y = r8;
   useFont(ctx, f);
   if (dc.bkMode === 2) { ctx.fillStyle = '#fff'; ctx.fillRect(x, y, ctx.measureText(s).width * f.squeeze, f.size * HEIGHT); }
   ctx.fillStyle = css(dc.color);
   if (f.squeeze > 0.99) ctx.fillText(s, x, y + f.size * ASCENT);
   else { ctx.save(); ctx.translate(x, 0); ctx.scale(f.squeeze, 1); ctx.fillText(s, 0, y + f.size * ASCENT); ctx.restore(); }
   ret32(1);
-};
+}
 })();

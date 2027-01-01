@@ -68,7 +68,7 @@ CallBack.wbpとMakeWindow.wbpをProjectEditorが書き換えます。これら�
 | [book/ActiveBasicで作られたソフト.md](./book/ActiveBasicで作られたソフト.md) | ActiveBasic 製ソフトのリンク集 |
 | [playground](../src/actba64/playground/README.md) | ブラウザーの中でコンパイルして動かすページ（`-js` / `-wasm`）の作り方 |
 | [playground-n88](../src/actba64/playground-n88/README.md) | N88-BASIC と ActiveBasic 2.62 用の、ブラウザーの中でコンパイルして動かすページ |
-| [webgui](../src/actba64/webgui/README.md) | 窓のプログラム（`samples/badon`）をブラウザーで動かす HTML（`-js`）の作り方 |
+| [webgui](../src/actba64/webgui/README.md) | 窓のプログラム（`samples/badon`・`samples/daifugo`）をブラウザーで動かす HTML（`-js`）の作り方 |
 | [x11gui](../src/actba64/x11gui/README.md) | 窓のプログラム（`samples/badon`）を Linux の X11 で動かす部品（`-linux`）の使い方 |
 | [notes/abassembler-const-limit.md](./notes/abassembler-const-limit.md) | abassembler の `too many Const` 失敗と対処の記録 |
 

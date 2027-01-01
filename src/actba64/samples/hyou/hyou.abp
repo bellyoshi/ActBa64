@@ -1,0 +1,679 @@
+' hyou - 小さな表計算
+'
+'   矢印 / Tab / Enter   動く（Shift と矢印で範囲を選ぶ）
+'   字を打つ             セルを書き直す。F2 かダブルクリックで、今の中身を直す
+'   =SUM(A1:B9)*1.05     = で始めると式。打っている間にセルをクリックすると、名前が入る
+'   Delete               消す      Ctrl+C / X / V   コピー・切り取り・貼り付け
+'   Ctrl+Z / Y           元に戻す・やり直す      Ctrl+N / O / S   新規・開く・保存
+'   列の名前の境い目をドラッグすると、幅が変わる
+'   右クリック           行や列の挿入・削除など（選んだ数だけ）
+'   Ctrl++ / Ctrl+-      行を入れる・消す。列の名前で選んでいれば、列を
+'
+' ファイルは CSV（UTF-8）。式は = のまま書く。「値を書出し」は計算した値を書く
+' 計算は hyou.sbp、選択と編集は HyUi.sbp、確かめは hyoutest.abp
+'
+' Build:
+'   actba64.exe samples\hyou\hyou.abp -o samples\hyou\hyou.exe
+
+#USEWINDOW=1
+
+#include "hyou.sbp"
+#include "HyUi.sbp"
+#include "HyDraw.sbp"
+#include "HyOs.sbp"
+
+Const DRAG_NONE = 0
+Const DRAG_CELLS = 1
+Const DRAG_POINT = 2	'式に入れる範囲
+Const DRAG_COL = 3	'列の幅
+Const DRAG_HEADC = 4	'列の名前
+Const DRAG_HEADR = 5	'行の番号
+
+' Command の番号。1〜7 は上の帯のボタン
+Const CMD_COPY = 11
+Const CMD_CUT = 12
+Const CMD_PASTE = 13
+Const CMD_ERASE = 14
+Const CMD_INSROW = 15
+Const CMD_DELROW = 16
+Const CMD_INSCOL = 17
+Const CMD_DELCOL = 18
+
+Dim g_hwnd As HWND
+Dim g_path As String
+Dim g_drag As Long
+Dim g_dragR As Long, g_dragC As Long
+Dim g_dragX As Long
+Dim g_high As Long	'WM_CHAR の上位サロゲート
+
+Sub Redraw()
+	InvalidateRect(g_hwnd, 0, 0)
+End Sub
+
+Sub SetTitle()
+	Dim s As String
+	s = "無題"
+	If Len(g_path) > 0 Then s = OsBaseName(g_path)
+	If uiDirty <> 0 Then s = "*" + s
+	s = s + " - 表計算"
+	SetWindowText(g_hwnd, StrPtr(s))
+End Sub
+
+Sub SetBar(bar As Long, pos As Long, page As Long, n As Long)
+	Dim si As SCROLLINFO
+	si.cbSize = SizeOf(SCROLLINFO)
+	si.fMask = SIF_RANGE Or SIF_PAGE Or SIF_POS Or SIF_DISABLENOSCROLL
+	si.nMin = 0
+	si.nMax = n - 1
+	si.nPage = page
+	si.nPos = pos
+	SetScrollInfo(g_hwnd, bar, si, 1)
+End Sub
+
+' 状態が変わったあと: 題名とスクロールバーを合わせて描き直す
+Sub Changed()
+	Dim c As Long, w As Long, n As Long
+	SetTitle()
+	SetBar(SB_VERT, uiTop, Max(1, DwGridH() \ DW_ROW_H), HY_ROWS)
+	n = 0
+	w = 0
+	For c = uiLeft To HY_COLS - 1
+		w = w + hyColW[c]
+		If w <= DwGridW() Then n = n + 1
+	Next
+	SetBar(SB_HORZ, uiLeft, Max(1, n), HY_COLS)
+	Redraw()
+End Sub
+
+Sub Reveal()
+	UiReveal(DwGridW(), DwGridH(), DW_ROW_H)
+End Sub
+
+Sub ScrollTo(r As Long, c As Long)
+	uiTop = UiClamp(r, 0, HY_ROWS - 1)
+	uiLeft = UiClamp(c, 0, HY_COLS - 1)
+End Sub
+
+' === ファイル ===
+
+Function SaveTo(path As String, showVal As Long) As Long
+	SaveTo = HyWriteFile(path, HyToCsv(showVal))
+	If SaveTo = 0 Then
+		MessageBox(g_hwnd, StrPtr("書けませんでした: " + path), StrPtr("表計算"), MB_ICONEXCLAMATION)
+	Else
+		dwNote = OsBaseName(path) + " に書きました"
+	End If
+End Function
+
+' 保存できたら 1
+Function CmdSave(ask As Long) As Long
+	Dim p As String
+	CmdSave = 0
+	p = g_path
+	If ask <> 0 Or Len(p) = 0 Then
+		If OsAskPath(g_hwnd, 1, p) = 0 Then Exit Function
+	End If
+	If SaveTo(p, 0) = 0 Then Exit Function
+	g_path = p
+	uiDirty = 0
+	CmdSave = 1
+End Function
+
+' 保存していない書き換えを捨ててよければ 1
+Function MayDrop() As Long
+	Dim r As Long
+	MayDrop = 1
+	If uiDirty = 0 Then Exit Function
+	r = MessageBox(g_hwnd, StrPtr("変更を保存しますか？"), StrPtr("表計算"), MB_YESNOCANCEL Or MB_ICONQUESTION)
+	If r = IDCANCEL Then MayDrop = 0
+	If r = IDYES Then MayDrop = CmdSave(0)
+End Function
+
+Sub CmdNew()
+	If MayDrop() = 0 Then Exit Sub
+	HyClearSheet()
+	UiInit()
+	g_path = ""
+	dwNote = ""
+End Sub
+
+Sub LoadFrom(path As String)
+	Dim s As String, ok As Long
+	s = HyReadFile(path, ok)
+	If ok = 0 Then
+		MessageBox(g_hwnd, StrPtr("読めませんでした: " + path), StrPtr("表計算"), MB_ICONEXCLAMATION)
+		Exit Sub
+	End If
+	HyFromCsv(s)
+	UiInit()
+	g_path = path
+	dwNote = Str$(hyCellN) + " 個のセルを読みました"
+	If hyCsvLost > 0 Then dwNote = dwNote + "（表に入らない " + Str$(hyCsvLost) + " 個は捨てました）"
+End Sub
+
+Sub CmdOpen()
+	Dim p As String
+	If MayDrop() = 0 Then Exit Sub
+	p = ""
+	If OsAskPath(g_hwnd, 0, p) <> 0 Then LoadFrom(p)
+End Sub
+
+Sub CmdExport()
+	Dim p As String
+	p = ""
+	If OsAskPath(g_hwnd, 1, p) <> 0 Then SaveTo(p, 1)
+End Sub
+
+' 行か列を入れる（dir = 1）か消す（-1）
+Sub CmdInsDel(axis As Long, dir As Long)
+	dwNote = ""
+	If UiInsDel(axis, dir) = 0 Then
+		dwNote = "できません"
+		If dir > 0 Then dwNote = "入れられません（端のセルが表の外に出てしまいます）"
+	End If
+End Sub
+
+Sub Command(id As Long)
+	Dim r As Long
+	UiCommit()
+	Select Case id
+		Case 1
+			CmdNew()
+		Case 2
+			CmdOpen()
+		Case 3
+			r = CmdSave(0)
+		Case 4
+			r = CmdSave(1)
+		Case 5
+			UiUndo(-1)
+			Reveal()
+		Case 6
+			UiUndo(1)
+			Reveal()
+		Case 7
+			CmdExport()
+		Case CMD_COPY
+			CopyCells(0)
+		Case CMD_CUT
+			CopyCells(1)
+		Case CMD_PASTE
+			UiPaste(OsGetClip())
+			Reveal()
+		Case CMD_ERASE
+			UiErase()
+		Case CMD_INSROW
+			CmdInsDel(0, 1)
+		Case CMD_DELROW
+			CmdInsDel(0, -1)
+		Case CMD_INSCOL
+			CmdInsDel(1, 1)
+		Case CMD_DELCOL
+			CmdInsDel(1, -1)
+	End Select
+End Sub
+
+' === キー ===
+
+Function KeyDown(vk As Long) As Long
+	KeyDown = 0
+	If (GetKeyState(vk) And &H8000) <> 0 Then KeyDown = 1
+End Function
+
+' 打ちこみを終えて動く
+Sub CommitStep(dr As Long, dc As Long)
+	UiCommit()
+	UiStep(dr, dc, 0)
+	Reveal()
+End Sub
+
+Sub CopyCells(cut As Long)
+	OsSetClip(UiCopy(cut))
+	dwNote = "コピーしました"
+	If cut <> 0 Then dwNote = "切り取りました"
+End Sub
+
+' Ctrl と一緒のキー
+Sub OnCtrlKey(vk As Long)
+	Select Case vk
+		Case &H43	'C
+			If uiEditing = 0 Then CopyCells(0)
+		Case &H58	'X
+			If uiEditing = 0 Then CopyCells(1)
+		Case &H56	'V
+			If uiEditing = 0 Then
+				UiPaste(OsGetClip())
+				Reveal()
+			Else
+				UiInsert(HyOneLine(OsGetClip()))
+			End If
+		Case &H5A	'Z
+			Command(5)
+		Case &H59	'Y
+			Command(6)
+		Case &H4E	'N
+			Command(1)
+		Case &H4F	'O
+			Command(2)
+		Case &H53	'S
+			Command(3)
+		Case &H41	'A
+			If uiEditing = 0 Then
+				UiGo(0, 0)
+				UiExtend(HY_ROWS - 1, HY_COLS - 1)
+			End If
+		Case VK_OEM_PLUS, VK_ADD
+			Command(CMD_INSROW + 2 * UiWholeCols())
+		Case VK_OEM_MINUS, VK_SUBTRACT
+			Command(CMD_DELROW + 2 * UiWholeCols())
+		Case VK_HOME
+			UiCommit()
+			UiGo(0, 0)
+			Reveal()
+	End Select
+End Sub
+
+' 打ちこみ欄に貼る文字。改行の前まで
+Function HyOneLine(s As String) As String
+	Dim i As Long
+	HyOneLine = s
+	For i = 0 To Len(s) - 1
+		If s[i] = HY_CR Or s[i] = HY_LF Then
+			HyOneLine = Left$(s, i)
+			Exit Function
+		End If
+	Next
+End Function
+
+' 打ちこみ中だけのキー。使ったら 1
+Function OnEditKey(vk As Long) As Long
+	OnEditKey = 1
+	Select Case vk
+		Case VK_ESCAPE
+			UiCancel()
+		Case VK_BACK
+			UiBackspace()
+		Case VK_DELETE
+			UiDelChar()
+		Case VK_F2
+			uiEditing = 3 - uiEditing
+		Case VK_HOME
+			UiCaretTo(0)
+		Case VK_END
+			UiCaretTo(Len(uiText))
+		Case VK_LEFT
+			If uiEditing = 2 Then UiCaretTo(UiPrev(uiCaret)) Else OnEditKey = 0
+		Case VK_RIGHT
+			If uiEditing = 2 Then UiCaretTo(UiNext(uiCaret)) Else OnEditKey = 0
+		Case Else
+			OnEditKey = 0
+	End Select
+End Function
+
+Sub OnKey(vk As Long)
+	Dim sh As Long, page As Long
+	sh = KeyDown(VK_SHIFT)
+	page = Max(1, DwGridH() \ DW_ROW_H - 1)
+	If uiEditing <> 0 Then
+		If OnEditKey(vk) = 1 Then Exit Sub
+		sh = 0
+		If vk = VK_RETURN Or vk = VK_TAB Then sh = KeyDown(VK_SHIFT)
+	End If
+	Select Case vk
+		Case VK_RETURN
+			CommitStep(1 - 2 * sh, 0)
+		Case VK_TAB
+			CommitStep(0, 1 - 2 * sh)
+		Case VK_UP
+			UiCommit()
+			UiStep(-1, 0, sh)
+		Case VK_DOWN
+			UiCommit()
+			UiStep(1, 0, sh)
+		Case VK_LEFT
+			UiCommit()
+			UiStep(0, -1, sh)
+		Case VK_RIGHT
+			UiCommit()
+			UiStep(0, 1, sh)
+		Case VK_PRIOR
+			UiCommit()
+			UiStep(-page, 0, sh)
+		Case VK_NEXT
+			UiCommit()
+			UiStep(page, 0, sh)
+		Case VK_HOME
+			UiStep(0, -HY_COLS, sh)
+		Case VK_F2
+			UiStartEdit(1)
+		Case VK_BACK
+			UiStartEdit(0)
+			uiTouched = 1
+		Case VK_DELETE
+			UiErase()
+			Exit Sub
+		Case Else
+			Exit Sub
+	End Select
+	Reveal()
+End Sub
+
+Sub OnChar(ch As Long)
+	Dim cp As Long
+	If ch < 32 Or ch = 127 Then Exit Sub
+	cp = ch
+	If ch >= &HD800 And ch < &HDC00 Then
+		g_high = ch
+		Exit Sub
+	End If
+	If ch >= &HDC00 And ch < &HE000 Then
+		If g_high = 0 Then Exit Sub
+		cp = &H10000 + ((g_high - &HD800) << 10) + (ch - &HDC00)
+	End If
+	g_high = 0
+	If uiEditing = 0 Then dwNote = ""
+	UiInsert(OsUtf8(cp))
+	Reveal()
+End Sub
+
+' === マウス ===
+
+Sub StartDrag(kind As Long, r As Long, c As Long, x As Long)
+	g_drag = kind
+	g_dragR = r
+	g_dragC = c
+	g_dragX = x
+	SetCapture(g_hwnd)
+End Sub
+
+Sub OnDown(x As Long, y As Long)
+	Dim r As Long, c As Long
+	If y < DW_BAR_H Then
+		dwBtnDown = DwBtnAt(x, y)
+		If dwBtnDown > 0 Then SetCapture(g_hwnd)
+		Exit Sub
+	End If
+	If y < DW_TOP Then
+		If uiEditing = 0 And x > DW_NAME_W Then UiStartEdit(1)
+		Exit Sub
+	End If
+	If y >= dwH - DW_STAT_H Then Exit Sub
+	c = DwColEdge(x, y)
+	If c >= 0 Then
+		StartDrag(DRAG_COL, 0, c, x - hyColW[c])
+		Exit Sub
+	End If
+	r = DwRowAt(y)
+	c = DwColAt(x)
+	If y >= DW_TOP + DW_HEAD_H And x >= DW_SIDE_W And UiCanPoint() = 1 Then
+		UiPoint(r, c, r, c)
+		StartDrag(DRAG_POINT, r, c, x)
+		Exit Sub
+	End If
+	UiCommit()
+	If y < DW_TOP + DW_HEAD_H Then
+		If x < DW_SIDE_W Then
+			UiGo(0, 0)
+			UiExtend(HY_ROWS - 1, HY_COLS - 1)
+			Exit Sub
+		End If
+		UiGo(0, c)
+		UiExtend(HY_ROWS - 1, c)
+		StartDrag(DRAG_HEADC, 0, c, x)
+	ElseIf x < DW_SIDE_W Then
+		UiGo(r, 0)
+		UiExtend(r, HY_COLS - 1)
+		StartDrag(DRAG_HEADR, r, 0, x)
+	Else
+		If KeyDown(VK_SHIFT) = 1 Then UiExtend(r, c) Else UiGo(r, c)
+		StartDrag(DRAG_CELLS, r, c, x)
+		Reveal()
+	End If
+End Sub
+
+Sub OnMove(x As Long, y As Long)
+	Dim r As Long, c As Long
+	If g_drag = DRAG_NONE Then Exit Sub
+	r = DwRowAt(y)
+	c = DwColAt(x)
+	Select Case g_drag
+		Case DRAG_COL
+			hyColW[g_dragC] = UiClamp(x - g_dragX, UI_COL_MIN, 800)
+		Case DRAG_POINT
+			UiPoint(g_dragR, g_dragC, r, c)
+		Case DRAG_HEADC
+			UiExtend(HY_ROWS - 1, c)
+		Case DRAG_HEADR
+			UiExtend(r, HY_COLS - 1)
+		Case DRAG_CELLS
+			UiExtend(r, c)
+			Reveal()
+	End Select
+	Changed()
+End Sub
+
+Sub OnUp(x As Long, y As Long)
+	Dim b As Long
+	b = dwBtnDown
+	dwBtnDown = 0
+	g_drag = DRAG_NONE
+	ReleaseCapture()
+	If b > 0 And b = DwBtnAt(x, y) Then Command(b)
+End Sub
+
+' 列の境い目のダブルクリックは幅を中身に合わせ、セルは直し始める
+Sub OnDouble(x As Long, y As Long)
+	Dim r As Long, c As Long, w As Long
+	c = DwColEdge(x, y)
+	If c >= 0 Then
+		w = UI_COL_MIN
+		SelectObject(dwDC, dwFont)
+		For r = 0 To HY_ROWS - 1
+			w = Max(w, DwTextW(HyGetShow(r, c)) + DW_PAD * 2 + 2)
+		Next
+		hyColW[c] = Min(w, 800)
+		Exit Sub
+	End If
+	If y < DW_TOP + DW_HEAD_H Or x < DW_SIDE_W Or y >= dwH - DW_STAT_H Then
+		OnDown(x, y)
+	ElseIf uiEditing = 0 Then
+		UiStartEdit(1)
+	End If
+End Sub
+
+' 右ボタン。選んだ範囲の外なら、そこを選び直してからメニューを出す
+Sub OnRight(x As Long, y As Long)
+	Dim r As Long, c As Long, pt As POINTAPI, inRow As Long, inCol As Long, nr As String, nc As String, id As Long
+	If y < DW_TOP Or y >= dwH - DW_STAT_H Then Exit Sub
+	UiCommit()
+	r = DwRowAt(y)
+	c = DwColAt(x)
+	inRow = 0
+	inCol = 0
+	If r >= UiR1() And r <= UiR2() Then inRow = 1
+	If c >= UiC1() And c <= UiC2() Then inCol = 1
+	If y < DW_TOP + DW_HEAD_H Then
+		If x < DW_SIDE_W Then Exit Sub
+		If inCol = 0 Or UiWholeCols() = 0 Then
+			UiGo(0, c)
+			UiExtend(HY_ROWS - 1, c)
+		End If
+	ElseIf x < DW_SIDE_W Then
+		If inRow = 0 Or UiWholeRows() = 0 Then
+			UiGo(r, 0)
+			UiExtend(r, HY_COLS - 1)
+		End If
+	ElseIf inRow = 0 Or inCol = 0 Then
+		UiGo(r, c)
+	End If
+	Changed()
+	UpdateWindow(g_hwnd)
+	nr = Str$(UiR2() - UiR1() + 1)
+	nc = Str$(UiC2() - UiC1() + 1)
+	OsMenuOpen()
+	OsMenuAdd(CMD_CUT, "切り取り", 1)
+	OsMenuAdd(CMD_COPY, "コピー", 1)
+	OsMenuAdd(CMD_PASTE, "貼り付け", 1)
+	OsMenuAdd(CMD_ERASE, "消す", 1)
+	OsMenuAdd(0, "", 1)
+	OsMenuAdd(CMD_INSROW, "上に行を入れる（" + nr + " 行）", 1 - UiWholeCols())
+	OsMenuAdd(CMD_DELROW, "行を削除（" + nr + " 行）", 1 - UiWholeCols())
+	OsMenuAdd(0, "", 1)
+	OsMenuAdd(CMD_INSCOL, "左に列を入れる（" + nc + " 列）", 1 - UiWholeRows())
+	OsMenuAdd(CMD_DELCOL, "列を削除（" + nc + " 列）", 1 - UiWholeRows())
+	pt.x = x
+	pt.y = y
+	ClientToScreen(g_hwnd, pt)
+	id = OsMenuRun(g_hwnd, pt.x, pt.y)
+	If id > 0 Then Command(id)
+End Sub
+
+Function ThumbPos(bar As Long) As Long
+	Dim si As SCROLLINFO
+	si.cbSize = SizeOf(SCROLLINFO)
+	si.fMask = SIF_ALL
+	GetScrollInfo(g_hwnd, bar, si)
+	ThumbPos = si.nTrackPos
+End Function
+
+Sub OnScroll(bar As Long, code As Long)
+	Dim p As Long, page As Long
+	p = uiLeft
+	page = 5
+	If bar = SB_VERT Then
+		p = uiTop
+		page = Max(1, DwGridH() \ DW_ROW_H - 1)
+	End If
+	Select Case code
+		Case SB_LINEUP
+			p = p - 1
+		Case SB_LINEDOWN
+			p = p + 1
+		Case SB_PAGEUP
+			p = p - page
+		Case SB_PAGEDOWN
+			p = p + page
+		Case SB_THUMBTRACK, SB_THUMBPOSITION
+			p = ThumbPos(bar)
+	End Select
+	If bar = SB_VERT Then ScrollTo(p, uiLeft) Else ScrollTo(uiTop, p)
+End Sub
+
+Sub OnPaint(hWnd As HWND)
+	Dim ps As PAINTSTRUCT, hdc As HDC
+	hdc = BeginPaint(hWnd, ps)
+	DwAll()
+	BitBlt(hdc, 0, 0, dwW, dwH, dwDC, 0, 0, SRCCOPY)
+	EndPaint(hWnd, ps)
+End Sub
+
+' 符号つき 16 ビット
+Function Lo16(v As Long) As Long
+	Lo16 = v And &HFFFF
+	If Lo16 > 32767 Then Lo16 = Lo16 - 65536
+End Function
+
+Function HyouProc(hWnd As HWND, message As DWord, wParam As WPARAM, lParam As LPARAM) As LRESULT
+	Dim x As Long, y As Long, pt As POINTAPI
+	HyouProc = 0
+	x = Lo16(lParam As Long)
+	y = Lo16((lParam As Long) >> 16)
+	Select Case message
+		Case WM_PAINT
+			OnPaint(hWnd)
+		Case WM_ERASEBKGND
+			HyouProc = 1
+		Case WM_SIZE
+			DwResize(hWnd, x, y)
+			If g_hwnd <> 0 Then Changed()
+		Case WM_KEYDOWN
+			If KeyDown(VK_CONTROL) = 1 Then OnCtrlKey(wParam As Long) Else OnKey(wParam As Long)
+			Changed()
+		Case WM_CHAR
+			OnChar(wParam As Long)
+			Changed()
+		Case WM_IME_STARTCOMPOSITION
+			If uiEditing = 0 Then UiStartEdit(0)
+			Reveal()
+			DwAll()	'カーソルの場所を決める
+			OsPlaceIme(hWnd, dwCaretX, dwCaretY)
+			Changed()
+			HyouProc = DefWindowProc(hWnd, message, wParam, lParam)
+		Case WM_LBUTTONDOWN
+			OnDown(x, y)
+			Changed()
+		Case WM_RBUTTONUP
+			OnRight(x, y)
+			Changed()
+		Case WM_LBUTTONDBLCLK
+			OnDouble(x, y)
+			Changed()
+		Case WM_MOUSEMOVE
+			OnMove(x, y)
+		Case WM_LBUTTONUP
+			OnUp(x, y)
+			Changed()
+		Case WM_SETCURSOR
+			GetCursorPos(pt)
+			ScreenToClient(hWnd, pt)
+			If (lParam And &HFFFF) = HTCLIENT And DwColEdge(pt.x, pt.y) >= 0 Then
+				SetCursor(LoadCursor(0, MAKEINTRESOURCE(IDC_SIZEWE)))
+				HyouProc = 1
+			Else
+				HyouProc = DefWindowProc(hWnd, message, wParam, lParam)
+			End If
+		Case WM_MOUSEWHEEL
+			ScrollTo(uiTop - 3 * Sgn(Lo16((wParam As Long) >> 16)), uiLeft)
+			Changed()
+		Case WM_VSCROLL
+			OnScroll(SB_VERT, wParam And &HFFFF)
+			Changed()
+		Case WM_HSCROLL
+			OnScroll(SB_HORZ, wParam And &HFFFF)
+			Changed()
+		Case WM_CLOSE
+			UiCommit()
+			If MayDrop() <> 0 Then DestroyWindow(hWnd)
+		Case WM_DESTROY
+			PostQuitMessage(0)
+		Case Else
+			HyouProc = DefWindowProc(hWnd, message, wParam, lParam)
+	End Select
+End Function
+
+Sub OpenWindow()
+	Dim wc As WNDCLASSEX, clsName As String, ttl As String, h As HWND, rc As RECT
+	clsName = "ActBa64Hyou"
+	ttl = "表計算"
+	FillMemory(VarPtr(wc), SizeOf(WNDCLASSEX), 0)
+	wc.cbSize = SizeOf(WNDCLASSEX)
+	wc.style = CS_DBLCLKS
+	wc.lpfnWndProc = AddressOf(HyouProc)
+	wc.hInstance = GetModuleHandle(0)
+	wc.hCursor = LoadCursor(0, MAKEINTRESOURCE(IDC_ARROW))
+	wc.lpszClassName = StrPtr(clsName)
+	RegisterClassEx(wc)
+	h = CreateWindowEx(0, StrPtr(clsName), StrPtr(ttl), WS_OVERLAPPEDWINDOW Or WS_VSCROLL Or WS_HSCROLL, CW_USEDEFAULT, CW_USEDEFAULT, 980, 660, 0, 0, wc.hInstance, 0)
+	If h = 0 Then ExitProcess(1)
+	DwOpen(h)
+	GetClientRect(h, rc)
+	DwResize(h, rc.right, rc.bottom)
+	g_hwnd = h
+End Sub
+
+Dim g_msg As MSG, g_arg As String
+
+HyInit()
+UiInit()
+OpenWindow()
+g_arg = OsArg()
+If Len(g_arg) > 0 Then LoadFrom(g_arg)
+Changed()
+ShowWindow(g_hwnd, SW_SHOW)
+' ループを Sub に入れると、使い終わった文字列が回収されない
+While GetMessage(g_msg, 0, 0, 0) > 0
+	StrCollect()
+	TranslateMessage(g_msg)
+	DispatchMessage(g_msg)
+Wend
+DwClose()

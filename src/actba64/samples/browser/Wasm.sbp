@@ -1,0 +1,1208 @@
+' Wasm.sbp - WebAssembly（JavaScript から使う部分と、モジュールの読み取り）
+'   JsRun.sbp の終わりで、JsVm.sbp の後に #include する。機械語にするのは WasmJit.sbp。
+'
+'   JavaScript から使えるもの
+'     new WebAssembly.Module(バイト列)                .imports(m) / .exports(m)
+'     new WebAssembly.Memory({ initial, maximum })    .buffer
+'     new WebAssembly.Instance(m, 取りこむもの)       .exports（関数・memory・table の length と get）
+'   actba64 -wasm の出力が動くように作ってある。次のものは、まだ使えない（使うと例外）:
+'     Promise を返す関数（compile・instantiate）・memory.grow・table の書きかえ・SIMD・スレッド・
+'     小数の min / max / copysign・clz / ctz / popcnt・引数や 2 つ以上の結果のあるブロック
+'
+'   モジュールの中身は g_w* の表に読む。Instance を作るときに全部の関数を機械語にして、表は Instance が持つ。
+
+Const WASM_MAX = 64
+Const WASM_STACK = 16777216         ' wasm のスタックの大きさ
+Const WASM_ARGS = 64                ' 引数の数の上限
+
+' 読んだモジュール
+Dim g_wBytes As *Byte
+Dim g_wLen As Long
+Dim g_wtCount As Long               ' 型
+Dim g_wtN As *Long                  ' 引数の数
+Dim g_wtFirst As *Long              ' g_wtPar の中のはじめ
+Dim g_wtRet As *Long                ' 結果の型（なければ -1）
+Dim g_wtCanon As *Long              ' 同じ形の型のうち、最初のものの番号
+Dim g_wtPar As *Long
+Dim g_wImpCount As Long             ' 取りこむもの
+Dim g_wImpMod As *Long              ' 名前の場所（g_wBytes の中）と長さ
+Dim g_wImpModN As *Long
+Dim g_wImpName As *Long
+Dim g_wImpNameN As *Long
+Dim g_wImpKind As *Long             ' 0 = 関数、1 = table、2 = memory、3 = global
+Dim g_wImpIdx As *Long              ' その種類の中の番号
+Dim g_wfCount As Long               ' 関数（はじめの g_wfImp 個は取りこんだもの）
+Dim g_wfImp As Long
+Dim g_wfType As *Long
+Dim g_wfCode As *Long               ' 機械語の位置（0 = まだ）
+Dim g_wfBody As *Long
+Dim g_wfEnd As *Long
+Dim g_wgCount As Long               ' グローバル
+Dim g_wgMut As *Long
+Dim g_wgType As *Long
+Dim g_wgVal As *Int64
+Dim g_wgInit As *Long               ' はじめの値の式の位置（取りこんだものは 0）
+Dim g_wExpCount As Long             ' 外に見せるもの
+Dim g_wExpName As *Long
+Dim g_wExpNameN As *Long
+Dim g_wExpKind As *Long
+Dim g_wExpIdx As *Long
+Dim g_wTabN As Long                 ' table の大きさ（-1 ならない）
+Dim g_wTabImp As Long
+Dim g_wMemMin As Long               ' memory のページ数（-1 ならない）
+Dim g_wMemImp As Long
+Dim g_wStart As Long
+Dim g_wElemAt As Long               ' element / data の区画の位置
+Dim g_wDataAt As Long
+
+Dim g_wcfAt As *Long                ' まだ機械語のない関数を呼ぶところ
+Dim g_wcfFn As *Long
+Dim g_wcfN As Long
+Dim g_wxPages As Long
+Dim g_wjCcOf[10] As Long            ' eq ne lt_s lt_u gt_s gt_u le_s le_u ge_s ge_u の条件
+Dim g_wjTrapAt As Long
+Dim g_wjEnterAt As Long
+
+' モジュール
+Dim g_wmCount As Long
+Dim g_wmBytes[WASM_MAX] As *Byte
+Dim g_wmLen[WASM_MAX] As Long
+
+' インスタンス
+Typedef WasmEnterFn = *Function(code As VoidPtr, argv As *Int64, n As Int64) As Int64
+Dim g_wiCount As Long
+Dim g_wiCode[WASM_MAX] As *Byte
+Dim g_wiSize[WASM_MAX] As Long
+Dim g_wiTrapAt[WASM_MAX] As Long
+Dim g_wiEnter[WASM_MAX] As Long
+Dim g_wiStack[WASM_MAX] As *Byte
+Dim g_wiFnCount[WASM_MAX] As Long
+Dim g_wiFnCode[WASM_MAX] As *Long
+Dim g_wiFnType[WASM_MAX] As *Long
+Dim g_wiTN[WASM_MAX] As *Long
+Dim g_wiTFirst[WASM_MAX] As *Long
+Dim g_wiTRet[WASM_MAX] As *Long
+Dim g_wiTPar[WASM_MAX] As *Long
+Dim g_wiTab[WASM_MAX] As *Int64     ' 2 つずつ: 機械語の番地、型
+Dim g_wiTabFn[WASM_MAX] As *Long    ' table の中の関数の番号（-1 なら空）
+Dim g_wiTabN[WASM_MAX] As Long
+Dim g_wiImpFns[WASM_MAX] As Long    ' 取りこんだ関数の配列（JavaScript のオブジェクト）
+Dim g_wiImpArgs[WASM_MAX] As Long   ' 引数を入れて渡す配列の配列
+
+Dim g_wasmVeh As VoidPtr
+Dim g_wasmMs As Long                ' 最後の Instance の、機械語にするのにかかった時間（ミリ秒）
+Dim g_wasmCodeLen As Long
+Dim g_wasmImpCalls As Long          ' 取りこんだ関数を呼んだ回数（確かめる用）
+
+Declare Function AddVectoredExceptionHandler Lib "kernel32.dll" (first As DWord, fn As VoidPtr) As VoidPtr
+
+' ---------------------------------------------------------------
+' 例外
+' ---------------------------------------------------------------
+
+' 機械語の中の例外（メモリーの外・0 で割った・unreachable）を、wasm の「止まる」にする
+'   info: [0] = EXCEPTION_RECORD、[1] = CONTEXT（+80h = Rcx、+F8h = Rip）
+Function WasmVeh(info As *Int64) As Long
+    Dim rec As *DWord, pc As *Int64, code As DWord, i As Long, rip As Int64, lo As Int64, n As Int64
+    WasmVeh = 0
+    rec = info[0] As VoidPtr
+    pc = info[1] As VoidPtr
+    code = rec[0]
+    If code <> &HC0000005 And code <> &HC0000094 And code <> &HC0000095 And code <> &HC000001D Then Exit Function
+    rip = pc[31]
+    For i = 1 To g_wiCount
+        lo = g_wiCode[i] As Int64
+        n = g_wiSize[i]
+        If rip >= lo And rip < lo + n Then
+            pc[16] = code
+            pc[31] = lo + g_wiTrapAt[i]
+            WasmVeh = -1
+            Exit Function
+        End If
+    Next i
+End Function
+
+Function WasmTrapText(code As Long) As String
+    Select Case code
+    Case &HC0000005
+        WasmTrapText = "memory access out of bounds"
+    Case &HC0000094
+        WasmTrapText = "divide by zero"
+    Case &HC0000095
+        WasmTrapText = "divide result unrepresentable"
+    Case &HC000001D
+        WasmTrapText = "unreachable"
+    Case WJ_TRAP_MEM
+        WasmTrapText = "memory access out of bounds"
+    Case WJ_TRAP_STACK
+        WasmTrapText = "stack overflow"
+    Case Else
+        WasmTrapText = "table index is out of bounds or signature mismatch"
+    End Select
+End Function
+
+' ---------------------------------------------------------------
+' モジュールを読む
+' ---------------------------------------------------------------
+
+Function WasmTypeOf(b As Long) As Long
+    WasmTypeOf = 0
+    Select Case b
+    Case &H7F
+    Case &H7E
+        WasmTypeOf = 1
+    Case &H7D
+        WasmTypeOf = 2
+    Case &H7C
+        WasmTypeOf = 3
+    Case Else
+        WjFail("この型はまだ使えません: " + Hex$(b))
+    End Select
+End Function
+
+Function WasmStr(at As Long, n As Long) As String
+    WasmStr = JsBytesToStr(g_wBytes + at, n)
+End Function
+
+' 定数の式の値。global.get は、もう値の決まったもの
+Function WasmConstExpr() As Int64
+    Dim op As Long, q As Int64, p As *Long, lo As Long, i As Long
+    op = g_wp[g_wi]
+    g_wi = g_wi + 1
+    q = 0
+    Select Case op
+    Case &H41
+        lo = WjS64()
+        p = VarPtr(q)
+        p[0] = lo
+    Case &H42
+        q = WjS64()
+    Case &H43
+        memcpy(VarPtr(q), g_wp + g_wi, 4)
+        g_wi = g_wi + 4
+    Case &H44
+        memcpy(VarPtr(q), g_wp + g_wi, 8)
+        g_wi = g_wi + 8
+    Case &H23
+        i = WjU()
+        If i < g_wgCount Then q = g_wgVal[i]
+    Case Else
+        WjFail("この定数の式はまだ使えません")
+    End Select
+    If g_wp[g_wi] <> &H0B Then WjFail("この定数の式はまだ使えません")
+    g_wi = g_wi + 1
+    WasmConstExpr = q
+End Function
+
+Function WasmTab(n As Long) As VoidPtr
+    WasmTab = calloc((n + 2) * 8)
+End Function
+
+' 大きさの書き方（最小・最大）を読み、最小を返す
+Function WasmLimits() As Long
+    Dim f As Long
+    f = WjU()
+    WasmLimits = WjU()
+    If f And 1 Then WjU()
+    If f > 1 Then WjFail("共有のメモリーはまだ使えません")
+End Function
+
+' 表を作る。数が足りるように、区画の大きさ（1 つに 1 バイトは要る）から決める
+Sub WasmAllocTables()
+    Dim n As Long
+    n = g_wLen \ 4 + 16
+    If n > 200000 Then n = 200000
+    g_wtCount = 0
+    g_wImpCount = 0
+    g_wfCount = 0
+    g_wfImp = 0
+    g_wgCount = 0
+    g_wExpCount = 0
+    g_wTabN = -1
+    g_wTabImp = 0
+    g_wMemMin = -1
+    g_wMemImp = 0
+    g_wStart = -1
+    g_wElemAt = 0
+    g_wDataAt = 0
+    g_wtN = WasmTab(n)
+    g_wtFirst = WasmTab(n)
+    g_wtRet = WasmTab(n)
+    g_wtCanon = WasmTab(n)
+    g_wtPar = WasmTab(n)
+    g_wImpMod = WasmTab(n)
+    g_wImpModN = WasmTab(n)
+    g_wImpName = WasmTab(n)
+    g_wImpNameN = WasmTab(n)
+    g_wImpKind = WasmTab(n)
+    g_wImpIdx = WasmTab(n)
+    g_wfType = WasmTab(n)
+    g_wfCode = WasmTab(n)
+    g_wfBody = WasmTab(n)
+    g_wfEnd = WasmTab(n)
+    g_wgMut = WasmTab(n)
+    g_wgType = WasmTab(n)
+    g_wgVal = WasmTab(n)
+    g_wgInit = WasmTab(n)
+    g_wExpName = WasmTab(n)
+    g_wExpNameN = WasmTab(n)
+    g_wExpKind = WasmTab(n)
+    g_wExpIdx = WasmTab(n)
+End Sub
+
+' Instance が持ち続けない表を返す（keep = 0 なら全部）
+Sub WasmFreeTables(keep As Long)
+    If keep = 0 Then
+        free(g_wtN)
+        free(g_wtFirst)
+        free(g_wtRet)
+        free(g_wtPar)
+        free(g_wfType)
+        free(g_wfCode)
+    End If
+    free(g_wtCanon)
+    free(g_wImpMod)
+    free(g_wImpModN)
+    free(g_wImpName)
+    free(g_wImpNameN)
+    free(g_wImpKind)
+    free(g_wImpIdx)
+    free(g_wfBody)
+    free(g_wfEnd)
+    free(g_wgMut)
+    free(g_wgType)
+    free(g_wgVal)
+    free(g_wgInit)
+    free(g_wExpName)
+    free(g_wExpNameN)
+    free(g_wExpKind)
+    free(g_wExpIdx)
+End Sub
+
+Sub WasmReadTypes(n As Long)
+    Dim i As Long, j As Long, k As Long, r As Long, used As Long, same As Long
+    used = 0
+    For i = 0 To n - 1
+        If g_wp[g_wi] <> &H60 Then
+            WjFail("この型はまだ使えません")
+            Exit Sub
+        End If
+        g_wi = g_wi + 1
+        k = WjU()
+        If k > WASM_ARGS Then
+            WjFail("引数が多すぎます")
+            Exit Sub
+        End If
+        g_wtN[i] = k
+        g_wtFirst[i] = used
+        For j = 0 To k - 1
+            g_wtPar[used] = WasmTypeOf(g_wp[g_wi])
+            g_wi = g_wi + 1
+            used = used + 1
+        Next j
+        r = WjU()
+        g_wtRet[i] = -1
+        If r > 1 Then WjFail("2 つ以上の結果はまだ使えません")
+        If r = 1 Then
+            g_wtRet[i] = WasmTypeOf(g_wp[g_wi])
+            g_wi = g_wi + 1
+        End If
+        ' 同じ形の型を探す
+        g_wtCanon[i] = i
+        For j = 0 To i - 1
+            If g_wtN[j] = k And g_wtRet[j] = g_wtRet[i] Then
+                same = 1
+                For r = 0 To k - 1
+                    If g_wtPar[g_wtFirst[j] + r] <> g_wtPar[g_wtFirst[i] + r] Then same = 0
+                Next r
+                If same Then
+                    g_wtCanon[i] = g_wtCanon[j]
+                    Exit For
+                End If
+            End If
+        Next j
+    Next i
+    g_wtCount = n
+End Sub
+
+Sub WasmReadImports(n As Long)
+    Dim i As Long, k As Long
+    For i = 0 To n - 1
+        g_wImpModN[i] = WjU()
+        g_wImpMod[i] = g_wi
+        g_wi = g_wi + g_wImpModN[i]
+        g_wImpNameN[i] = WjU()
+        g_wImpName[i] = g_wi
+        g_wi = g_wi + g_wImpNameN[i]
+        k = WjU()
+        g_wImpKind[i] = k
+        Select Case k
+        Case 0
+            g_wImpIdx[i] = g_wfCount
+            g_wfType[g_wfCount] = WjU()
+            g_wfCount = g_wfCount + 1
+            g_wfImp = g_wfCount
+        Case 1
+            WjFail("table の取りこみはまだ使えません")
+        Case 2
+            g_wMemMin = WasmLimits()
+            g_wMemImp = 1
+        Case 3
+            g_wImpIdx[i] = g_wgCount
+            g_wgType[g_wgCount] = WasmTypeOf(g_wp[g_wi])
+            g_wgMut[g_wgCount] = g_wp[g_wi + 1]
+            If g_wp[g_wi + 1] Then WjFail("書きかえられる global の取りこみはまだ使えません")
+            g_wgInit[g_wgCount] = 0
+            g_wi = g_wi + 2
+            g_wgCount = g_wgCount + 1
+        Case Else
+            WjFail("取りこむものの種類がわかりません")
+        End Select
+        If g_wjErr <> "" Then Exit Sub
+    Next i
+    g_wImpCount = n
+End Sub
+
+' 1 つの区画
+Sub WasmReadSection(id As Long, secEnd As Long)
+    Dim n As Long, i As Long, k As Long
+    If id = 8 Then
+        g_wStart = WjU()
+        Exit Sub
+    End If
+    If id = 9 Then
+        g_wElemAt = g_wi
+        Exit Sub
+    End If
+    If id = 11 Then
+        g_wDataAt = g_wi
+        Exit Sub
+    End If
+    If id = 0 Or id > 11 Then Exit Sub
+    n = WjU()
+    If n < 0 Or n > 199000 Or n > g_wLen \ 2 Then
+        WjFail("数が多すぎます")
+        Exit Sub
+    End If
+    Select Case id
+    Case 1
+        WasmReadTypes(n)
+    Case 2
+        WasmReadImports(n)
+    Case 3
+        For i = 0 To n - 1
+            g_wfType[g_wfCount] = WjU()
+            If g_wfType[g_wfCount] < 0 Or g_wfType[g_wfCount] >= g_wtCount Then WjFail("型の番号が範囲の外です")
+            g_wfCount = g_wfCount + 1
+        Next i
+    Case 4
+        If n > 1 Then WjFail("table は 1 つまでです")
+        If n = 1 Then
+            If g_wp[g_wi] <> &H70 Then WjFail("この table はまだ使えません")
+            g_wi = g_wi + 1
+            g_wTabN = WasmLimits()
+            If g_wTabN < 0 Or g_wTabN > 10000000 Then WjFail("table が大きすぎます")
+        End If
+    Case 5
+        If n > 1 Then WjFail("memory は 1 つまでです")
+        If n = 1 Then g_wMemMin = WasmLimits()
+    Case 6
+        For i = 0 To n - 1
+            g_wgType[g_wgCount] = WasmTypeOf(g_wp[g_wi])
+            g_wgMut[g_wgCount] = g_wp[g_wi + 1]
+            g_wi = g_wi + 2
+            g_wgInit[g_wgCount] = g_wi
+            WasmConstExpr()
+            g_wgCount = g_wgCount + 1
+        Next i
+    Case 7
+        For i = 0 To n - 1
+            g_wExpNameN[i] = WjU()
+            g_wExpName[i] = g_wi
+            g_wi = g_wi + g_wExpNameN[i]
+            g_wExpKind[i] = WjU()
+            g_wExpIdx[i] = WjU()
+        Next i
+        g_wExpCount = n
+    Case 10
+        If n <> g_wfCount - g_wfImp Then WjFail("関数の数が合いません")
+        If g_wjErr <> "" Then Exit Sub
+        For i = 0 To n - 1
+            k = WjU()
+            g_wfBody[g_wfImp + i] = g_wi
+            g_wi = g_wi + k
+            g_wfEnd[g_wfImp + i] = g_wi
+            If k < 0 Or g_wi > secEnd Then
+                WjFail("関数の長さが合いません")
+                Exit Sub
+            End If
+        Next i
+    End Select
+End Sub
+
+' p から n バイトのモジュールを、g_w* の表に読む。だめなら g_wjErr に入る
+Sub WasmDecode(p As *Byte, n As Long)
+    Dim id As Long, sz As Long, e As Long
+    g_wjErr = ""
+    g_wBytes = p
+    g_wLen = n
+    g_wp = p
+    g_wi = 8
+    WasmAllocTables()
+    If n < 8 Then
+        WjFail("wasm ではありません")
+        Exit Sub
+    End If
+    If p[0] <> 0 Or p[1] <> &H61 Or p[2] <> &H73 Or p[3] <> &H6D Or p[4] <> 1 Then
+        WjFail("wasm ではありません")
+        Exit Sub
+    End If
+    While g_wi < n And g_wjErr = ""
+        id = g_wp[g_wi]
+        g_wi = g_wi + 1
+        sz = WjU()
+        e = g_wi + sz
+        If sz < 0 Or e > n Then
+            WjFail("区画の長さが合いません")
+            Exit While
+        End If
+        WasmReadSection(id, e)
+        g_wi = e
+    Wend
+End Sub
+
+' ---------------------------------------------------------------
+' メモリー
+' ---------------------------------------------------------------
+
+' wasm から使うメモリーの ArrayBuffer を作る。8 GB と少しを予約し、使う分だけ実際に取る
+Function WasmNewMemory(pages As Long) As Long
+    Dim o As Long, sz As Int64, n As Int64, p As VoidPtr, b As Long
+    WasmNewMemory = 0
+    If pages < 0 Or pages > 32767 Then
+        JsThrowError("WebAssembly.Memory: 大きさが範囲の外です")
+        Exit Function
+    End If
+    sz = 65536
+    sz = sz * 65536 * 2 + 1048576
+    p = VirtualAlloc(0, sz, &H2000, 1)
+    If p <> 0 And pages > 0 Then
+        n = pages
+        n = n * 65536
+        If VirtualAlloc(p, n, &H1000, 4) = 0 Then
+            VirtualFree(p, 0, &H8000)
+            p = 0
+        End If
+    End If
+    If p = 0 Then
+        JsThrowError("WebAssembly.Memory: メモリーが足りません")
+        Exit Function
+    End If
+    b = JsNewObjOfKind(JO_ABUF, 0)
+    JsOPtr[b] = p
+    JsOLen[b] = pages * 65536
+    JsOFlags[b] = 1                     ' VirtualFree で返す
+    o = JsNewObject(g_jsObjectProto)
+    JsSetPropObj(o, "buffer", b)
+    JsDirtyAll()
+    WasmNewMemory = o
+End Function
+
+' ArrayBuffer・Blob のメモリーを返す
+Sub JsFreeBuf(o As Long)
+    If JsOKind[o] = JO_ABUF And JsOFlags[o] = 1 Then
+        VirtualFree(JsOPtr[o], 0, &H8000)
+    Else
+        free(JsOPtr[o])
+    End If
+End Sub
+
+' ---------------------------------------------------------------
+' インスタンス
+' ---------------------------------------------------------------
+
+' imp の [モジュール名][名前] の値。なければ 0
+Function WasmImportValue(imp As Long, i As Long) As Long
+    Dim v As Long, m As String
+    WasmImportValue = 0
+    If JsSK[imp] <> JV_OBJ Then Exit Function
+    m = WasmStr(g_wImpMod[i], g_wImpModN[i])
+    v = JsGetMember(imp, m)
+    If JsSK[v] <> JV_OBJ Then Exit Function
+    WasmImportValue = JsGetMember(v, WasmStr(g_wImpName[i], g_wImpNameN[i]))
+End Function
+
+' 値 v を、型 t の 64 ビットにする（f32 / f64 はビットのまま）
+Function WasmFromJs(v As Long, t As Long) As Int64
+    Dim q As Int64, p As *Long, ps As *Single, pd As *Double
+    q = 0
+    Select Case t
+    Case 0
+        p = VarPtr(q)
+        p[0] = JsToInt32(JsToNumber(v))
+    Case 1
+        If JsSK[v] = JV_BIGINT Then
+            q = JsSI[v]
+        Else
+            JsThrowError("TypeError: BigInt にできません")
+        End If
+    Case 2
+        ps = VarPtr(q)
+        ps[0] = JsToNumber(v)
+    Case 3
+        pd = VarPtr(q)
+        pd[0] = JsToNumber(v)
+    End Select
+    WasmFromJs = q
+End Function
+
+' 64 ビットの値 q（型 t）を、スロット sl に入れる
+Sub WasmToSlot(sl As Long, q0 As Int64, t As Long)
+    Dim q As Int64, p As *Long, ps As *Single, pd As *Double
+    q = q0
+    JsSK[sl] = JV_NUM
+    Select Case t
+    Case 0
+        p = VarPtr(q)
+        JsSN[sl] = p[0]
+    Case 1
+        JsSK[sl] = JV_BIGINT
+        JsSI[sl] = q
+    Case 2
+        ps = VarPtr(q)
+        JsSN[sl] = ps[0]
+    Case 3
+        pd = VarPtr(q)
+        JsSN[sl] = pd[0]
+    End Select
+End Sub
+
+' wasm から取りこんだ関数を呼ぶ（機械語から来る）。id = インスタンス * 65536 + 番号
+Function WasmImportCall(id As Long, argv As *Int64) As Int64
+    Dim w As Long, k As Long, ty As Long, n As Long, i As Long, a As Long, v As Long, top As Long, cx As *Long, first As Long
+    Dim pn As *Long
+    w = id >> 16
+    k = id And 65535
+    g_wasmImpCalls = g_wasmImpCalls + 1
+    pn = g_wiFnType[w]
+    ty = pn[k]
+    pn = g_wiTFirst[w]
+    first = pn[ty]
+    pn = g_wiTPar[w]
+    a = JsSR[JsOBase[g_wiImpArgs[w]] + k]
+    n = JsOLen[a]
+    For i = 0 To n - 1
+        WasmToSlot(JsOBase[a] + i, argv[i], pn[first + i])
+    Next i
+    top = g_jsTop
+    JsFramePush()
+    v = JsCallValue(JsOBase[g_wiImpFns[w]] + k, 0, a)
+    WasmImportCall = 0
+    If JsStop() = 0 Then
+        pn = g_wiTRet[w]
+        If pn[ty] >= 0 Then WasmImportCall = WasmFromJs(v, pn[ty])
+    End If
+    JsFramePop()
+    g_jsTop = top
+    If JsStop() Then
+        cx = g_wiCode[w] + WCX_TRAP
+        cx[0] = -1
+    End If
+End Function
+
+' インスタンス w の関数 f を、引数の配列 args で呼ぶ。値を返す
+Function WasmInvoke(w As Long, f As Long, args As Long) As Long
+    Dim argv[WASM_ARGS + 8] As Int64, ty As Long, n As Long, i As Long, r As Int64, pn As *Long, pt As *Long, cx As *Long
+    Dim enter As WasmEnterFn, code As Long, first As Long
+    WasmInvoke = JsNewVal()
+    pn = g_wiFnType[w]
+    ty = pn[f]
+    pn = g_wiTN[w]
+    n = pn[ty]
+    pn = g_wiTFirst[w]
+    first = pn[ty]
+    pt = g_wiTPar[w]
+    For i = 0 To n - 1
+        argv[i] = WasmFromJs(JsArg(args, i + 1), pt[first + i])
+    Next i
+    If JsStop() Then Exit Function
+    pn = g_wiFnCode[w]
+    code = pn[f]
+    enter = g_wiCode[w] + g_wiEnter[w]
+    r = enter(g_wiCode[w] + code, VarPtr(argv[0]), n)
+    cx = g_wiCode[w] + WCX_TRAP
+    i = cx[0]
+    cx[0] = 0
+    If i Then
+        If i <> -1 Then JsThrowError("RuntimeError: " + WasmTrapText(i))
+        Exit Function
+    End If
+    pn = g_wiTRet[w]
+    If pn[ty] >= 0 Then WasmToSlot(WasmInvoke, r, pn[ty])
+End Function
+
+' 関数 f の JavaScript の値
+Function WasmFnValue(w As Long, f As Long) As Long
+    Dim x As Double
+    x = w
+    x = x * 1048576 + f
+    WasmFnValue = JsMakeNative(JF_W_CALL, JsMakeNum(x))
+End Function
+
+' 場所 off から n バイトが、大きさ total に収まるか
+Function WasmInRange(off As Int64, n As Long, total As Int64) As Long
+    Dim u As Int64
+    u = off
+    WasmInRange = 0
+    If u >= 0 And n >= 0 And u + n <= total Then WasmInRange = 1
+End Function
+
+' element と data を入れる
+Sub WasmInitSegments(w As Long, mem As *Byte, memLen As Int64)
+    Dim n As Long, i As Long, j As Long, k As Long, off As Int64, f As Long, flag As Long, pt As *Int64, pf As *Long, at As Long
+    pt = g_wiTab[w]
+    pf = g_wiTabFn[w]
+    If g_wElemAt Then
+        g_wi = g_wElemAt
+        n = WjU()
+        For i = 1 To n
+            flag = WjU()
+            If flag <> 0 Then
+                WjFail("この element はまだ使えません")
+                Exit Sub
+            End If
+            off = WasmConstExpr()
+            k = WjU()
+            If WasmInRange(off, k, g_wiTabN[w]) = 0 Then
+                WjFail("element が table の外です")
+                Exit Sub
+            End If
+            at = off
+            For j = 0 To k - 1
+                f = WjU()
+                If f < 0 Or f >= g_wfCount Then
+                    WjFail("element の関数の番号が範囲の外です")
+                    Exit Sub
+                End If
+                pf[at + j] = f
+                pt[(at + j) * 2] = g_wfCode[f] + (g_wm As Int64)
+                pt[(at + j) * 2 + 1] = g_wtCanon[g_wfType[f]]
+            Next j
+        Next i
+    End If
+    If g_wDataAt Then
+        g_wi = g_wDataAt
+        n = WjU()
+        For i = 1 To n
+            flag = WjU()
+            If flag <> 0 Then
+                WjFail("この data はまだ使えません")
+                Exit Sub
+            End If
+            off = WasmConstExpr()
+            k = WjU()
+            If WasmInRange(off, k, memLen) = 0 Then
+                WjFail("data が memory の外です")
+                Exit Sub
+            End If
+            If k > 0 Then memcpy(mem + off, g_wp + g_wi, k)
+            g_wi = g_wi + k
+        Next i
+    End If
+End Sub
+
+' 取りこむものを調べて集める。memory の ArrayBuffer を返す（なければ 0）
+Function WasmTakeImports(w As Long, imp As Long) As Long
+    Dim i As Long, v As Long, fns As Long, argl As Long, a As Long, sl As Long, name As String
+    WasmTakeImports = 0
+    fns = JsNewArray(0)
+    argl = JsNewArray(0)
+    For i = 0 To g_wImpCount - 1
+        v = WasmImportValue(imp, i)
+        name = WasmStr(g_wImpMod[i], g_wImpModN[i]) + "." + WasmStr(g_wImpName[i], g_wImpNameN[i])
+        If JsStop() Then Exit Function
+        If v = 0 Then
+            WjFail("取りこむものがありません: " + name)
+            Exit Function
+        End If
+        Select Case g_wImpKind[i]
+        Case 0
+            If JsIsCallable(v) = 0 Then
+                WjFail("関数ではありません: " + name)
+                Exit Function
+            End If
+            If JsSK[v] = JV_OBJ Then JsVmBind(JsSR[v])
+            JsArrayPush(fns, v)
+            a = JsNewArray(g_wtN[g_wfType[g_wImpIdx[i]]])
+            JsArrayPush(argl, JsMakeObjVal(a))
+        Case 2
+            If JsSK[v] = JV_OBJ Then
+                sl = JsFindPropSlot(JsSR[v], "buffer")
+                If sl <> 0 Then
+                    If JsSK[sl] = JV_OBJ Then
+                        If JsOKind[JsSR[sl]] = JO_ABUF And JsOFlags[JsSR[sl]] = 1 Then WasmTakeImports = JsSR[sl]
+                    End If
+                End If
+            End If
+            If WasmTakeImports = 0 Then
+                WjFail("WebAssembly.Memory ではありません: " + name)
+                Exit Function
+            End If
+            If JsOLen[WasmTakeImports] \ 65536 < g_wMemMin Then
+                WjFail("memory が小さすぎます: " + name)
+                Exit Function
+            End If
+        Case 3
+            g_wgVal[g_wImpIdx[i]] = WasmFromJs(v, g_wgType[g_wImpIdx[i]])
+        End Select
+    Next i
+    g_wiImpFns[w] = fns
+    g_wiImpArgs[w] = argl
+End Function
+
+' 読んである関数を全部、機械語にする
+Sub WasmCompileAll(w As Long)
+    Dim i As Long, n As Long, maxArgs As Long
+    maxArgs = 6
+    For i = 0 To g_wtCount - 1
+        If g_wtN[i] > maxArgs Then maxArgs = g_wtN[i]
+    Next i
+    g_wjOut = (maxArgs - 6) * 8
+    g_wn = WCX_GLOB + g_wgCount * 8
+    WjStubs()
+    g_wcfN = 0
+    For i = 0 To g_wfImp - 1
+        g_wfCode[i] = WjImportStub(w * 65536 + i, g_wtN[g_wfType[i]])
+    Next i
+    For i = g_wfImp To g_wfCount - 1
+        WjCompile(i, g_wfBody[i], g_wfEnd[i])
+        If g_wjErr <> "" Then
+            g_wjErr = g_wjErr + "（関数 " + Str$(i) + "）"
+            Exit Sub
+        End If
+    Next i
+    For i = 0 To g_wcfN - 1
+        n = g_wcfAt[i]
+        WjPutD(n, g_wfCode[g_wcfFn[i]] - (n + 4))
+    Next i
+End Sub
+
+Sub WasmSetup()
+    WjInit()
+    If g_wasmVeh Then Exit Sub
+    g_wjCcOf[0] = 4
+    g_wjCcOf[1] = 5
+    g_wjCcOf[2] = &HC
+    g_wjCcOf[3] = 2
+    g_wjCcOf[4] = &HF
+    g_wjCcOf[5] = 7
+    g_wjCcOf[6] = &HE
+    g_wjCcOf[7] = 6
+    g_wjCcOf[8] = &HD
+    g_wjCcOf[9] = 3
+    g_wasmVeh = AddVectoredExceptionHandler(1, AddressOf(WasmVeh))
+End Sub
+
+' モジュール m と取りこむもの imp から作る。Instance のオブジェクトを返す（だめなら投げて 0）
+Function WasmNewInstance(m As Long, imp As Long) As Long
+    Dim w As Long, i As Long, buf As Long, mo As Long, ex As Long, t As Long, name As String, v As Long, pq As *Int64
+    Dim mem As *Byte, memLen As Int64, t0 As Long, sz As Int64, pf As *Long
+    WasmNewInstance = 0
+    If g_wiCount >= WASM_MAX - 1 Then
+        JsThrowError("WebAssembly.Instance: 多すぎます")
+        Exit Function
+    End If
+    JsDirtyAll()                        ' 表が JavaScript のオブジェクトを覚えるので、捨てられない
+    WasmSetup()
+    t0 = GetTickCount()
+    WasmDecode(g_wmBytes[m], g_wmLen[m])
+    w = g_wiCount + 1
+    buf = 0
+    mo = 0
+    If g_wjErr = "" Then buf = WasmTakeImports(w, imp)
+    If g_wjErr = "" And JsStop() = 0 And g_wMemMin >= 0 And g_wMemImp = 0 Then
+        mo = WasmNewMemory(g_wMemMin)
+        If mo <> 0 Then buf = JsSR[JsFindPropSlot(mo, "buffer")]
+    End If
+    If g_wjErr <> "" Or JsStop() <> 0 Then
+        If g_wjErr <> "" Then JsThrowError("LinkError: WebAssembly.Instance: " + g_wjErr)
+        WasmFreeTables(0)
+        Exit Function
+    End If
+    mem = 0
+    memLen = 0
+    If buf Then
+        mem = JsOPtr[buf]
+        memLen = JsOLen[buf]
+    End If
+    g_wxPages = memLen \ 65536
+
+    ' グローバルの値
+    For i = 0 To g_wgCount - 1
+        If g_wgInit[i] Then
+            g_wi = g_wgInit[i]
+            g_wgVal[i] = WasmConstExpr()
+        End If
+    Next i
+
+    ' 機械語。場所は wasm の 12 倍と少しを予約し、そのまま使う（書いたページだけが実際のメモリーになる）
+    g_wcap = g_wLen * 12 + 4194304 + g_wfCount * 256
+    g_wm = VirtualAlloc(0, g_wcap, &H3000, &H40)
+    g_wcfAt = calloc((g_wLen \ 2 + 16) * 4)
+    g_wcfFn = calloc((g_wLen \ 2 + 16) * 4)
+    If g_wm = 0 Then
+        WjFail("メモリーが足りません")
+    Else
+        WasmCompileAll(w)
+    End If
+    free(g_wcfAt)
+    free(g_wcfFn)
+    If g_wjErr <> "" Then
+        JsThrowError("CompileError: WebAssembly.Instance: " + g_wjErr)
+        If g_wm <> 0 Then VirtualFree(g_wm, 0, &H8000)
+        WasmFreeTables(0)
+        Exit Function
+    End If
+    g_wasmCodeLen = g_wn
+
+    g_wiCode[w] = g_wm
+    g_wiSize[w] = g_wcap
+    g_wiTrapAt[w] = g_wjTrapAt
+    g_wiEnter[w] = g_wjEnterAt
+    g_wiStack[w] = VirtualAlloc(0, WASM_STACK, &H3000, 4)
+    g_wiFnCount[w] = g_wfCount
+    g_wiFnCode[w] = g_wfCode
+    g_wiFnType[w] = g_wfType
+    g_wiTN[w] = g_wtN
+    g_wiTFirst[w] = g_wtFirst
+    g_wiTRet[w] = g_wtRet
+    g_wiTPar[w] = g_wtPar
+    t = g_wTabN
+    If t < 0 Then t = 0
+    g_wiTabN[w] = t
+    g_wiTab[w] = calloc((t + 1) * 16)
+    g_wiTabFn[w] = calloc((t + 1) * 4)
+    pf = g_wiTabFn[w]
+    For i = 0 To t
+        pf[i] = -1
+    Next i
+    pq = g_wm
+    pq[WCX_TAB \ 8] = g_wiTab[w] As Int64
+    pq[WCX_TABN \ 8] = t
+    sz = g_wiStack[w] As Int64
+    pq[WCX_LIMIT \ 8] = sz + 65536
+    pq[WCX_WSP \ 8] = sz + WASM_STACK - 64
+    pq[WCX_HANDLER \ 8] = AddressOf(WasmImportCall) As Int64
+    pq[WCX_MEM \ 8] = mem As Int64
+    pq[WCX_MEMLEN \ 8] = memLen
+    For i = 0 To g_wgCount - 1
+        pq[WCX_GLOB \ 8 + i] = g_wgVal[i]
+    Next i
+    g_wiCount = w
+    WasmInitSegments(w, mem, memLen)
+    g_wasmMs = GetTickCount() - t0
+    If g_wjErr <> "" Then
+        JsThrowError("RuntimeError: WebAssembly.Instance: " + g_wjErr)
+        WasmFreeTables(1)
+        Exit Function
+    End If
+
+    ' 外に見せるもの
+    ex = JsNewObject(g_jsObjectProto)
+    For i = 0 To g_wExpCount - 1
+        name = WasmStr(g_wExpName[i], g_wExpNameN[i])
+        Select Case g_wExpKind[i]
+        Case 0
+            JsSetProp(ex, name, WasmFnValue(w, g_wExpIdx[i]))
+        Case 1
+            t = JsNewObject(g_jsObjectProto)
+            JsSetPropNum(t, "length", g_wiTabN[w])
+            JsSetProp(t, "get", JsMakeNative(JF_W_TABGET, JsMakeNum(w)))
+            JsSetPropObj(ex, name, t)
+        Case 2
+            If mo = 0 And buf <> 0 Then
+                mo = JsNewObject(g_jsObjectProto)
+                JsSetPropObj(mo, "buffer", buf)
+            End If
+            If mo <> 0 Then JsSetPropObj(ex, name, mo)
+        Case 3
+            t = JsNewObject(g_jsObjectProto)
+            v = JsNewVal()
+            WasmToSlot(v, g_wgVal[g_wExpIdx[i]], g_wgType[g_wExpIdx[i]])
+            JsSetProp(t, "value", v)
+            JsSetPropObj(ex, name, t)
+        End Select
+    Next i
+    i = g_wStart
+    WasmFreeTables(1)
+    WasmNewInstance = JsNewObject(g_jsObjectProto)
+    JsSetPropObj(WasmNewInstance, "exports", ex)
+    If i >= 0 Then WasmInvoke(w, i, JsNewArray(0))
+End Function
+
+' ページを開き直すとき: 全部捨てる（JsReset から）
+Sub WasmReset()
+    Dim i As Long
+    For i = 1 To g_wiCount
+        VirtualFree(g_wiCode[i], 0, &H8000)
+        VirtualFree(g_wiStack[i], 0, &H8000)
+        free(g_wiFnCode[i])
+        free(g_wiFnType[i])
+        free(g_wiTN[i])
+        free(g_wiTFirst[i])
+        free(g_wiTRet[i])
+        free(g_wiTPar[i])
+        free(g_wiTab[i])
+        free(g_wiTabFn[i])
+        g_wiCode[i] = 0
+    Next i
+    g_wiCount = 0
+    For i = 1 To g_wmCount
+        free(g_wmBytes[i])
+        g_wmBytes[i] = 0
+    Next i
+    g_wmCount = 0
+End Sub
+
+' ---------------------------------------------------------------
+' JavaScript から
+' ---------------------------------------------------------------
+
+Const JF_W_MODULE = 200
+Const JF_W_INSTANCE = 201
+Const JF_W_MEMORY = 202
+Const JF_W_IMPORTS = 203
+Const JF_W_EXPORTS = 204
+Const JF_W_CALL = 205
+Const JF_W_TABGET = 206
+Const JF_W_VALIDATE = 207
+Const JF_ATOB = 208
+Const JF_TEXTENC = 209
+Const JF_ENCODE = 210
+
+' WebAssembly.名前 の値（なければ 0）
+Function WasmHostMember(name As String) As Long
+    WasmHostMember = 0
+    Select Case name
+    Case "Module"
+        WasmHostMember = JsMakeNative(JF_W_MODULE, 0)
+    Case "Instance"
+        WasmHostMember = JsMakeNative(JF_W_INSTANCE, 0)
+    Case "Memory"
+        WasmHostMember = JsMakeNative(JF_W_MEMORY, 0)
+    Case "validate"
+        WasmHostMember = JsMakeNative(JF_W_VALIDATE, 0)
+    End Select
+End Function
+
+' バイト列の値 v の先頭と長さ（g_wArgLen）。ちがう値なら投げて 0
+Dim g_wArgLen As Long
+Function WasmBytesArg(v As Long) As *Byte
+    Dim o As Long
+    WasmBytesArg = 0
+    If JsSK[v] = JV_OBJ Then
+        o = JsSR[v]
+        If JsOKind[o] = JO_BYTES Then
+            WasmBytesArg = JsBytesPtr(o)
+            g_wArgLen = JsOLen[o]
+            Exit Function
+        End If
+        If JsOKind[o] = JO_ABUF Then
+            WasmBytesArg = JsOPtr[o]
+            g_wArgLen = JsOLen[o]
+            Exit Function
+        End If
+    End If
+    JsThrowError("TypeError: WebAssembly.Module: バイト列を渡してください")
+End Function
+
+' Module のオブジェクトの番号（ちがえば投げて 0）
+Function WasmModuleArg(v As Long) As Long
+    WasmModuleArg = 0
+    If JsSK[v] = JV_OBJ Then
+        If JsOKind[JsSR[v]] = JO_WMODULE Then
+            WasmModuleArg = JsOAux[JsSR[v]]
+            Exit Function
+        End If
+    End If
+    JsThrowError("TypeError: WebAssembly.Module ではありません")
+End Function
+
+Function WasmKindName(k As Long) As String
+    Select Case k
+    Case 0: WasmKindName = "function"
+    Case 1: WasmKindName = "table"
+    Case 2: WasmKindName = "memory"
+    Case Else: WasmKindName = "global"
+    End Select
+End Function
+
+' Module.imports / Module.exports の配列
+Function WasmListOf(m As Long, exps As Long) As Long
+    Dim a As Long, i As Long, o As Long, n As Long
+    a = JsNewArray(0)
+    WasmDecode(g_wmBytes[m], g_wmLen[m])
+    n = g_wImpCount
+    If exps Then n = g_wExpCount
+    For i = 0 To n - 1
+        o = JsNewObject(g_jsObjectProto)
+        If exps Then
+            JsSetPropStr(o, "name", WasmStr(g_wExpName[i], g_wExpNameN[i]))
+            JsSetPropStr(o, "kind", WasmKindName(g_wExpKind[i]))
+        Else
+            JsSetPropStr(o, "module", WasmStr(g_wImpMod[i], g_wImpModN[i]))
+            JsSetPropStr(o, "name", WasmStr(g_wImpName[i], g_wImpNameN[i]))
+            JsSetPropStr(o, "kind", WasmKindName(g_wImpKind[i]))
+        End If
+        JsArrayPush(a, JsMakeObjVal(o))
+    Next i
+    WasmFreeTables(0)
+    WasmListOf = JsMakeObjVal(a)
+End Function
+
+Function WasmNewModule(v As Long) As Long
+    Dim p As *Byte, n As Long, q As *Byte
+    WasmNewModule = 0
+    p = WasmBytesArg(v)
+    If p = 0 Then Exit Function
+    n = g_wArgLen
+    If g_wmCount >= WASM_MAX - 1 Then
+        JsThrowError("WebAssembly.Module: 多すぎます")
+        Exit Function
+    End If
+    q = calloc(n + 64)                  ' 壊れたものを読みすぎないよう、後ろに 0 を足す
+    memcpy(q, p, n)
+    WasmDecode(q, n)
+    WasmFreeTables(0)
+    If g_wjErr <> "" Then
+        free(q)
+        JsThrowError("CompileError: WebAssembly.Module: " + g_wjErr)
+        Exit Function
+    End If
+    g_wmCount = g_wmCount + 1
+    g_wmBytes[g_wmCount] = q
+    g_wmLen[g_wmCount] = n
+    WasmNewModule = JsNewObjOfKind(JO_WMODULE, g_jsObjectProto)
+    JsOAux[WasmNewModule] = g_wmCount
+End Function
+
+' atob: base64 → 1 文字 1 バイトの文字列（中は UTF-8 なので、80h 以上は 2 バイトになる）
+Function WasmAtob(s As String) As String
+    Dim p As *Byte, q As *Byte, n As Long, i As Long, c As Long, v As Long, bits As Long, k As Long, b As Long
+    n = Len(s)
+    WasmAtob = ""
+    If n = 0 Then Exit Function
+    p = StrPtr(s)
+    q = malloc(n * 2 + 16)
+    k = 0
+    v = 0
+    bits = 0
+    For i = 0 To n - 1
+        c = p[i]
+        b = -1
+        If c >= 97 And c <= 122 Then
+            b = c - 71
+        ElseIf c >= 65 And c <= 90 Then
+            b = c - 65
+        ElseIf c >= 48 And c <= 57 Then
+            b = c + 4
+        ElseIf c = 43 Then
+            b = 62
+        ElseIf c = 47 Then
+            b = 63
+        ElseIf c > 32 And c <> 61 Then
+            free(q)
+            JsThrowError("InvalidCharacterError: atob")
+            Exit Function
+        End If
+        If b >= 0 Then
+            v = ((v << 6) Or b) And &HFFFFFF
+            bits = bits + 6
+            If bits >= 8 Then
+                bits = bits - 8
+                c = (v >> bits) And 255
+                If c < 128 Then
+                    q[k] = c
+                    k = k + 1
+                Else
+                    q[k] = &HC0 Or (c >> 6)
+                    q[k + 1] = &H80 Or (c And 63)
+                    k = k + 2
+                End If
+            End If
+        End If
+    Next i
+    WasmAtob = JsBytesToStr(q, k)
+    free(q)
+End Function
+
+' TextEncoder の encode: 文字列の UTF-8 のバイト列（中がもう UTF-8 なので写すだけ）
+Function WasmEncode(v As Long) As Long
+    Dim s As String, b As Long
+    s = ""
+    If JsSK[v] <> JV_UNDEF Then s = JsToString(v)
+    b = JsNewArrayBuffer(Len(s))
+    If Len(s) > 0 Then memcpy(JsOPtr[b], StrPtr(s), Len(s))
+    WasmEncode = JsNewBytesView(b, 0, Len(s))
+End Function
+
+' 組み込みの関数（id は 200 から）
+Function WasmCallNative(id As Long, thisVal As Long, args As Long) As Long
+    Dim a As Long, o As Long, w As Long, x As Double, i As Long, pn As *Long
+    WasmCallNative = 0
+    a = JsArg(args, 1)
+    Select Case id
+    Case JF_W_CALL
+        x = JsSN[thisVal]
+        i = x
+        WasmCallNative = WasmInvoke(i >> 20, i And 1048575, args)
+    Case JF_W_MODULE
+        o = WasmNewModule(a)
+        If o <> 0 Then WasmCallNative = JsMakeObjVal(o)
+    Case JF_W_INSTANCE
+        o = WasmModuleArg(a)
+        If o <> 0 Then o = WasmNewInstance(o, JsArg(args, 2))
+        If o <> 0 Then WasmCallNative = JsMakeObjVal(o)
+    Case JF_W_MEMORY
+        i = 0
+        If JsSK[a] = JV_OBJ Then
+            o = JsFindPropSlot(JsSR[a], "initial")
+            If o <> 0 Then i = JsToNumber(o)
+        End If
+        o = WasmNewMemory(i)
+        If o <> 0 Then WasmCallNative = JsMakeObjVal(o)
+    Case JF_W_IMPORTS, JF_W_EXPORTS
+        o = WasmModuleArg(a)
+        If o <> 0 Then WasmCallNative = WasmListOf(o, id - JF_W_IMPORTS)
+    Case JF_W_TABGET
+        w = JsSN[thisVal]
+        i = JsArgNum(args, 1)
+        If i < 0 Or i >= g_wiTabN[w] Then
+            JsThrowError("RangeError: WebAssembly.Table.get: 範囲の外です")
+            Exit Function
+        End If
+        pn = g_wiTabFn[w]
+        If pn[i] < 0 Then
+            WasmCallNative = JsMakeNull()
+        Else
+            WasmCallNative = WasmFnValue(w, pn[i])
+        End If
+    Case JF_W_VALIDATE
+        If WasmBytesArg(a) = 0 Then Exit Function
+        WasmDecode(WasmBytesArg(a), g_wArgLen)
+        WasmFreeTables(0)
+        i = 1
+        If g_wjErr <> "" Then i = 0
+        WasmCallNative = JsMakeBool(i)
+    Case JF_ATOB
+        WasmCallNative = JsMakeStr(WasmAtob(JsToString(a)))
+    Case JF_TEXTENC
+        WasmCallNative = JsMakeHost(JH_TEXTENC, 0)
+    Case JF_ENCODE
+        WasmCallNative = JsMakeObjVal(WasmEncode(a))
+    Case Else
+        JsThrowError("この関数はまだ使えません")
+    End Select
+End Function
+
+#include "WasmJit.sbp"

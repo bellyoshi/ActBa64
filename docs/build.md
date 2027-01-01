@@ -99,7 +99,7 @@ actba64 <src.abp|.pj> [-actba32] [-linux] [-mac] [-mac-arm64] [-js] [-wasm] [-X]
 
 `-sjis` は、出力するプログラムの内部の文字列を Shift_JIS（CP932）にし、無印の API を AB4.24 と同じく A 版にする。`_SJIS` を定義する。付けなければ文字列は UTF-8 で、無印の API は W 版（今までどおり）。Windows の出力だけで、`-linux` / `-js` / `-wasm` と一緒に使うとエラー。くわしくは [unicode-api.md](./unicode-api.md#sjis)。
 
-`-js` は JavaScript を出す（コンソールのプログラムだけ）。`actba64.exe` の隣の `actba64_jsrt.js`（実行時ライブラリー）を出力に埋め込むので、`node out.js` でそのまま動く。ブラウザーの中でコンパイルして動かすページは [playground](../src/actba64/playground/README.md)。窓のプログラムは、使う API がそろっていれば [webgui](../src/actba64/webgui/README.md) でブラウザー用の HTML にできる（今は `samples/badon`）。プレイグラウンドでも動く。
+`-js` は JavaScript を出す（コンソールのプログラムだけ）。`actba64.exe` の隣の `actba64_jsrt.js`（実行時ライブラリー）を出力に埋め込むので、`node out.js` でそのまま動く。ブラウザーの中でコンパイルして動かすページは [playground](../src/actba64/playground/README.md)。窓のプログラムは、使う API がそろっていれば [webgui](../src/actba64/webgui/README.md) でブラウザー用の HTML にできる（今は `samples/badon` と `samples/daifugo`）。プレイグラウンドでも動く。
 
 `-wasm` は `-js` と同じ形の `.js` を出すが、コードの部分が WebAssembly になる（base64 で埋め込むので 1 ファイルのまま。`node out.js` で動く）。使える API は `-js` と同じ。64 ビットの値を 32 ビット 2 つに分けずに計算するので速く、大きなプログラムでは出力も小さい（actba64 自身は `-js` の 16 MB に対して 5 MB）。違いは、まちがったアドレスの読み書きと 0 での割り算が wasm の例外で止まること。プレイグラウンドのコンパイラーはこれで作る。
 
