@@ -1,0 +1,213 @@
+' ============================================================
+' day014_3moku - 3 目並べ（Lazarusチャレンジ Day14 の ActBa64 版）
+'
+' 操作:
+'   先手（X）か後手（O）かと AI のレベルを選び、「ゲーム開始」を押す。
+'   空いているマスを押すと置き、すぐ AI が置く。「リセット」で選び直す
+'
+' Build:
+'   actba64 day014_3moku.abp -o day014_3moku.exe
+'   （Windows のみ。exe の隣に day014_3moku.exe.manifest があると、
+'     ボタンが新しい見た目になる。無くても動く）
+' ============================================================
+
+#include <Forms.sbp>
+#include "GameUnit.sbp"
+#include "AIUnit.sbp"
+
+Const FORM_STYLE = &HCF0000         ' WS_OVERLAPPEDWINDOW
+
+' 真ん中にそろえる Label
+Class CenterLabel
+    Inherits Control
+Public
+    Override Sub CreateHandle(parent As HWND)
+        Handle = CreateWindowEx(0, "STATIC", StrPtr(Caption), WS_CHILD Or WS_VISIBLE Or SS_CENTER, Left, Top, Width, Height, parent, 0, GetModuleHandle(0), 0)
+        AfterCreate()
+    End Sub
+End Class
+
+' 一覧から 1 つ選ぶ箱（Forms.sbp にはまだ無いので、ここで作る）
+Class ChoiceBox
+    Inherits Control
+Public
+    Override Sub CreateHandle(parent As HWND)
+        Handle = CreateWindowEx(0, "COMBOBOX", 0, WS_CHILD Or WS_VISIBLE Or WS_TABSTOP Or WS_VSCROLL Or CBS_DROPDOWNLIST, Left, Top, Width, Height, parent, 0, GetModuleHandle(0), 0)
+        AfterCreate()
+    End Sub
+
+    Sub AddItem(s As String)
+        SendMessage(Handle, CB_ADDSTRING, 0, StrPtr(s) As LPARAM)
+    End Sub
+
+    Sub SetIndex(i As Long)
+        SendMessage(Handle, CB_SETCURSEL, i, 0)
+    End Sub
+
+    Function GetIndex() As Long
+        GetIndex = SendMessage(Handle, CB_GETCURSEL, 0, 0) As Long
+    End Function
+End Class
+
+Class MokuForm
+    Inherits Form
+Private
+    CellButton[8] As Button
+    StatusLabel As CenterLabel
+    OrderGroup As GroupBox
+    FirstRadio As RadioButton
+    SecondRadio As RadioButton
+    LevelLabel As Label
+    LevelBox As ChoiceBox
+    StartButton As Button
+    ResetButton As Button
+    cellFont As HFONT
+    statusFont As HFONT
+    game As Game3moku
+    started As Long
+    human As Long                   ' 人の側（P_X / P_O）
+    level As Long                   ' AI のレベル（1〜3）
+
+Public
+    Override Function WndProc(msg As DWord, wParam As WPARAM, lParam As LPARAM) As LRESULT
+        If msg = WM_CREATE Then FormCreate()
+        If msg = WM_COMMAND Then
+            If HIWORD(wParam) = BN_CLICKED Then ButtonClick(lParam As HWND)
+        End If
+        WndProc = Super.WndProc(msg, wParam, lParam)
+        If msg = WM_DESTROY Then
+            DeleteObject(cellFont)
+            DeleteObject(statusFont)
+        End If
+    End Function
+
+Private
+    Override Sub InitializeComponent()
+        Dim rc As RECT, i As Long
+        rc.left = 0 : rc.top = 0 : rc.right = 400 : rc.bottom = 580
+        AdjustWindowRect(rc, FORM_STYLE, FALSE)
+        Left = 316
+        Top = 100
+        Width = rc.right - rc.left
+        Height = rc.bottom - rc.top
+        Caption = "3目ならべ"
+        For i = 0 To 8
+            CellButton[i].Enabled = FALSE
+            PutAt(CellButton[i], 60 + (i Mod 3) * 100, 30 + (i \ 3) * 80, 80, 60, "")
+        Next
+        PutAt(StatusLabel, 40, 272, 320, 24, "ゲームを開始してください")
+        PutAt(OrderGroup, 100, 306, 200, 76, "先手/後手を選択")
+        FirstRadio.Checked = TRUE
+        PutAt(FirstRadio, 112, 326, 176, 22, "先手（X）")
+        PutAt(SecondRadio, 112, 350, 176, 22, "後手（O）")
+        PutAt(LevelLabel, 100, 394, 200, 20, "AIレベルを選択")
+        PutAt(LevelBox, 100, 416, 200, 200, "")
+        PutAt(StartButton, 140, 460, 120, 40, "ゲーム開始")
+        PutAt(ResetButton, 140, 510, 120, 40, "リセット")
+    End Sub
+
+    Sub PutAt(ByRef c As Control, x As Long, y As Long, w As Long, h As Long, s As String)
+        c.Left = x
+        c.Top = y
+        c.Width = w
+        c.Height = h
+        c.Caption = s
+        AddControl(c)
+    End Sub
+
+    Sub FormCreate()
+        Dim i As Long
+        cellFont = CreateFont(-24, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, "Arial")
+        statusFont = CreateFont(-18, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, "Yu Gothic UI")
+        For i = 0 To 8
+            SendMessage(CellButton[i].Handle, WM_SETFONT, cellFont As WPARAM, 0)
+        Next
+        SendMessage(StatusLabel.Handle, WM_SETFONT, statusFont As WPARAM, 0)
+        LevelBox.AddItem("Level 1（ランダム）")
+        LevelBox.AddItem("Level 2（妨害）")
+        LevelBox.AddItem("Level 3（勝利優先）")
+        LevelBox.SetIndex(0)
+    End Sub
+
+    Sub ButtonClick(h As HWND)
+        Dim i As Long, p As Long
+        If h = StartButton.Handle Then StartGame()
+        If h = ResetButton.Handle Then ResetGame()
+        p = -1
+        For i = 0 To 8
+            If CellButton[i].Handle = h Then p = i
+        Next
+        If p >= 0 Then CellClick(p)
+    End Sub
+
+    ' 人が p に置き、続いていれば AI が置く
+    Sub CellClick(p As Long)
+        If started = 0 Or game.CurrentPlayer() <> human Then Exit Sub
+        If game.MakeMove(p) = 0 Then Exit Sub
+        AiMove()
+        UpdateBoard()
+    End Sub
+
+    Sub AiMove()
+        If game.State() = GS_PLAYING Then game.MakeMove(AiGetMove(game, level))
+    End Sub
+
+    Sub StartGame()
+        human = P_O
+        If FirstRadio.GetChecked() Then human = P_X
+        level = LevelBox.GetIndex() + 1
+        game.Reset()
+        started = 1
+        If human = P_O Then AiMove()
+        ShowSettings(SW_HIDE)
+        UpdateBoard()
+    End Sub
+
+    Sub ResetGame()
+        game.Reset()
+        started = 0
+        ShowSettings(SW_SHOW)
+        UpdateBoard()
+    End Sub
+
+    ' 先手・レベル・開始の部品を出す・隠す
+    Sub ShowSettings(cmd As Long)
+        ShowWindow(OrderGroup.Handle, cmd)
+        ShowWindow(FirstRadio.Handle, cmd)
+        ShowWindow(SecondRadio.Handle, cmd)
+        ShowWindow(LevelLabel.Handle, cmd)
+        ShowWindow(LevelBox.Handle, cmd)
+        ShowWindow(StartButton.Handle, cmd)
+    End Sub
+
+    Sub UpdateBoard()
+        Dim i As Long, s As String
+        For i = 0 To 8
+            s = ""
+            If game.GetCell(i) = P_X Then s = "X"
+            If game.GetCell(i) = P_O Then s = "O"
+            If CellButton[i].Caption <> s Then CellButton[i].SetCaption(s)
+            CellButton[i].SetEnabled(started <> 0 And game.IsValidMove(i) <> 0)
+        Next
+        StatusLabel.SetCaption(StatusText$())
+    End Sub
+
+    Function StatusText$() As String
+        If started = 0 Then
+            StatusText$ = "ゲームを開始してください"
+        ElseIf game.State() = GS_PLAYING Then
+            StatusText$ = "あなたの番"
+        ElseIf game.State() = GS_DRAW Then
+            StatusText$ = "引き分け"
+        ElseIf game.State() = human Then    ' GS_X_WON = P_X、GS_O_WON = P_O
+            StatusText$ = "あなたの勝利！"
+        Else
+            StatusText$ = "AIの勝利！"
+        End If
+    End Function
+End Class
+
+Randomize
+Dim mainForm As MokuForm
+Application.Initialize()
+Application.Run(mainForm)
