@@ -1,0 +1,1511 @@
+' LayFlex.sbp - flex・grid・段組み・inline-block・絶対配置のレイアウト
+'   Layout.sbp の終わりで #include する。
+'
+'   どれも同じ道具で並べる:
+'     LayIntrin(n)        箱 n の、折り返さないときの幅 LayMaxC[n] と、いちばんせまいときの幅 LayMinC[n]
+'                         （枠線の外側の幅。margin は入れない）
+'     LayItemInto(...)    箱 1 つを、ほかと混ざらないように (x, y) に並べる
+'     LayMeasureH(...)    同じことをして高さだけ調べ、並べたものは捨てる
+'   測った大きさは、同じ LayLayout のあいだ取っておく（g_layPass で見分ける）。
+'   取っておかないと、入れ子のたびに測る回数が倍になる。
+'
+'   flex: 子の元の幅を決め、余りを flex-grow で分けるか、足りないぶんを flex-shrink で縮める。
+'         flex-wrap なら入らない子から次の段へ。justify-content と align-items で場所を決める。
+'   grid: 列の幅（px・%・fr・auto・minmax・repeat）を決め、子を順にますへ入れ、行の高さを中身から決める。
+'         grid-template-areas と grid-area、grid-column / grid-row の番号と span も使える。
+'   段組み: 子のブロックを途中で切らずに、段の高さがなるべくそろうように分ける。
+
+Dim g_layPass As Long
+Dim LayMaxC[DOM_MAX_NODES] As Long
+Dim LayMinC[DOM_MAX_NODES] As Long
+Dim g_inPass[DOM_MAX_NODES] As Long     ' LayMaxC / LayMinC を測った回の番号
+
+Dim g_mhPass[DOM_MAX_NODES] As Long     ' LayMeasureH の取り置き（幅 g_mhW のときの高さ）
+Dim g_mhW[DOM_MAX_NODES] As Long
+Dim g_mhH[DOM_MAX_NODES] As Long
+Dim g_mhBase[DOM_MAX_NODES] As Long
+
+' --- 箱 1 つを独立して並べる ---
+
+Dim g_itH As Long           ' 並べたものの高さ（上下の margin も入れる）
+Dim g_itFirst As Long       ' 上の端から、最初の行のベースラインまで（行がなければ高さと同じ）
+Dim g_itLast As Long        ' 最後の行のベースラインまで
+
+' n を、左上が (x, y)、幅 cbW の場所に並べる。forceW / forceH は枠線の外側の大きさ（決めないなら STY_AUTO）。
+' n がテキストなら、名前のない箱として並べる
+Sub LayItemInto(n As Long, x As Long, y As Long, cbW As Long, forceW As Long, forceH As Long)
+    LayPush()
+    If Len(LayError) > 0 Then Exit Sub
+    g_layLeft = x
+    g_layRight = x + cbW
+    g_layCurY = y
+    LayEndLine()
+    If DomKind[n] = DOM_TEXT Then
+        g_layStrut = n
+        g_layAlign = StyTextAlign[n]
+        LayText(n)
+        LayEndLine()
+    Else
+        g_layForceW = forceW
+        g_layForceH = forceH
+        g_layIsItem = 1
+        LayBlock(n)
+    End If
+    g_itH = g_layCurY + g_layMargin + g_layMarginNeg - y
+    g_itFirst = g_itH
+    g_itLast = g_itH
+    If g_layFirstBase <> LAY_NO_BASE Then g_itFirst = g_layFirstBase - y
+    If g_layLastBase <> LAY_NO_BASE Then g_itLast = g_layLastBase - y
+    LayPop()
+End Sub
+
+' n を幅 forceW で並べたときの高さ（margin も入れる）。ベースラインは g_itFirst。並べたものは捨てる
+Function LayMeasureH(n As Long, cbW As Long, forceW As Long) As Long
+    Dim b0 As Long, f0 As Long, a0 As Long, i0 As Long, layer0 As Long
+    If g_mhPass[n] = g_layPass And g_mhW[n] = forceW Then
+        LayMeasureH = g_mhH[n]
+        g_itFirst = g_mhBase[n]
+        Exit Function
+    End If
+    b0 = LayBoxCount : f0 = LayFragCount : a0 = g_absCount : i0 = g_inlCount : layer0 = LayLayerCount
+    LayItemInto(n, 0, 0, cbW, forceW, STY_AUTO)
+    LayBoxCount = b0 : LayFragCount = f0 : g_absCount = a0 : g_inlCount = i0 : LayLayerCount = layer0
+    LayMeasureH = g_itH
+    g_mhPass[n] = g_layPass
+    g_mhW[n] = forceW
+    g_mhH[n] = g_itH
+    g_mhBase[n] = g_itFirst
+End Function
+
+' --- 中身から決まる幅 ---
+
+' 1 行にしたときの幅と、いちばん長い語の幅を数えている途中
+Dim g_inLine As Long        ' 今の行のここまでの幅
+Dim g_inMax As Long
+Dim g_inMin As Long
+Dim g_inSpace As Long       ' 次の語の前に空白があれば 1
+
+Sub LayInBreak()
+    If g_inLine > g_inMax Then g_inMax = g_inLine
+    g_inLine = 0
+    g_inSpace = 0
+End Sub
+
+' 幅 maxW（いちばんせまいと minW）のものを行に足す
+Sub LayInAdd(maxW As Long, minW As Long, spaceW As Long)
+    If g_inSpace And g_inLine > 0 Then g_inLine = g_inLine + spaceW
+    g_inSpace = 0
+    g_inLine = g_inLine + maxW
+    If minW > g_inMin Then g_inMin = minW
+End Sub
+
+Sub LayInText(t As Long)
+    Dim s As String, p As *Byte, n As Long, i As Long, j As Long, w As Long, spaceW As Long, fs As Long, flags As Long
+    Dim lineMin As Long
+    s = DomText[t]
+    p = StrPtr(s)
+    n = Len(s)
+    fs = StyFontSize[t]
+    flags = StyFontFlags(t)
+    spaceW = LaySpaceWidth(fs, flags)
+    i = 0
+    If StyWhiteSpace[t] = STY_WS_PRE Or StyWhiteSpace[t] = STY_WS_PREWRAP Then
+        While i < n
+            j = i
+            While j < n
+                If p[j] = 10 Then Exit While
+                j = j + 1
+            Wend
+            If j > i Then
+                w = LayMeasure(p, i, j, fs, flags)
+                LayInAdd(w, w, 0)
+            End If
+            If j < n Then LayInBreak()
+            i = j + 1
+        Wend
+        Exit Sub
+    End If
+    lineMin = 0
+    While i < n
+        If HtmlIsSpace(p[i]) Then
+            g_inSpace = 1
+            i = i + 1
+        Else
+            j = LayWordEnd(p, i, n)
+            w = LayMeasure(p, i, j, fs, flags)
+            If StyWhiteSpace[t] = STY_WS_NOWRAP Then
+                If lineMin > 0 And g_inSpace Then lineMin = lineMin + spaceW
+                lineMin = lineMin + w
+                LayInAdd(w, lineMin, spaceW)
+            Else
+                LayInAdd(w, w, spaceW)
+            End If
+            i = j
+        End If
+    Wend
+End Sub
+
+' n の中身を流して数える
+Sub LayInFlow(n As Long)
+    Dim c As Long, m As Long
+    c = LayFirstKid(n)
+    While c <> 0
+        If StyDisplay[c] = STY_NONE Then
+            ' 並べない
+        ElseIf DomKind[c] = DOM_TEXT Then
+            LayInText(c)
+        ElseIf StyPos[c] >= STY_ABSOLUTE Then
+            ' 幅に入れない
+        ElseIf StyDisplay[c] = STY_BLOCK Then
+            LayInBreak()
+            LayIntrin(c)
+            m = LayM(StyML[c]) + LayM(StyMR[c])
+            LayInAdd(LayMaxC[c] + m, LayMinC[c] + m, 0)
+            LayInBreak()
+        ElseIf StyDisplay[c] = STY_INLINE_BLOCK Or LayIsReplaced(c) Then
+            LayIntrin(c)
+            m = LayM(StyML[c]) + LayM(StyMR[c])
+            LayInAdd(LayMaxC[c] + m, LayMinC[c] + m, LaySpaceWidth(StyFontSize[c], StyFontFlags(c)))
+        ElseIf DomTag[c] = "br" Then
+            LayInBreak()
+        Else
+            LayInFlow(c)
+            g_inLine = g_inLine + LayM(StyML[c]) + LayM(StyMR[c]) + StyBorderL(c) + StyBorderR(c) + StyPL[c] + StyPR[c]
+        End If
+        c = LayNextKid(n, c)
+    Wend
+End Sub
+
+' 列や行のあいだのすきま
+Function LayColGap(n As Long) As Long
+    LayColGap = StyColGap[n]
+    If LayColGap = STY_AUTO Then LayColGap = 0
+End Function
+
+Sub LayIntrin(n As Long)
+    Dim sLine As Long, sMax As Long, sMin As Long, sSpace As Long
+    Dim hi As Long, lo As Long, bp As Long, w As Long, c As Long, m As Long, k As Long, cols As Long, saveL As Long, saveR As Long
+    Dim t0 As Long
+    If g_inPass[n] = g_layPass Then Exit Sub
+    g_inPass[n] = g_layPass
+    hi = 0
+    lo = 0
+    bp = 0
+    If DomKind[n] = DOM_ELEMENT Then bp = StyBorderL(n) + StyBorderR(n) + StyPL[n] + StyPR[n]
+    w = STY_AUTO
+    If StyWidth[n] <> STY_AUTO And StyWidthPct[n] = 0 Then w = LayWantW(n, 0)
+
+    If DomKind[n] = DOM_ELEMENT And LayIsReplaced(n) Then
+        ' 画像: % の幅は、もとの大きさで数える
+        saveL = g_layLeft
+        saveR = g_layRight
+        g_layLeft = 0
+        g_layRight = 1000000
+        k = StyWidthPct[n]
+        StyWidthPct[n] = 0
+        LayReplacedSize(n)
+        StyWidthPct[n] = k
+        g_layLeft = saveL
+        g_layRight = saveR
+        hi = g_layImgW + bp
+        lo = hi
+        ' 親に合わせて縮む画像は、いくらでもせまくなれる
+        If k > 0 Or StyMaxWidthPct[n] > 0 Then lo = bp
+        LayMaxC[n] = hi
+        LayMinC[n] = lo
+        Exit Sub
+    End If
+    If w <> STY_AUTO Then
+        LayMaxC[n] = w
+        LayMinC[n] = w
+        Exit Sub
+    End If
+
+    sLine = g_inLine : sMax = g_inMax : sMin = g_inMin : sSpace = g_inSpace
+    g_inLine = 0 : g_inMax = 0 : g_inMin = 0 : g_inSpace = 0
+    If DomKind[n] = DOM_TEXT Then
+        LayInText(n)
+        LayInBreak()
+        hi = g_inMax
+        lo = g_inMin
+    ElseIf StyInner[n] = STY_FLEX Then
+        k = 0
+        c = LayFirstKid(n)
+        While c <> 0
+            If LayIsItem(c) Then
+                LayIntrin(c)
+                m = LayM(StyML[c]) + LayM(StyMR[c])
+                If StyFlexCol[n] Then
+                    If LayMaxC[c] + m > hi Then hi = LayMaxC[c] + m
+                    If LayMinC[c] + m > lo Then lo = LayMinC[c] + m
+                Else
+                    hi = hi + LayMaxC[c] + m
+                    If k > 0 Then hi = hi + LayColGap(n)
+                    If StyFlexWrap[n] Then
+                        If LayMinC[c] + m > lo Then lo = LayMinC[c] + m
+                    Else
+                        lo = lo + LayMinC[c] + m
+                        If k > 0 Then lo = lo + LayColGap(n)
+                    End If
+                End If
+                k = k + 1
+            End If
+            c = LayNextKid(n, c)
+        Wend
+    ElseIf StyInner[n] = STY_GRID Then
+        ' 列ごとのいちばん広いものを足す（またがる子は数えない）
+        t0 = g_trTop
+        cols = LayTracks(StyGridCols[n], 0, 0)
+        k = 0
+        c = LayFirstKid(n)
+        While c <> 0
+            If LayIsItem(c) Then
+                LayIntrin(c)
+                m = LayM(StyML[c]) + LayM(StyMR[c])
+                If StyGridCol[c] = 0 Then
+                    If LayMaxC[c] + m > g_trHi[t0 + 1 + k Mod cols] Then g_trHi[t0 + 1 + k Mod cols] = LayMaxC[c] + m
+                    If LayMinC[c] + m > g_trLo[t0 + 1 + k Mod cols] Then g_trLo[t0 + 1 + k Mod cols] = LayMinC[c] + m
+                    k = k + 1
+                End If
+            End If
+            c = LayNextKid(n, c)
+        Wend
+        For k = 1 To cols
+            hi = hi + g_trHi[t0 + k]
+            lo = lo + g_trLo[t0 + k]
+        Next k
+        hi = hi + LayColGap(n) * (cols - 1)
+        lo = lo + LayColGap(n) * (cols - 1)
+        g_trTop = t0
+    Else
+        LayInFlow(n)
+        LayInBreak()
+        hi = g_inMax
+        lo = g_inMin
+        If StyColumns[n] > 1 Then hi = hi * StyColumns[n] + LayMultiGap(n) * (StyColumns[n] - 1)
+    End If
+    g_inLine = sLine : g_inMax = sMax : g_inMin = sMin : g_inSpace = sSpace
+    LayMaxC[n] = hi + bp
+    LayMinC[n] = lo + bp
+    If DomKind[n] = DOM_ELEMENT Then
+        k = StyMaxWidthPct[n]
+        StyMaxWidthPct[n] = 0
+        LayMaxC[n] = LayClampW(n, LayMaxC[n], 0)
+        LayMinC[n] = LayClampW(n, LayMinC[n], 0)
+        StyMaxWidthPct[n] = k
+    End If
+End Sub
+
+' 中身に合わせた幅（枠線の外側）。avail は margin も入れて使える幅
+Function LayFitW(n As Long, avail As Long) As Long
+    Dim room As Long
+    LayFitW = LayWantW(n, avail)
+    If LayFitW <> STY_AUTO And LayIsReplaced(n) = 0 Then Exit Function
+    LayIntrin(n)
+    room = avail - LayM(StyML[n]) - LayM(StyMR[n])
+    LayFitW = LayMaxC[n]
+    If LayFitW > room Then LayFitW = room
+    If LayFitW < LayMinC[n] Then LayFitW = LayMinC[n]
+    LayFitW = LayClampW(n, LayFitW, avail)
+End Function
+
+' --- inline-block ---
+
+Sub LayInlineBlock(n As Long)
+    Dim b0 As Long, f0 As Long, a0 As Long, avail As Long, w As Long, outer As Long, i As Long, h As Long, asc As Long
+    avail = g_layRight - g_layLeft
+    If LayIsReplaced(n) Then
+        LayReplacedSize(n)
+        w = g_layImgW + StyBorderL(n) + StyBorderR(n) + StyPL[n] + StyPR[n]
+    Else
+        w = LayFitW(n, avail)
+    End If
+    outer = w + LayM(StyML[n]) + LayM(StyMR[n])
+    b0 = LayBoxCount : f0 = LayFragCount : a0 = g_absCount
+    LayItemInto(n, 0, 0, outer, w, STY_AUTO)
+    h = g_itH
+    asc = g_itLast
+    If LayIsReplaced(n) Or StyClip[n] Then asc = h
+    LayMakeRoom(n, outer)
+    LayShift(b0, LayBoxCount, f0, LayFragCount, a0, g_absCount, g_layPenX, g_layLineTop)
+    ' 中の文字も、外から見ればこの行のもの（インラインの背景をまとめるとき使う）
+    For i = f0 + 1 To LayFragCount
+        LayFragLine[i] = g_layLineId
+    Next i
+    i = LayAddItem(0, asc + LayRaise(n, h, asc), h)
+    g_liB0[i] = b0 : g_liB1[i] = LayBoxCount
+    g_liF0[i] = f0 : g_liF1[i] = LayFragCount
+    g_liA0[i] = a0 : g_liA1[i] = g_absCount
+    g_layPenX = g_layPenX + outer
+End Sub
+
+' --- 絶対配置 ---
+
+Sub LayQueueAbs(n As Long)
+    If g_absCount >= LAY_MAX_ITEMS Then Exit Sub
+    g_absCount = g_absCount + 1
+    g_absNode[g_absCount] = n
+    If g_layLineUsed And StyDisplay[n] <> STY_BLOCK Then
+        g_absX[g_absCount] = g_layPenX
+        g_absY[g_absCount] = g_layLineTop
+    ElseIf g_layLineUsed Then
+        g_absX[g_absCount] = g_layLeft
+        g_absY[g_absCount] = g_layLineTop + g_layLineAsc + g_layLineDesc
+    Else
+        g_absX[g_absCount] = g_layLeft
+        g_absY[g_absCount] = g_layCurY + g_layMargin + g_layMarginNeg
+    End If
+End Sub
+
+' base より後ろに覚えたものを、padding の内側の四角 (x, y, w, h) を基準に置く
+Sub LayPlaceAbs(base As Long, x As Long, y As Long, w As Long, h As Long)
+    Dim i As Long, last As Long, n As Long, bw As Long, outer As Long, px As Long, py As Long, room As Long, fh As Long
+    Dim b0 As Long, f0 As Long, layer As Long, k As Long
+    last = g_absCount
+    For i = base + 1 To last
+        n = g_absNode[i]
+        room = w
+        If StyLeft[n] <> STY_AUTO Then room = room - StyLeft[n]
+        If StyRight[n] <> STY_AUTO Then room = room - StyRight[n]
+        If room < 0 Then room = 0
+        If StyLeft[n] <> STY_AUTO And StyRight[n] <> STY_AUTO And LayWantW(n, w) = STY_AUTO And LayIsReplaced(n) = 0 Then
+            bw = LayClampW(n, room - LayM(StyML[n]) - LayM(StyMR[n]), w)
+        ElseIf LayWantW(n, w) <> STY_AUTO And LayIsReplaced(n) = 0 Then
+            bw = LayWantW(n, w)
+        Else
+            bw = LayFitW(n, room)
+        End If
+        outer = bw + LayM(StyML[n]) + LayM(StyMR[n])
+        fh = STY_AUTO
+        If StyTop[n] <> STY_AUTO And StyBottom[n] <> STY_AUTO And StyHeight[n] = STY_AUTO Then
+            fh = h - StyTop[n] - StyBottom[n] - StyMT[n] - StyMB[n]
+            If fh < 0 Then fh = 0
+        End If
+        px = g_absX[i]
+        If StyRight[n] <> STY_AUTO Then px = x + w - StyRight[n] - outer
+        If StyLeft[n] <> STY_AUTO Then px = x + StyLeft[n]
+        py = g_absY[i]
+        If StyTop[n] <> STY_AUTO Then py = y + StyTop[n]
+        LayLayerCount = LayLayerCount + 1
+        layer = LayLayerCount
+        b0 = LayBoxCount
+        f0 = LayFragCount
+        LayItemInto(n, px, py, outer, bw, fh)
+        If StyTop[n] = STY_AUTO And StyBottom[n] <> STY_AUTO Then
+            LayShift(b0, LayBoxCount, f0, LayFragCount, 0, 0, 0, y + h - StyBottom[n] - g_itH - py)
+        End If
+        For k = b0 + 1 To LayBoxCount
+            If LayBoxLayer[k] = 0 Then LayBoxLayer[k] = layer
+        Next k
+        For k = f0 + 1 To LayFragCount
+            If LayFragLayer[k] = 0 Then LayFragLayer[k] = layer
+        Next k
+        If Len(LayError) > 0 Then Exit For
+    Next i
+    g_absCount = base
+End Sub
+
+' --- flex ---
+
+' 並べている途中の子（flex と grid で使う。入れ子のために積み重ねる）
+Const LAY_MAX_FX = 20000
+Dim g_fxTop As Long
+Dim g_fxNode[LAY_MAX_FX] As Long
+Dim g_fxBase[LAY_MAX_FX] As Long        ' 元の大きさ
+Dim g_fxMin[LAY_MAX_FX] As Long
+Dim g_fxMain[LAY_MAX_FX] As Long        ' 決まった大きさ（枠線の外側）
+Dim g_fxMarg[LAY_MAX_FX] As Long        ' 主軸の margin の合計
+Dim g_fxFrozen[LAY_MAX_FX] As Long
+Dim g_fxCross[LAY_MAX_FX] As Long       ' 交差軸の大きさ（margin も入れる）
+Dim g_fxAsc[LAY_MAX_FX] As Long
+Dim g_fxCol[LAY_MAX_FX] As Long         ' grid の列・行（0 から）と、またがる数
+Dim g_fxRow[LAY_MAX_FX] As Long
+Dim g_fxCSpan[LAY_MAX_FX] As Long
+Dim g_fxRSpan[LAY_MAX_FX] As Long
+
+' c は flex や grid の子として並べるものか（空白だけの文字や絶対配置は並べない）
+Function LayIsItem(c As Long) As Long
+    LayIsItem = 0
+    If StyDisplay[c] = STY_NONE Then Exit Function
+    If DomKind[c] = DOM_TEXT Then
+        LayIsItem = 1 - DomIsSpaces(DomText[c])
+        If Len(DomText[c]) = 0 Then LayIsItem = 0
+        Exit Function
+    End If
+    If StyPos[c] >= STY_ABSOLUTE Then Exit Function
+    LayIsItem = 1
+End Function
+
+' n の子を g_fx* に積む。積んだ数を返す
+Function LayCollect(n As Long, x As Long, y As Long) As Long
+    Dim c As Long
+    LayCollect = 0
+    c = LayFirstKid(n)
+    While c <> 0
+        If LayIsItem(c) Then
+            If g_fxTop < LAY_MAX_FX Then
+                g_fxTop = g_fxTop + 1
+                g_fxNode[g_fxTop] = c
+                LayCollect = LayCollect + 1
+            End If
+        ElseIf StyDisplay[c] <> STY_NONE And DomKind[c] = DOM_ELEMENT Then
+            ' 絶対配置: 場所は左上
+            LayQueueAbs(c)
+            g_absX[g_absCount] = x
+            g_absY[g_absCount] = y
+        End If
+        c = LayNextKid(n, c)
+    Wend
+End Function
+
+' 余り free を justify-content で分ける。最初のすきまは g_jusStart、あいだに足すすきまは g_jusGap
+Dim g_jusStart As Long
+Dim g_jusGap As Long
+Sub LayJustify(mode As Long, free As Long, count As Long)
+    g_jusStart = 0
+    g_jusGap = 0
+    Select Case mode
+    Case STY_J_END: g_jusStart = free
+    Case STY_J_CENTER: g_jusStart = free \ 2
+    End Select
+    If free <= 0 Then Exit Sub
+    Select Case mode
+    Case STY_J_BETWEEN
+        If count > 1 Then g_jusGap = free \ (count - 1)
+    Case STY_J_AROUND
+        g_jusGap = free \ count
+        g_jusStart = g_jusGap \ 2
+    Case STY_J_EVENLY
+        g_jusGap = free \ (count + 1)
+        g_jusStart = g_jusGap
+    End Select
+End Sub
+
+Function LayAlignOf(n As Long, item As Long) As Long
+    LayAlignOf = StyAlign[n]
+    If DomKind[item] = DOM_ELEMENT Then
+        If StyAlignSelf[item] >= 0 Then LayAlignOf = StyAlignSelf[item]
+    End If
+End Function
+
+Sub LayFlex(n As Long, x As Long, y As Long, w As Long, defH As Long)
+    Dim t0 As Long, count As Long, i As Long, j As Long, k As Long
+    t0 = g_fxTop
+    count = LayCollect(n, x, y)
+    If StyFlexRev[n] Then
+        For i = 1 To count \ 2
+            j = count + 1 - i
+            k = g_fxNode[t0 + i]
+            g_fxNode[t0 + i] = g_fxNode[t0 + j]
+            g_fxNode[t0 + j] = k
+        Next i
+    End If
+    g_layCurY = y
+    If count > 0 Then
+        If StyFlexCol[n] Then
+            LayFlexCol(n, t0, count, x, y, w, defH)
+        Else
+            LayFlexRow(n, t0, count, x, y, w, defH)
+        End If
+    End If
+    If defH <> STY_AUTO Then g_layCurY = y + defH
+    g_fxTop = t0
+End Sub
+
+' width を書いていないとしたときの、いちばんせまい幅
+Function LayContentMin(c As Long) As Long
+    Dim w As Long
+    If StyWidth[c] = STY_AUTO Then
+        LayIntrin(c)
+        LayContentMin = LayMinC[c]
+        Exit Function
+    End If
+    w = StyWidth[c]
+    StyWidth[c] = STY_AUTO
+    g_inPass[c] = 0
+    LayIntrin(c)
+    LayContentMin = LayMinC[c]
+    StyWidth[c] = w
+    g_inPass[c] = 0             ' 次は width のとおりに測り直す
+End Function
+
+' 子の元の幅・いちばんせまい幅を決める
+Sub LayFlexBasis(i As Long, w As Long)
+    Dim c As Long, want As Long, bp As Long
+    c = g_fxNode[i]
+    LayIntrin(c)
+    g_fxBase[i] = LayMaxC[c]
+    g_fxMin[i] = LayMinC[c]
+    g_fxMarg[i] = 0
+    If DomKind[c] = DOM_TEXT Then Exit Sub
+    g_fxMarg[i] = LayM(StyML[c]) + LayM(StyMR[c])
+    bp = StyBorderL(c) + StyBorderR(c) + StyPL[c] + StyPR[c]
+    If LayIsReplaced(c) Then
+        LayReplacedSize(c)
+        want = g_layImgW + bp
+    Else
+        want = LayWantW(c, w)
+    End If
+    If want <> STY_AUTO Then
+        g_fxBase[i] = want
+        ' width があっても、中身のいちばんせまい幅までは縮められる
+        If LayIsReplaced(c) = 0 Then g_fxMin[i] = LayContentMin(c)
+        If want < g_fxMin[i] Then g_fxMin[i] = want
+    End If
+    If StyBasis[c] <> STY_AUTO Or StyBasisPct[c] >= 0 Then
+        g_fxBase[i] = StyBasis[c]
+        If StyBasisPct[c] >= 0 Then g_fxBase[i] = (w * StyBasisPct[c]) \ 10000
+        If StyBorderBox[c] = 0 Then g_fxBase[i] = g_fxBase[i] + bp
+        If g_fxBase[i] < bp Then g_fxBase[i] = bp
+    End If
+    If StyClip[c] Then g_fxMin[i] = bp
+    If StyMinWidth[c] <> STY_AUTO Then
+        g_fxMin[i] = StyMinWidth[c]
+        If StyBorderBox[c] = 0 Or g_fxMin[i] < bp Then g_fxMin[i] = g_fxMin[i] + bp
+    End If
+End Sub
+
+' 子 i の幅を、min-width と max-width の中に収める
+Function LayFlexClamp(i As Long, v As Long, w As Long) As Long
+    LayFlexClamp = v
+    If DomKind[g_fxNode[i]] = DOM_ELEMENT Then LayFlexClamp = LayClampW(g_fxNode[i], v, w)
+    If LayFlexClamp < g_fxMin[i] Then LayFlexClamp = g_fxMin[i]
+End Function
+
+Function LayGrowOf(i As Long) As Double
+    LayGrowOf = 0
+    If DomKind[g_fxNode[i]] = DOM_ELEMENT Then LayGrowOf = StyGrow[g_fxNode[i]]
+End Function
+Function LayShrinkOf(i As Long) As Double
+    LayShrinkOf = g_fxBase[i]
+    If DomKind[g_fxNode[i]] = DOM_ELEMENT Then LayShrinkOf = StyShrink[g_fxNode[i]] * g_fxBase[i]
+End Function
+
+' 1 段ぶん（i0 .. i1）の幅を決める。room は margin とすきまを引いた、子に使える幅
+Sub LayFlexResolve(i0 As Long, i1 As Long, room As Long, w As Long)
+    Dim i As Long, total As Long, growing As Long, free As Double, factors As Double, f As Double, v As Long, over As Long, turn As Long, left As Long
+    total = 0
+    For i = i0 To i1
+        total = total + g_fxMain[i]
+    Next i
+    growing = -(total < room)
+    For i = i0 To i1
+        g_fxFrozen[i] = 0
+        If growing Then
+            If LayGrowOf(i) = 0 Or g_fxBase[i] > g_fxMain[i] Then g_fxFrozen[i] = 1
+        Else
+            If LayShrinkOf(i) = 0 Or g_fxBase[i] < g_fxMain[i] Then g_fxFrozen[i] = 1
+        End If
+    Next i
+    For turn = 1 To i1 - i0 + 2
+        free = room
+        factors = 0
+        For i = i0 To i1
+            If g_fxFrozen[i] Then
+                free = free - g_fxMain[i]
+            Else
+                free = free - g_fxBase[i]
+                If growing Then
+                    factors = factors + LayGrowOf(i)
+                Else
+                    factors = factors + LayShrinkOf(i)
+                End If
+            End If
+        Next i
+        If factors = 0 Then Exit For
+        If growing And factors < 1 Then free = free * factors
+        ' 分けてみて、min / max を越えたものだけ固めて、やり直す
+        over = 0
+        For i = i0 To i1
+            If g_fxFrozen[i] = 0 Then
+                f = LayShrinkOf(i)
+                If growing Then f = LayGrowOf(i)
+                v = StyRound(g_fxBase[i] + free * f / factors)
+                g_fxMain[i] = LayFlexClamp(i, v, w)
+                over = over + g_fxMain[i] - v
+            End If
+        Next i
+        For i = i0 To i1
+            If g_fxFrozen[i] = 0 Then
+                f = LayShrinkOf(i)
+                If growing Then f = LayGrowOf(i)
+                v = StyRound(g_fxBase[i] + free * f / factors)
+                If over = 0 Or (over > 0 And g_fxMain[i] > v) Or (over < 0 And g_fxMain[i] < v) Then g_fxFrozen[i] = 1
+            End If
+        Next i
+        If over = 0 Then Exit For
+    Next turn
+    ' 丸めの 1px のずれを、伸びた子で合わせる
+    If growing Then
+        left = room
+        factors = 0
+        For i = i0 To i1
+            left = left - g_fxMain[i]
+            factors = factors + LayGrowOf(i)
+        Next i
+        If factors >= 1 And left <> 0 And Abs(left) <= i1 - i0 + 1 Then
+            For i = i1 To i0 Step -1
+                If LayGrowOf(i) > 0 Then
+                    g_fxMain[i] = g_fxMain[i] + left
+                    Exit For
+                End If
+            Next i
+        End If
+    End If
+End Sub
+
+Sub LayFlexRow(n As Long, t0 As Long, count As Long, x As Long, y As Long, w As Long, defH As Long)
+    Dim i As Long, i0 As Long, i1 As Long, gap As Long, used As Long, c As Long, curY As Long, lineH As Long
+    Dim asc As Long, desc As Long, h As Long, free As Long, autos As Long, cx As Long, cy As Long, al As Long, fh As Long, share As Long
+    gap = LayColGap(n)
+    For i = t0 + 1 To t0 + count
+        LayFlexBasis(i, w)
+        g_fxMain[i] = LayFlexClamp(i, g_fxBase[i], w)
+    Next i
+    curY = y
+    i0 = t0 + 1
+    While i0 <= t0 + count
+        ' この段に入る子
+        i1 = i0
+        used = g_fxMain[i0] + g_fxMarg[i0]
+        While i1 < t0 + count
+            If StyFlexWrap[n] And used + gap + g_fxMain[i1 + 1] + g_fxMarg[i1 + 1] > w Then Exit While
+            i1 = i1 + 1
+            used = used + gap + g_fxMain[i1] + g_fxMarg[i1]
+        Wend
+        free = w - gap * (i1 - i0)
+        For i = i0 To i1
+            free = free - g_fxMarg[i]
+        Next i
+        LayFlexResolve(i0, i1, free, w)
+
+        ' 段の高さ
+        asc = 0
+        desc = 0
+        lineH = 0
+        For i = i0 To i1
+            h = LayMeasureH(g_fxNode[i], g_fxMain[i] + g_fxMarg[i], g_fxMain[i])
+            g_fxCross[i] = h
+            g_fxAsc[i] = g_itFirst
+            If LayAlignOf(n, g_fxNode[i]) = STY_AL_BASELINE Then
+                If g_itFirst > asc Then asc = g_itFirst
+                If h - g_itFirst > desc Then desc = h - g_itFirst
+            ElseIf h > lineH Then
+                lineH = h
+            End If
+            free = free - g_fxMain[i]
+        Next i
+        If asc + desc > lineH Then lineH = asc + desc
+        If StyFlexWrap[n] = 0 And defH <> STY_AUTO Then lineH = defH
+
+        ' 横の場所: auto の margin があれば、余りはそこへ
+        autos = 0
+        For i = i0 To i1
+            c = g_fxNode[i]
+            If DomKind[c] = DOM_ELEMENT Then
+                autos = autos - (StyML[c] = STY_AUTO) - (StyMR[c] = STY_AUTO)
+            End If
+        Next i
+        share = 0
+        If autos > 0 And free > 0 Then
+            share = free \ autos
+            free = 0
+        End If
+        LayJustify(StyJustify[n], free, i1 - i0 + 1)
+        cx = x + g_jusStart
+        For i = i0 To i1
+            c = g_fxNode[i]
+            al = LayAlignOf(n, c)
+            cy = curY
+            fh = STY_AUTO
+            Select Case al
+            Case STY_AL_END: cy = curY + lineH - g_fxCross[i]
+            Case STY_AL_CENTER: cy = curY + (lineH - g_fxCross[i]) \ 2
+            Case STY_AL_BASELINE: cy = curY + asc - g_fxAsc[i]
+            Case STY_AL_STRETCH
+                If DomKind[c] = DOM_ELEMENT Then
+                    If StyHeight[c] = STY_AUTO And LayIsReplaced(c) = 0 Then fh = lineH - StyMT[c] - StyMB[c]
+                End If
+            End Select
+            If share > 0 And DomKind[c] = DOM_ELEMENT Then
+                If StyML[c] = STY_AUTO Then cx = cx + share
+            End If
+            LayItemInto(c, cx, cy, g_fxMain[i] + g_fxMarg[i], g_fxMain[i], fh)
+            If i = t0 + 1 Then LayKeepBase(cy + g_itFirst)
+            cx = cx + g_fxMain[i] + g_fxMarg[i] + gap + g_jusGap
+            If share > 0 And DomKind[c] = DOM_ELEMENT Then
+                If StyMR[c] = STY_AUTO Then cx = cx + share
+            End If
+            If Len(LayError) > 0 Then Exit Sub
+        Next i
+        curY = curY + lineH
+        i0 = i1 + 1
+        If i0 <= t0 + count Then curY = curY + StyRowGap[n]
+    Wend
+    g_layCurY = curY
+End Sub
+
+' flex や grid の最初の子のベースラインを、箱のベースラインにする
+Sub LayKeepBase(y As Long)
+    If g_layFirstBase = LAY_NO_BASE Then g_layFirstBase = y
+    g_layLastBase = y
+End Sub
+
+' 幅 cell の場所に置く子 c の、枠線の外側の幅。stretch なら場所いっぱい。
+' ずらす px は g_layOffX
+Dim g_layOffX As Long
+Function LayCellW(c As Long, cell As Long, al As Long) As Long
+    Dim room As Long
+    g_layOffX = 0
+    LayCellW = cell
+    If DomKind[c] = DOM_TEXT Then
+        LayIntrin(c)
+        If al <> STY_AL_STRETCH And LayMaxC[c] < cell Then LayCellW = LayMaxC[c]
+        room = cell
+    Else
+        room = cell - LayM(StyML[c]) - LayM(StyMR[c])
+        If LayIsReplaced(c) Then
+            LayReplacedSizeIn(c, cell)
+            LayCellW = g_layImgW + StyBorderL(c) + StyBorderR(c) + StyPL[c] + StyPR[c]
+        ElseIf LayWantW(c, cell) <> STY_AUTO Then
+            LayCellW = LayWantW(c, cell)
+        ElseIf al = STY_AL_STRETCH And StyML[c] <> STY_AUTO And StyMR[c] <> STY_AUTO Then
+            LayCellW = LayClampW(c, room, cell)
+        Else
+            LayCellW = LayFitW(c, cell)
+        End If
+        If StyML[c] = STY_AUTO And StyMR[c] = STY_AUTO Then al = STY_AL_CENTER
+        If StyML[c] = STY_AUTO And StyMR[c] <> STY_AUTO Then al = STY_AL_END
+    End If
+    If al = STY_AL_CENTER Then g_layOffX = (room - LayCellW) \ 2
+    If al = STY_AL_END Then g_layOffX = room - LayCellW
+End Function
+
+' 幅 cb の中に置くときの、画像や部品の大きさ
+Sub LayReplacedSizeIn(c As Long, cb As Long)
+    Dim sl As Long, sr As Long
+    sl = g_layLeft
+    sr = g_layRight
+    g_layLeft = 0
+    g_layRight = cb
+    LayReplacedSize(c)
+    g_layLeft = sl
+    g_layRight = sr
+End Sub
+
+Sub LayFlexCol(n As Long, t0 As Long, count As Long, x As Long, y As Long, w As Long, defH As Long)
+    Dim i As Long, c As Long, total As Long, gap As Long, free As Long, grow As Double, autos As Long, share As Long, cy As Long, mar As Long, bw As Long
+    Dim al As Long, fh As Long, left As Long, add As Long
+    gap = StyRowGap[n]
+    total = gap * (count - 1)
+    grow = 0
+    autos = 0
+    For i = t0 + 1 To t0 + count
+        c = g_fxNode[i]
+        al = LayAlignOf(n, c)
+        If al = STY_AL_BASELINE Then al = STY_AL_START
+        bw = LayCellW(c, w, al)
+        g_fxMain[i] = bw
+        g_fxCol[i] = g_layOffX
+        mar = 0
+        If DomKind[c] = DOM_ELEMENT Then mar = LayM(StyML[c]) + LayM(StyMR[c])
+        g_fxCross[i] = LayMeasureH(c, bw + mar, bw)
+        total = total + g_fxCross[i]
+        grow = grow + LayGrowOf(i)
+        If DomKind[c] = DOM_ELEMENT Then
+            If StyMAuto[c] And 1 Then autos = autos + 1
+            If StyMAuto[c] And 4 Then autos = autos + 1
+        End If
+    Next i
+    free = 0
+    If defH <> STY_AUTO Then free = defH - total
+    left = 0
+    If free > 0 And grow > 0 Then
+        left = free
+        free = 0
+    End If
+    share = 0
+    If free > 0 And autos > 0 Then
+        share = free \ autos
+        free = 0
+    End If
+    LayJustify(StyJustify[n], free, count)
+    cy = y + g_jusStart
+    add = 0
+    For i = t0 + 1 To t0 + count
+        c = g_fxNode[i]
+        fh = STY_AUTO
+        mar = 0
+        If DomKind[c] = DOM_ELEMENT Then mar = LayM(StyML[c]) + LayM(StyMR[c])
+        If left > 0 And LayGrowOf(i) > 0 Then
+            add = StyRound(left * LayGrowOf(i) / grow)
+            left = left - add
+            grow = grow - LayGrowOf(i)
+            g_fxCross[i] = g_fxCross[i] + add
+            fh = g_fxCross[i] - StyMT[c] - StyMB[c]
+        End If
+        If share > 0 And DomKind[c] = DOM_ELEMENT Then
+            If StyMAuto[c] And 1 Then cy = cy + share
+        End If
+        LayItemInto(c, x + g_fxCol[i], cy, g_fxMain[i] + mar, g_fxMain[i], fh)
+        If i = t0 + 1 Then LayKeepBase(cy + g_itFirst)
+        cy = cy + g_fxCross[i] + gap + g_jusGap
+        If share > 0 And DomKind[c] = DOM_ELEMENT Then
+            If StyMAuto[c] And 4 Then cy = cy + share
+        End If
+        If Len(LayError) > 0 Then Exit Sub
+    Next i
+    g_layCurY = y + total
+End Sub
+
+' --- grid ---
+
+Const LAY_MAX_TRACKS = 4000
+Const LAY_TR_FIXED = 0      ' 決まった幅
+Const LAY_TR_AUTO = 1       ' 中身に合わせる（g_trHi まで広がる）
+Const LAY_TR_FR = 2         ' 余りを分ける
+Dim g_trTop As Long
+Dim g_trKind[LAY_MAX_TRACKS] As Long
+Dim g_trLo[LAY_MAX_TRACKS] As Long      ' いちばんせまい幅
+Dim g_trHi[LAY_MAX_TRACKS] As Long      ' 広がってよい幅
+Dim g_trFr[LAY_MAX_TRACKS] As Double
+Dim g_trMin0[LAY_MAX_TRACKS] As Long    ' minmax(0, ...) など、せまい方が長さなら 1（中身の幅を見ない）
+Dim g_trMaxFix[LAY_MAX_TRACKS] As Long  ' minmax(..., 494px) など、広い方が長さなら 1
+Dim g_trSize[LAY_MAX_TRACKS] As Long
+Dim g_trPos[LAY_MAX_TRACKS] As Long
+
+' 長さか auto / fr を 1 つ、並び t の小さい方（side 1）・大きい方（2）・両方（3）に入れる
+Sub LayTrackSide(t As Long, v As String, side As Long, w As Long)
+    Dim k As Long, px As Long
+    If Right$(v, 2) = "fr" Then
+        If side And 2 Then
+            g_trKind[t] = LAY_TR_FR
+            g_trFr[t] = Val(v)
+        End If
+        Exit Sub
+    End If
+    k = StyParseLenPct(v, StyPx(STY_ROOT_FONT_SIZE))
+    If k = 0 Then
+        ' auto  min-content  max-content
+        If side And 2 Then g_trKind[t] = LAY_TR_AUTO
+        Exit Sub
+    End If
+    px = g_styValue
+    If k = 2 Then px = (w * g_styPct) \ 10000 + g_styValue
+    If side And 1 Then
+        g_trLo[t] = px
+        g_trMin0[t] = 1
+    End If
+    If side And 2 Then
+        g_trHi[t] = px
+        g_trMaxFix[t] = 1
+        If side = 3 Then
+            g_trKind[t] = LAY_TR_FIXED
+        Else
+            g_trKind[t] = LAY_TR_AUTO
+        End If
+    End If
+End Sub
+
+Sub LayAddTrack(v As String, w As Long)
+    Dim t As Long, p As Long, inner As String
+    If g_trTop >= LAY_MAX_TRACKS Then Exit Sub
+    g_trTop = g_trTop + 1
+    t = g_trTop
+    g_trKind[t] = LAY_TR_AUTO
+    g_trLo[t] = 0
+    g_trHi[t] = 0
+    g_trFr[t] = 0
+    g_trMin0[t] = 0
+    g_trMaxFix[t] = 0
+    If Left$(v, 7) = "minmax(" Then
+        inner = Mid$(v, 8, Len(v) - 8)
+        p = InStr(1, inner, ",")
+        If p = 0 Then Exit Sub
+        LayTrackSide(t, StyTrim(Left$(inner, p - 1)), 1, w)
+        LayTrackSide(t, StyTrim(Mid$(inner, p + 1)), 2, w)
+        If g_trMaxFix[t] And g_trHi[t] < g_trLo[t] Then g_trHi[t] = g_trLo[t]
+    Else
+        LayTrackSide(t, v, 3, w)
+    End If
+End Sub
+
+' 列（か行）の並びの文字 StyStr[id] を読んで積む。積んだ数を返す（少なくとも 1）。
+' w は使える幅（repeat(auto-fill, ...) の数を決める）。0 なら auto-fill は 1 つ
+Function LayTracks(id As Long, w As Long, gap As Long) As Long
+    Dim t0 As Long, i As Long, k As Long, p As Long, count As Long, v As String, inner As String, times As Long, unitW As Long, j As Long, parts As Long
+    Dim part[32] As String, rep[32] As String, repCount As Long
+    t0 = g_trTop
+    If id > 0 Then
+        StySplitValue(StyStr[id])
+        parts = g_styPartCount
+        For i = 1 To parts
+            part[i] = g_styPart[i]
+        Next i
+        For i = 1 To parts
+            v = part[i]
+            If Left$(v, 7) = "repeat(" Then
+                inner = Mid$(v, 8, Len(v) - 8)
+                p = InStr(1, inner, ",")
+                If p > 0 Then
+                    v = StyTrim(Left$(inner, p - 1))
+                    StySplitValue(StyTrim(Mid$(inner, p + 1)))
+                    repCount = g_styPartCount
+                    For j = 1 To repCount
+                        rep[j] = g_styPart[j]
+                    Next j
+                    times = Val(v)
+                    If v = "auto-fill" Or v = "auto-fit" Then
+                        ' いちばんせまい幅で、いくつ入るか
+                        times = 1
+                        k = g_trTop
+                        unitW = 0
+                        For j = 1 To repCount
+                            LayAddTrack(rep[j], w)
+                            unitW = unitW + g_trLo[g_trTop] + gap
+                        Next j
+                        g_trTop = k
+                        If unitW > gap * repCount And w > 0 Then times = (w + gap) \ unitW
+                    End If
+                    If times < 1 Then times = 1
+                    For k = 1 To times
+                        For j = 1 To repCount
+                            LayAddTrack(rep[j], w)
+                        Next j
+                    Next k
+                End If
+            ElseIf Left$(v, 1) <> "[" And v <> "subgrid" Then
+                LayAddTrack(v, w)
+            End If
+        Next i
+    End If
+    If g_trTop = t0 Then LayAddTrack("auto", w)
+    LayTracks = g_trTop - t0
+End Function
+
+' 列の幅を決める。並びは t0+1 .. t0+cols
+Sub LayTrackSizes(t0 As Long, cols As Long, w As Long, gap As Long, stretch As Long)
+    Dim i As Long, free As Long, room As Long, more As Long, share As Long, give As Long, fr As Double, unit As Double, again As Long, last As Long, rest As Long
+    Dim frozen As Long
+    free = w - gap * (cols - 1)
+    fr = 0
+    For i = t0 + 1 To t0 + cols
+        g_trSize[i] = g_trLo[i]
+        If g_trHi[i] < g_trLo[i] Then g_trHi[i] = g_trLo[i]
+        free = free - g_trSize[i]
+        fr = fr + g_trFr[i]
+    Next i
+    ' 広がってよいところまで、同じずつ広げる
+    While free > 0
+        more = 0
+        For i = t0 + 1 To t0 + cols
+            If g_trKind[i] = LAY_TR_AUTO And g_trSize[i] < g_trHi[i] Then more = more + 1
+        Next i
+        If more = 0 Then Exit While
+        share = free \ more
+        If share < 1 Then share = 1
+        For i = t0 + 1 To t0 + cols
+            If g_trKind[i] = LAY_TR_AUTO And g_trSize[i] < g_trHi[i] And free > 0 Then
+                give = g_trHi[i] - g_trSize[i]
+                If give > share Then give = share
+                g_trSize[i] = g_trSize[i] + give
+                free = free - give
+            End If
+        Next i
+    Wend
+    If fr > 0 Then
+        ' fr: 残りを割合で分ける。中身より細くなる列は、中身の幅で固める
+        room = w - gap * (cols - 1)
+        For i = t0 + 1 To t0 + cols
+            If g_trKind[i] <> LAY_TR_FR Then room = room - g_trSize[i]
+            g_trPos[i] = 0              ' 固めたら 1（場所を決める前なので借りる）
+        Next i
+        Do
+            again = 0
+            rest = room
+            fr = 0
+            For i = t0 + 1 To t0 + cols
+                If g_trKind[i] = LAY_TR_FR Then
+                    If g_trPos[i] Then
+                        rest = rest - g_trLo[i]
+                    Else
+                        fr = fr + g_trFr[i]
+                    End If
+                End If
+            Next i
+            If fr <= 0 Then Exit Do
+            If rest < 0 Then rest = 0
+            If fr < 1 Then fr = 1
+            unit = rest / fr
+            For i = t0 + 1 To t0 + cols
+                If g_trKind[i] = LAY_TR_FR And g_trPos[i] = 0 Then
+                    If g_trLo[i] > unit * g_trFr[i] Then
+                        g_trPos[i] = 1
+                        g_trSize[i] = g_trLo[i]
+                        again = 1
+                    End If
+                End If
+            Next i
+            If again = 0 Then
+                last = 0
+                For i = t0 + 1 To t0 + cols
+                    If g_trKind[i] = LAY_TR_FR And g_trPos[i] = 0 Then
+                        g_trSize[i] = Int(unit * g_trFr[i])
+                        rest = rest - g_trSize[i]
+                        last = i
+                    End If
+                Next i
+                ' 割り切れない余りは、左から 1px ずつ
+                For i = t0 + 1 To last
+                    If g_trKind[i] = LAY_TR_FR And g_trPos[i] = 0 And rest > 0 And rest < cols Then
+                        g_trSize[i] = g_trSize[i] + 1
+                        rest = rest - 1
+                    End If
+                Next i
+            End If
+        Loop While again
+    ElseIf free > 0 And stretch Then
+        ' auto の列は、残りも同じずつ広げて場所いっぱいにする
+        more = 0
+        For i = t0 + 1 To t0 + cols
+            If g_trKind[i] = LAY_TR_AUTO And g_trMaxFix[i] = 0 Then more = more + 1
+        Next i
+        For i = t0 + 1 To t0 + cols
+            If g_trKind[i] = LAY_TR_AUTO And g_trMaxFix[i] = 0 Then
+                give = free \ more
+                g_trSize[i] = g_trSize[i] + give
+                free = free - give
+                more = more - 1
+            End If
+        Next i
+    End If
+End Sub
+
+' grid-template-areas の中で、name の占める場所。見つかれば 1（g_ar*: 0 から数える列・行と数）
+Dim g_arCol As Long
+Dim g_arRow As Long
+Dim g_arCols As Long
+Dim g_arRows As Long
+Function LayFindArea(areas As String, name As String) As Long
+    Dim i As Long, c As String, row As Long, col As Long, cell As String, inside As Long
+    LayFindArea = 0
+    row = -1
+    inside = 0
+    cell = ""
+    For i = 1 To Len(areas)
+        c = Mid$(areas, i, 1)
+        If c = Chr$(34) Or (c = " " And inside) Then
+            If Len(cell) > 0 Then
+                If cell = name Then
+                    If LayFindArea = 0 Then
+                        g_arCol = col : g_arRow = row
+                        g_arCols = 1 : g_arRows = 1
+                        LayFindArea = 1
+                    Else
+                        If col - g_arCol + 1 > g_arCols Then g_arCols = col - g_arCol + 1
+                        If row - g_arRow + 1 > g_arRows Then g_arRows = row - g_arRow + 1
+                    End If
+                End If
+                col = col + 1
+                cell = ""
+            End If
+            If c = Chr$(34) Then
+                inside = 1 - inside
+                If inside Then
+                    row = row + 1
+                    col = 0
+                End If
+            End If
+        ElseIf inside Then
+            cell = cell + c
+        End If
+    Next i
+End Function
+
+' grid-column / grid-row の値を読む。始まり（0 から。決まっていなければ -1）は g_lnStart、数は g_lnSpan
+Dim g_lnStart As Long
+Dim g_lnSpan As Long
+Sub LayGridLine(id As Long, tracks As Long)
+    Dim v As String, a As String, b As String, p As Long, e As Long
+    g_lnStart = -1
+    g_lnSpan = 1
+    If id = 0 Then Exit Sub
+    v = StyStr[id]
+    p = InStr(1, v, "/")
+    a = v
+    b = ""
+    If p > 0 Then
+        a = StyTrim(Left$(v, p - 1))
+        b = StyTrim(Mid$(v, p + 1))
+    End If
+    If Left$(a, 4) = "span" Then
+        g_lnSpan = Val(Mid$(a, 5))
+    ElseIf Val(a) > 0 Then
+        g_lnStart = Val(a) - 1
+    ElseIf Val(a) < 0 Then
+        g_lnStart = tracks + 1 + Val(a)
+    End If
+    If Left$(b, 4) = "span" Then
+        g_lnSpan = Val(Mid$(b, 5))
+    ElseIf Val(b) <> 0 And g_lnStart >= 0 Then
+        e = Val(b) - 1
+        If Val(b) < 0 Then e = tracks + 1 + Val(b)
+        If e > g_lnStart Then g_lnSpan = e - g_lnStart
+    End If
+    If g_lnSpan < 1 Then g_lnSpan = 1
+End Sub
+
+' ますが空いているか（ほかの子 t0+1 .. last と重ならないか）
+Function LayCellFree(t0 As Long, last As Long, col As Long, row As Long, cs As Long, rs As Long) As Long
+    Dim i As Long
+    LayCellFree = 1
+    For i = last To t0 + 1 Step -1
+        If g_fxRow[i] >= 0 Then
+            If col < g_fxCol[i] + g_fxCSpan[i] And g_fxCol[i] < col + cs Then
+                If row < g_fxRow[i] + g_fxRSpan[i] And g_fxRow[i] < row + rs Then
+                    LayCellFree = 0
+                    Exit Function
+                End If
+            End If
+        End If
+    Next i
+End Function
+
+Sub LayGrid(n As Long, x As Long, y As Long, w As Long, defH As Long)
+    Dim t0 As Long, count As Long, c0 As Long, r0 As Long, cols As Long, rows As Long, i As Long, c As Long, k As Long, gap As Long
+    Dim col As Long, row As Long, cw As Long, mar As Long, bw As Long, h As Long, al As Long, fh As Long, cy As Long, rh As Long, have As Long, fixedRows As Long
+    Dim cb0 As Long, free As Long, autos As Long, total As Long
+    t0 = g_fxTop
+    c0 = g_trTop
+    gap = LayColGap(n)
+    count = LayCollect(n, x, y)
+    cols = LayTracks(StyGridCols[n], w, gap)
+
+    ' 1. ますに入れる。場所の決まっているものを先に
+    For i = t0 + 1 To t0 + count
+        c = g_fxNode[i]
+        g_fxCol[i] = -1 : g_fxRow[i] = -1
+        g_fxCSpan[i] = 1 : g_fxRSpan[i] = 1
+        If DomKind[c] = DOM_ELEMENT Then
+            If StyGridArea[c] > 0 And StyGridAreas[n] > 0 Then
+                If LayFindArea(StyStr[StyGridAreas[n]], StyStr[StyGridArea[c]]) Then
+                    g_fxCol[i] = g_arCol : g_fxRow[i] = g_arRow
+                    g_fxCSpan[i] = g_arCols : g_fxRSpan[i] = g_arRows
+                End If
+            End If
+            If g_fxRow[i] < 0 Then
+                LayGridLine(StyGridCol[c], cols)
+                g_fxCol[i] = g_lnStart : g_fxCSpan[i] = g_lnSpan
+                LayGridLine(StyGridRow[c], 1)
+                g_fxRow[i] = g_lnStart : g_fxRSpan[i] = g_lnSpan
+                If g_fxRow[i] >= 0 And g_fxCol[i] < 0 Then g_fxCol[i] = 0
+            End If
+            ' 列が足りなければ増やす
+            While g_fxCol[i] + g_fxCSpan[i] > cols And g_fxCol[i] >= 0 And cols < 100
+                LayAddTrack("auto", w)
+                cols = cols + 1
+            Wend
+            If g_fxCSpan[i] > cols Then g_fxCSpan[i] = cols
+        End If
+    Next i
+    col = 0
+    row = 0
+    For i = t0 + 1 To t0 + count
+        If g_fxRow[i] < 0 Then
+            If g_fxCol[i] >= 0 Then
+                If g_fxCol[i] < col Then row = row + 1
+                col = g_fxCol[i]
+                While LayCellFree(t0, t0 + count, col, row, g_fxCSpan[i], g_fxRSpan[i]) = 0
+                    row = row + 1
+                Wend
+            Else
+                While 1
+                    If col + g_fxCSpan[i] > cols Then
+                        col = 0
+                        row = row + 1
+                    End If
+                    If LayCellFree(t0, t0 + count, col, row, g_fxCSpan[i], g_fxRSpan[i]) Then Exit While
+                    col = col + 1
+                Wend
+                g_fxCol[i] = col
+            End If
+            g_fxRow[i] = row
+            col = col + g_fxCSpan[i]
+        End If
+    Next i
+
+    ' 2. 列の幅
+    For i = t0 + 1 To t0 + count
+        If g_fxCSpan[i] = 1 Then
+            c = g_fxNode[i]
+            k = c0 + 1 + g_fxCol[i]
+            LayIntrin(c)
+            mar = 0
+            If DomKind[c] = DOM_ELEMENT Then mar = LayM(StyML[c]) + LayM(StyMR[c])
+            If g_trKind[k] <> LAY_TR_FIXED Then
+                If g_trMin0[k] = 0 And LayMinC[c] + mar > g_trLo[k] Then g_trLo[k] = LayMinC[c] + mar
+                If g_trMaxFix[k] = 0 And LayMaxC[c] + mar > g_trHi[k] Then g_trHi[k] = LayMaxC[c] + mar
+            End If
+        End If
+    Next i
+    LayTrackSizes(c0, cols, w, gap, 1 - StyJustifySet[n])
+    total = gap * (cols - 1)
+    For k = c0 + 1 To c0 + cols
+        total = total + g_trSize[k]
+    Next k
+    LayJustify(StyJustify[n], w - total, cols)
+    cw = x + g_jusStart
+    For k = c0 + 1 To c0 + cols
+        g_trPos[k] = cw
+        cw = cw + g_trSize[k] + gap + g_jusGap
+    Next k
+
+    ' 3. 行の高さ（1 行のものから決め、またがるものは足りないぶんを最後の行に足す）
+    r0 = g_trTop
+    rows = 0
+    fixedRows = 0
+    If StyGridRows[n] > 0 Then
+        h = 0
+        If defH <> STY_AUTO Then h = defH
+        fixedRows = LayTracks(StyGridRows[n], h, StyRowGap[n])
+        rows = fixedRows
+    End If
+    For i = t0 + 1 To t0 + count
+        While g_fxRow[i] + g_fxRSpan[i] > rows And g_trTop < LAY_MAX_TRACKS
+            LayAddTrack("auto", 0)
+            rows = rows + 1
+        Wend
+    Next i
+    For k = r0 + 1 To r0 + rows
+        g_trSize[k] = 0
+        If g_trMin0[k] Then g_trSize[k] = g_trLo[k]
+    Next k
+    For i = t0 + 1 To t0 + count
+        c = g_fxNode[i]
+        k = c0 + 1 + g_fxCol[i]
+        cw = g_trPos[k + g_fxCSpan[i] - 1] + g_trSize[k + g_fxCSpan[i] - 1] - g_trPos[k]
+        al = StyJustItems[n]
+        bw = LayCellW(c, cw, al)
+        g_fxMain[i] = bw
+        g_fxBase[i] = g_trPos[k] + g_layOffX
+        mar = 0
+        If DomKind[c] = DOM_ELEMENT Then mar = LayM(StyML[c]) + LayM(StyMR[c])
+        g_fxMarg[i] = mar
+        g_fxCross[i] = LayMeasureH(c, bw + mar, bw)
+        k = r0 + 1 + g_fxRow[i]
+        If g_fxRSpan[i] = 1 And g_fxCross[i] > g_trSize[k] And g_trKind[k] <> LAY_TR_FIXED Then g_trSize[k] = g_fxCross[i]
+    Next i
+    For i = t0 + 1 To t0 + count
+        If g_fxRSpan[i] > 1 Then
+            have = StyRowGap[n] * (g_fxRSpan[i] - 1)
+            For k = r0 + 1 + g_fxRow[i] To r0 + g_fxRow[i] + g_fxRSpan[i]
+                have = have + g_trSize[k]
+            Next k
+            k = r0 + g_fxRow[i] + g_fxRSpan[i]
+            If g_fxCross[i] > have And g_trKind[k] <> LAY_TR_FIXED Then g_trSize[k] = g_trSize[k] + g_fxCross[i] - have
+        End If
+    Next i
+    ' 高さが決まっていて余れば、auto の行を同じずつ広げる
+    total = StyRowGap[n] * (rows - 1)
+    autos = 0
+    For k = r0 + 1 To r0 + rows
+        total = total + g_trSize[k]
+        If g_trKind[k] <> LAY_TR_FIXED Then autos = autos + 1
+    Next k
+    If defH <> STY_AUTO And defH > total And autos > 0 Then
+        free = defH - total
+        For k = r0 + 1 To r0 + rows
+            If g_trKind[k] <> LAY_TR_FIXED Then
+                g_trSize[k] = g_trSize[k] + free \ autos
+                free = free - free \ autos
+                autos = autos - 1
+            End If
+        Next k
+    End If
+    cy = y
+    For k = r0 + 1 To r0 + rows
+        g_trPos[k] = cy
+        cy = cy + g_trSize[k]
+        If k < r0 + rows Then cy = cy + StyRowGap[n]
+    Next k
+
+    ' 4. 並べる
+    For i = t0 + 1 To t0 + count
+        c = g_fxNode[i]
+        k = r0 + 1 + g_fxRow[i]
+        rh = g_trPos[k + g_fxRSpan[i] - 1] + g_trSize[k + g_fxRSpan[i] - 1] - g_trPos[k]
+        h = g_trPos[k]
+        fh = STY_AUTO
+        Select Case LayAlignOf(n, c)
+        Case STY_AL_CENTER: h = h + (rh - g_fxCross[i]) \ 2
+        Case STY_AL_END: h = h + rh - g_fxCross[i]
+        Case STY_AL_STRETCH
+            If DomKind[c] = DOM_ELEMENT Then
+                If StyHeight[c] = STY_AUTO And LayIsReplaced(c) = 0 Then fh = rh - StyMT[c] - StyMB[c]
+            End If
+        End Select
+        LayItemInto(c, g_fxBase[i], h, g_fxMain[i] + g_fxMarg[i], g_fxMain[i], fh)
+        If i = t0 + 1 Then LayKeepBase(h + g_itFirst)
+        If Len(LayError) > 0 Then Exit For
+    Next i
+    g_layCurY = cy
+    If defH <> STY_AUTO Then g_layCurY = y + defH
+    g_fxTop = t0
+    g_trTop = c0
+End Sub
+
+' --- 段組み ---
+
+Function LayMultiGap(n As Long) As Long
+    LayMultiGap = StyColGap[n]
+    If LayMultiGap = STY_AUTO Then LayMultiGap = StyFontSize[n]
+End Function
+
+' n の子はブロックだけか（空白は数えない）
+Function LayOnlyBlocks(n As Long) As Long
+    Dim c As Long, k As Long
+    LayOnlyBlocks = 0
+    k = 0
+    c = LayFirstKid(n)
+    While c <> 0
+        If LayIsItem(c) Then
+            If DomKind[c] = DOM_TEXT Then Exit Function
+            If StyDisplay[c] <> STY_BLOCK Then Exit Function
+            k = k + 1
+        End If
+        c = LayNextKid(n, c)
+    Wend
+    If k > 0 Then LayOnlyBlocks = 1
+End Function
+
+' 高さ limit の段に上から詰めると、何段いるか
+Function LayColumnsNeed(t0 As Long, count As Long, limit As Long) As Long
+    Dim i As Long, h As Long
+    LayColumnsNeed = 1
+    h = 0
+    For i = t0 + 1 To t0 + count
+        If h > 0 And h + g_fxCross[i] > limit Then
+            LayColumnsNeed = LayColumnsNeed + 1
+            h = 0
+        End If
+        h = h + g_fxCross[i]
+    Next i
+End Function
+
+Sub LayColumns(n As Long, x As Long, y As Long, w As Long)
+    Dim t0 As Long, count As Long, cols As Long, gap As Long, colW As Long, i As Long, c As Long, lo As Long, hi As Long, m As Long
+    Dim col As Long, h As Long, tall As Long
+    LayResolveMargin()
+    y = g_layCurY
+    t0 = g_fxTop
+    cols = StyColumns[n]
+    gap = LayMultiGap(n)
+    colW = (w - gap * (cols - 1)) \ cols
+    If colW < 1 Then colW = 1
+    count = LayCollect(n, x, y)
+    lo = 0
+    hi = 0
+    For i = t0 + 1 To t0 + count
+        c = g_fxNode[i]
+        g_fxMain[i] = LayCellW(c, colW, STY_AL_STRETCH)
+        g_fxCol[i] = g_layOffX
+        g_fxMarg[i] = LayM(StyML[c]) + LayM(StyMR[c])
+        g_fxCross[i] = LayMeasureH(c, g_fxMain[i] + g_fxMarg[i], g_fxMain[i])
+        hi = hi + g_fxCross[i]
+        If g_fxCross[i] > lo Then lo = g_fxCross[i]
+    Next i
+    ' cols 段に入る、いちばん低い高さ
+    While lo < hi
+        m = (lo + hi) \ 2
+        If LayColumnsNeed(t0, count, m) <= cols Then
+            hi = m
+        Else
+            lo = m + 1
+        End If
+    Wend
+    col = 0
+    h = 0
+    tall = 0
+    For i = t0 + 1 To t0 + count
+        If h > 0 And h + g_fxCross[i] > lo Then
+            col = col + 1
+            h = 0
+        End If
+        LayItemInto(g_fxNode[i], x + col * (colW + gap) + g_fxCol[i], y + h, g_fxMain[i] + g_fxMarg[i], g_fxMain[i], STY_AUTO)
+        h = h + g_fxCross[i]
+        If h > tall Then tall = h
+        If Len(LayError) > 0 Then Exit For
+    Next i
+    g_layCurY = y + tall
+    g_fxTop = t0
+End Sub
+
+' --- text-wrap: balance ---
+
+' n の中身は文字（とインライン要素）だけか
+Function LayOnlyInline(n As Long) As Long
+    Dim c As Long
+    LayOnlyInline = 1
+    c = LayFirstKid(n)
+    While c <> 0
+        If StyDisplay[c] = STY_BLOCK Then LayOnlyInline = 0
+        If StyPos[c] >= STY_ABSOLUTE Then LayOnlyInline = 0
+        c = LayNextKid(n, c)
+    Wend
+End Function
+
+' 行の長さがそろうように、行の数が増えないいちばんせまい幅で折り返す
+Sub LayBalanced(n As Long, w As Long)
+    Dim lo As Long, hi As Long, m As Long, lines As Long
+    LayIntrin(n)
+    lines = LayLinesAt(n, w)
+    If lines < 2 Or lines > 6 Then
+        LayChildren(n)
+        Exit Sub
+    End If
+    lo = w \ 4
+    hi = w
+    While lo < hi
+        m = (lo + hi) \ 2
+        If LayLinesAt(n, m) <= lines Then
+            hi = m
+        Else
+            lo = m + 1
+        End If
+    Wend
+    ' 寄せ方の基準は元の幅のままにする（左寄せでなければ、両側を同じだけせばめる）
+    Select Case g_layAlign
+    Case STY_ALIGN_RIGHT: g_layLeft = g_layRight - lo
+    Case STY_ALIGN_CENTER
+        g_layLeft = g_layLeft + (w - lo) \ 2
+        g_layRight = g_layLeft + lo
+    Case Else: g_layRight = g_layLeft + lo
+    End Select
+    g_layPenX = g_layLeft
+    LayChildren(n)
+End Sub
+
+' 幅 w に折り返したときの行の数（中の inline-block が 2 行になったぶんも、はみ出しも数える）
+Function LayLinesAt(n As Long, w As Long) As Long
+    Dim b0 As Long, f0 As Long, a0 As Long, i0 As Long, layer0 As Long, f As Long, y As Long
+    b0 = LayBoxCount : f0 = LayFragCount : a0 = g_absCount : i0 = g_inlCount : layer0 = LayLayerCount
+    LayPush()
+    If Len(LayError) > 0 Then Exit Function
+    g_layLeft = 0
+    g_layRight = w
+    g_layCurY = 0
+    LayEndLine()
+    LayChildren(n)
+    LayEndLine()
+    LayLinesAt = 0
+    y = -1
+    For f = f0 + 1 To LayFragCount
+        If LayFragY[f] > y Then
+            LayLinesAt = LayLinesAt + 1
+            y = LayFragY[f] + LayFragH[f] - 1
+        End If
+        If LayFragX[f] + LayFragW[f] > w Then LayLinesAt = LayLinesAt + 1000
+    Next f
+    LayPop()
+    LayBoxCount = b0 : LayFragCount = f0 : g_absCount = a0 : g_inlCount = i0 : LayLayerCount = layer0
+End Function

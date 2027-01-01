@@ -1,39 +1,152 @@
 ' Font.sbp - 大きさ・太字・下線ごとのフォントを作って取っておく
 '
 '   FontGet(size, flags, underline)  そのフォント（HFONT）を返す。2 回目からは同じものを返す
-'                                    flags: 1 なら太字、2 なら等幅（Consolas）。足してよい
+'                                    flags: 1 なら太字、2 なら等幅（Consolas）、4 なら斜体、
+'                                    8 の位から上は font-family の並びの番号（Style.sbp の StyFamList）
+'   FontMetrics(dc, size, flags)    そのフォントの高さ g_fontHeight と、上の端からベースラインまで g_fontAscent
 '   FontFreeAll()                   作ったフォントを全部消す
 '
 '   size は文字の大きさ（px）。CreateFont に負の高さで渡すので、CSS の font-size と同じ意味になる。
 
 Const FONT_FACE = "Meiryo"
 Const FONT_FACE_MONO = "Consolas"
-Const FONT_MAX = 128
+Const FONT_FACE_SERIF = "MS PMincho"
+Const FONT_MAX = 1024
 
 Dim g_fontCount As Long
 Dim g_fontKey[FONT_MAX] As Long
 Dim g_fontHandle[FONT_MAX] As HFONT
+Dim g_fontAscAt[FONT_MAX] As Long       ' 測った高さ（まだなら 0）
+Dim g_fontHgtAt[FONT_MAX] As Long
+Dim g_fontAscent As Long
+Dim g_fontHeight As Long
+
+Declare Function FontEnumFamiliesW Lib "gdi32.dll" Alias "EnumFontFamiliesW" (hdc As HDC, family As *Word, proc As VoidPtr, lParam As LPARAM) As Long
+
+Dim g_fontFound As Long
+Function FontEnumProc(lf As VoidPtr, tm As VoidPtr, kind As DWord, lParam As LPARAM) As Long
+    g_fontFound = 1
+    FontEnumProc = 0        ' 1 つ見つかればよい
+End Function
+
+' その名前（UTF-8）のフォントがこの PC にあるか
+Function FontExists(name As String) As Long
+    Dim w As *Word, n As Long, dc As HDC
+    n = MultiByteToWideChar(65001, 0, StrPtr(name), Len(name), 0, 0)
+    w = malloc((n + 1) * 2)
+    If n > 0 Then MultiByteToWideChar(65001, 0, StrPtr(name), Len(name), w, n)
+    w[n] = 0
+    g_fontFound = 0
+    dc = GetDC(0)
+    FontEnumFamiliesW(dc, w, AddressOf(FontEnumProc), 0)
+    ReleaseDC(0, dc)
+    free(w)
+    FontExists = g_fontFound
+End Function
+
+' font-family の並び（StyFamList[k]）から、使うフォントの名前を決める。決めたものは取っておく
+Dim g_fontFamFace[STY_MAX_FAMS] As String
+Function FontFaceOf(flags As Long) As String
+    Dim k As Long, list As String, p As Long, name As String
+    k = flags \ 8
+    FontFaceOf = FONT_FACE
+    If flags And 2 Then FontFaceOf = FONT_FACE_MONO
+    If k = 0 Then Exit Function
+    If Len(g_fontFamFace[k]) > 0 Then
+        FontFaceOf = g_fontFamFace[k]
+        Exit Function
+    End If
+    list = StyFamList[k] + ","
+    p = InStr(1, list, ",")
+    While p > 0
+        name = StyTrim(Left$(list, p - 1))
+        list = Mid$(list, p + 1)
+        If Left$(name, 1) = Chr$(34) Then name = Mid$(name, 2, Len(name) - 2)
+        Select Case Lower$(name)
+        Case "sans-serif", "system-ui", "ui-sans-serif", "-apple-system"
+            FontFaceOf = FONT_FACE
+            Exit While
+        Case "serif", "ui-serif"
+            FontFaceOf = FONT_FACE_SERIF
+            Exit While
+        Case "monospace", "ui-monospace"
+            FontFaceOf = FONT_FACE_MONO
+            Exit While
+        End Select
+        If Len(name) > 0 Then
+            If FontExists(name) Then
+                FontFaceOf = name
+                Exit While
+            End If
+        End If
+        p = InStr(1, list, ",")
+    Wend
+    g_fontFamFace[k] = FontFaceOf
+End Function
 
 Function FontGet(size As Long, flags As Long, underline As Long) As HFONT
-    Dim key As Long, i As Long, weight As Long, face As String
-    key = size * 16 + (flags And 3) * 2 + underline
+    Dim weight As Long, face As String, i As Long, italic As Long
+    i = FontFind(size, flags, underline)
+    If i > 0 Then
+        FontGet = g_fontHandle[i]
+        Exit Function
+    End If
+    weight = 400
+    If flags And 1 Then weight = 700
+    italic = 0
+    If flags And 4 Then italic = 1
+    face = FontFaceOf(flags)
+    FontGet = CreateFont(-size, 0, 0, 0, weight, italic, underline, 0, 1, 0, 0, 5, 0, StrPtr(face))
+    If g_fontCount < FONT_MAX Then
+        g_fontCount = g_fontCount + 1
+        g_fontKey[g_fontCount] = (size * 2048 + flags) * 2 + underline
+        g_fontHandle[g_fontCount] = FontGet
+        g_fontHgtAt[g_fontCount] = 0
+    End If
+End Function
+
+' 取ってあるフォントの番号。なければ 0
+Function FontFind(size As Long, flags As Long, underline As Long) As Long
+    Dim key As Long, i As Long
+    key = (size * 2048 + flags) * 2 + underline
+    FontFind = 0
+    ' 前と同じフォントのことが多い
+    If g_fontLast > 0 And g_fontLast <= g_fontCount Then
+        If g_fontKey[g_fontLast] = key Then
+            FontFind = g_fontLast
+            Exit Function
+        End If
+    End If
     For i = 1 To g_fontCount
         If g_fontKey[i] = key Then
-            FontGet = g_fontHandle[i]
+            FontFind = i
+            g_fontLast = i
             Exit Function
         End If
     Next i
-    weight = 400
-    If flags And 1 Then weight = 700
-    face = FONT_FACE
-    If flags And 2 Then face = FONT_FACE_MONO
-    FontGet = CreateFont(-size, 0, 0, 0, weight, 0, underline, 0, 1, 0, 0, 5, 0, StrPtr(face))
-    If g_fontCount < FONT_MAX Then
-        g_fontCount = g_fontCount + 1
-        g_fontKey[g_fontCount] = key
-        g_fontHandle[g_fontCount] = FontGet
-    End If
 End Function
+Dim g_fontLast As Long
+
+Sub FontMetrics(dc As HDC, size As Long, flags As Long)
+    Dim i As Long, tm As TEXTMETRIC, h As HFONT
+    h = FontGet(size, flags, 0)
+    i = FontFind(size, flags, 0)
+    If i > 0 Then
+        If g_fontHgtAt[i] > 0 Then
+            g_fontHeight = g_fontHgtAt[i]
+            g_fontAscent = g_fontAscAt[i]
+            Exit Sub
+        End If
+    End If
+    SelectObject(dc, h)
+    GetTextMetrics(dc, tm)
+    g_fontHeight = tm.tmHeight
+    g_fontAscent = tm.tmAscent
+    If i > 0 Then
+        g_fontHgtAt[i] = g_fontHeight
+        g_fontAscAt[i] = g_fontAscent
+    End If
+End Sub
 
 Sub FontFreeAll()
     Dim i As Long
