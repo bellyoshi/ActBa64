@@ -1,0 +1,394 @@
+' HyParse - 式の文字列 → 式の木（再帰で読む）
+'
+' 優先順位（低い順）は Excel と同じ:
+'   比較  →  &  →  + -  →  * /  →  ^  →  後ろの %  →  前の + -
+' なので -2^2 は 4、2^3^2 は 64（左から）。
+' まちがいを見つけたら hyPErr を立てて読み進め、HyParse がまとめて捨てる。
+
+Const HY_DEPTH_MAX = 100	'かっこと符号の深さ
+Const HY_NODE_MAX = 1000	'1 つの式の節の数（木が深くなりすぎないように）
+
+Dim hyPs As String	'読んでいる式
+Dim hyPi As Long	'次に読む位置（0 から）
+Dim hyPErr As Long	'最初のまちがい（HE_）。無ければ 0
+Dim hyPDepth As Long
+Dim hyPNodes As Long
+
+Sub HyPFail(code As Long)
+	If hyPErr = 0 Then hyPErr = code
+End Sub
+
+' 空白を飛ばして、次の 1 バイトを見る
+Function HyPeek() As Long
+	While HyAt(hyPs, hyPi) = 32
+		hyPi = hyPi + 1
+	Wend
+	HyPeek = HyAt(hyPs, hyPi)
+End Function
+
+' 次が c なら読んで 1
+Function HyTake(c As Long) As Long
+	HyTake = 0
+	If HyPeek() <> c Then Exit Function
+	hyPi = hyPi + 1
+	HyTake = 1
+End Function
+
+Sub HyCountNode()
+	hyPNodes = hyPNodes + 1
+	If hyPNodes > HY_NODE_MAX Then HyPFail(HE_SYNTAX)
+End Sub
+
+Function HyMakeConst(kind As Long, num As Double, text As String) As *HyNode
+	Dim k As *HyConstNode
+	HyCountNode()
+	k = New HyConstNode()
+	k->kind = kind
+	k->num = num
+	k->text = text
+	HyMakeConst = k
+End Function
+
+' まちがいの所に置く節
+Function HyBadNode(code As Long) As *HyNode
+	HyPFail(code)
+	HyBadNode = HyMakeConst(HV_ERR, code, "")
+End Function
+
+Function HyMakeBin(op As Long, a As *HyNode, b As *HyNode) As *HyNode
+	Dim k As *HyBinNode
+	HyCountNode()
+	k = New HyBinNode()
+	k->op = op
+	k->lhs = a
+	k->rhs = b
+	HyMakeBin = k
+End Function
+
+Function HyMakeUnary(op As Long, a As *HyNode) As *HyNode
+	Dim k As *HyUnaryNode
+	HyCountNode()
+	k = New HyUnaryNode()
+	k->op = op
+	k->kid = a
+	HyMakeUnary = k
+End Function
+
+' 比較の記号を読む。無ければ 0
+Function HyTakeComp() As Long
+	HyTakeComp = 0
+	If HyTake(61) = 1 Then
+		HyTakeComp = OP_EQ
+	ElseIf HyTake(60) = 1 Then
+		HyTakeComp = OP_LT
+		If HyAt(hyPs, hyPi) = 61 Then HyTakeComp = OP_LE
+		If HyAt(hyPs, hyPi) = 62 Then HyTakeComp = OP_NE
+		If HyAt(hyPs, hyPi) = 61 Or HyAt(hyPs, hyPi) = 62 Then hyPi = hyPi + 1
+	ElseIf HyTake(62) = 1 Then
+		HyTakeComp = OP_GT
+		If HyAt(hyPs, hyPi) = 61 Then
+			HyTakeComp = OP_GE
+			hyPi = hyPi + 1
+		End If
+	End If
+End Function
+
+Function HyPExpr() As *HyNode
+	Dim a As *HyNode, op As Long
+	a = HyPCat()
+	op = HyTakeComp()
+	While op <> 0 And hyPErr = 0
+		a = HyMakeBin(op, a, HyPCat())
+		op = HyTakeComp()
+	Wend
+	HyPExpr = a
+End Function
+
+Function HyPCat() As *HyNode
+	Dim a As *HyNode
+	a = HyPAdd()
+	While hyPErr = 0 And HyPeek() = 38
+		hyPi = hyPi + 1
+		a = HyMakeBin(OP_CAT, a, HyPAdd())
+	Wend
+	HyPCat = a
+End Function
+
+Function HyPAdd() As *HyNode
+	Dim a As *HyNode, c As Long
+	a = HyPMul()
+	c = HyPeek()
+	While hyPErr = 0 And (c = 43 Or c = 45)
+		hyPi = hyPi + 1
+		If c = 43 Then
+			a = HyMakeBin(OP_ADD, a, HyPMul())
+		Else
+			a = HyMakeBin(OP_SUB, a, HyPMul())
+		End If
+		c = HyPeek()
+	Wend
+	HyPAdd = a
+End Function
+
+Function HyPMul() As *HyNode
+	Dim a As *HyNode, c As Long
+	a = HyPPow()
+	c = HyPeek()
+	While hyPErr = 0 And (c = 42 Or c = 47)
+		hyPi = hyPi + 1
+		If c = 42 Then
+			a = HyMakeBin(OP_MUL, a, HyPPow())
+		Else
+			a = HyMakeBin(OP_DIV, a, HyPPow())
+		End If
+		c = HyPeek()
+	Wend
+	HyPMul = a
+End Function
+
+Function HyPPow() As *HyNode
+	Dim a As *HyNode
+	a = HyPPercent()
+	While hyPErr = 0 And HyPeek() = 94
+		hyPi = hyPi + 1
+		a = HyMakeBin(OP_POW, a, HyPPercent())
+	Wend
+	HyPPow = a
+End Function
+
+Function HyPPercent() As *HyNode
+	Dim a As *HyNode
+	a = HyPSign()
+	While HyTake(37) = 1
+		a = HyMakeUnary(OP_PERCENT, a)
+	Wend
+	HyPPercent = a
+End Function
+
+Function HyPSign() As *HyNode
+	Dim c As Long
+	hyPDepth = hyPDepth + 1
+	c = HyPeek()
+	If hyPDepth > HY_DEPTH_MAX Then
+		HyPSign = HyBadNode(HE_SYNTAX)
+	ElseIf c = 45 Then
+		hyPi = hyPi + 1
+		HyPSign = HyMakeUnary(OP_NEG, HyPSign())
+	ElseIf c = 43 Then
+		hyPi = hyPi + 1
+		HyPSign = HyPSign()
+	Else
+		HyPSign = HyPPrimary(c)
+	End If
+	hyPDepth = hyPDepth - 1
+End Function
+
+Function HyPPrimary(c As Long) As *HyNode
+	Dim d As Double, n As Long
+	If c = 40 Then
+		hyPi = hyPi + 1
+		HyPPrimary = HyPExpr()
+		If HyTake(41) = 0 Then HyPFail(HE_SYNTAX)
+	ElseIf c = 34 Then
+		HyPPrimary = HyPText()
+	ElseIf HyIsDigit(c) = 1 Or c = 46 Then
+		n = HyScanNum(hyPs, hyPi, d)
+		If n = 0 Then
+			HyPPrimary = HyBadNode(HE_SYNTAX)
+		ElseIf HyIsFinite(d) = 0 Then
+			hyPi = hyPi + n
+			HyPPrimary = HyMakeConst(HV_ERR, HE_NUM, "")
+		Else
+			hyPi = hyPi + n
+			HyPPrimary = HyMakeConst(HV_NUM, d, "")
+		End If
+	ElseIf HyIsAlpha(c) = 1 Or c = 36 Then
+		HyPPrimary = HyPName()
+	Else
+		HyPPrimary = HyBadNode(HE_SYNTAX)
+	End If
+End Function
+
+' "…"。中の " は "" と書く
+Function HyPText() As *HyNode
+	Dim b As *HyBuf, c As Long, go As Long
+	b = New HyBuf()
+	hyPi = hyPi + 1
+	go = 1
+	While go = 1
+		c = HyAt(hyPs, hyPi)
+		hyPi = hyPi + 1
+		If c = 0 Then
+			HyPFail(HE_SYNTAX)
+			go = 0
+		ElseIf c = 34 Then
+			If HyAt(hyPs, hyPi) = 34 Then
+				b->AddByte(34)
+				hyPi = hyPi + 1
+			Else
+				go = 0
+			End If
+		Else
+			b->AddByte(c)
+		End If
+	Wend
+	HyPText = HyMakeConst(HV_STR, 0, b->Text())
+	Delete b
+End Function
+
+' セルの名前（$ つきも）を at から読む。読んだ長さを返す。セルの形でなければ 0
+' 表の外のセルも読む（row, col はそのまま返す）
+Function HyScanRef(ByRef s As String, at As Long, ByRef row As Long, ByRef col As Long) As Long
+	Dim i As Long, c As Long, r As Long, n As Long
+	HyScanRef = 0
+	i = at
+	If HyAt(s, i) = 36 Then i = i + 1
+	c = 0
+	n = 0
+	While HyIsAlpha(HyAt(s, i)) = 1
+		If c < 100000 Then c = c * 26 + HyUpByte(HyAt(s, i)) - 64
+		i = i + 1
+		n = n + 1
+	Wend
+	If n = 0 Then Exit Function
+	If HyAt(s, i) = 36 Then i = i + 1
+	r = 0
+	n = 0
+	While HyIsDigit(HyAt(s, i)) = 1
+		If r < 10000000 Then r = r * 10 + HyAt(s, i) - 48
+		i = i + 1
+		n = n + 1
+	Wend
+	If n = 0 Then Exit Function
+	' A1B のように続くものはセルではない
+	If HyIsAlpha(HyAt(s, i)) = 1 Or HyAt(s, i) = 36 Or HyAt(s, i) = 95 Then Exit Function
+	row = r - 1
+	col = c - 1
+	HyScanRef = i - at
+End Function
+
+Function HyInSheet(r As Long, c As Long) As Long
+	HyInSheet = 0
+	If r < 0 Or r >= HY_ROWS Then Exit Function
+	If c < 0 Or c >= HY_COLS Then Exit Function
+	HyInSheet = 1
+End Function
+
+' 英字か $ で始まるもの: セル、範囲、関数、TRUE / FALSE
+Function HyPName() As *HyNode
+	Dim n As Long, r As Long, c As Long, i As Long, nm As String
+	n = HyScanRef(hyPs, hyPi, r, c)
+	If n > 0 And HyAt(hyPs, hyPi + n) <> 40 Then
+		hyPi = hyPi + n
+		HyPName = HyPArea(r, c)
+		Exit Function
+	End If
+	i = hyPi
+	While HyIsAlpha(HyAt(hyPs, i)) = 1 Or HyIsDigit(HyAt(hyPs, i)) = 1
+		i = i + 1
+	Wend
+	If i = hyPi Then
+		HyPName = HyBadNode(HE_SYNTAX)	'$ だけ
+		Exit Function
+	End If
+	nm = HyUpper(Mid$(hyPs, hyPi + 1, i - hyPi))
+	hyPi = i
+	If HyPeek() = 40 Then
+		HyPName = HyPCall(nm)
+	ElseIf nm = "TRUE" Then
+		HyPName = HyMakeConst(HV_BOOL, 1, "")
+	ElseIf nm = "FALSE" Then
+		HyPName = HyMakeConst(HV_BOOL, 0, "")
+	Else
+		HyPName = HyMakeConst(HV_ERR, HE_NAME, "")
+	End If
+End Function
+
+' セルの名前の続き。: があれば範囲
+Function HyPArea(r As Long, c As Long) As *HyNode
+	Dim n As Long, r2 As Long, c2 As Long
+	Dim one As *HyRefNode, area As *HyRangeNode
+	If HyTake(58) = 1 Then
+		HyPeek()
+		n = HyScanRef(hyPs, hyPi, r2, c2)
+		If n = 0 Then
+			HyPArea = HyBadNode(HE_SYNTAX)
+			Exit Function
+		End If
+		hyPi = hyPi + n
+		If HyInSheet(r, c) = 0 Or HyInSheet(r2, c2) = 0 Then
+			HyPArea = HyMakeConst(HV_ERR, HE_REF, "")
+			Exit Function
+		End If
+		HyCountNode()
+		area = New HyRangeNode()
+		area->r1 = Min(r, r2)
+		area->r2 = Max(r, r2)
+		area->c1 = Min(c, c2)
+		area->c2 = Max(c, c2)
+		HyPArea = area
+		Exit Function
+	End If
+	If HyInSheet(r, c) = 0 Then
+		HyPArea = HyMakeConst(HV_ERR, HE_REF, "")
+		Exit Function
+	End If
+	HyCountNode()
+	one = New HyRefNode()
+	one->row = r
+	one->col = c
+	HyPArea = one
+End Function
+
+' 関数の呼び出し。次の字は (
+Function HyPCall(nm As String) As *HyNode
+	Dim k As *HyCallNode, a As *HyNode, go As Long
+	HyCountNode()
+	k = New HyCallNode()
+	k->fn = HyFindFn(nm)
+	k->nArg = 0
+	hyPi = hyPi + 1
+	go = 1
+	If HyTake(41) = 1 Then go = 0
+	While go = 1
+		a = HyPExpr()
+		If k->nArg < HY_ARG_MAX Then
+			k->args[k->nArg] = a
+			k->nArg = k->nArg + 1
+		Else
+			HyFree(a)
+			HyPFail(HE_SYNTAX)
+		End If
+		If HyTake(44) = 0 Then
+			go = 0
+			If HyTake(41) = 0 Then HyPFail(HE_SYNTAX)
+		End If
+		If hyPErr <> 0 Then go = 0
+	Wend
+	HyPCall = k
+	If hyPErr <> 0 Then Exit Function
+	If k->fn = 0 Then
+		HyFree(k)
+		HyPCall = HyMakeConst(HV_ERR, HE_NAME, "")
+	ElseIf k->nArg < hyFnMin[k->fn] Or k->nArg > hyFnMax[k->fn] Then
+		HyPFail(HE_SYNTAX)
+	End If
+End Function
+
+' s は = の後ろ。まちがいがあれば、そのエラーの節を 1 つ返す
+Function HyParse(s As String) As *HyNode
+	Dim a As *HyNode, code As Long
+	hyPs = s
+	hyPi = 0
+	hyPErr = 0
+	hyPDepth = 0
+	hyPNodes = 0
+	a = HyPExpr()
+	If HyPeek() <> 0 Then HyPFail(HE_SYNTAX)
+	If hyPErr <> 0 Then
+		code = hyPErr
+		HyFree(a)
+		a = HyMakeConst(HV_ERR, code, "")
+	End If
+	HyParse = a
+End Function

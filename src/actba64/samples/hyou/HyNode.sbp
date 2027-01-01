@@ -1,0 +1,266 @@
+' HyNode - 式の木
+'
+' 節はみな HyNode を継承し、Eval で値を出す。
+' メンバーの配列 kids[i] は、いったん変数に写してから -> を使う
+' （kids[i]->Eval(v) と直に書くと、v0.4.1 までの actba64 では落ちる）。
+
+Const OP_ADD = 1
+Const OP_SUB = 2
+Const OP_MUL = 3
+Const OP_DIV = 4
+Const OP_POW = 5
+Const OP_CAT = 6
+Const OP_EQ = 7
+Const OP_NE = 8
+Const OP_LT = 9
+Const OP_LE = 10
+Const OP_GT = 11
+Const OP_GE = 12
+Const OP_NEG = 13
+Const OP_PERCENT = 14
+
+Const HY_ARG_MAX = 16
+
+Class HyNode
+Public
+	Virtual Sub Eval(ByRef v As HyVal)
+		HvClear(v)
+	End Sub
+	' 読むセルを HyLink に知らせる
+	Virtual Sub Refs()
+	End Sub
+	' 集計する関数へ、値を 1 つずつ HyFeed で渡す
+	Virtual Sub Feed()
+		Dim v As HyVal
+		Eval(v)
+		HyFeed(v, 0)
+	End Sub
+	' セルか範囲なら 1
+	Virtual Function IsArea() As Long
+		IsArea = 0
+	End Function
+	' 子を消す。自分を消すのは HyFree
+	Virtual Sub FreeKids()
+	End Sub
+End Class
+
+Sub HyFree(n As *HyNode)
+	If n = 0 Then Exit Sub
+	n->FreeKids()
+	Delete n
+End Sub
+
+Class HyConstNode
+	Inherits HyNode
+Public
+	kind As Long
+	num As Double
+	text As String
+	Override Sub Eval(ByRef v As HyVal)
+		v.kind = kind
+		v.num = num
+		v.str = text
+	End Sub
+End Class
+
+Class HyRefNode
+	Inherits HyNode
+Public
+	row As Long
+	col As Long
+	Override Sub Eval(ByRef v As HyVal)
+		HyGetVal(row, col, v)
+	End Sub
+	Override Sub Refs()
+		HyLink(row, col)
+	End Sub
+	Override Sub Feed()
+		Dim v As HyVal
+		HyGetVal(row, col, v)
+		HyFeed(v, 1)
+	End Sub
+	Override Function IsArea() As Long
+		IsArea = 1
+	End Function
+End Class
+
+' A1:B9。集計する関数の引数にだけ書ける
+Class HyRangeNode
+	Inherits HyNode
+Public
+	r1 As Long
+	c1 As Long
+	r2 As Long
+	c2 As Long
+	Override Sub Eval(ByRef v As HyVal)
+		HvSetErr(v, HE_VALUE)
+	End Sub
+	Override Sub Refs()
+		Dim r As Long, c As Long
+		For r = r1 To r2
+			For c = c1 To c2
+				HyLink(r, c)
+			Next
+		Next
+	End Sub
+	Override Sub Feed()
+		Dim r As Long, c As Long, v As HyVal
+		For r = r1 To r2
+			For c = c1 To c2
+				HyGetVal(r, c, v)
+				HyFeed(v, 1)
+			Next
+		Next
+	End Sub
+	Override Function IsArea() As Long
+		IsArea = 1
+	End Function
+End Class
+
+Class HyUnaryNode
+	Inherits HyNode
+Public
+	op As Long
+	kid As *HyNode
+	Override Sub Eval(ByRef v As HyVal)
+		kid->Eval(v)
+		If HvToNum(v) = 0 Then Exit Sub
+		If op = OP_NEG Then
+			HvSetNum(v, 0 - v.num)
+		Else
+			HvSetNum(v, v.num / 100)
+		End If
+	End Sub
+	Override Sub Refs()
+		kid->Refs()
+	End Sub
+	Override Sub FreeKids()
+		HyFree(kid)
+	End Sub
+End Class
+
+Class HyBinNode
+	Inherits HyNode
+Public
+	op As Long
+	lhs As *HyNode
+	rhs As *HyNode
+	Override Sub Eval(ByRef v As HyVal)
+		Dim w As HyVal
+		lhs->Eval(v)
+		If v.kind = HV_ERR Then Exit Sub
+		rhs->Eval(w)
+		If w.kind = HV_ERR Then
+			HvCopy(v, w)
+			Exit Sub
+		End If
+		HyBinary(op, v, w)
+	End Sub
+	Override Sub Refs()
+		lhs->Refs()
+		rhs->Refs()
+	End Sub
+	Override Sub FreeKids()
+		HyFree(lhs)
+		HyFree(rhs)
+	End Sub
+End Class
+
+Class HyCallNode
+	Inherits HyNode
+Public
+	fn As Long
+	nArg As Long
+	args[15] As *HyNode	'HY_ARG_MAX 個
+	Override Sub Eval(ByRef v As HyVal)
+		HyCall(fn, nArg, VarPtr(args[0]) As *HyArg, v)
+	End Sub
+	Override Sub Refs()
+		Dim i As Long, k As *HyNode
+		For i = 0 To nArg - 1
+			k = args[i]
+			k->Refs()
+		Next
+	End Sub
+	Override Sub FreeKids()
+		Dim i As Long, k As *HyNode
+		For i = 0 To nArg - 1
+			k = args[i]
+			HyFree(k)
+		Next
+	End Sub
+End Class
+
+' args[] を関数へ渡すときの形（**HyNode の代わり）
+Type HyArg
+	n As *HyNode
+End Type
+
+Function HyPower(x As Double, y As Double, ByRef v As HyVal) As Long
+	HyPower = 0
+	If x = 0 And y < 0 Then
+		HvSetErr(v, HE_DIV0)
+		Exit Function
+	End If
+	If x < 0 And y <> HyFloor(y) Then
+		HvSetErr(v, HE_NUM)
+		Exit Function
+	End If
+	HvSetNum(v, pow(x, y))
+	HyPower = 1
+End Function
+
+' v = v op w
+Sub HyBinary(op As Long, ByRef v As HyVal, ByRef w As HyVal)
+	Dim c As Long
+	If op = OP_CAT Then
+		HvToStr(v)
+		HvToStr(w)
+		v.str = v.str + w.str
+		Exit Sub
+	End If
+	If op >= OP_EQ And op <= OP_GE Then
+		c = HvComp(v, w)
+		HvSetBool(v, HyCompOk(op, c))
+		Exit Sub
+	End If
+	If HvToNum(v) = 0 Then Exit Sub
+	If HvToNum(w) = 0 Then
+		HvCopy(v, w)
+		Exit Sub
+	End If
+	Select Case op
+		Case OP_ADD
+			HvSetNum(v, v.num + w.num)
+		Case OP_SUB
+			HvSetNum(v, v.num - w.num)
+		Case OP_MUL
+			HvSetNum(v, v.num * w.num)
+		Case OP_DIV
+			If w.num = 0 Then
+				HvSetErr(v, HE_DIV0)
+			Else
+				HvSetNum(v, v.num / w.num)
+			End If
+		Case OP_POW
+			HyPower(v.num, w.num, v)
+	End Select
+End Sub
+
+Function HyCompOk(op As Long, c As Long) As Long
+	HyCompOk = 0
+	Select Case op
+		Case OP_EQ
+			If c = 0 Then HyCompOk = 1
+		Case OP_NE
+			If c <> 0 Then HyCompOk = 1
+		Case OP_LT
+			If c < 0 Then HyCompOk = 1
+		Case OP_LE
+			If c <= 0 Then HyCompOk = 1
+		Case OP_GT
+			If c > 0 Then HyCompOk = 1
+		Case OP_GE
+			If c >= 0 Then HyCompOk = 1
+	End Select
+End Function

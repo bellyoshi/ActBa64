@@ -1,0 +1,318 @@
+' HySheet - 表の中身、再計算、元に戻す
+'
+' セルを書き換えたら HyRecalc を呼ぶ。再計算は「読まれる側から先に」の順で進める
+' （入る矢印が 0 本のセルから順に計算して、矢印を消していく）。
+' 再帰しないので、何千セルも続く参照でもスタックを使わない。
+' 最後まで矢印が残ったセルは、循環しているか、循環したセルを読んでいる → #CYCLE!
+
+Class HyCell
+Public
+	raw As String	'打ちこんだ文字
+	tree As *HyNode	'式でなければ 0
+	vKind As Long
+	vNum As Double
+	vStr As String
+	nWait As Long	'まだ計算していない、読む相手の数
+	firstEdge As Long
+	nextReady As Long
+	index As Long
+End Class
+
+Type HySlot
+	p As *HyCell
+End Type
+
+' 矢印「読まれるセル → 読むセル」
+Type HyEdge
+	target As Long
+	nextEdge As Long
+End Type
+
+Dim hySlots As *HySlot
+Dim hyEdges As *HyEdge
+Dim hyEdgeN As Long
+Dim hyEdgeCap As Long
+Dim hyLinkTo As Long	'HyLink を呼んでいる式のセル
+Dim hyCellN As Long	'空でないセルの数
+Dim hyCalcN As Long	'直前の HyRecalc で計算した式の数
+Dim hyCycleN As Long	'直前の HyRecalc で #CYCLE! にした数
+
+Sub HyInit()
+	HyInitFuncs()
+	hySlots = calloc(SizeOf(HySlot) * HY_ROWS * HY_COLS)
+	hyEdgeCap = 1024
+	hyEdges = malloc(SizeOf(HyEdge) * hyEdgeCap)
+	hyEdgeN = 0
+	hyCellN = 0
+	hyUndo = 0
+	hyRedo = 0
+	hyGroup = 0
+End Sub
+
+Sub HyDropCell(at As Long)
+	Dim p As *HyCell
+	p = hySlots[at].p
+	If p = 0 Then Exit Sub
+	HyFree(p->tree)
+	Delete p
+	hySlots[at].p = 0
+	hyCellN = hyCellN - 1
+End Sub
+
+Sub HyClearSheet()
+	Dim i As Long
+	For i = 0 To HY_ROWS * HY_COLS - 1
+		HyDropCell(i)
+	Next
+	HyDropEdits(hyUndo)
+	HyDropEdits(hyRedo)
+	hyUndo = 0
+	hyRedo = 0
+End Sub
+
+Function HyGetRaw(r As Long, c As Long) As String
+	Dim p As *HyCell
+	HyGetRaw = ""
+	If HyInSheet(r, c) = 0 Then Exit Function
+	p = hySlots[r * HY_COLS + c].p
+	If p <> 0 Then HyGetRaw = p->raw
+End Function
+
+Sub HyGetVal(r As Long, c As Long, ByRef v As HyVal)
+	Dim p As *HyCell
+	HvClear(v)
+	If HyInSheet(r, c) = 0 Then Exit Sub
+	p = hySlots[r * HY_COLS + c].p
+	If p = 0 Then Exit Sub
+	v.kind = p->vKind
+	v.num = p->vNum
+	v.str = p->vStr
+End Sub
+
+Function HyGetShow(r As Long, c As Long) As String
+	Dim v As HyVal
+	HyGetVal(r, c, v)
+	HyGetShow = HvShow(v)
+End Function
+
+Sub HyKeepVal(p As *HyCell, ByRef v As HyVal)
+	p->vKind = v.kind
+	p->vNum = v.num
+	p->vStr = v.str
+End Sub
+
+' 式でない文字を値に。' で始まれば、残りをそのまま文字列にする
+Sub HyPlainVal(s As String, ByRef v As HyVal)
+	Dim d As Double
+	If HyAt(s, 0) = 39 Then
+		HvSetStr(v, Mid$(s, 2, Len(s) - 1))
+	ElseIf HyToNum(s, d) = 1 Then
+		HvSetNum(v, d)
+	ElseIf HyCompText(HyTrim(s), "TRUE") = 0 Then
+		HvSetBool(v, 1)
+	ElseIf HyCompText(HyTrim(s), "FALSE") = 0 Then
+		HvSetBool(v, 0)
+	Else
+		HvSetStr(v, s)
+	End If
+End Sub
+
+' 書くだけ（元に戻す記録も再計算もしない）
+Sub HyPut(r As Long, c As Long, s As String)
+	Dim at As Long, p As *HyCell, v As HyVal
+	If HyInSheet(r, c) = 0 Then Exit Sub
+	at = r * HY_COLS + c
+	HyDropCell(at)
+	If Len(s) = 0 Then Exit Sub
+	p = New HyCell()
+	p->raw = s
+	p->tree = 0
+	p->index = at
+	HvClear(v)
+	If HyAt(s, 0) = 61 And Len(s) > 1 Then
+		p->tree = HyParse(Mid$(s, 2, Len(s) - 1))
+	Else
+		HyPlainVal(s, v)
+	End If
+	HyKeepVal(p, v)
+	hySlots[at].p = p
+	hyCellN = hyCellN + 1
+End Sub
+
+' 今の式のセル hyLinkTo が (r, c) を読む。式の木の Refs から呼ばれる
+Sub HyLink(r As Long, c As Long)
+	Dim p As *HyCell, q As *HyCell
+	p = hySlots[r * HY_COLS + c].p
+	If p = 0 Then Exit Sub
+	If p->tree = 0 Then Exit Sub	'式でなければ待たなくてよい
+	If hyEdgeN = hyEdgeCap Then
+		hyEdgeCap = hyEdgeCap * 2
+		hyEdges = realloc(hyEdges, SizeOf(HyEdge) * hyEdgeCap)
+	End If
+	hyEdges[hyEdgeN].target = hyLinkTo
+	hyEdges[hyEdgeN].nextEdge = p->firstEdge
+	p->firstEdge = hyEdgeN
+	hyEdgeN = hyEdgeN + 1
+	q = hySlots[hyLinkTo].p
+	q->nWait = q->nWait + 1
+End Sub
+
+' 表の全部の矢印を作り直す
+Sub HyBuildEdges()
+	Dim i As Long, p As *HyCell, t As *HyNode
+	hyEdgeN = 0
+	For i = 0 To HY_ROWS * HY_COLS - 1
+		p = hySlots[i].p
+		If p <> 0 Then
+			p->nWait = 0
+			p->firstEdge = -1
+			p->nextReady = -1
+		End If
+	Next
+	For i = 0 To HY_ROWS * HY_COLS - 1
+		p = hySlots[i].p
+		If p <> 0 Then
+			t = p->tree
+			hyLinkTo = i
+			If t <> 0 Then t->Refs()
+		End If
+	Next
+End Sub
+
+Sub HyRecalc()
+	Dim i As Long, e As Long, head As Long
+	Dim p As *HyCell, q As *HyCell, t As *HyNode, v As HyVal
+	HyBuildEdges()
+	hyCalcN = 0
+	hyCycleN = 0
+	head = -1
+	For i = HY_ROWS * HY_COLS - 1 To 0 Step -1
+		p = hySlots[i].p
+		If p <> 0 Then
+			If p->tree <> 0 And p->nWait = 0 Then
+				p->nextReady = head
+				head = i
+			End If
+		End If
+	Next
+	While head >= 0
+		p = hySlots[head].p
+		head = p->nextReady
+		t = p->tree
+		t->Eval(v)
+		If v.kind = HV_EMPTY Then HvSetNum(v, 0)	'=A1 で A1 が空なら 0
+		HyKeepVal(p, v)
+		hyCalcN = hyCalcN + 1
+		e = p->firstEdge
+		While e >= 0
+			q = hySlots[hyEdges[e].target].p
+			q->nWait = q->nWait - 1
+			If q->nWait = 0 Then
+				q->nextReady = head
+				head = q->index
+			End If
+			e = hyEdges[e].nextEdge
+		Wend
+	Wend
+	HvSetErr(v, HE_CYCLE)
+	For i = 0 To HY_ROWS * HY_COLS - 1
+		p = hySlots[i].p
+		If p <> 0 Then
+			If p->nWait > 0 Then
+				HyKeepVal(p, v)
+				hyCycleN = hyCycleN + 1
+			End If
+		End If
+	Next
+End Sub
+
+' 元に戻す / やり直す
+
+Class HyChange
+Public
+	row As Long
+	col As Long
+	group As Long	'同じ番号のものはまとめて戻す
+	before As String
+	after As String
+	older As *HyChange
+End Class
+
+Dim hyUndo As *HyChange	'新しいものが先頭
+Dim hyRedo As *HyChange
+Dim hyGroup As Long
+
+Sub HyDropEdits(top As *HyChange)
+	Dim p As *HyChange, q As *HyChange
+	p = top
+	While p <> 0
+		q = p->older
+		Delete p
+		p = q
+	Wend
+End Sub
+
+' ここから先の HyEdit を、1 回の操作としてまとめる
+Sub HyBeginEdit()
+	hyGroup = hyGroup + 1
+End Sub
+
+' 人の書き換え。元に戻せる。終わったら HyRecalc を呼ぶ
+Sub HyEdit(r As Long, c As Long, s As String)
+	Dim p As *HyChange
+	If HyInSheet(r, c) = 0 Then Exit Sub
+	p = New HyChange()
+	p->row = r
+	p->col = c
+	p->group = hyGroup
+	p->before = HyGetRaw(r, c)
+	p->after = s
+	p->older = hyUndo
+	hyUndo = p
+	HyDropEdits(hyRedo)
+	hyRedo = 0
+	HyPut(r, c, s)
+End Sub
+
+' 1 回の操作を戻して再計算する。戻すものが無ければ 0
+Function HyUndoStep() As Long
+	Dim p As *HyChange, g As Long, go As Long
+	HyUndoStep = 0
+	If hyUndo = 0 Then Exit Function
+	g = hyUndo->group
+	go = 1
+	While go = 1
+		p = hyUndo
+		hyUndo = p->older
+		HyPut(p->row, p->col, p->before)
+		p->older = hyRedo
+		hyRedo = p
+		go = 0
+		If hyUndo <> 0 Then
+			If hyUndo->group = g Then go = 1
+		End If
+	Wend
+	HyRecalc()
+	HyUndoStep = 1
+End Function
+
+Function HyRedoStep() As Long
+	Dim p As *HyChange, g As Long, go As Long
+	HyRedoStep = 0
+	If hyRedo = 0 Then Exit Function
+	g = hyRedo->group
+	go = 1
+	While go = 1
+		p = hyRedo
+		hyRedo = p->older
+		HyPut(p->row, p->col, p->after)
+		p->older = hyUndo
+		hyUndo = p
+		go = 0
+		If hyRedo <> 0 Then
+			If hyRedo->group = g Then go = 1
+		End If
+	Wend
+	HyRecalc()
+	HyRedoStep = 1
+End Function

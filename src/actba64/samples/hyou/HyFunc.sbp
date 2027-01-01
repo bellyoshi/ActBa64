@@ -1,0 +1,342 @@
+' HyFunc - 表計算の関数
+
+Const FN_SUM = 1
+Const FN_AVERAGE = 2
+Const FN_MIN = 3
+Const FN_MAX = 4
+Const FN_COUNT = 5
+Const FN_COUNTA = 6
+Const FN_AND = 7
+Const FN_OR = 8
+Const FN_LAST_AGG = 8	'ここまでが集計（範囲を受け取る）
+Const FN_IF = 9
+Const FN_IFERROR = 10
+Const FN_NOT = 11
+Const FN_ABS = 12
+Const FN_INT = 13
+Const FN_ROUND = 14
+Const FN_SQRT = 15
+Const FN_MOD = 16
+Const FN_LEN = 17
+Const FN_LEFT = 18
+Const FN_RIGHT = 19
+Const FN_MID = 20
+Const FN_UPPER = 21
+Const FN_PI = 22
+Const FN_LAST = 22
+
+Dim hyFnName[22] As String
+Dim hyFnMin[22] As Long	'引数の数の下と上
+Dim hyFnMax[22] As Long
+
+' 集計の途中の値
+Type HyAgg
+	fn As Long
+	n As Long
+	sum As Double
+	lo As Double
+	hi As Double
+	errCode As Long
+End Type
+Dim hyAgg As HyAgg
+
+Sub HyDefFn(id As Long, nm As String, lo As Long, hi As Long)
+	hyFnName[id] = nm
+	hyFnMin[id] = lo
+	hyFnMax[id] = hi
+End Sub
+
+Sub HyInitFuncs()
+	HyDefFn(FN_SUM, "SUM", 1, HY_ARG_MAX)
+	HyDefFn(FN_AVERAGE, "AVERAGE", 1, HY_ARG_MAX)
+	HyDefFn(FN_MIN, "MIN", 1, HY_ARG_MAX)
+	HyDefFn(FN_MAX, "MAX", 1, HY_ARG_MAX)
+	HyDefFn(FN_COUNT, "COUNT", 1, HY_ARG_MAX)
+	HyDefFn(FN_COUNTA, "COUNTA", 1, HY_ARG_MAX)
+	HyDefFn(FN_AND, "AND", 1, HY_ARG_MAX)
+	HyDefFn(FN_OR, "OR", 1, HY_ARG_MAX)
+	HyDefFn(FN_IF, "IF", 2, 3)
+	HyDefFn(FN_IFERROR, "IFERROR", 2, 2)
+	HyDefFn(FN_NOT, "NOT", 1, 1)
+	HyDefFn(FN_ABS, "ABS", 1, 1)
+	HyDefFn(FN_INT, "INT", 1, 1)
+	HyDefFn(FN_ROUND, "ROUND", 2, 2)
+	HyDefFn(FN_SQRT, "SQRT", 1, 1)
+	HyDefFn(FN_MOD, "MOD", 2, 2)
+	HyDefFn(FN_LEN, "LEN", 1, 1)
+	HyDefFn(FN_LEFT, "LEFT", 1, 2)
+	HyDefFn(FN_RIGHT, "RIGHT", 1, 2)
+	HyDefFn(FN_MID, "MID", 3, 3)
+	HyDefFn(FN_UPPER, "UPPER", 1, 1)
+	HyDefFn(FN_PI, "PI", 0, 0)
+End Sub
+
+' 名前（大文字）→ 番号。無ければ 0
+Function HyFindFn(nm As String) As Long
+	Dim i As Long
+	HyFindFn = 0
+	For i = 1 To FN_LAST
+		If hyFnName[i] = nm Then
+			HyFindFn = i
+			Exit Function
+		End If
+	Next
+End Function
+
+' 集計へ値を 1 つ。fromCell: セルから来た値は、文字列と真偽を数えない
+Sub HyFeed(ByRef v As HyVal, fromCell As Long)
+	If hyAgg.fn = FN_COUNTA Then
+		If v.kind <> HV_EMPTY Then hyAgg.n = hyAgg.n + 1
+		Exit Sub
+	End If
+	If hyAgg.fn = FN_COUNT Then
+		HyFeedCount(v, fromCell)
+		Exit Sub
+	End If
+	If hyAgg.errCode <> 0 Then Exit Sub
+	If v.kind = HV_ERR Then
+		hyAgg.errCode = v.num
+		Exit Sub
+	End If
+	If hyAgg.fn = FN_AND Or hyAgg.fn = FN_OR Then
+		If fromCell = 1 Then
+			If v.kind = HV_STR Or v.kind = HV_EMPTY Then Exit Sub
+		End If
+		HvToBool(v)
+	Else
+		If fromCell = 1 And v.kind <> HV_NUM Then Exit Sub
+		HvToNum(v)
+	End If
+	If v.kind = HV_ERR Then
+		hyAgg.errCode = v.num
+		Exit Sub
+	End If
+	If hyAgg.n = 0 Or v.num < hyAgg.lo Then hyAgg.lo = v.num
+	If hyAgg.n = 0 Or v.num > hyAgg.hi Then hyAgg.hi = v.num
+	hyAgg.n = hyAgg.n + 1
+	hyAgg.sum = hyAgg.sum + v.num
+End Sub
+
+Sub HyFeedCount(ByRef v As HyVal, fromCell As Long)
+	If fromCell = 1 Then
+		If v.kind = HV_NUM Then hyAgg.n = hyAgg.n + 1
+		Exit Sub
+	End If
+	If HvToNum(v) = 1 Then hyAgg.n = hyAgg.n + 1
+End Sub
+
+Sub HyAggSave(ByRef d As HyAgg, ByRef s As HyAgg)
+	d.fn = s.fn
+	d.n = s.n
+	d.sum = s.sum
+	d.lo = s.lo
+	d.hi = s.hi
+	d.errCode = s.errCode
+End Sub
+
+' SUM(1, SUM(A1:A3)) のように入れ子になるので、外側の途中の値をしまっておく
+Sub HyCallAgg(fn As Long, nArg As Long, args As *HyArg, ByRef v As HyVal)
+	Dim i As Long, k As *HyNode
+	Dim outer As HyAgg, got As HyAgg
+	HyAggSave(outer, hyAgg)
+	hyAgg.fn = fn
+	hyAgg.n = 0
+	hyAgg.sum = 0
+	hyAgg.lo = 0
+	hyAgg.hi = 0
+	hyAgg.errCode = 0
+	For i = 0 To nArg - 1
+		k = args[i].n
+		k->Feed()
+	Next
+	HyAggSave(got, hyAgg)
+	HyAggSave(hyAgg, outer)
+	If got.errCode <> 0 Then
+		HvSetErr(v, got.errCode)
+		Exit Sub
+	End If
+	Select Case fn
+		Case FN_SUM
+			HvSetNum(v, got.sum)
+		Case FN_AVERAGE
+			If got.n = 0 Then
+				HvSetErr(v, HE_DIV0)
+			Else
+				HvSetNum(v, got.sum / got.n)
+			End If
+		Case FN_MIN
+			HvSetNum(v, got.lo)
+		Case FN_MAX
+			HvSetNum(v, got.hi)
+		Case FN_AND, FN_OR
+			If got.n = 0 Then
+				HvSetErr(v, HE_VALUE)
+			ElseIf fn = FN_AND Then
+				HvSetBool(v, got.lo <> 0)
+			Else
+				HvSetBool(v, got.hi <> 0)
+			End If
+		Case Else
+			HvSetNum(v, got.n)
+	End Select
+End Sub
+
+' 使う側の枝だけを計算する
+Sub HyCallIf(nArg As Long, args As *HyArg, ByRef v As HyVal)
+	Dim k As *HyNode
+	k = args[0].n
+	k->Eval(v)
+	If HvToBool(v) = 0 Then Exit Sub
+	If v.num <> 0 Then
+		k = args[1].n
+	ElseIf nArg = 3 Then
+		k = args[2].n
+	Else
+		Exit Sub	'FALSE のまま
+	End If
+	k->Eval(v)
+End Sub
+
+Sub HyCallIfError(args As *HyArg, ByRef v As HyVal)
+	Dim k As *HyNode
+	k = args[0].n
+	k->Eval(v)
+	If v.kind <> HV_ERR Then Exit Sub
+	k = args[1].n
+	k->Eval(v)
+End Sub
+
+' i 番目の引数を数で。エラーなら v に入れて 0
+Function HyArgNum(args As *HyArg, i As Long, ByRef d As Double, ByRef v As HyVal) As Long
+	Dim k As *HyNode
+	k = args[i].n
+	k->Eval(v)
+	HyArgNum = HvToNum(v)
+	d = v.num
+End Function
+
+' 四捨五入（0 から遠いほうへ）。1.005 を 2 桁にすると 1.01 になるよう、有効 15 桁にそろえてから丸める
+Function HyRound(x As Double, k As Long) As Double
+	Dim p As Double, m As Double, t As Double
+	HyRound = x
+	If k > 15 Then Exit Function
+	If k < -300 Then
+		HyRound = 0
+		Exit Function
+	End If
+	p = HyPow10(Abs(k))
+	If k >= 0 Then
+		m = Abs(x) * p
+	Else
+		m = Abs(x) / p
+	End If
+	If m >= 1E+15 Then Exit Function
+	If HyToNum(StrD$(m), t) = 1 Then m = t
+	m = HyFloor(m + 0.5)
+	If k >= 0 Then
+		m = m / p
+	Else
+		m = m * p
+	End If
+	If x < 0 Then m = 0 - m
+	HyRound = m
+End Function
+
+Sub HyCallNum(fn As Long, args As *HyArg, ByRef v As HyVal)
+	Dim x As Double, y As Double, k As Long
+	If HyArgNum(args, 0, x, v) = 0 Then Exit Sub
+	If fn = FN_ROUND Or fn = FN_MOD Then
+		If HyArgNum(args, 1, y, v) = 0 Then Exit Sub
+	End If
+	Select Case fn
+		Case FN_ABS
+			HvSetNum(v, Abs(x))
+		Case FN_INT
+			HvSetNum(v, HyFloor(x))
+		Case FN_SQRT
+			If x < 0 Then
+				HvSetErr(v, HE_NUM)
+			Else
+				HvSetNum(v, Sqr(x))
+			End If
+		Case FN_MOD
+			If y = 0 Then
+				HvSetErr(v, HE_DIV0)
+			Else
+				HvSetNum(v, x - y * HyFloor(x / y))	'符号は割る数に合わせる
+			End If
+		Case FN_ROUND
+			k = HyClampLong(y)
+			HvSetNum(v, HyRound(x, k))
+	End Select
+End Sub
+
+' Long に入らない数を、端の値に
+Function HyClampLong(d As Double) As Long
+	If d > 1000000000 Then d = 1000000000
+	If d < -1000000000 Then d = -1000000000
+	HyClampLong = Fix(d)
+End Function
+
+' 文字列の関数。長さは文字数で数える（UTF-8 のバイト数ではない）
+Sub HyCallText(fn As Long, nArg As Long, args As *HyArg, ByRef v As HyVal)
+	Dim s As String, k As *HyNode, d As Double, a As Long, b As Long
+	k = args[0].n
+	k->Eval(v)
+	If HvToStr(v) = 0 Then Exit Sub
+	s = v.str
+	a = 1
+	b = 0
+	If nArg >= 2 Then
+		If HyArgNum(args, 1, d, v) = 0 Then Exit Sub
+		a = HyClampLong(d)
+	End If
+	If nArg >= 3 Then
+		If HyArgNum(args, 2, d, v) = 0 Then Exit Sub
+		b = HyClampLong(d)
+	End If
+	If a < 0 Or b < 0 Or (fn = FN_MID And a < 1) Then
+		HvSetErr(v, HE_VALUE)
+		Exit Sub
+	End If
+	Select Case fn
+		Case FN_LEN
+			HvSetNum(v, KLen(s))
+		Case FN_UPPER
+			HvSetStr(v, HyUpper(s))
+		Case FN_LEFT
+			HvSetStr(v, KLeft$(s, Min(a, KLen(s))))
+		Case FN_RIGHT
+			HvSetStr(v, KRight$(s, Min(a, KLen(s))))
+		Case FN_MID
+			If a > KLen(s) Then
+				HvSetStr(v, "")
+			Else
+				HvSetStr(v, KMid$(s, a, Min(b, KLen(s) - a + 1)))
+			End If
+	End Select
+End Sub
+
+Sub HyCall(fn As Long, nArg As Long, args As *HyArg, ByRef v As HyVal)
+	Dim k As *HyNode
+	If fn <= FN_LAST_AGG Then
+		HyCallAgg(fn, nArg, args, v)
+		Exit Sub
+	End If
+	Select Case fn
+		Case FN_IF
+			HyCallIf(nArg, args, v)
+		Case FN_IFERROR
+			HyCallIfError(args, v)
+		Case FN_NOT
+			k = args[0].n
+			k->Eval(v)
+			If HvToBool(v) = 1 Then HvSetBool(v, v.num = 0)
+		Case FN_PI
+			HvSetNum(v, MathPi())
+		Case FN_LEN, FN_LEFT, FN_RIGHT, FN_MID, FN_UPPER
+			HyCallText(fn, nArg, args, v)
+		Case Else
+			HyCallNum(fn, args, v)
+	End Select
+End Sub
