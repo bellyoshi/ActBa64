@@ -2,7 +2,6 @@
 
 完全互換ではない。言語の共通核は [language.md](./language.md)、ビルドは [build.md](./build.md)。AB 4.20 と同じ挙動として残る既知の問題は [known.md](./known.md)。
 
-**ActiveBasic 4.20 仕様の参照:** ローカル `docs/ActiveBasic4.20.md`（gitignore。BasicHelp 抽出。型・文法・Win32/DirectX API・`dx_*.sbp` 等）。  
 実装が本書より進んでいるときは [language.md](./language.md) を優先する。
 
 ---

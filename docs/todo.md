@@ -2,7 +2,7 @@
 
 実装状況の正本は [language.md](./language.md)。ActiveBasic との差分の詳細は [different.md](./different.md)。AB 4.20 と同じ挙動の既知の問題は [known.md](./known.md)。
 
-**AB 4.20 ヘルプ（テキスト）:** ローカル参照 `docs/ActiveBasic4.20.md`（gitignore）。本書は BasicHelp.html の抽出であり、以下はその記載と ActBa64 実装の差分メモ。
+以下は AB 4.20 のヘルプ（BasicHelp）の記載と ActBa64 実装の差分メモ。
 
 **意図的に対応しない（todo 対象外）**
 
