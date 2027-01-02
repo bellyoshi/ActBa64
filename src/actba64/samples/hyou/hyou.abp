@@ -9,7 +9,10 @@
 '   右クリック           行や列の挿入・削除など（選んだ数だけ）
 '   Ctrl++ / Ctrl+-      行を入れる・消す。列の名前で選んでいれば、列を
 '
-' ファイルは CSV（UTF-8）。式は = のまま書く。「値を書出し」は計算した値を書く
+'   Ctrl+B 太字   Ctrl+Shift+1 桁区切り   Ctrl+Shift+5 %
+'
+' ファイルは .hyou（書式と列の幅も残る。HyFile.sbp）か CSV（UTF-8）。どちらも式は = のまま書く。
+' 「値を書出し」は計算した値を CSV に書く
 ' 計算は hyou.sbp、選択と編集は HyUi.sbp、確かめは hyoutest.abp
 '
 ' Build:
@@ -44,6 +47,7 @@ Dim g_path As String
 Dim g_drag As Long
 Dim g_dragR As Long, g_dragC As Long
 Dim g_dragX As Long
+Dim g_dragW As Long	'ドラッグを始めたときの列の幅
 Dim g_high As Long	'WM_CHAR の上位サロゲート
 
 Sub Redraw()
@@ -97,11 +101,14 @@ End Sub
 ' === ファイル ===
 
 Function SaveTo(path As String, showVal As Long) As Long
-	SaveTo = HyWriteFile(path, HyToCsv(showVal))
+	Dim s As String
+	If showVal = 0 And OsIsCsv(path) = 0 Then s = HyToHyou() Else s = HyToCsv(showVal)
+	SaveTo = HyWriteFile(path, s)
 	If SaveTo = 0 Then
 		MessageBox(g_hwnd, StrPtr("書けませんでした: " + path), StrPtr("表計算"), MB_ICONEXCLAMATION)
 	Else
 		dwNote = OsBaseName(path) + " に書きました"
+		If showVal = 0 And OsIsCsv(path) = 1 And HyAnyLook() = 1 Then dwNote = dwNote + "（CSV なので、書式と列の幅は残りません）"
 	End If
 End Function
 
@@ -111,7 +118,7 @@ Function CmdSave(ask As Long) As Long
 	CmdSave = 0
 	p = g_path
 	If ask <> 0 Or Len(p) = 0 Then
-		If OsAskPath(g_hwnd, 1, p) = 0 Then Exit Function
+		If OsAskPath(g_hwnd, 1, 0, p) = 0 Then Exit Function
 	End If
 	If SaveTo(p, 0) = 0 Then Exit Function
 	g_path = p
@@ -144,24 +151,24 @@ Sub LoadFrom(path As String)
 		MessageBox(g_hwnd, StrPtr("読めませんでした: " + path), StrPtr("表計算"), MB_ICONEXCLAMATION)
 		Exit Sub
 	End If
-	HyFromCsv(s)
 	UiInit()
+	If HyIsHyou(s) = 1 Then HyFromHyou(s) Else HyFromCsv(s)
 	g_path = path
 	dwNote = Str$(hyCellN) + " 個のセルを読みました"
-	If hyCsvLost > 0 Then dwNote = dwNote + "（表に入らない " + Str$(hyCsvLost) + " 個は捨てました）"
+	If hyCsvLost > 0 Then dwNote = dwNote + "（読めない所が " + Str$(hyCsvLost) + " 個ありました）"
 End Sub
 
 Sub CmdOpen()
 	Dim p As String
 	If MayDrop() = 0 Then Exit Sub
 	p = ""
-	If OsAskPath(g_hwnd, 0, p) <> 0 Then LoadFrom(p)
+	If OsAskPath(g_hwnd, 0, 0, p) <> 0 Then LoadFrom(p)
 End Sub
 
 Sub CmdExport()
 	Dim p As String
 	p = ""
-	If OsAskPath(g_hwnd, 1, p) <> 0 Then SaveTo(p, 1)
+	If OsAskPath(g_hwnd, 1, 1, p) <> 0 Then SaveTo(p, 1)
 End Sub
 
 ' 行か列を入れる（dir = 1）か消す（-1）
@@ -173,9 +180,75 @@ Sub CmdInsDel(axis As Long, dir As Long)
 	End If
 End Sub
 
+' 列 c の中身が全部見える幅（選んだ行だけなら r1〜r2）
+Function FitWidth(c As Long, r1 As Long, r2 As Long, numOnly As Long) As Long
+	Dim r As Long, v As HyVal
+	FitWidth = UI_COL_MIN
+	For r = r1 To r2
+		HyGetVal(r, c, v)
+		If v.kind = HV_NUM Or (numOnly = 0 And v.kind <> HV_EMPTY) Then
+			SelectObject(dwDC, dwFont)
+			If (HyGetFmt(r, c) And HF_BOLD) <> 0 Then SelectObject(dwDC, dwBold)
+			FitWidth = Max(FitWidth, DwTextW(HyFmtShow(v, HyGetFmt(r, c))) + DW_PAD * 2 + 2)
+		End If
+	Next
+	FitWidth = Min(FitWidth, 800)
+	SelectObject(dwDC, dwFont)
+End Function
+
+' 書式を付けた数が #### になるなら、列を広げる。書式と一緒に元に戻る
+Sub WidenForFmt()
+	Dim c As Long, r As Long, r2 As Long, c2 As Long, w As Long
+	UiUsedEnd(r2, c2)
+	For c = UiC1() To c2
+		w = hyColW[c]
+		For r = UiR1() To r2
+			If (HyGetFmt(r, c) And HF_NUM) <> HNF_AUTO Then w = Max(w, FitWidth(c, r, r, 1))
+		Next
+		HyEditWidth(c, w)
+	Next
+End Sub
+
+' 書式の帯のボタン
+Sub CmdFmt(id As Long)
+	Select Case id
+		Case FB_AUTO
+			UiSetFmt(HF_NUM Or HF_DEC, 0)
+		Case FB_COMMA
+			UiSetNum(HNF_COMMA)
+		Case FB_YEN
+			UiSetNum(HNF_YEN)
+		Case FB_PCT
+			UiSetNum(HNF_PCT)
+		Case FB_DECUP
+			UiAddDec(1)
+		Case FB_DECDOWN
+			UiAddDec(-1)
+		Case FB_BOLD
+			UiToggleFmt(HF_BOLD, HF_BOLD)
+		Case FB_LEFT
+			UiToggleFmt(HF_ALIGN, FA_LEFT)
+		Case FB_MID
+			UiToggleFmt(HF_ALIGN, FA_MID)
+		Case FB_RIGHT
+			UiToggleFmt(HF_ALIGN, FA_RIGHT)
+		Case Else
+			If id >= FB_INK Then
+				UiSetFmt(HF_INK, (id - FB_INK) << 16)
+			Else
+				UiSetFmt(HF_BACK, (id - FB_BACK) << 12)
+			End If
+	End Select
+	If id <= FB_BOLD Then WidenForFmt()
+End Sub
+
 Sub Command(id As Long)
 	Dim r As Long
 	UiCommit()
+	If id >= FB_AUTO Then
+		CmdFmt(id)
+		Exit Sub
+	End If
 	Select Case id
 		Case 1
 			CmdNew()
@@ -262,6 +335,12 @@ Sub OnCtrlKey(vk As Long)
 				UiGo(0, 0)
 				UiExtend(HY_ROWS - 1, HY_COLS - 1)
 			End If
+		Case &H42	'B
+			Command(FB_BOLD)
+		Case &H31	'1
+			If KeyDown(VK_SHIFT) = 1 Then Command(FB_COMMA)
+		Case &H35	'5
+			If KeyDown(VK_SHIFT) = 1 Then Command(FB_PCT)
 		Case VK_OEM_PLUS, VK_ADD
 			Command(CMD_INSROW + 2 * UiWholeCols())
 		Case VK_OEM_MINUS, VK_SUBTRACT
@@ -388,7 +467,7 @@ End Sub
 
 Sub OnDown(x As Long, y As Long)
 	Dim r As Long, c As Long
-	If y < DW_BAR_H Then
+	If y < DW_FX_Y Then
 		dwBtnDown = DwBtnAt(x, y)
 		If dwBtnDown > 0 Then SetCapture(g_hwnd)
 		Exit Sub
@@ -401,6 +480,7 @@ Sub OnDown(x As Long, y As Long)
 	c = DwColEdge(x, y)
 	If c >= 0 Then
 		StartDrag(DRAG_COL, 0, c, x - hyColW[c])
+		g_dragW = hyColW[c]
 		Exit Sub
 	End If
 	r = DwRowAt(y)
@@ -456,6 +536,7 @@ Sub OnUp(x As Long, y As Long)
 	Dim b As Long
 	b = dwBtnDown
 	dwBtnDown = 0
+	If g_drag = DRAG_COL Then UiSetWidth(g_dragC, g_dragW, hyColW[g_dragC])
 	g_drag = DRAG_NONE
 	ReleaseCapture()
 	If b > 0 And b = DwBtnAt(x, y) Then Command(b)
@@ -463,15 +544,10 @@ End Sub
 
 ' 列の境い目のダブルクリックは幅を中身に合わせ、セルは直し始める
 Sub OnDouble(x As Long, y As Long)
-	Dim r As Long, c As Long, w As Long
+	Dim c As Long
 	c = DwColEdge(x, y)
 	If c >= 0 Then
-		w = UI_COL_MIN
-		SelectObject(dwDC, dwFont)
-		For r = 0 To HY_ROWS - 1
-			w = Max(w, DwTextW(HyGetShow(r, c)) + DW_PAD * 2 + 2)
-		Next
-		hyColW[c] = Min(w, 800)
+		UiSetWidth(c, hyColW[c], FitWidth(c, 0, HY_ROWS - 1, 0))
 		Exit Sub
 	End If
 	If y < DW_TOP + DW_HEAD_H Or x < DW_SIDE_W Or y >= dwH - DW_STAT_H Then

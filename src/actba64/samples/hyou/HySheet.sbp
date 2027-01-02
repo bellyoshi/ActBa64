@@ -39,6 +39,7 @@ Dim hyEdgeCap As Long
 Dim hyLinkTo As Long	'HyLink を呼んでいる式のセル
 Const HY_COL_W = 88	'列の幅の初めの値
 Dim hyColW[63] As Long	'列の幅（計算には使わない。列の挿入・削除と一緒に動かし、元に戻すためにここに持つ）
+Dim hyFmt As *DWord	'セルの書式（HyFmt）。中身の無いセルにも付けられる
 Dim hyCellN As Long	'空でないセルの数
 Dim hyCalcN As Long	'直前の HyRecalc で計算した式の数
 Dim hyCycleN As Long	'直前の HyRecalc で #CYCLE! にした数
@@ -46,6 +47,7 @@ Dim hyCycleN As Long	'直前の HyRecalc で #CYCLE! にした数
 Sub HyInit()
 	HyInitFuncs()
 	hySlots = calloc(SizeOf(HySlot) * HY_ROWS * HY_COLS)
+	hyFmt = calloc(SizeOf(DWord) * HY_ROWS * HY_COLS)
 	hyEdgeCap = 1024
 	hyEdges = malloc(SizeOf(HyEdge) * hyEdgeCap)
 	hyEdgeN = 0
@@ -77,11 +79,21 @@ Sub HyClearSheet()
 	Dim i As Long
 	For i = 0 To HY_ROWS * HY_COLS - 1
 		HyDropCell(i)
+		hyFmt[i] = 0
 	Next
 	HyDropEdits(hyUndo)
 	HyDropEdits(hyRedo)
 	hyUndo = 0
 	hyRedo = 0
+End Sub
+
+Function HyGetFmt(r As Long, c As Long) As DWord
+	HyGetFmt = 0
+	If HyInSheet(r, c) = 1 Then HyGetFmt = hyFmt[r * HY_COLS + c]
+End Function
+
+Sub HyPutFmt(r As Long, c As Long, f As DWord)
+	If HyInSheet(r, c) = 1 Then hyFmt[r * HY_COLS + c] = f
 End Sub
 
 Function HyGetRaw(r As Long, c As Long) As String
@@ -244,15 +256,22 @@ End Sub
 
 ' 元に戻す / やり直す
 
+Const HC_CELL = 0	'セルに打ちこんだ文字
+Const HC_WIDTH = 1	'列の幅
+Const HC_FMT = 2	'書式
+
 Class HyChange
 Public
-	row As Long	'-1 なら、列 col の幅
+	kind As Long	'HC_
+	row As Long
 	col As Long
 	group As Long	'同じ番号のものはまとめて戻す
 	markR As Long	'操作した場所（HyBeginEdit の (r, c)）
 	markC As Long
-	before As *Byte	'HyKeep
+	before As *Byte	'HyKeep（HC_CELL のとき）
 	after As *Byte
+	beforeN As Long	'HC_CELL でないとき
+	afterN As Long
 	older As *HyChange
 	Sub ~HyChange()
 		free(before)
@@ -286,23 +305,37 @@ End Sub
 ' 人の書き換え。元に戻せる。終わったら HyRecalc を呼ぶ
 Sub HyEdit(r As Long, c As Long, s As String)
 	If HyInSheet(r, c) = 0 Then Exit Sub
-	If HyGetRaw(r, c) <> s Then HyNote(r, c, HyGetRaw(r, c), s)
+	If HyGetRaw(r, c) <> s Then HyNote(HC_CELL, r, c, HyGetRaw(r, c), s, 0, 0)
 End Sub
 
 ' 列の幅を変える。元に戻せる
 Sub HyEditWidth(c As Long, w As Long)
-	If hyColW[c] <> w Then HyNote(-1, c, Str$(hyColW[c]), Str$(w))
+	If hyColW[c] <> w Then HyNote(HC_WIDTH, 0, c, "", "", hyColW[c], w)
+End Sub
+
+' 書式を変える。元に戻せる
+Sub HyEditFmt(r As Long, c As Long, f As DWord)
+	If HyInSheet(r, c) = 0 Then Exit Sub
+	If HyGetFmt(r, c) <> f Then HyNote(HC_FMT, r, c, "", "", HyGetFmt(r, c) As Long, f As Long)
 End Sub
 
 ' 記録のとおりに書く
-Sub HyApply(r As Long, c As Long, s As String)
-	If r < 0 Then hyColW[c] = Val(s) Else HyPut(r, c, s)
+Sub HyApply(kind As Long, r As Long, c As Long, s As String, n As Long)
+	Select Case kind
+		Case HC_CELL
+			HyPut(r, c, s)
+		Case HC_WIDTH
+			hyColW[c] = n
+		Case HC_FMT
+			HyPutFmt(r, c, n As DWord)
+	End Select
 End Sub
 
 ' 変わる前と後を記録して、書く
-Sub HyNote(r As Long, c As Long, before As String, after As String)
+Sub HyNote(kind As Long, r As Long, c As Long, before As String, after As String, beforeN As Long, afterN As Long)
 	Dim p As *HyChange
 	p = New HyChange()
+	p->kind = kind
 	p->row = r
 	p->col = c
 	p->group = hyGroup
@@ -310,11 +343,13 @@ Sub HyNote(r As Long, c As Long, before As String, after As String)
 	p->markC = hyMarkC
 	p->before = HyKeep(before)
 	p->after = HyKeep(after)
+	p->beforeN = beforeN
+	p->afterN = afterN
 	p->older = hyUndo
 	hyUndo = p
 	HyDropEdits(hyRedo)
 	hyRedo = 0
-	HyApply(r, c, after)
+	HyApply(kind, r, c, after, afterN)
 End Sub
 
 ' 1 回の操作を戻して再計算する。戻すものが無ければ 0
@@ -327,7 +362,7 @@ Function HyUndoStep() As Long
 	While go = 1
 		p = hyUndo
 		hyUndo = p->older
-		HyApply(p->row, p->col, HyKept(p->before))
+		HyApply(p->kind, p->row, p->col, HyKept(p->before), p->beforeN)
 		hyBackR = p->markR
 		hyBackC = p->markC
 		p->older = hyRedo
@@ -350,7 +385,7 @@ Function HyRedoStep() As Long
 	While go = 1
 		p = hyRedo
 		hyRedo = p->older
-		HyApply(p->row, p->col, HyKept(p->after))
+		HyApply(p->kind, p->row, p->col, HyKept(p->after), p->afterN)
 		hyBackR = p->markR
 		hyBackC = p->markC
 		p->older = hyUndo
