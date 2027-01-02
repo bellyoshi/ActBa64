@@ -59,6 +59,8 @@ Dim DomPrev[DOM_MAX_NODES] As Long
 Dim DomNext[DOM_MAX_NODES] As Long
 Dim DomAttrFirst[DOM_MAX_NODES] As Long
 Dim DomAttrNum[DOM_MAX_NODES] As Long
+Dim DomScrollY[DOM_MAX_NODES] As Long      ' 中だけ動く箱（overflow: auto）の、動いた px
+Dim DomGen As Long                         ' 木や属性を書きかえるたびに増える（並べ直しが要るか調べる）
 
 Dim DomAttrCount As Long
 Dim DomAttrNameAt[DOM_MAX_ATTRS] As String
@@ -75,9 +77,21 @@ Dim g_domHead As Long
 Dim g_domBody As Long
 
 ' ノードを作る（まだツリーにはつながない）
+Dim g_domFree As Long                      ' 使い回せる文字のノード（DomNext でつなぐ）。なければ 0
+Dim DomHeld[DOM_MAX_NODES] As Long         ' JavaScript の値になったことがあれば 1（使い回さない）
+
 Function DomNewNode(kind As Long) As Long
     Dim n As Long
     DomNewNode = 0
+    If kind = DOM_TEXT And g_domFree > 0 Then
+        ' 前に捨てた文字のノードを使い回す
+        n = g_domFree
+        g_domFree = DomNext[n]
+        DomText[n] = ""
+        DomNext[n] = 0
+        DomNewNode = n
+        Exit Function
+    End If
     If DomCount >= DOM_MAX_NODES Then
         DomError = "ノードが多すぎます（" + Str$(DOM_MAX_NODES) + " 個まで）"
         Exit Function
@@ -94,6 +108,8 @@ Function DomNewNode(kind As Long) As Long
     DomNext[n] = 0
     DomAttrFirst[n] = 0
     DomAttrNum[n] = 0
+    DomScrollY[n] = 0
+    DomHeld[n] = 0
     DomNewNode = n
 End Function
 
@@ -113,11 +129,37 @@ Sub DomAppendChild(parent As Long, child As Long)
     DomLastChild[parent] = child
 End Sub
 
+' 小文字にする。大文字がなければ s をそのまま返す（Lower$ は毎回新しい文字列を作る。
+' スタイルを決めるたびに何千回も呼ぶので、ごみを出さないように）
+Function DomLower(s As String) As String
+    Dim p As *Byte, i As Long
+    p = StrPtr(s)
+    For i = 0 To Len(s) - 1
+        If p[i] >= &H41 And p[i] <= &H5A Then
+            DomLower = Lower$(s)
+            Exit Function
+        End If
+    Next i
+    DomLower = s
+End Function
+
+' s の i 番目（1 から）の 1 バイト。Mid$(s, i, 1) と同じだが、作っておいた文字列を返す
+Dim g_domCh[255] As String
+Function DomCh(s As String, i As Long) As String
+    Dim p As *Byte, c As Long
+    DomCh = ""
+    If i < 1 Or i > Len(s) Then Exit Function
+    p = StrPtr(s)
+    c = p[i - 1]
+    If Len(g_domCh[c]) = 0 Then g_domCh[c] = Chr$(c)
+    DomCh = g_domCh[c]
+End Function
+
 Function DomGetAttr(n As Long, name As String) As String
     Dim i As Long, key As String
     DomGetAttr = ""
     If n = 0 Then Exit Function
-    key = Lower$(name)
+    key = DomLower(name)
     For i = DomAttrFirst[n] To DomAttrFirst[n] + DomAttrNum[n] - 1
         If DomAttrNameAt[i] = key Then
             DomGetAttr = DomAttrValueAt[i]
@@ -430,6 +472,7 @@ Function DomParse(html As String) As Long
     Dim kind As Long, again As Long
 
     DomCount = 0
+    g_domFree = 0
     DomAttrCount = 0
     DomError = ""
     g_domTop = 0
@@ -573,7 +616,7 @@ Function DomHasAttr(n As Long, name As String) As Long
     Dim i As Long, key As String
     DomHasAttr = 0
     If n = 0 Then Exit Function
-    key = Lower$(name)
+    key = DomLower(name)
     For i = DomAttrFirst[n] To DomAttrFirst[n] + DomAttrNum[n] - 1
         If DomAttrNameAt[i] = key Then
             DomHasAttr = 1
@@ -624,7 +667,7 @@ Function DomCreateElement(tag As String) As Long
     n = DomNewNode(DOM_ELEMENT)
     DomCreateElement = n
     If n = 0 Then Exit Function
-    DomTag[n] = Lower$(tag)
+    DomTag[n] = DomLower(tag)
     DomAttrFirst[n] = DomAttrCount + 1
     DomAttrNum[n] = 0
 End Function
@@ -642,6 +685,7 @@ Sub DomDetach(c As Long)
     Dim p As Long
     p = DomParent[c]
     If p = 0 Then Exit Sub
+    DomGen = DomGen + 1
     If DomPrev[c] <> 0 Then
         DomNext[DomPrev[c]] = DomNext[c]
     Else
@@ -662,17 +706,48 @@ Sub DomAppend(parent As Long, c As Long)
     If parent = 0 Or c = 0 Then Exit Sub
     If DomIsInside(parent, c) Then Exit Sub      ' 自分の子孫にはつけられない
     DomDetach(c)
+    DomGen = DomGen + 1
     DomAppendChild(parent, c)
 End Sub
 
+' c を parent の子の before の前に入れる（before が 0 なら最後）
+Sub DomInsertBefore(parent As Long, c As Long, before As Long)
+    If c = before Then Exit Sub
+    If parent = 0 Or c = 0 Then Exit Sub
+    If before = 0 Then
+        DomAppend(parent, c)
+        Exit Sub
+    End If
+    If DomParent[before] <> parent Or DomIsInside(parent, c) <> 0 Then Exit Sub
+    DomDetach(c)
+    DomGen = DomGen + 1
+    DomParent[c] = parent
+    DomNext[c] = before
+    DomPrev[c] = DomPrev[before]
+    If DomPrev[c] <> 0 Then
+        DomNext[DomPrev[c]] = c
+    Else
+        DomFirstChild[parent] = c
+    End If
+    DomPrev[before] = c
+End Sub
+
 Sub DomRemoveChildren(n As Long)
+    Dim c As Long
     While DomFirstChild[n] <> 0
-        DomDetach(DomFirstChild[n])
+        c = DomFirstChild[n]
+        DomDetach(c)
+        If DomKind[c] = DOM_TEXT And DomHeld[c] = 0 Then
+            ' だれも持っていない文字（textContent や append("文字") が作ったもの）
+            DomNext[c] = g_domFree
+            g_domFree = c
+        End If
     Wend
 End Sub
 
 ' 中身を文字だけにする（textContent = s）
 Sub DomSetTextContent(n As Long, s As String)
+    DomGen = DomGen + 1
     DomRemoveChildren(n)
     If Len(s) > 0 Then DomAppendChild(n, DomCreateText(s))
 End Sub
@@ -680,7 +755,8 @@ End Sub
 ' 属性を入れる（あれば書きかえ、なければ足す）
 Sub DomSetAttr(n As Long, name As String, value As String)
     Dim i As Long, key As String, first As Long, num As Long
-    key = Lower$(name)
+    key = DomLower(name)
+    DomGen = DomGen + 1
     For i = DomAttrFirst[n] To DomAttrFirst[n] + DomAttrNum[n] - 1
         If DomAttrNameAt[i] = key Then
             DomAttrValueAt[i] = value
@@ -755,7 +831,8 @@ End Sub
 ' 属性を消す
 Sub DomRemoveAttr(n As Long, name As String)
     Dim i As Long, j As Long, key As String
-    key = Lower$(name)
+    key = DomLower(name)
+    DomGen = DomGen + 1
     For i = DomAttrFirst[n] To DomAttrFirst[n] + DomAttrNum[n] - 1
         If DomAttrNameAt[i] = key Then
             For j = i To DomAttrFirst[n] + DomAttrNum[n] - 2

@@ -3,6 +3,9 @@
 '   actba64.exe samples\browser\jsrun.abp -o samples\browser\jsrun.exe
 ' Run:
 '   jsrun.exe [-t] a.js [b.js ...]     順に実行する（大域変数は引きつぐ）。-t なら時間も出す
+'     タイマー・Promise・Worker が残っていれば、なくなるまで待つ（close() を呼べば待たずに終わる）
+'     -nojit は機械語にしない、-novm はバイトコードにもしない（遅い。結果がちがえば、速い小道の誤り）
+'   jsrun.exe -page URL [a.js ...]     先に URL のページを開く（画面は出さない）。a.js からページを操作できる
 
 #include "Url.sbp"
 #include "Http.sbp"
@@ -58,16 +61,56 @@ Function ReadText(name As String, ByRef ok As Long) As String
     ReadText = s
 End Function
 
+' 溜まった console の出力を出す
+Sub ShowOut()
+    If Len(JsConsole) > 0 Then Print JsConsole;
+    JsConsole = ""
+End Sub
+
+' ページを開く
+Sub OpenPage(url As String)
+    Dim hash As Long
+    hash = InStr(1, url, "#")
+    JsPageHash = ""
+    If hash > 0 Then
+        JsPageHash = Mid$(url, hash)
+        url = Left$(url, hash - 1)
+    End If
+    If UrlParse(url) = 0 Then
+        Print "URL が読めません: " + url
+        ExitProcess(1)
+    End If
+    If HttpGet(UrlHost, UrlPort, UrlPathAndSearch()) = 0 Then
+        Print "ページを取れません: " + HttpError
+        ExitProcess(1)
+    End If
+    DomParse(HttpBody)
+    FormScan(1)
+    JsRunPage(1, url)
+    ShowOut()
+End Sub
+
 Sub Main()
     Dim i As Long, ok As Long, t As Long, showTime As Long, code As String
+    If JsWorkerMain() Then ExitProcess(0)
     SplitArgs()
-    DomParse("")
-    FormScan(1)
-    JsReset()
     g_jsMaxSteps = -1
-    For i = 1 To g_argN - 1
+    i = 1
+    If g_argN > 2 And g_args[1] = "-page" Then
+        OpenPage(g_args[2])
+        i = 3
+    Else
+        DomParse("")
+        FormScan(1)
+        JsReset()
+    End If
+    For i = i To g_argN - 1
         If g_args[i] = "-t" Then
             showTime = 1
+        ElseIf g_args[i] = "-nojit" Then
+            g_jitOff = 1
+        ElseIf g_args[i] = "-novm" Then
+            g_vmOff = 1
         Else
             code = ReadText(g_args[i], ok)
             If ok = 0 Then
@@ -77,13 +120,21 @@ Sub Main()
             t = GetTickCount()
             JsConsole = ""
             ok = JsRunScript(code)
-            Print JsConsole;
+            ShowOut()
             If showTime Then
                 Print "[" + g_args[i] + "] " + Str$(GetTickCount() - t) + " ms / wasm の機械語 " + Str$(g_wasmCodeLen) + " バイト " + Str$(g_wasmMs) + " ms / 取りこんだ関数 " + Str$(g_wasmImpCalls) + " 回"
             End If
             If ok = 0 Then ExitProcess(1)
         End If
     Next i
+    ' 残っているタイマーと Worker を待つ
+    While JsWebIdle() = 0 And g_jwClosing = 0
+        ok = JsTickTimers()
+        If JsWorkerPump() Then ok = 1
+        ShowOut()
+        If ok = 0 Then Sleep(2)
+    Wend
+    JsWorkerEndAll()
 End Sub
 
 Main()

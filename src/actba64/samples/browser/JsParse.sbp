@@ -79,6 +79,7 @@ Const JN_REGEX = 41      ' Text=パターン Text2=フラグ
 Const JN_BIGINT = 42     ' Text=数字
 Const JN_NEW = 43        ' A=作るもの B=最初の引数
 Const JN_THIS = 44
+Const JSF_NAMED = 64     ' JsNFlag: 名前を書いた function の式
 Const JN_METHOD = 45     ' Text=名前 A=関数（JN_FUNCEXPR） Num=1 なら static
 
 ' トークンとノードの表は、長いスクリプト（数百万トークン）も読めるよう、malloc で取って足りなくなったら倍にする。
@@ -313,6 +314,9 @@ Function JsUtf8Char(cp As Long) As String
     End If
 End Function
 
+' 10 進の文字（1.5e-7 など）を、いちばん近い数にする（Val は e を読まず、桁が多いと少しずれる）
+Declare Function JsAtof CDecl Lib "msvcrt.dll" Alias "atof" (s As *Byte) As Double
+
 Function JsHexValue(c As Long) As Long
     JsHexValue = -1
     If c >= &H30 And c <= &H39 Then JsHexValue = c - &H30
@@ -476,7 +480,7 @@ End Function
 Sub JsLex(src As String)
     Dim p As *Byte, n As Long, i As Long, j As Long, c As Long, q As Long, nl As Long, lineNo As Long
     Dim s As String, k As Long, three As String, two As String, four As String
-    Dim mant As Double, expSign As Long, inClass As Long, flags As String
+    Dim mant As Double, numText As String, inClass As Long, flags As String
     Dim tplDepth[64] As Long, tplTop As Long, braceDepth As Long
     JsTokCount = 0
     p = StrPtr(src)
@@ -584,22 +588,20 @@ Sub JsLex(src As String)
                     JsAddTokId(JT_BIGINT, JsInternB(VarPtr(p[i]), j - i), 0, nl, lineNo)
                     j = j + 1
                 Else
-                    If k = 0 Or j - i > 15 Then mant = Val(Mid$(src, i + 1, j - i))
-                    ' 指数 1e3（Val は e を読まないので、自分で掛ける）
+                    If j - i > 15 Then k = 0
+                    ' 指数 1e3
                     If j < n And (p[j] = &H65 Or p[j] = &H45) Then
                         j = j + 1
-                        expSign = 1
-                        If j < n And (p[j] = &H2B Or p[j] = &H2D) Then
-                            If p[j] = &H2D Then expSign = -1
-                            j = j + 1
-                        End If
                         k = 0
+                        If j < n And (p[j] = &H2B Or p[j] = &H2D) Then j = j + 1
                         While j < n
                             If JsIsDigit(p[j]) = 0 Then Exit While
-                            k = k * 10 + (p[j] - &H30)
                             j = j + 1
                         Wend
-                        mant = mant * (10.0 ^ (expSign * k))
+                    End If
+                    If k = 0 Then
+                        numText = Mid$(src, i + 1, j - i)
+                        mant = JsAtof(StrPtr(numText))
                     End If
                     JsAddTokId(JT_NUM, JsInternB(VarPtr(p[i]), j - i), mant, nl, lineNo)
                 End If
@@ -933,6 +935,18 @@ Function JsParseClass() As Long
     JsParseClass = n
 End Function
 
+' for (k in o) は for (k of Object.keys(o)) にする（プロトタイプの名前は出さない）
+Function JsKeysCall(obj As Long) As Long
+    Dim n As Long
+    n = JsNew(JN_NAME)
+    JsNText[n] = JsInternS("Object")
+    JsKeysCall = JsNew(JN_CALL)
+    JsNA[JsKeysCall] = JsNew(JN_MEMBER)
+    JsNText[JsNA[JsKeysCall]] = JsInternS("keys")
+    JsNA[JsNA[JsKeysCall]] = n
+    JsNB[JsKeysCall] = obj
+End Function
+
 ' switch の { case ...: 文... } （{ は読んだあと）。最初の JN_CASE を返す
 Function JsParseCases(depth As Long) As Long
     Dim first As Long, last As Long, cs As Long, sf As Long, sl As Long
@@ -1089,12 +1103,14 @@ Function JsParseStatement(depth As Long) As Long
             JsExpect("(")
             ' for (const x of y) / for (x of y)
             If (JsIsName("var") Or JsIsName("let") Or JsIsName("const")) And JsTokKind[g_jsPos + 1] = JT_NAME And JsTokKind[g_jsPos + 2] = JT_NAME Then
-                If JsStrTab[JsTokText[g_jsPos + 2]] = "of" Then
+                If JsStrTab[JsTokText[g_jsPos + 2]] = "of" Or JsStrTab[JsTokText[g_jsPos + 2]] = "in" Then
+                    lexical = -(JsStrTab[JsTokText[g_jsPos + 2]] = "in")
                     n = JsNew(JN_FOROF)
                     JsNNum[n] = 1
                     JsNText[n] = JsTokText[g_jsPos + 1]
                     g_jsPos = g_jsPos + 3
                     JsNA[n] = JsParseAssign(0)
+                    If lexical Then JsNA[n] = JsKeysCall(JsNA[n])
                     JsExpect(")")
                     JsNB[n] = JsParseStatement(depth + 1)
                     JsParseStatement = n
@@ -1102,11 +1118,13 @@ Function JsParseStatement(depth As Long) As Long
                 End If
             End If
             If JsTokKind[g_jsPos] = JT_NAME And JsTokKind[g_jsPos + 1] = JT_NAME Then
-                If JsStrTab[JsTokText[g_jsPos + 1]] = "of" Then
+                If JsStrTab[JsTokText[g_jsPos + 1]] = "of" Or JsStrTab[JsTokText[g_jsPos + 1]] = "in" Then
+                    lexical = -(JsStrTab[JsTokText[g_jsPos + 1]] = "in")
                     n = JsNew(JN_FOROF)
                     JsNText[n] = JsTokText[g_jsPos]
                     g_jsPos = g_jsPos + 2
                     JsNA[n] = JsParseAssign(0)
+                    If lexical Then JsNA[n] = JsKeysCall(JsNA[n])
                     JsExpect(")")
                     JsNB[n] = JsParseStatement(depth + 1)
                     JsParseStatement = n
@@ -1562,6 +1580,7 @@ Function JsParsePrimary() As Long
             n = JsNew(JN_FUNCEXPR)
             If JsTokKind[g_jsPos] = JT_NAME Then
                 JsNText[n] = JsTokText[g_jsPos]
+                JsNFlag[n] = JSF_NAMED
                 g_jsPos = g_jsPos + 1
             End If
             JsNA[n] = JsParseParams()

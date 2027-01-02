@@ -9,7 +9,8 @@
 '   \n \r \t \f \v \0 \xHH \uXXXX、\. のような記号のエスケープ、^ $、( ) (?: )、|、
 '   * + ? {n} {n,} {n,m} と、そのあとの ?（できるだけ短く）。フラグ i（大文字小文字を区別しない）・
 '   g・m（^ $ を行ごとに）・s（. が改行にも一致）。
-'   まだないもの: 後方参照（\1）、先読み・後読み、名前付きグループ、置きかえの $1。
+'   ( ) の中身は、JsRxSearch のあとで JsRxCapS[i] .. JsRxCapE[i]（i = 1..JsRxCapCount。なければ -1）。
+'   まだないもの: 後方参照（\1）、先読み・後読み、名前付きグループ。
 '   文字は文字の番号（UTF-8 の 1 文字が 1 つ）で数える。
 
 Const RX_CHAR = 1
@@ -26,6 +27,7 @@ Const RX_MAX_NODES = 20000
 Const RX_MAX_RANGES = 20000
 Const RX_MAX_CONT = 20000
 Const RX_INF = -1
+Const RX_MAX_CAPS = 99
 
 Dim g_rxCount As Long
 Dim RxKind[RX_MAX_NODES] As Long
@@ -37,6 +39,7 @@ Dim RxMax[RX_MAX_NODES] As Long
 Dim RxLazy[RX_MAX_NODES] As Long
 Dim RxCode[RX_MAX_NODES] As Long
 Dim RxNeg[RX_MAX_NODES] As Long
+Dim RxCap[RX_MAX_NODES] As Long       ' RX_GROUP が何番目の ( ) か（(?: ) なら 0）。根では ( ) の数
 Dim g_rxRangeCount As Long
 Dim RxLo[RX_MAX_RANGES] As Long
 Dim RxHi[RX_MAX_RANGES] As Long
@@ -60,8 +63,21 @@ Dim g_rxContC[RX_MAX_CONT] As Long
 Dim g_rxContTop As Long
 Dim g_rxSteps As Long
 Dim g_jsRxEnd As Long
+Dim g_rxCapNo As Long                 ' パターンを読みながら数える
+Dim JsRxCapCount As Long
+Dim JsRxCapS[RX_MAX_CAPS] As Long
+Dim JsRxCapE[RX_MAX_CAPS] As Long
+
+' 作った根の覚え書き（パターンの文字 → 根）。ループの中の /.../ を、回るたびに作り直さない
+Const RX_CACHE = 1024
+Dim g_rxCachePat[RX_CACHE] As String
+Dim g_rxCacheRoot[RX_CACHE] As Long        ' 0 なら空き
 
 Sub JsRxReset()
+    Dim i As Long
+    For i = 0 To RX_CACHE - 1
+        g_rxCacheRoot[i] = 0
+    Next i
     g_rxCount = 0
     g_rxRangeCount = 0
 End Sub
@@ -110,6 +126,7 @@ Function JsRxNewNode(kind As Long) As Long
     RxLazy[g_rxCount] = 0
     RxCode[g_rxCount] = 0
     RxNeg[g_rxCount] = 0
+    RxCap[g_rxCount] = 0
     JsRxNewNode = g_rxCount
 End Function
 
@@ -246,13 +263,19 @@ End Function
 
 ' 1 つの部品（とあとの数のしるし）を読む
 Function JsRxParseItem(depth As Long) As Long
-    Dim c As Long, n As Long, which As Long, save As Long, a As Long, b As Long
+    Dim c As Long, n As Long, which As Long, save As Long, a As Long, b As Long, cap As Long
     c = JsRxPeek()
     g_rxPatPos = g_rxPatPos + 1
     Select Case c
     Case &H28
         ' ( ... ) / (?: ... )
-        If JsRxPeek() = &H3F Then
+        cap = 0
+        If JsRxPeek() <> &H3F Then
+            If g_rxCapNo < RX_MAX_CAPS Then
+                g_rxCapNo = g_rxCapNo + 1
+                cap = g_rxCapNo
+            End If
+        Else
             If g_rxPatPos + 1 < g_rxPatLen Then
                 If g_rxPat[g_rxPatPos + 1] = &H3A Then
                     g_rxPatPos = g_rxPatPos + 2
@@ -262,6 +285,7 @@ Function JsRxParseItem(depth As Long) As Long
             End If
         End If
         n = JsRxParseGroup(depth + 1)
+        RxCap[n] = cap
         If JsRxPeek() <> &H29 Then
             JsRxError = "( が閉じていません"
         Else
@@ -372,15 +396,31 @@ Function JsRxParseGroup(depth As Long) As Long
 End Function
 
 Function JsRxCompile(pattern As String, flags As String) As Long
-    Dim root As Long
+    Dim root As Long, h As Long, i As Long, p As *Byte
     JsRxError = ""
+    p = StrPtr(pattern)
+    For i = 0 To Len(pattern) - 1
+        h = (h * 31 + p[i]) And (RX_CACHE - 1)
+    Next i
+    If g_rxCacheRoot[h] <> 0 Then
+        If g_rxCachePat[h] = pattern Then
+            JsRxCompile = g_rxCacheRoot[h]
+            Exit Function
+        End If
+    End If
     g_rxPat = JsRxCodes(pattern, g_rxPatLen)
     g_rxPatPos = 0
+    g_rxCapNo = 0
     root = JsRxParseGroup(0)
+    RxCap[root] = g_rxCapNo
     If g_rxPatPos < g_rxPatLen And Len(JsRxError) = 0 Then JsRxError = ") が多すぎます"
     free(g_rxPat)
     g_rxPat = 0
     If Len(JsRxError) > 0 Then root = 0
+    If root <> 0 Then
+        g_rxCachePat[h] = pattern
+        g_rxCacheRoot[h] = root
+    End If
     JsRxCompile = root
 End Function
 
@@ -463,6 +503,17 @@ Function JsRxMatch(item As Long, t As Long) As Long
         ' グループを 1 回まわった（ca=グループ cb=回数 cc=まわりはじめた位置）
         If t = cc And cb > RxMin[ca] Then
             r = -1          ' 空の 1 回で止まらなくなるのを防ぐ
+        ElseIf RxCap[ca] > 0 And g_rxContTop > 0 Then
+            ' ( ) の中身を覚えて続ける。うまくいかなければ元に戻す（根の続きはいちばん下に積むので、ここには来ない）
+            a = JsRxCapS[RxCap[ca]]
+            b = JsRxCapE[RxCap[ca]]
+            JsRxCapS[RxCap[ca]] = cc
+            JsRxCapE[RxCap[ca]] = t
+            r = JsRxGroup(ca, t, cb)
+            If r < 0 Then
+                JsRxCapS[RxCap[ca]] = a
+                JsRxCapE[RxCap[ca]] = b
+            End If
         Else
             r = JsRxGroup(ca, t, cb)
         End If
@@ -569,8 +620,9 @@ End Function
 
 ' s の中で、文字の番号 from から一致を探す
 Function JsRxSearch(root As Long, flags As String, s As String, from As Long) As Long
-    Dim i As Long, r As Long
+    Dim i As Long, r As Long, k As Long
     JsRxSearch = -1
+    JsRxCapCount = RxCap[root]
     g_rxIgnoreCase = -(InStr(1, flags, "i") > 0)
     g_rxMultiline = -(InStr(1, flags, "m") > 0)
     g_rxDotAll = -(InStr(1, flags, "s") > 0)
@@ -578,6 +630,10 @@ Function JsRxSearch(root As Long, flags As String, s As String, from As Long) As
     g_rxSteps = 0
     For i = from To g_rxTextLen
         g_rxContTop = 0
+        For k = 1 To JsRxCapCount
+            JsRxCapS[k] = -1
+            JsRxCapE[k] = -1
+        Next k
         r = JsRxGroup(root, i, 0)
         If r >= 0 Then
             g_jsRxEnd = r
