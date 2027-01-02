@@ -731,6 +731,111 @@ Sub TestHyou()
 	Check("csv clears fmt", Hex$(HyGetFmt(0, 0)), "0")
 End Sub
 
+Sub Xl(f As String, want As String)
+	Dim b As *HyBuf, got As String
+	b = New HyBuf()
+	got = "(text)"
+	If HyXlFormula(b, f) = 1 Then got = b->Text()
+	Check("xlsx " + Left$(f, 30), got, want)
+	Delete b
+End Sub
+
+Function XmlOf(s As String) As String
+	Dim b As *HyBuf, r As Long
+	b = New HyBuf()
+	r = HyAddXml(b, s, 1)
+	XmlOf = b->Text()
+	Delete b
+End Function
+
+' ZIP の中の、nm の中身（圧縮なし）
+Function ZipPart(z As *HyBuf, nm As String) As String
+	Dim at As Long, size As Long, n As Long, s As String, p As *Byte
+	ZipPart = "(none)"
+	at = 0
+	While GetDWord(z->p + at) = &H04034B50
+		size = GetDWord(z->p + at + 18)
+		n = GetWord(z->p + at + 26)
+		s = MakeStr(z->p + at + 30)
+		If Left$(s, n) = nm Then
+			p = calloc(size + 1)
+			memcpy(p, z->p + at + 30 + n, size)
+			ZipPart = MakeStr(p)
+			If HyCrc(p, size) <> GetDWord(z->p + at + 14) Then ZipPart = "(bad crc)"
+			free(p)
+			Exit Function
+		End If
+		at = at + 30 + n + size
+	Wend
+End Function
+
+Sub Has(nm As String, s As String, part As String)
+	Dim got As String
+	got = "no"
+	If InStr(1, s, part) > 0 Then got = "yes"
+	Check(nm, got, "yes")
+End Sub
+
+Sub TestXlsx()
+	Dim s As String, z As *HyBuf
+	s = "123456789"
+	Check("crc", Hex$(HyCrc(StrPtr(s), 9)), "CBF43926")
+	Xl("sum( a1 : $b$02 ) * .5 + 1.", "SUM(A1:$B$2)*0.5+1")
+	Xl(ex"if(a1>=1e3,\qa \q\q b\q,true)", ex"IF(A1>=1E3,\qa \q\q b\q,TRUE)")
+	Xl("A1+#REF!", "A1+#REF!")
+	Xl("-A10%^2", "-A10%^2")
+	Xl("1+", "(text)")
+	Xl("VLOOKUP(1)", "(text)")
+	Xl("ABC", "(text)")
+	Xl("A1001", "(text)")
+	Xl("1E999", "(text)")
+	Xl(ex"\q" + String$(255, "a") + ex"\q", ex"\q" + String$(255, "a") + ex"\q")
+	Xl(ex"\q" + String$(256, "a") + ex"\q", "(text)")
+	Xl(String$(61, "(") + "1" + String$(61, ")"), "(text)")
+	Check("xml", XmlOf(ex"<a&\qb\q>\r\n\t_x0041_ _x" + Chr$(1) + "あ😀"), "&lt;a&amp;&quot;b&quot;&gt;_x000D_&#10;&#9;_x005F_x0041_ _x_x0001_あ😀")
+	Check("xml bad", XmlOf(Chr$(&H82) + "a" + Chr$(&HE3) + Chr$(&H81)), "?a??")
+	HyClearSheet()
+	HyClearWidths()
+	UiInit()
+	HyPut(0, 0, "1.5")
+	HyPut(0, 1, "=A1*2")
+	HyPut(1, 0, "'007")
+	HyPut(1, 1, "TRUE")
+	HyPut(1, 2, "=1/0")
+	HyPut(1, 3, "=A2&1")
+	HyPut(2, 0, "=D3")
+	HyPut(2, 3, "=A3")
+	HyPut(3, 0, "=NOSUCH(1)")
+	HyRecalc()
+	hyColW[1] = 120
+	HyPutFmt(0, 1, HyNumFmt(HNF_YEN, 1) Or HF_BOLD Or FA_MID Or (4 << 12) Or (1 << 16))
+	HyPutFmt(4, 0, 3 << 12)
+	z = HyToXlsx()
+	s = ZipPart(z, "xl/worksheets/sheet1.xml")
+	Has("x col", s, ex"<col min=\q2\q max=\q2\q width=\q15\q customWidth=\q1\q/>")
+	Has("x row1", s, ex"<row r=\q1\q><c r=\qA1\q><v>1.5</v></c><c r=\qB1\q s=\q1\q><f>A1*2</f><v>3</v></c></row>")
+	Has("x text", s, ex"<c r=\qA2\q t=\qinlineStr\q><is><t xml:space=\qpreserve\q>007</t></is></c><c r=\qB2\q t=\qb\q><v>1</v></c>")
+	Has("x err", s, ex"<c r=\qC2\q t=\qe\q><f>1/0</f><v>#DIV/0!</v></c><c r=\qD2\q t=\qstr\q><f>A2&amp;1</f><v>0071</v></c>")
+	Has("x cycle", s, ex"<c r=\qA3\q><f>D3</f></c>")
+	Has("x odd", s, ">=NOSUCH(1)</t>")
+	Has("x blank", s, ex"<c r=\qA5\q s=\q2\q/>")
+	Check("x count", Str$(hyXlsxText) + Str$(hyXlsxCut), "10")
+	s = ZipPart(z, "xl/styles.xml")
+	Has("x style", s, ex"<xf numFmtId=\q241\q fontId=\q3\q fillId=\q5\q")
+	Has("x yen", s, ex"numFmtId=\q241\q formatCode=\q&quot;¥&quot;#,##0.0\q")
+	Has("x types", ZipPart(z, "[Content_Types].xml"), "/xl/worksheets/sheet1.xml")
+	Delete z
+	HyPut(0, 0, String$(33000, "x"))
+	z = HyToXlsx()
+	Check("x cut", Str$(hyXlsxCut), "1")
+	Delete z
+	HyClearSheet()
+	HyClearWidths()
+	z = HyToXlsx()
+	Has("x empty", ZipPart(z, "xl/worksheets/sheet1.xml"), "<sheetData></sheetData>")
+	Delete z
+End Sub
+
 ' 長くつながった参照、大きい範囲、くり返しの書き換え
 Sub TestLarge()
 	Dim i As Long, r As Long, c As Long
@@ -865,6 +970,7 @@ TestInsDel()
 TestInsDelMany()
 TestFmt()
 TestHyou()
+TestXlsx()
 TestLarge()
 
 ' 使い終わった文字列の回収で、セルや履歴の文字が消えないこと（回収は MAIN のループで起きる）
