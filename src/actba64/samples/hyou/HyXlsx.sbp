@@ -1,0 +1,532 @@
+' HyXlsx - Excel の .xlsx に書く（読むほうは無い）
+'
+' .xlsx は、XML のファイルをいくつか入れた ZIP。圧縮はしないで入れる。
+' 式は式のまま、計算した値を添えて書く。Excel で開けなくなる式（まちがいのある式、知らない関数、
+' 表の外のセルなど）は、打ちこんだ文字のまま文字列として書き、hyXlsxText で数える。
+
+Const HY_XL_TEXT_MAX = 32767	'Excel の 1 つのセルに入る字数（UTF-16 で数える）
+Const HY_XL_FORM_MAX = 8000	'式の長さ（Excel は 8192 字まで）
+Const HY_XL_LIT_MAX = 255	'式の中の "…" の長さ
+Const HY_XL_DEEP_MAX = 60	'かっこの深さ（Excel は 64 まで）
+Const HY_XL_COL_PX = 8	'列の幅の 1 が何点か（Meiryo UI 11 の数字の幅）
+Const HY_XL_NUMFMT = 200	'自分で決める数の形の番号の初め
+
+Dim hyXlsxText As Long	'直前の HyToXlsx で、式を文字として書いた数
+Dim hyXlsxCut As Long	'長すぎて後ろを切った文字列の数
+Dim hyCrcTab[255] As DWord
+
+' === ZIP ===
+
+Sub HyInitCrc()
+	Dim i As Long, k As Long, c As DWord
+	For i = 0 To 255
+		c = i
+		For k = 1 To 8
+			If (c And 1) <> 0 Then c = (c >> 1) Xor &HEDB88320 Else c = c >> 1
+		Next
+		hyCrcTab[i] = c
+	Next
+End Sub
+
+Function HyCrc(p As *Byte, n As Long) As DWord
+	Dim i As Long, c As DWord
+	If hyCrcTab[1] = 0 Then HyInitCrc()
+	c = &HFFFFFFFF
+	For i = 0 To n - 1
+		c = hyCrcTab[(c Xor p[i]) And &HFF] Xor (c >> 8)
+	Next
+	HyCrc = c Xor &HFFFFFFFF
+End Function
+
+' v を下の桁から n バイト
+Sub HyAddLE(b As *HyBuf, v As DWord, n As Long)
+	Dim i As Long, x As DWord
+	x = v
+	For i = 1 To n
+		b->AddByte(x And &HFF)
+		x = x >> 8
+	Next
+End Sub
+
+Sub HyAddBytes(b As *HyBuf, p As *Byte, n As Long)
+	Dim i As Long
+	For i = 0 To n - 1
+		b->AddByte(p[i])
+	Next
+End Sub
+
+' ZIP の 2 種類の見出しに共通の部分
+Sub HyZipInfo(b As *HyBuf, crc As DWord, size As Long, nameLen As Long)
+	HyAddLE(b, 20, 2)
+	HyAddLE(b, 0, 4)	'印なし、圧縮なし
+	HyAddLE(b, &H210000, 4)	'1980-01-01。同じ表からは、いつも同じファイルができる
+	HyAddLE(b, crc, 4)
+	HyAddLE(b, size, 4)
+	HyAddLE(b, size, 4)
+	HyAddLE(b, nameLen, 2)
+	HyAddLE(b, 0, 2)
+End Sub
+
+' body を nm という名前で out に足し、目次を dir に足す
+Sub HyZipAdd(out As *HyBuf, dir As *HyBuf, nm As String, body As *HyBuf)
+	Dim crc As DWord, at As Long
+	crc = HyCrc(body->p, body->n)
+	at = out->n
+	HyAddLE(out, &H04034B50, 4)
+	HyZipInfo(out, crc, body->n, Len(nm))
+	out->AddText(nm)
+	HyAddBytes(out, body->p, body->n)
+	HyAddLE(dir, &H02014B50, 4)
+	HyAddLE(dir, 20, 2)
+	HyZipInfo(dir, crc, body->n, Len(nm))
+	HyAddLE(dir, 0, 4)
+	HyAddLE(dir, 0, 4)
+	HyAddLE(dir, 0, 2)
+	HyAddLE(dir, at, 4)
+	dir->AddText(nm)
+	body->Clear()
+End Sub
+
+Sub HyZipEnd(out As *HyBuf, dir As *HyBuf, count As Long)
+	Dim at As Long
+	at = out->n
+	HyAddBytes(out, dir->p, dir->n)
+	HyAddLE(out, &H06054B50, 4)
+	HyAddLE(out, 0, 4)
+	HyAddLE(out, count, 2)
+	HyAddLE(out, count, 2)
+	HyAddLE(out, dir->n, 4)
+	HyAddLE(out, at, 4)
+	HyAddLE(out, 0, 2)
+End Sub
+
+' === XML の文字 ===
+
+' i からの UTF-8 の 1 字の長さ。XML に書けない字なら 0
+Function HyUtfLen(ByRef s As String, i As Long) As Long
+	Dim c As Long, n As Long, k As Long, u As Long
+	HyUtfLen = 0
+	c = HyAt(s, i)
+	n = 1
+	u = c
+	If c >= &HF0 Then
+		n = 4
+		u = c And 7
+	ElseIf c >= &HE0 Then
+		n = 3
+		u = c And 15
+	ElseIf c >= &HC0 Then
+		n = 2
+		u = c And 31
+	ElseIf c >= &H80 Then
+		Exit Function
+	End If
+	If c >= &HF8 Then Exit Function
+	For k = 1 To n - 1
+		c = HyAt(s, i + k)
+		If (c And &HC0) <> &H80 Then Exit Function
+		u = u * 64 + (c And 63)
+	Next
+	' 短く書ける字、サロゲート、U+FFFE と U+FFFF、範囲の外
+	If n = 2 And u < &H80 Then Exit Function
+	If n = 3 And (u < &H800 Or (u >= &HD800 And u <= &HDFFF) Or u >= &HFFFE) Then Exit Function
+	If n = 4 And (u < &H10000 Or u > &H10FFFF) Then Exit Function
+	HyUtfLen = n
+End Function
+
+' i から _xHHHH_ の形が始まれば 1。Excel はこれを 1 つの字と読む
+Function HyIsXlEsc(ByRef s As String, i As Long) As Long
+	Dim k As Long, c As Long
+	HyIsXlEsc = 0
+	If HyAt(s, i) <> &H5F Or HyAt(s, i + 1) <> &H78 Or HyAt(s, i + 6) <> &H5F Then Exit Function
+	For k = 2 To 5
+		c = HyUpByte(HyAt(s, i + k))
+		If HyIsDigit(c) = 0 And (c < 65 Or c > 70) Then Exit Function
+	Next
+	HyIsXlEsc = 1
+End Function
+
+' 1 バイトの字を XML に。inCell はセルの文字列の中
+Sub HyAddXmlByte(b As *HyBuf, c As Long, inCell As Long)
+	Select Case c
+		Case 38
+			b->AddText("&amp;")
+		Case 60
+			b->AddText("&lt;")
+		Case 62
+			b->AddText("&gt;")
+		Case 34
+			b->AddText("&quot;")
+		Case 9
+			b->AddText("&#9;")
+		Case 10
+			b->AddText("&#10;")
+		Case Else
+			If c >= 32 Then
+				b->AddByte(c)
+			ElseIf inCell = 1 Then
+				b->AddText("_x00" + Right$("0" + Hex$(c), 2) + "_")
+			ElseIf c = 13 Then
+				b->AddText("&#13;")
+			Else
+				b->AddByte(63)
+			End If
+	End Select
+End Sub
+
+' 長すぎて切ったら 0
+Function HyAddXml(b As *HyBuf, s As String, inCell As Long) As Long
+	Dim i As Long, n As Long, units As Long
+	HyAddXml = 1
+	i = 0
+	units = 0
+	While i < Len(s)
+		n = HyUtfLen(s, i)
+		units = units + 1
+		If n = 4 Then units = units + 1
+		If inCell = 1 And units > HY_XL_TEXT_MAX Then
+			HyAddXml = 0
+			Exit Function
+		End If
+		If n = 0 Then
+			b->AddByte(63)
+			n = 1
+		ElseIf n > 1 Then
+			b->AddText(Mid$(s, i + 1, n))
+		ElseIf inCell = 1 And HyIsXlEsc(s, i) = 1 Then
+			b->AddText("_x005F_")
+		Else
+			HyAddXmlByte(b, HyAt(s, i), inCell)
+		End If
+		i = i + n
+	Wend
+End Function
+
+' === 式 ===
+
+' i からの "…" を写す。長さは took に、中の字数は返り値に
+Function HyXlLiteral(b As *HyBuf, ByRef s As String, i As Long, ByRef took As Long) As Long
+	Dim k As Long, go As Long, units As Long
+	units = 0
+	b->AddByte(34)
+	k = i + 1
+	go = 1
+	While go = 1 And k < Len(s)
+		If HyAt(s, k) = 34 And HyAt(s, k + 1) <> 34 Then
+			go = 0
+		Else
+			If HyAt(s, k) = 34 Then
+				b->AddByte(34)
+				k = k + 1
+			End If
+			b->AddByte(HyAt(s, k))
+			' 続きのバイトは数えない。4 バイトの字は 2 つに数える
+			If (HyAt(s, k) And &HC0) <> &H80 Then units = units + 1
+			If HyAt(s, k) >= &HF0 Then units = units + 1
+			k = k + 1
+		End If
+	Wend
+	b->AddByte(34)
+	took = k + 1 - i
+	HyXlLiteral = units
+End Function
+
+' i からの n バイトの数を写す。.5 は 0.5、1. は 1 と書く
+Sub HyXlNumber(b As *HyBuf, ByRef s As String, i As Long, n As Long)
+	Dim k As Long
+	If HyAt(s, i) = 46 Then b->AddByte(48)
+	For k = i To i + n - 1
+		If HyAt(s, k) <> 46 Or HyIsDigit(HyAt(s, k + 1)) = 1 Then b->AddByte(HyUpByte(HyAt(s, k)))
+	Next
+End Sub
+
+' i からの n バイトのセルの名前を写す。A01 は A1 と書く
+Sub HyXlRef(b As *HyBuf, ByRef s As String, i As Long, n As Long)
+	Dim k As Long, inRow As Long
+	inRow = 0
+	For k = i To i + n - 1
+		If HyIsDigit(HyAt(s, k)) = 1 And HyAt(s, k) <> 48 Then inRow = 1
+		If inRow = 1 Or HyAt(s, k) <> 48 Then b->AddByte(HyUpByte(HyAt(s, k)))
+	Next
+End Sub
+
+' s（= の後ろ）を Excel に渡す形で b に。空白を除き、英字は大文字に。渡せなければ 0
+Function HyXlFormula(b As *HyBuf, s As String) As Long
+	Dim k As *HyNode, i As Long, n As Long, c As Long, deep As Long, r As Long, cc As Long, d As Double
+	HyXlFormula = 0
+	b->Clear()
+	k = HyParse(s)
+	HyFree(k)
+	If hyPErr <> 0 Or hyPOdd <> 0 Or Len(s) > HY_XL_FORM_MAX Then Exit Function
+	i = 0
+	deep = 0
+	While i < Len(s)
+		c = HyAt(s, i)
+		n = 1
+		If c = 34 Then
+			If HyXlLiteral(b, s, i, n) > HY_XL_LIT_MAX Then Exit Function
+		ElseIf HyIsDigit(c) = 1 Or c = 46 Then
+			n = HyScanNum(s, i, d)
+			HyXlNumber(b, s, i, n)
+		ElseIf HyIsAlpha(c) = 1 Or c = 36 Then
+			n = HyScanRef(s, i, r, cc)
+			If n > 0 Then
+				HyXlRef(b, s, i, n)
+			Else
+				n = 0
+				While HyIsAlpha(HyAt(s, i + n)) = 1 Or HyIsDigit(HyAt(s, i + n)) = 1
+					b->AddByte(HyUpByte(HyAt(s, i + n)))
+					n = n + 1
+				Wend
+			End If
+		ElseIf c = 35 Then
+			n = 5
+			b->AddText("#REF!")
+		ElseIf c <> 32 Then
+			If c = 40 Then deep = deep + 1
+			If c = 41 Then deep = deep - 1
+			If deep > HY_XL_DEEP_MAX Then Exit Function
+			b->AddByte(c)
+		End If
+		i = i + n
+	Wend
+	HyXlFormula = 1
+End Function
+
+' === セル ===
+
+' 計算した値。kind は <c> の t=、返り値は <v> の中身。#CYCLE! のように Excel に無いものは空
+Function HyXlValue(ByRef v As HyVal, ByRef kind As String) As String
+	Dim code As Long
+	kind = ""
+	HyXlValue = ""
+	Select Case v.kind
+		Case HV_NUM
+			HyXlValue = StrD$(v.num)
+		Case HV_BOOL
+			kind = "b"
+			HyXlValue = "0"
+			If v.num <> 0 Then HyXlValue = "1"
+		Case HV_ERR
+			code = v.num
+			If code <> HE_SYNTAX And code <> HE_CYCLE Then
+				kind = "e"
+				HyXlValue = HvErrName(code)
+			End If
+	End Select
+End Function
+
+Sub HyXlText(b As *HyBuf, s As String)
+	b->AddText(ex" t=\qinlineStr\q><is><t xml:space=\qpreserve\q>")
+	If HyAddXml(b, s, 1) = 0 Then hyXlsxCut = hyXlsxCut + 1
+	b->AddText("</t></is></c>")
+End Sub
+
+' work は式を組み立てる作業場所
+Sub HyXlCell(b As *HyBuf, work As *HyBuf, r As Long, c As Long, style As Long)
+	Dim raw As String, v As HyVal, kind As String, s As String, r0 As Long, isForm As Long
+	b->AddText(ex"<c r=\q" + HyCellName(r, c) + ex"\q")
+	If style > 0 Then b->AddText(ex" s=\q" + Str$(style) + ex"\q")
+	raw = HyGetRaw(r, c)
+	If Len(raw) = 0 Then
+		b->AddText("/>")
+		Exit Sub
+	End If
+	HyGetVal(r, c, v)
+	isForm = 0
+	If HyAt(raw, 0) = 61 Then
+		isForm = HyXlFormula(work, Mid$(raw, 2, Len(raw) - 1))
+		If isForm = 0 Then
+			hyXlsxText = hyXlsxText + 1
+			HyXlText(b, raw)
+			Exit Sub
+		End If
+	End If
+	If v.kind = HV_STR And isForm = 0 Then
+		HyXlText(b, v.str)
+		Exit Sub
+	End If
+	s = HyXlValue(v, kind)
+	If v.kind = HV_STR Then kind = "str"
+	If Len(kind) > 0 Then b->AddText(ex" t=\q" + kind + ex"\q")
+	b->AddByte(62)
+	If isForm = 1 Then
+		b->AddText("<f>")
+		r0 = HyAddXml(b, work->Text(), 0)
+		b->AddText("</f>")
+	End If
+	If v.kind = HV_STR Then
+		b->AddText("<v>")
+		If HyAddXml(b, v.str, 1) = 0 Then hyXlsxCut = hyXlsxCut + 1
+		b->AddText("</v>")
+	ElseIf Len(s) > 0 Then
+		b->AddText("<v>" + s + "</v>")
+	End If
+	b->AddText("</c>")
+End Sub
+
+' 点の幅を Excel の幅に
+Function HyXlWidth(px As Long) As String
+	Dim d As Double
+	d = px / HY_XL_COL_PX
+	If d > 255 Then d = 255
+	HyXlWidth = StrD$(d)
+End Function
+
+Sub HyXlSheet(b As *HyBuf, styles As *DWord)
+	Dim r As Long, c As Long, lastR As Long, lastC As Long, work As *HyBuf, started As Long, any As Long
+	b->AddText(ex"<?xml version=\q1.0\q encoding=\qUTF-8\q standalone=\qyes\q?><worksheet xmlns=\qhttp://schemas.openxmlformats.org/spreadsheetml/2006/main\q>")
+	b->AddText(ex"<sheetFormatPr defaultColWidth=\q" + HyXlWidth(HY_COL_W) + ex"\q defaultRowHeight=\q16.5\q customHeight=\q1\q/>")
+	any = 0
+	For c = 0 To HY_COLS - 1
+		If hyColW[c] <> HY_COL_W Then
+			If any = 0 Then b->AddText("<cols>")
+			any = 1
+			b->AddText(ex"<col min=\q" + Str$(c + 1) + ex"\q max=\q" + Str$(c + 1) + ex"\q width=\q" + HyXlWidth(hyColW[c]) + ex"\q customWidth=\q1\q/>")
+		End If
+	Next
+	If any = 1 Then b->AddText("</cols>")
+	b->AddText("<sheetData>")
+	work = New HyBuf()
+	HyUsedAll(lastR, lastC)
+	For r = 0 To lastR
+		started = 0
+		For c = 0 To lastC
+			If hySlots[r * HY_COLS + c].p <> 0 Or HyGetFmt(r, c) <> 0 Then
+				If started = 0 Then b->AddText(ex"<row r=\q" + Str$(r + 1) + ex"\q>")
+				started = 1
+				HyXlCell(b, work, r, c, styles[HyGetFmt(r, c)] As Long)
+			End If
+		Next
+		If started = 1 Then b->AddText("</row>")
+	Next
+	Delete work
+	b->AddText("</sheetData></worksheet>")
+End Sub
+
+' === 書式 ===
+
+Function HyXlNumFmt(kind As Long, dec As Long) As String
+	Dim s As String
+	s = "0"
+	If kind = HNF_COMMA Or kind = HNF_YEN Then s = "#,##0"
+	If dec > 0 Then s = s + "." + String$(dec, "0")
+	If kind = HNF_YEN Then s = "&quot;¥&quot;" + s
+	If kind = HNF_PCT Then s = s + "%"
+	HyXlNumFmt = s
+End Function
+
+Function HyXlRgb(c As DWord) As String
+	HyXlRgb = ex" rgb=\qFF" + Right$("00000" + Hex$(c), 6) + ex"\q/>"
+End Function
+
+' 書式 f の <xf>。字の番号は 色 * 2 + 太字、背景は 1 つ後ろ（0 と 1 は Excel が使う）
+Sub HyXlXf(b As *HyBuf, f As DWord)
+	Dim num As Long, font As Long, fill As Long, al As DWord
+	num = 0
+	If (f And HF_NUM) <> HNF_AUTO Then num = HY_XL_NUMFMT + (f And HF_NUM) * 10 + HyFmtDec(f)
+	font = ((f And HF_INK) >> 16) * 2
+	If (f And HF_BOLD) <> 0 Then font = font + 1
+	fill = (f And HF_BACK) >> 12
+	If fill > 0 Then fill = fill + 1
+	b->AddText(ex"<xf numFmtId=\q" + Str$(num) + ex"\q fontId=\q" + Str$(font) + ex"\q fillId=\q" + Str$(fill) + ex"\q borderId=\q0\q xfId=\q0\q applyNumberFormat=\q1\q applyFont=\q1\q applyFill=\q1\q applyAlignment=\q1\q>")
+	al = f And HF_ALIGN
+	If al = FA_LEFT Then b->AddText(ex"<alignment horizontal=\qleft\q vertical=\qcenter\q/></xf>")
+	If al = FA_MID Then b->AddText(ex"<alignment horizontal=\qcenter\q vertical=\qcenter\q/></xf>")
+	If al = FA_RIGHT Then b->AddText(ex"<alignment horizontal=\qright\q vertical=\qcenter\q/></xf>")
+	If al = FA_AUTO Then b->AddText(ex"<alignment vertical=\qcenter\q/></xf>")
+End Sub
+
+' styles.xml を書き、使っている書式の番号を styles[書式] に入れる
+Sub HyXlStyles(b As *HyBuf, styles As *DWord)
+	Dim i As Long, k As Long, n As Long, xfs As *HyBuf
+	b->AddText(ex"<?xml version=\q1.0\q encoding=\qUTF-8\q standalone=\qyes\q?><styleSheet xmlns=\qhttp://schemas.openxmlformats.org/spreadsheetml/2006/main\q>")
+	b->AddText(ex"<numFmts count=\q" + Str$(HNF_LAST * 10) + ex"\q>")
+	For i = 1 To HNF_LAST
+		For k = 0 To 9
+			b->AddText(ex"<numFmt numFmtId=\q" + Str$(HY_XL_NUMFMT + i * 10 + k) + ex"\q formatCode=\q" + HyXlNumFmt(i, k) + ex"\q/>")
+		Next
+	Next
+	b->AddText(ex"</numFmts><fonts count=\q" + Str$(HY_INKS * 2) + ex"\q>")
+	For i = 0 To HY_INKS * 2 - 1
+		b->AddText("<font>")
+		If (i And 1) <> 0 Then b->AddText("<b/>")
+		b->AddText(ex"<sz val=\q11\q/><color" + HyXlRgb(HyInkRgb(i \ 2)) + ex"<name val=\qMeiryo UI\q/><family val=\q3\q/><charset val=\q128\q/></font>")
+	Next
+	b->AddText(ex"</fonts><fills count=\q" + Str$(HY_BACKS + 1) + ex"\q><fill><patternFill patternType=\qnone\q/></fill><fill><patternFill patternType=\qgray125\q/></fill>")
+	For i = 1 To HY_BACKS - 1
+		b->AddText(ex"<fill><patternFill patternType=\qsolid\q><fgColor" + HyXlRgb(HyBackRgb(i)) + ex"<bgColor indexed=\q64\q/></patternFill></fill>")
+	Next
+	b->AddText(ex"</fills><borders count=\q1\q><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count=\q1\q><xf numFmtId=\q0\q fontId=\q0\q fillId=\q0\q borderId=\q0\q/></cellStyleXfs>")
+	xfs = New HyBuf()
+	HyXlXf(xfs, 0)
+	n = 1
+	For i = 0 To HY_ROWS * HY_COLS - 1
+		If hyFmt[i] <> 0 Then
+			If styles[hyFmt[i]] = 0 Then
+				styles[hyFmt[i]] = n
+				n = n + 1
+				HyXlXf(xfs, hyFmt[i])
+			End If
+		End If
+	Next
+	b->AddText(ex"<cellXfs count=\q" + Str$(n) + ex"\q>")
+	HyAddBytes(b, xfs->p, xfs->n)
+	Delete xfs
+	b->AddText(ex"</cellXfs><cellStyles count=\q1\q><cellStyle name=\qNormal\q xfId=\q0\q builtinId=\q0\q/></cellStyles></styleSheet>")
+End Sub
+
+' === まとめ ===
+
+Sub HyXlHead(b As *HyBuf, root As String, ns As String)
+	b->AddText(ex"<?xml version=\q1.0\q encoding=\qUTF-8\q standalone=\qyes\q?><" + root + ex" xmlns=\qhttp://schemas.openxmlformats.org/" + ns + ex"\q")
+End Sub
+
+Sub HyXlRel(b As *HyBuf, id As Long, kind As String, target As String)
+	b->AddText(ex"<Relationship Id=\qrId" + Str$(id) + ex"\q Type=\qhttp://schemas.openxmlformats.org/officeDocument/2006/relationships/" + kind + ex"\q Target=\q" + target + ex"\q/>")
+End Sub
+
+Sub HyXlPart(b As *HyBuf, nm As String, kind As String)
+	b->AddText(ex"<Override PartName=\q/xl/" + nm + ex"\q ContentType=\qapplication/vnd.openxmlformats-officedocument.spreadsheetml." + kind + ex"+xml\q/>")
+End Sub
+
+' 今の表を .xlsx に。使い終わったら Delete する
+Function HyToXlsx() As *HyBuf
+	Dim out As *HyBuf, dir As *HyBuf, b As *HyBuf, styles As *DWord
+	hyXlsxText = 0
+	hyXlsxCut = 0
+	out = New HyBuf()
+	dir = New HyBuf()
+	b = New HyBuf()
+	styles = calloc(SizeOf(DWord) * (HF_ALL + 1))
+	HyXlHead(b, "Types", "package/2006/content-types")
+	b->AddText(ex"><Default Extension=\qrels\q ContentType=\qapplication/vnd.openxmlformats-package.relationships+xml\q/><Default Extension=\qxml\q ContentType=\qapplication/xml\q/>")
+	HyXlPart(b, "workbook.xml", "sheet.main")
+	HyXlPart(b, "worksheets/sheet1.xml", "worksheet")
+	HyXlPart(b, "styles.xml", "styles")
+	b->AddText("</Types>")
+	HyZipAdd(out, dir, "[Content_Types].xml", b)
+	HyXlHead(b, "Relationships", "package/2006/relationships")
+	b->AddByte(62)
+	HyXlRel(b, 1, "officeDocument", "xl/workbook.xml")
+	b->AddText("</Relationships>")
+	HyZipAdd(out, dir, "_rels/.rels", b)
+	HyXlHead(b, "workbook", "spreadsheetml/2006/main")
+	b->AddText(ex" xmlns:r=\qhttp://schemas.openxmlformats.org/officeDocument/2006/relationships\q><sheets><sheet name=\qSheet1\q sheetId=\q1\q r:id=\qrId1\q/></sheets><calcPr fullCalcOnLoad=\q1\q/></workbook>")
+	HyZipAdd(out, dir, "xl/workbook.xml", b)
+	HyXlHead(b, "Relationships", "package/2006/relationships")
+	b->AddByte(62)
+	HyXlRel(b, 1, "worksheet", "worksheets/sheet1.xml")
+	HyXlRel(b, 2, "styles", "styles.xml")
+	b->AddText("</Relationships>")
+	HyZipAdd(out, dir, "xl/_rels/workbook.xml.rels", b)
+	HyXlStyles(b, styles)
+	HyZipAdd(out, dir, "xl/styles.xml", b)
+	HyXlSheet(b, styles)
+	HyZipAdd(out, dir, "xl/worksheets/sheet1.xml", b)
+	HyZipEnd(out, dir, 6)
+	free(styles)
+	Delete b
+	Delete dir
+	HyToXlsx = out
+End Function

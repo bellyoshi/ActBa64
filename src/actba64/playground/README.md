@@ -11,7 +11,7 @@ actba64 actba64.pj -wasm -X -o actba64.js
 node playground/build.mjs actba64.js playground/out
 ```
 
-`playground/out` に `index.html`（見た目）・`page.js`（動き）・`files.js`（手元のファイル）・`data.js`（コンパイラーと `Include`・サンプル。約 6 MB）ができます。`index.html` はそのままブラウザーで開けます。
+`playground/out` に `index.html`（見た目）・`page.js`（動き）・`files.js`（手元のファイル）・`data.js`（コンパイラーと `Include`・サンプル。約 6 MB）、`assets-7-rpg.js`（RPG の画像。RPG を実行したときだけ読む）ができます。`index.html` はそのままブラウザーで開けます。
 
 ## Input
 
@@ -32,7 +32,7 @@ node playground/build.mjs actba64.js playground/out
 - 左上の一覧で、`main.abp` と `#include` で読むファイルを切り替えて直せます。1 つしか無いときは、一覧は出ません。
 - 「ファイルを足す」で、`#include "名前"` で読むファイルを足せます。
 - 「実行」を押すと、いつも `main.abp` をコンパイルします。
-- サンプルが `#include` する同じフォルダーのファイルは、`build.mjs` が集めて入れます。`playground/samples` の外にあるサンプルは、`build.mjs` の `OUTSIDE` に書きます（今は [samples/daifugo](../samples/daifugo/daifugo.abp)）。
+- サンプルが `#include` する同じフォルダーのファイルは、`build.mjs` が集めて入れます。`playground/samples` の外にあるサンプルは、`build.mjs` の `OUTSIDE` に書きます（今は [samples/daifugo](../samples/daifugo/daifugo.abp) と [samples/rpg](../samples/rpg/rpg.abp)）。画像などを読むサンプルは、`assets` にそのフォルダーを書きます。ソースに名前が出てくるファイルだけが入ります。
 
 ## 手元のファイル
 

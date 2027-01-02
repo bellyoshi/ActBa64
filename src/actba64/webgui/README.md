@@ -21,6 +21,13 @@ node webgui/build.mjs bin/web/badon.js
 node webgui/build.mjs bin/web/badon.js <サイト>/actba64/badon/index.html "赤竜の槍"
 ```
 
+画像などのファイルを読むプログラムは、そのフォルダーも書きます。exe の隣にあるものとして読めます。
+
+```
+actba64 samples/rpg/rpg.abp -js -X -o bin/web/rpg.js
+node webgui/build.mjs bin/web/rpg.js bin/web/rpg.html "あくとばちゃんの RPG" samples/rpg/assets
+```
+
 ## しくみ
 
 | ファイル | 中身 |
@@ -42,7 +49,8 @@ node webgui/build.mjs bin/web/badon.js <サイト>/actba64/badon/index.html "赤
 
 - `GetMessage` より後ろの文は実行されません（後始末をここに書いていても通りません）。
 - 文字列は自動では回収されません（回収は MAIN のループの先頭で走り、ブラウザーではそこへ戻らないため）。文字列を作り続けるプログラムは、`WM_TIMER` の処理の初めなど、一時の文字列を使っていない所で `StrCollect()` を呼んでください。呼ばないと、しばらくして `out of memory (heap)` で止まります。
-- 窓は 1 つだけです。ボタンなどの部品、`MsgBox`、メニュー、ダイアログはありません。
+- 窓は 1 つだけです。ボタンなどの部品、`MsgBox`、メニュー、ダイアログはありません。`MessageBox` は OK だけのものを、ページの下の帯に出します（閉じるのを待ちません）。
+- `LoadImage` は、圧縮の無い 8・24・32 ビットの BMP ファイルだけです。大きさは変えられません。
 - 無い API を呼ぶと `API not implemented` と名前を出して止まります。`gdi.js` か `window.js` に `W.<API の名前>` を足してください。
 - 音は `PlaySound` の `SND_MEMORY` で、8 ビットのモノラルの WAV だけです。最初にクリックするかキーを押すまでは鳴りません。
 - `Meiryo UI` が無い環境では、ほかの字体を横に縮めて幅を合わせます。
