@@ -402,6 +402,8 @@ Dim uGoal[BU_LAST] As Long
 Dim uHome[BU_LAST] As Long
 Dim uAwake[BU_LAST] As Long     ' 見つけた敵を追う距離
 
+Dim uFury[BU_LAST] As Long      ' 1 = 怒って大旋風を使う（最後の戦いの族長）
+
 Dim bdUnitAt[BD_LAST] As Long   ' マスにいる部隊（-1 = いない）
 Dim bdUpSpear As Long           ' 鍛冶: 投げ槍を多く持つ
 Dim bdUpShield As Long          ' 鍛冶: 盾の縁金
@@ -686,6 +688,7 @@ Function BuPut(t As Long, s As Long, c As Long) As Long
 	uName[k] = 0
 	uRos[k] = -1
 	uGuest[k] = 0
+	uFury[k] = 0
 	uAi[k] = AI_ADV
 	uGoal[k] = -1
 	uHome[k] = c
@@ -828,6 +831,7 @@ Const FX_AMBUSH = 14
 Const FX_SELF = 15
 Const FX_HERB = 16              ' 癒やしの葉が舞う
 Const FX_SLASH = 17             ' 神剣の一閃
+Const FX_FURY = 18              ' 最後の族長が怒る
 Const FX_MAX = 59
 Dim fxKind[FX_MAX] As Long
 Dim fxCell[FX_MAX] As Long
@@ -1476,6 +1480,28 @@ Function BuSweepDmg(a As Long, ac As Long, v As Long, ran As Long) As Long
 	BuSweepDmg = BdMax(BuMeleeDmg(a, ac, v, ran) * SWORD_SIDE \ 100, 1)
 End Function
 
+' ---- 大旋風（最後の戦いの族長。傷つくと、まわり 6 マスの敵をまとめて攻める）
+
+Const FURY_HP = 50              ' 兵力がここまで減ると使い始める
+Const WHIRL_POW = 700           ' ふつうの斬り込みと比べた損害（%）。無傷のアーサーが、あわや退くところまで減る
+
+' 最後の戦いの族長か
+Function BuLastBoss(u As Long) As Long
+	BuLastBoss = 0
+	If stNo = ST_LAST And uType[u] = UT_CHIEF And uSide[u] = SD_SAXON Then BuLastBoss = 1
+End Function
+
+' 大旋風を使えるか。一度怒れば、兵力が戻っても使える
+Function BuWhirlOk(u As Long) As Long
+	BuWhirlOk = 0
+	If uFury[u] <> 0 And uRout[u] = 0 Then BuWhirlOk = BuMeleeOk(u)
+End Function
+
+' マス ac の a の大旋風で、隣の v が受ける見込みの損害
+Function BuWhirlDmg(a As Long, ac As Long, v As Long) As Long
+	BuWhirlDmg = BuMeleeDmg(a, ac, v, 0) * WHIRL_POW \ 100
+End Function
+
 ' 斬り込みや反撃ができるか。弓兵・ドルイドは白兵ができず、荷車は戦わない
 Function BuMeleeOk(u As Long) As Long
 	BuMeleeOk = 0
@@ -1641,7 +1667,10 @@ Sub BuHurt(v As Long, d As Long, byWho As Long)
 	BdFx(uCell[v], FX_DMG, k)
 	If uAi[v] = AI_SLEEP Or uAi[v] = AI_HOLD Then BuWake(v)
 	If byWho >= 0 Then BuGainExp(byWho, k \ 2)
-	If uHp[v] > 0 Then Exit Sub
+	If uHp[v] > 0 Then
+		BuFuryCheck(v)
+		Exit Sub
+	End If
 	BdFx(uCell[v], FX_DEAD, 0)
 	BdSfx(SE_FALL)
 	BdLogU(v, "の隊は退いた")
@@ -1663,6 +1692,19 @@ Sub BuHurt(v As Long, d As Long, byWho As Long)
 		BuMorale(byWho, 10)
 		BuShake(byWho, 4)
 	End If
+End Sub
+
+' 最後の族長は、兵力が半分になると怒り、大旋風を使い始める（やさしいでは怒らない）
+Sub BuFuryCheck(v As Long)
+	If cpDiff < 1 Or uFury[v] <> 0 Or uHp[v] > FURY_HP Then Exit Sub
+	If BuLastBoss(v) = 0 Then Exit Sub
+	uFury[v] = 1
+	uRout[v] = 0
+	uMor[v] = 100
+	BdFx(uCell[v], FX_FURY, 0)
+	BdSfx(SE_HORN)
+	evTalk = TALK_FURY
+	BdLogU(v, "が怒った！ まわり 6 マスをまとめて攻めてくる")
 End Sub
 
 ' 起こす。近くの仲間も気づく
@@ -1981,6 +2023,10 @@ End Sub
 
 Sub BuFight(a As Long, v As Long)
 	Dim d As Long, r As Long, sd As Long, k As Long, t As Long
+	If BuWhirlOk(a) <> 0 And bdAmbush = 0 Then
+		BuWhirl(a, v)
+		Exit Sub
+	End If
 	sd = BuSideOf(v, uCell[a])
 	t = uCell[v]
 	uDir[a] = BdDirTo(uCell[a], t)
@@ -2005,6 +2051,34 @@ Sub BuFight(a As Long, v As Long)
 	End If
 	If uHp[a] <= 0 Then Exit Sub
 	BuTryPush(a, v, d - r, sd)
+End Sub
+
+' 大旋風。まわり 6 マスの敵をみな攻める。味方には当たらず、反撃は受けない
+Sub BuWhirl(a As Long, v As Long)
+	Dim i As Long, n As Long, w As Long, d As Long, hits As Long
+	uDir[a] = BdDirTo(uCell[a], uCell[v])
+	uDone[a] = DN_FOUGHT
+	BdSfx(SE_CLASH)
+	hits = 0
+	If bdSimple = 0 Then BdLogU(a, "の大旋風！")
+	For i = 0 To 5
+		n = BdNext(uCell[a], i)
+		If n >= 0 Then
+			BdFx(n, FX_SLASH, 0)
+			w = bdUnitAt[n]
+			If w >= 0 Then
+				If uSide[w] <> uSide[a] Then
+					d = BuVary(BuWhirlDmg(a, uCell[a], w))
+					If uType[w] = UT_ARTHUR Then d = BdMin(d, uHp[w] - 1)       ' アーサーだけは 1 で踏みとどまる
+					hits = hits + 1
+					If bdSimple = 0 Then BdLogU(w, "に " + BdNum(d) + " の損害")
+					BuMorale(w, 0 - BuFear(w, d, BuSideOf(w, uCell[a])))
+					BuHurt(w, d, a)
+				End If
+			End If
+		End If
+	Next
+	If bdSimple = 0 And hits > 1 Then BdLog("大旋風が " + BdNum(hits) + " 部隊を巻き込んだ")
 End Sub
 
 ' 神剣の一閃。マス t の左右にいる部隊を、敵も味方も斬る。反撃は受けない
@@ -2264,6 +2338,7 @@ Dim arU As Long                 ' 矢の尽きた隊・薬草の減った隊
 Dim hbTold As Long              ' 1 = 薬草のことを、もう教えた
 Dim arTold As Long              ' 1 = 矢のことを、もう教えた
 Const TALK_FIRE = 603           ' 夜の火を見て、敵の騎兵が起きた
+Const TALK_FURY = 1004          ' 最後の族長が怒った
 Dim evTalk As Long              ' これから見せる会話（0 = なし）
 Dim evScene As Long             ' その会話のあいだ見せるマス（0 = なし）
 
@@ -4330,7 +4405,10 @@ Sub BaTryCell(u As Long, c As Long, md As Long)
 		If BtSpear(uType[u]) <> 0 And BuSword(u) = 0 And (have = 0 Or (have = 1 And tyThrow >= 0)) Then p = p - BuFoeNextTo(uSide[u], c) * 12
 	End If
 	If tyThrow >= 0 Or tyCast >= 0 Then p = p + tyShotV * 2
-	If tyMelee >= 0 Then p = p + tyMeleeV * 2
+	If tyMelee >= 0 Then
+		p = p + tyMeleeV * 2
+		If BuLastBoss(u) <> 0 Then p = p + BOSS_CLOSE
+	End If
 	If p <= baBest Then Exit Sub
 	baBest = p
 	baCell = c
@@ -4339,6 +4417,8 @@ Sub BaTryCell(u As Long, c As Long, md As Long)
 	baCast = tyCast
 	baHeal = tyHeal
 End Sub
+
+Const BOSS_CLOSE = 150          ' 最後の族長が、斬り込めるマスを選ぶ強さ（持ち場を離れる -300 よりは弱い）
 
 ' 1 つのマスで見つけた一番よい攻め方（BaFind* が入れる）
 Dim tyThrow As Long
@@ -4366,6 +4446,8 @@ Sub BaPickOne(u As Long, c As Long, have As Long)
 	tyThrow = -1
 	tyShotV = 0
 	BaFindMelee(u, c)
+	' 最後の族長は、斬り込めるなら投げない。最後の 1 本は手元に残す
+	If BuLastBoss(u) <> 0 And (tyMelee >= 0 Or have = 1) Then Exit Sub
 	' 弱った総大将は、割に合わない斬り込みをしない
 	If uType[u] = UT_ARTHUR And uHp[u] < 60 Then
 		tyMeleeV = tyMeleeV \ 2
@@ -4505,6 +4587,8 @@ Sub BaFindMelee(u As Long, c As Long)
 				d = BuMeleeDmg(u, c, v, ran)
 				k = BaHitValue(v, d, left) - BaBack(u, c, v, left - d)
 				If BuSword(u) <> 0 Then k = k + BaSweepValue(u, c, uCell[v], ran)
+				If BuWhirlOk(u) <> 0 Then k = BaWhirlValue(u, c)
+				If BuLastBoss(u) <> 0 Then k = BdMax(k, 1)          ' 割に合わなくても斬り込む
 				If k > tyMeleeV Then
 					tyMeleeV = k
 					tyMelee = v
@@ -4513,6 +4597,19 @@ Sub BaFindMelee(u As Long, c As Long)
 		End If
 	Next
 End Sub
+
+' マス c で大旋風を使う値打ち。巻き込む敵が多いほど高い
+Function BaWhirlValue(u As Long, c As Long) As Long
+	Dim i As Long, v As Long, k As Long
+	k = 0
+	For i = 0 To 5
+		v = BuNextTo(c, i)
+		If v >= 0 Then
+			If BaTarget(u, v) <> 0 Then k = k + BaHitValue(v, BuWhirlDmg(u, c, v), uHp[v])
+		End If
+	Next
+	BaWhirlValue = k
+End Function
 
 ' 神剣で、マス t の左右も斬る値打ち。味方を斬る分は大きく引く
 Function BaSweepValue(u As Long, c As Long, t As Long, ran As Long) As Long
@@ -5079,6 +5176,10 @@ Sub TalkMid2(id As Long)
 		Case 1003
 			Say(PN_AMB, "老いぼれも、まだ槍は投げられるぞ。", "アーサー、西から行く。挟め！")
 			Say(PN_ARTHUR, "アンブロシウス殿！", "")
+		Case TALK_FURY
+			Say(PN_AEL, "ここまで登ってきたか。ならば、わしが相手だ！", "まとめてかかってこい！")
+			w = AdBy(PN_BED, PN_NONE, PN_NONE)
+			Say(w, AdTone(w, "まわり 6 マスをまとめて払う気だ！", "まわり 6 マスをまとめて払う気だよ！", "まわり 6 マスをまとめて払う気じゃ！"), AdTone(w, "隣に固まるな。離れて槍を投げろ！", "隣に固まらないで。離れて槍を投げて！", "隣に固まるでない。離れて槍を投げるのじゃ！"))
 	End Select
 End Sub
 
@@ -7117,6 +7218,10 @@ Sub VwPops()
 					s = "奇襲！"
 					y = y - 24
 					c = &H4040FF
+				Case FX_FURY
+					s = "怒り！"
+					y = y - 24
+					c = &H4040FF
 				Case FX_SELF
 					s = BuSelfText(ppVal[i], 0)
 					y = y - 24
@@ -7279,6 +7384,7 @@ Sub VwStatus(u As Long, y As Long)
 	If BtScout(uType[u]) <> 0 Then s = "斥候　"
 	If BuFreeWill(u) <> 0 Then s = "友軍（自分で動く）　"
 	If BuSword(u) <> 0 Then s = s + "神剣　"
+	If BuWhirlOk(u) <> 0 Then s = s + "大旋風（まわり 6 マス）　"
 	w = BuWall(u)
 	If w > 0 Then s = s + "盾の壁 " + BdNum(w) + "　"
 	If BuArmed(u) = 0 Then s = s + "丸腰　"
