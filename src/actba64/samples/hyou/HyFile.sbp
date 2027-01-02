@@ -1,0 +1,213 @@
+' HyFile - 書式ごと残す .hyou 形式の読み書き
+'
+' UTF-8 の文字で、1 行に 1 つ。知らない行は読み飛ばす（後から種類を足せるように）。
+'   HYOU 1                       いちばん上の行
+'   W B 120                      列の幅（初めの値と違う列だけ）
+'   F B2:B9 2 0 1 0 3 0          書式: 範囲（1 列の中）、数の形、小数の桁、太字、寄せ、背景、字の色
+'   C B2 =SUM(A1:A9)             セルに打ちこんだ文字。改行は \n、\r、\ は \\
+
+Const HY_FILE_HEAD = "HYOU "
+
+Sub HyAddEscaped(b As *HyBuf, s As String)
+	Dim i As Long, c As Long
+	For i = 0 To Len(s) - 1
+		c = s[i]
+		If c = HY_LF Then
+			b->AddText("\n")
+		ElseIf c = HY_CR Then
+			b->AddText("\r")
+		Else
+			If c = &H5C Then b->AddByte(c)
+			b->AddByte(c)
+		End If
+	Next
+End Sub
+
+Function HyUnescaped(s As String) As String
+	Dim b As *HyBuf, i As Long, c As Long
+	HyUnescaped = s
+	If InStr(1, s, "\") = 0 Then Exit Function
+	b = New HyBuf()
+	i = 0
+	While i < Len(s)
+		c = s[i]
+		If c = &H5C And i + 1 < Len(s) Then
+			i = i + 1
+			c = s[i]
+			If c = &H6E Then c = HY_LF
+			If c = &H72 Then c = HY_CR
+		End If
+		b->AddByte(c)
+		i = i + 1
+	Wend
+	HyUnescaped = b->Text()
+	Delete b
+End Function
+
+Sub HyAddFmtLine(b As *HyBuf, c As Long, r1 As Long, r2 As Long, f As DWord)
+	Dim bold As Long
+	bold = 0
+	If (f And HF_BOLD) <> 0 Then bold = 1
+	b->AddText("F " + HyCellName(r1, c))
+	If r2 > r1 Then b->AddText(":" + HyCellName(r2, c))
+	b->AddText(" " + Str$(f And HF_NUM) + " " + Str$(HyFmtDec(f)) + " " + Str$(bold) + " " + Str$((f And HF_ALIGN) >> 9) + " " + Str$((f And HF_BACK) >> 12) + " " + Str$((f And HF_INK) >> 16))
+	b->AddByte(HY_LF)
+End Sub
+
+Function HyToHyou() As String
+	Dim b As *HyBuf, r As Long, c As Long, lastR As Long, lastC As Long, r0 As Long, s As String
+	b = New HyBuf()
+	b->AddText(HY_FILE_HEAD + "1")
+	b->AddByte(HY_LF)
+	For c = 0 To HY_COLS - 1
+		If hyColW[c] <> HY_COL_W Then
+			b->AddText("W " + HyColName(c) + " " + Str$(hyColW[c]))
+			b->AddByte(HY_LF)
+		End If
+	Next
+	HyUsedAll(lastR, lastC)
+	For c = 0 To lastC
+		r = 0
+		While r <= lastR
+			r0 = r
+			While r < lastR And HyGetFmt(r + 1, c) = HyGetFmt(r0, c)
+				r = r + 1
+			Wend
+			If HyGetFmt(r0, c) <> 0 Then HyAddFmtLine(b, c, r0, r, HyGetFmt(r0, c))
+			r = r + 1
+		Wend
+	Next
+	For r = 0 To lastR
+		For c = 0 To lastC
+			s = HyGetRaw(r, c)
+			If Len(s) > 0 Then
+				b->AddText("C " + HyCellName(r, c) + " ")
+				HyAddEscaped(b, s)
+				b->AddByte(HY_LF)
+			End If
+		Next
+	Next
+	HyToHyou = b->Text()
+	Delete b
+End Function
+
+' s の at からの、空白の前までの語。at は次の語へ進む
+Function HyWord(ByRef s As String, ByRef at As Long) As String
+	Dim i As Long
+	i = at
+	While i < Len(s) And HyAt(s, i) <> 32
+		i = i + 1
+	Wend
+	HyWord = Mid$(s, at + 1, i - at)
+	at = Min(i + 1, Len(s))
+End Function
+
+' 語を数に。lo〜hi に入らなければ bad を 1 にして 0
+Function HyWordNum(ByRef s As String, ByRef at As Long, lo As Long, hi As Long, ByRef bad As Long) As Long
+	Dim d As Double
+	HyWordNum = 0
+	If HyToNum(HyWord(s, at), d) = 0 Then
+		bad = 1
+	ElseIf d < lo Or d > hi Then
+		bad = 1
+	Else
+		HyWordNum = d
+	End If
+End Function
+
+' F の行の続き。読めなければ 0
+Function HyReadFmtLine(ByRef s As String) As Long
+	Dim at As Long, w As String, k As Long, r1 As Long, c1 As Long, r2 As Long, c2 As Long, f As DWord, bad As Long
+	HyReadFmtLine = 0
+	at = 2
+	w = HyWord(s, at)
+	k = HyScanRef(w, 0, r1, c1)
+	If k = 0 Then Exit Function
+	r2 = r1
+	c2 = c1
+	If HyAt(w, k) = 58 Then
+		If HyScanRef(w, k + 1, r2, c2) = 0 Then Exit Function
+	End If
+	If HyInSheet(r1, c1) = 0 Or HyInSheet(r2, c2) = 0 Then Exit Function
+	bad = 0
+	f = HyWordNum(s, at, 0, HNF_LAST, bad)
+	f = f Or (HyWordNum(s, at, 0, 9, bad) << 4)
+	f = f Or (HyWordNum(s, at, 0, 1, bad) << 8)
+	f = f Or (HyWordNum(s, at, 0, 3, bad) << 9)
+	f = f Or (HyWordNum(s, at, 0, HY_BACKS - 1, bad) << 12)
+	f = f Or (HyWordNum(s, at, 0, HY_INKS - 1, bad) << 16)
+	If bad = 1 Then Exit Function
+	For r1 = r1 To r2
+		For k = c1 To c2
+			HyPutFmt(r1, k, f)
+		Next
+	Next
+	HyReadFmtLine = 1
+End Function
+
+Function HyReadLine(ByRef s As String) As Long
+	Dim at As Long, w As String, k As Long, r As Long, c As Long, bad As Long
+	HyReadLine = 1
+	at = 2
+	If Left$(s, 2) = "C " Then
+		w = HyWord(s, at)
+		k = HyScanRef(w, 0, r, c)
+		HyReadLine = 0
+		If k = 0 Or k <> Len(w) Then Exit Function
+		If HyInSheet(r, c) = 0 Then Exit Function
+		HyPut(r, c, HyUnescaped(Mid$(s, at + 1, Len(s) - at)))
+		HyReadLine = 1
+	ElseIf Left$(s, 2) = "F " Then
+		HyReadLine = HyReadFmtLine(s)
+	ElseIf Left$(s, 2) = "W " Then
+		' 列の名前に行の番号を付けて、セルの名前として読む
+		w = HyWord(s, at) + "1"
+		bad = 0
+		HyReadLine = 0
+		If HyScanRef(w, 0, r, c) = 0 Then Exit Function
+		k = HyWordNum(s, at, 1, 2000, bad)
+		If bad = 1 Or HyInSheet(r, c) = 0 Then Exit Function
+		hyColW[c] = k
+		HyReadLine = 1
+	End If
+End Function
+
+' CSV には残らないもの（書式か、変えた列の幅）があれば 1
+Function HyAnyLook() As Long
+	Dim i As Long
+	HyAnyLook = 1
+	For i = 0 To HY_COLS - 1
+		If hyColW[i] <> HY_COL_W Then Exit Function
+	Next
+	For i = 0 To HY_ROWS * HY_COLS - 1
+		If hyFmt[i] <> 0 Then Exit Function
+	Next
+	HyAnyLook = 0
+End Function
+
+' .hyou の中身なら 1
+Function HyIsHyou(s As String) As Long
+	HyIsHyou = 0
+	If Left$(s, Len(HY_FILE_HEAD)) = HY_FILE_HEAD Then HyIsHyou = 1
+End Function
+
+' 今の表を捨てて読みこみ、再計算する。読めなかった行の数は hyCsvLost
+Sub HyFromHyou(s As String)
+	Dim i As Long, e As Long, n As Long, ln As String
+	HyClearSheet()
+	HyClearWidths()
+	hyCsvLost = 0
+	n = Len(s)
+	i = 0
+	While i < n
+		e = i
+		While e < n And HyAt(s, e) <> HY_LF
+			e = e + 1
+		Wend
+		ln = Mid$(s, i + 1, e - i)
+		If Right$(ln, 1) = Chr$(HY_CR) Then ln = Left$(ln, Len(ln) - 1)
+		If HyReadLine(ln) = 0 Then hyCsvLost = hyCsvLost + 1
+		i = e + 1
+	Wend
+	HyRecalc()
+End Sub
