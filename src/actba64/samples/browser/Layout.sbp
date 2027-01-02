@@ -677,7 +677,7 @@ Function LayAttrPx(n As Long, name As String) As Long
     If Right$(v, 2) = "px" Then v = Left$(v, Len(v) - 2)
     If Len(v) = 0 Then Exit Function
     For i = 1 To Len(v)
-        c = Mid$(v, i, 1)
+        c = DomCh(v, i)
         If c < "0" Or c > "9" Then Exit Function
     Next i
     LayAttrPx = Val(v)
@@ -782,14 +782,35 @@ Function LayTextWidth(s As String, fs As Long) As Long
 End Function
 
 ' 画像かフォームの部品の大きさ。結果は g_layImgW / g_layImgH
-Sub LayReplacedSize(n As Long)
-    Dim k As Long, fs As Long, lh As Long, w As Long, h As Long, cols As Long, rows As Long
+' フォームの部品の padding と枠線は、部品の大きさに入れる（外側には付けない）
+Sub LayControlPads(doc As Long)
+    Dim n As Long, x As Long, y As Long
+    n = doc
+    While n <> 0
+        If DomKind[n] = DOM_ELEMENT Then
+            If FormKindOf(n) <> 0 Then
+                x = StyBorderL(n) + StyBorderR(n) + StyPL[n] + StyPR[n]
+                y = StyBorderT(n) + StyBorderB(n) + StyPT[n] + StyPB[n]
+                If x + y > 0 Then
+                    StyCtlPadX[n] = x
+                    StyCtlPadY[n] = y
+                    StyPL[n] = 0 : StyPR[n] = 0 : StyPT[n] = 0 : StyPB[n] = 0
+                    g_styBOn[n] = 0
+                End If
+            End If
+        End If
+        n = StyWalk(n)
+    Wend
+End Sub
+
+Dim g_ctlPass[DOM_MAX_NODES] As Long
+Dim g_ctlW0[DOM_MAX_NODES] As Long
+Dim g_ctlH0[DOM_MAX_NODES] As Long
+
+' 種類 k のフォームの部品の、中身から決まる大きさ（CSS の幅や高さを当てる前）
+Sub LayControlSize(n As Long, k As Long)
+    Dim fs As Long, lh As Long, w As Long, h As Long, cols As Long, rows As Long
     Dim opt As Long, i As Long, ow As Long
-    If DomTag[n] = "img" Then
-        LayImageSize(n)
-        Exit Sub
-    End If
-    k = FormKindOf(n)
     fs = StyFontSize[n]
     lh = (fs * 5) \ 4
     w = 0
@@ -825,10 +846,38 @@ Sub LayReplacedSize(n As Long)
         w = 0
         h = 0
     End Select
-    If StyWidth[n] <> STY_AUTO Then w = StyWidth[n]
-    If StyWidthPct[n] > 0 Then w = ((g_layRight - g_layLeft) * StyWidthPct[n]) \ 10000 + StyWidthOff[n]
+    g_layImgW = w
+    g_layImgH = h
+End Sub
+
+Sub LayReplacedSize(n As Long)
+    Dim k As Long, w As Long, h As Long, i As Long
+    If DomTag[n] = "img" Then
+        LayImageSize(n)
+        Exit Sub
+    End If
+    k = FormKindOf(n)
+    If g_ctlPass[n] <> g_layPass Then
+        ' 中身から決まる大きさは、1 回の配置で 1 度だけ測る
+        LayControlSize(n, k)
+        g_ctlPass[n] = g_layPass
+        g_ctlW0[n] = g_layImgW
+        g_ctlH0[n] = g_layImgH
+    End If
+    w = g_ctlW0[n]
+    h = g_ctlH0[n]
+    i = 0
+    If StyBorderBox[n] = 0 Then i = 1
+    If StyCtlPadX[n] > 8 And k <> FORM_K_HIDDEN Then
+        ' もとの大きさには、左右 4px（ボタンは 8px）・上下 4px を入れてある
+        w = w - 8 + StyCtlPadX[n]
+        If FormIsButtonKind(k) Then w = w - 8
+    End If
+    If StyCtlPadY[n] > 8 And k <> FORM_K_HIDDEN Then h = h - 8 + StyCtlPadY[n]
+    If StyWidth[n] <> STY_AUTO Then w = StyWidth[n] + i * StyCtlPadX[n]
+    If StyWidthPct[n] > 0 Then w = i * StyCtlPadX[n] + ((g_layRight - g_layLeft) * StyWidthPct[n]) \ 10000 + StyWidthOff[n]
     If StyMaxWidth[n] <> STY_AUTO And w > StyMaxWidth[n] Then w = StyMaxWidth[n]
-    If StyHeight[n] <> STY_AUTO Then h = StyHeight[n]
+    If StyHeight[n] <> STY_AUTO Then h = StyHeight[n] + i * StyCtlPadY[n]
     g_layImgW = w
     g_layImgH = h
 End Sub
@@ -848,7 +897,7 @@ Sub LayMakeRoom(n As Long, w As Long)
     Dim spaceW As Long
     spaceW = 0
     If g_layPendingSpace And g_layLineUsed Then spaceW = LaySpaceWidth(StyFontSize[n], StyFontFlags(n))
-    If g_layLineUsed And g_layPenX + spaceW + g_layLead + w > g_layRight And StyWhiteSpace[DomParent[n]] <> STY_WS_NOWRAP Then
+    If g_layLineUsed And g_layPenX + spaceW + g_layLead + w > g_layRight And StyWhiteSpace[DomParent[n]] <> STY_WS_NOWRAP And StyWhiteSpace[DomParent[n]] <> STY_WS_PRE Then
         LayEndLine()
         spaceW = 0
     End If
@@ -1234,6 +1283,7 @@ Sub LayLayout(doc As Long, width As Long)
     LayLayerCount = 0
     LayError = ""
     g_layPass = g_layPass + 1       ' 前に測った大きさを捨てる
+    LayControlPads(doc)
     g_ctxTop = 0
     g_liCount = 0
     g_liBase = 0
@@ -1260,6 +1310,7 @@ Sub LayLayout(doc As Long, width As Long)
     ' 基準になる祖先のない絶対配置は、ページが基準
     LayPlaceAbs(0, 0, 0, width, LayPageHeight)
     LayInlineBoxes()
+    ScrSetup()
 End Sub
 
 ' 文字のかたまりの文字（続いた空白は 1 つのスペースにする）
@@ -1278,7 +1329,7 @@ Function LayFragText(f As Long) As String
     r = ""
     sp = 0
     For i = 1 To Len(s)
-        c = Mid$(s, i, 1)
+        c = DomCh(s, i)
         If HtmlIsSpace(Asc(c)) Then
             sp = 1
         Else
@@ -1322,13 +1373,16 @@ End Function
 
 ' ページの (x, y) にある文字のかたまり。なければ 0
 Function LayHitFrag(x As Long, y As Long) As Long
-    Dim f As Long
+    Dim f As Long, yy As Long
     LayHitFrag = 0
     For f = 1 To LayFragCount
         If x >= LayFragX[f] And x < LayFragX[f] + LayFragW[f] Then
-            If y >= LayFragY[f] And y < LayFragY[f] + LayFragH[f] Then
-                LayHitFrag = f
-                Exit Function
+            yy = y + ScrOffset(LayFragNode[f])
+            If yy >= LayFragY[f] And yy < LayFragY[f] + LayFragH[f] Then
+                If ScrSees(LayFragNode[f], x, y) Then
+                    LayHitFrag = f
+                    Exit Function
+                End If
             End If
         End If
     Next f
@@ -1355,13 +1409,18 @@ End Function
 
 ' ページの (x, y) を含む、いちばん内側のブロックの要素。なければ 0
 Function LayHitBox(x As Long, y As Long) As Long
-    Dim b As Long
+    Dim b As Long, yy As Long
     LayHitBox = 0
     For b = 1 To LayBoxCount
-        If x >= LayBoxX[b] And x < LayBoxX[b] + LayBoxW[b] And y >= LayBoxY[b] And y < LayBoxY[b] + LayBoxH[b] Then
-            LayHitBox = LayBoxNode[b]       ' 後の箱ほど内側（親より子が後に作られる）
+        If x >= LayBoxX[b] And x < LayBoxX[b] + LayBoxW[b] Then
+            yy = y + ScrOffset(LayBoxNode[b])
+            If yy >= LayBoxY[b] And yy < LayBoxY[b] + LayBoxH[b] Then
+                ' 後の箱ほど内側（親より子が後に作られる）
+                If ScrSees(LayBoxNode[b], x, y) Then LayHitBox = LayBoxNode[b]
+            End If
         End If
     Next b
 End Function
 
 #include "LayFlex.sbp"
+#include "Scroll.sbp"

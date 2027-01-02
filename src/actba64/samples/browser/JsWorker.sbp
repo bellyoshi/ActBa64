@@ -1,0 +1,670 @@
+' JsWorker.sbp - Worker: スクリプトを別のプロセスで動かす
+'   JsWeb.sbp の終わりで #include する。
+'
+'   new Worker(url) で、自分の exe を「exe --js-worker 読む口 書く口」として起こし、2 本のパイプでつなぐ。
+'   値（postMessage の中身）は JwPut でバイト列にして送り、JwGet で作り直す（構造化複製の小さいもの）。
+'   別のプロセスなので、無限ループでも terminate() で止められ、ページは止まらない。
+'   親が先に落ちても、ジョブ（KILL_ON_JOB_CLOSE）に入れてあるので子は残らない。
+'
+'   JsWorkerPump()      Worker から届いたものを onmessage / onerror に渡し、たまった分を送る。
+'                       何か渡せば 1。ホストがときどき呼ぶ
+'   JsWorkerCount()     動いている Worker の数
+'   JsWorkerMain()      子として起こされていれば、終わるまで動かして 1 を返す。ふつうの起動なら 0。
+'                       ホストは、いちばん初めに呼ぶ
+'
+'   パイプに流すもの: 長さ（4 バイト）・種類（1 バイト）・中身。
+'     親 → 子  S スクリプト  M 値
+'     子 → 親  M 値  E 誤りの文字  C console の文字  X close() した
+
+Const JW_MAX = 16
+Const JW_PIPE = 4194304          ' パイプの大きさ（送る側が待たされにくいように、大きくする）
+Const JW_CHUNK = 1048576
+
+Dim g_jwIsChild As Long          ' 1 なら、この exe は Worker として動いている
+Dim g_jwClosing As Long          ' close() を呼んだ
+
+' 親: Worker の表（g_jwId が 0 なら空き）
+Dim g_jwId[JW_MAX] As Long
+Dim g_jwProc[JW_MAX] As HANDLE
+Dim g_jwRead[JW_MAX] As HANDLE
+Dim g_jwWrite[JW_MAX] As HANDLE
+Dim g_jwIn[JW_MAX] As *Byte      ' 届いたが、まだ 1 つ分そろっていないもの
+Dim g_jwInLen[JW_MAX] As Long
+Dim g_jwInCap[JW_MAX] As Long
+Dim g_jwOut[JW_MAX] As *Byte     ' まだ送れていないもの（g_jwOutPos から後ろ）
+Dim g_jwOutPos[JW_MAX] As Long
+Dim g_jwOutLen[JW_MAX] As Long
+Dim g_jwOutCap[JW_MAX] As Long
+Dim g_jwSeq As Long
+Dim g_jwJob As HANDLE
+' 子は [0] を使う（親とつながる口）
+
+Declare Function PeekNamedPipe Lib "kernel32.dll" (h As HANDLE, buf As VoidPtr, n As DWord, got As VoidPtr, avail As VoidPtr, left As VoidPtr) As Long
+Declare Function SetNamedPipeHandleState Lib "kernel32.dll" (h As HANDLE, pmode As VoidPtr, a As VoidPtr, b As VoidPtr) As Long
+Declare Function CreateJobObjectW Lib "kernel32.dll" (sa As VoidPtr, pname As VoidPtr) As HANDLE
+Declare Function SetInformationJobObject Lib "kernel32.dll" (job As HANDLE, kind As Long, p As VoidPtr, n As DWord) As Long
+Declare Function AssignProcessToJobObject Lib "kernel32.dll" (job As HANDLE, h As HANDLE) As Long
+
+' --- 値をバイト列にする ---
+
+Dim g_jwBuf As *Byte
+Dim g_jwBufLen As Long
+Dim g_jwBufCap As Long
+Dim g_jwBad As String            ' 送れない値があれば、その理由
+
+' あと n バイト書けるようにする
+Sub JwRoom(n As Long)
+    Dim p As *Byte
+    If g_jwBufLen + n <= g_jwBufCap Then Exit Sub
+    g_jwBufCap = (g_jwBufLen + n) * 2 + 256
+    p = malloc(g_jwBufCap)
+    If g_jwBufLen > 0 Then memcpy(p, g_jwBuf, g_jwBufLen)
+    If g_jwBuf <> 0 Then free(g_jwBuf)
+    g_jwBuf = p
+End Sub
+
+Sub JwByte(c As Long)
+    JwRoom(1)
+    g_jwBuf[g_jwBufLen] = c
+    g_jwBufLen = g_jwBufLen + 1
+End Sub
+
+Sub JwBytes(p As *Byte, n As Long)
+    JwRoom(n)
+    If n > 0 Then memcpy(g_jwBuf + g_jwBufLen, p, n)
+    g_jwBufLen = g_jwBufLen + n
+End Sub
+
+Sub JwLong(v As Long)
+    JwBytes(VarPtr(v), 4)
+End Sub
+
+Sub JwStr(s As String)
+    JwLong(Len(s))
+    If Len(s) > 0 Then JwBytes(StrPtr(s), Len(s))
+End Sub
+
+Sub JwPut(v As Long, depth As Long)
+    Dim o As Long, i As Long, k As Long, x As Double, q As Int64
+    If depth > 60 Then
+        g_jwBad = "入れ子が深すぎるか、輪になっています"
+        Exit Sub
+    End If
+    Select Case JsSK[v]
+    Case JV_UNDEF
+        JwByte(85)               ' U
+    Case JV_NULL
+        JwByte(78)               ' N
+    Case JV_BOOL
+        If JsSN[v] = 0 Then
+            JwByte(70)           ' F
+        Else
+            JwByte(84)           ' T
+        End If
+    Case JV_NUM
+        JwByte(68)               ' D
+        x = JsSN[v]
+        JwBytes(VarPtr(x), 8)
+    Case JV_BIGINT
+        JwByte(71)               ' G
+        q = JsSI[v]
+        JwBytes(VarPtr(q), 8)
+    Case JV_STR
+        JwByte(83)               ' S
+        JwStr(JsSS[v])
+    Case JV_OBJ
+        o = JsSR[v]
+        Select Case JsOKind[o]
+        Case JO_ARRAY
+            JwByte(65)           ' A
+            JwLong(JsOLen[o])
+            For i = 0 To JsOLen[o] - 1
+                JwPut(JsOBase[o] + i, depth + 1)
+                If Len(g_jwBad) > 0 Then Exit Sub
+            Next i
+        Case JO_BYTES, JO_I32, JO_F64, JO_F32
+            JwByte(66)           ' B 種類 バイト数
+            JwLong(JsOKind[o])
+            JwLong(JsOLen[o] * JsTypedSize(JsOKind[o]))
+            JwBytes(JsBytesPtr(o), JsOLen[o] * JsTypedSize(JsOKind[o]))
+        Case JO_ABUF
+            JwByte(66)
+            JwLong(JO_ABUF)
+            JwLong(JsOLen[o])
+            JwBytes(JsOPtr[o], JsOLen[o])
+        Case JO_OBJECT
+            JwByte(79)           ' O 名前 値 ... 最後に -1
+            k = JsOProps[o]
+            While k <> 0
+                JwStr(JsPName[k])
+                JwPut(JsPSlot[k], depth + 1)
+                If Len(g_jwBad) > 0 Then Exit Sub
+                k = JsPNext[k]
+            Wend
+            JwLong(-1)
+        Case Else
+            g_jwBad = JsToString(v) + " は送れません"
+        End Select
+    Case Else
+        g_jwBad = JsToString(v) + " は送れません"
+    End Select
+End Sub
+
+' --- バイト列を値にする ---
+
+Dim g_jwGet As *Byte
+Dim g_jwGetPos As Long
+Dim g_jwGetLen As Long
+
+Function JwGetLong() As Long
+    Dim v As Long
+    If g_jwGetPos + 4 <= g_jwGetLen Then memcpy(VarPtr(v), g_jwGet + g_jwGetPos, 4)
+    g_jwGetPos = g_jwGetPos + 4
+    JwGetLong = v
+End Function
+
+' 残りより長ければ、残りまでにする
+Function JwGetLen() As Long
+    Dim n As Long
+    n = JwGetLong()
+    If n > g_jwGetLen - g_jwGetPos Then n = g_jwGetLen - g_jwGetPos
+    If n < 0 Then n = 0
+    JwGetLen = n
+End Function
+
+Function JwGet(depth As Long) As Long
+    Dim c As Long, n As Long, i As Long, o As Long, v As Long, b As Long, kind As Long, x As Double, q As Int64, s As String
+    c = 85
+    If g_jwGetPos < g_jwGetLen Then c = g_jwGet[g_jwGetPos]
+    g_jwGetPos = g_jwGetPos + 1
+    Select Case c
+    Case 78: JwGet = JsMakeNull()
+    Case 70: JwGet = JsMakeBool(0)
+    Case 84: JwGet = JsMakeBool(1)
+    Case 68
+        If g_jwGetPos + 8 <= g_jwGetLen Then memcpy(VarPtr(x), g_jwGet + g_jwGetPos, 8)
+        g_jwGetPos = g_jwGetPos + 8
+        JwGet = JsMakeNum(x)
+    Case 71
+        If g_jwGetPos + 8 <= g_jwGetLen Then memcpy(VarPtr(q), g_jwGet + g_jwGetPos, 8)
+        g_jwGetPos = g_jwGetPos + 8
+        JwGet = JsMakeBig(q)
+    Case 83
+        n = JwGetLen()
+        JwGet = JsMakeStr(JsBytesToStr(g_jwGet + g_jwGetPos, n))
+        g_jwGetPos = g_jwGetPos + n
+    Case 65
+        n = JwGetLen()
+        o = JsNewArray(0)
+        For i = 1 To n
+            b = g_jsTop
+            v = JwGet(depth + 1)
+            JsArrayPush(o, v)
+            g_jsTop = b              ' 一時の値は、要素ごとに返す
+            If JsStop() Then Exit For
+        Next i
+        JwGet = JsMakeObjVal(o)
+    Case 66
+        kind = JwGetLong()
+        n = JwGetLen()
+        b = JsNewArrayBuffer(n)
+        If n > 0 Then memcpy(JsOPtr[b], g_jwGet + g_jwGetPos, n)
+        g_jwGetPos = g_jwGetPos + n
+        If kind = JO_ABUF Then
+            JwGet = JsMakeObjVal(b)
+        ElseIf kind = JO_BYTES Then
+            JwGet = JsMakeObjVal(JsNewBytesView(b, 0, n))
+        Else
+            o = JsNewObjOfKind(kind, 0)
+            JsOAux[o] = b
+            JsOLen[o] = n \ JsTypedSize(kind)
+            JwGet = JsMakeObjVal(o)
+        End If
+    Case 79
+        o = JsNewObject(g_jsObjectProto)
+        While g_jwGetPos < g_jwGetLen And JsStop() = 0
+            n = JwGetLong()
+            If n < 0 Then Exit While
+            If n > g_jwGetLen - g_jwGetPos Then Exit While
+            s = JsBytesToStr(g_jwGet + g_jwGetPos, n)
+            g_jwGetPos = g_jwGetPos + n
+            b = g_jsTop
+            v = JwGet(depth + 1)
+            JsSetProp(o, s, v)
+            g_jsTop = b
+        Wend
+        JwGet = JsMakeObjVal(o)
+    Case Else
+        JwGet = JsNewVal()
+    End Select
+End Function
+
+' --- パイプ ---
+
+' Worker w に送るものの列に、種類 kind・中身 p[0..n-1] を足す
+Sub JwQueue(w As Long, kind As Long, p As *Byte, n As Long)
+    Dim need As Long, q As *Byte, left As Long, v As Long
+    left = g_jwOutLen[w] - g_jwOutPos[w]
+    need = left + n + 5
+    If need > g_jwOutCap[w] Or g_jwOutPos[w] > 0 Then
+        If need > g_jwOutCap[w] Then
+            g_jwOutCap[w] = need * 2
+            q = malloc(g_jwOutCap[w])
+            If left > 0 Then memcpy(q, g_jwOut[w] + g_jwOutPos[w], left)
+            If g_jwOut[w] <> 0 Then free(g_jwOut[w])
+            g_jwOut[w] = q
+        ElseIf left > 0 Then
+            RtlMoveMemory(g_jwOut[w], g_jwOut[w] + g_jwOutPos[w], left)
+        End If
+        g_jwOutPos[w] = 0
+        g_jwOutLen[w] = left
+    End If
+    q = g_jwOut[w] + g_jwOutLen[w]
+    v = n
+    memcpy(q, VarPtr(v), 4)
+    q[4] = kind
+    If n > 0 Then memcpy(q + 5, p, n)
+    g_jwOutLen[w] = g_jwOutLen[w] + n + 5
+End Sub
+
+' 列にあるものを、送れるだけ送る。口が閉じていれば 0
+Function JwFlush(w As Long) As Long
+    Dim n As Long, sent As DWord
+    JwFlush = 1
+    While g_jwOutPos[w] < g_jwOutLen[w]
+        n = g_jwOutLen[w] - g_jwOutPos[w]
+        If n > JW_CHUNK Then n = JW_CHUNK
+        sent = 0
+        If WriteFile(g_jwWrite[w], g_jwOut[w] + g_jwOutPos[w], n, VarPtr(sent), 0) = 0 Then
+            JwFlush = 0
+            Exit While
+        End If
+        If sent = 0 Then Exit While          ' いっぱい（親の口は待たない設定）
+        g_jwOutPos[w] = g_jwOutPos[w] + sent
+    Wend
+End Function
+
+' 届いているものを読む。wait が 1 なら、何か届くまで待つ。口が閉じていれば 0
+Function JwRead(w As Long, wait As Long) As Long
+    Dim avail As DWord, got As DWord, p As *Byte
+    JwRead = 1
+    Do
+        avail = 0
+        If PeekNamedPipe(g_jwRead[w], 0, 0, 0, VarPtr(avail), 0) = 0 Then
+            JwRead = 0
+            Exit Do
+        End If
+        If avail = 0 Then
+            If wait = 0 Then Exit Do
+            avail = 1
+        End If
+        If g_jwInLen[w] + avail > g_jwInCap[w] Then
+            g_jwInCap[w] = (g_jwInLen[w] + avail) * 2
+            p = malloc(g_jwInCap[w])
+            If g_jwInLen[w] > 0 Then memcpy(p, g_jwIn[w], g_jwInLen[w])
+            If g_jwIn[w] <> 0 Then free(g_jwIn[w])
+            g_jwIn[w] = p
+        End If
+        got = 0
+        If ReadFile(g_jwRead[w], g_jwIn[w] + g_jwInLen[w], avail, VarPtr(got), 0) = 0 Then
+            JwRead = 0
+            Exit Do
+        End If
+        g_jwInLen[w] = g_jwInLen[w] + got
+        wait = 0
+    Loop
+End Function
+
+' at から 1 つ分そろっていれば、その中身の長さ。なければ -1
+Function JwReady(w As Long, at As Long) As Long
+    Dim n As Long
+    JwReady = -1
+    If g_jwInLen[w] - at < 5 Then Exit Function
+    memcpy(VarPtr(n), g_jwIn[w] + at, 4)
+    If g_jwInLen[w] - at - 5 >= n Then JwReady = n
+End Function
+
+' 前から n バイトを捨てる
+Sub JwDrop(w As Long, n As Long)
+    g_jwInLen[w] = g_jwInLen[w] - n
+    If g_jwInLen[w] > 0 Then RtlMoveMemory(g_jwIn[w], g_jwIn[w] + n, g_jwInLen[w])
+End Sub
+
+' --- 親 ---
+
+Function JwFind(id As Long) As Long
+    Dim w As Long
+    JwFind = 0
+    For w = 1 To JW_MAX
+        If id <> 0 And g_jwId[w] = id Then JwFind = w
+    Next w
+End Function
+
+Function JsWorkerCount() As Long
+    Dim w As Long, n As Long
+    For w = 1 To JW_MAX
+        If g_jwId[w] <> 0 Then n = n + 1
+    Next w
+    JsWorkerCount = n
+End Function
+
+Function JwExePath() As String
+    Dim p As *Byte
+    p = calloc(2048)
+    GetModuleFileName(0, p, 2047)
+    JwExePath = MakeStr(p)
+    free(p)
+End Function
+
+' 子のプロセスを起こして w につなぐ。できなければ 0
+Function JwSpawn(w As Long) As Long
+    Dim sa As SECURITY_ATTRIBUTES, si As STARTUPINFO, pi As PROCESS_INFORMATION
+    Dim cr As HANDLE, cw As HANDLE, pr As HANDLE, pw As HANDLE, cmd As String, mode As DWord, lim As *DWord, ok As Long
+    JwSpawn = 0
+    sa.nLength = SizeOf(SECURITY_ATTRIBUTES)
+    sa.lpSecurityDescriptor = 0
+    sa.bInheritHandle = 1
+    If CreatePipe(cr, pw, sa, JW_PIPE) = 0 Then Exit Function
+    If CreatePipe(pr, cw, sa, JW_PIPE) = 0 Then
+        CloseHandle(cr)
+        CloseHandle(pw)
+        Exit Function
+    End If
+    ' 親の口は子に渡さない（渡すと、親が閉じても子が気づかない）
+    SetHandleInformation(pw, 1, 0)
+    SetHandleInformation(pr, 1, 0)
+    mode = 1                     ' PIPE_NOWAIT: いっぱいでも待たない
+    SetNamedPipeHandleState(pw, VarPtr(mode), 0, 0)
+    FillMemory(VarPtr(si), SizeOf(STARTUPINFO), 0)
+    si.cb = SizeOf(STARTUPINFO)
+    cmd = Chr$(34) + JwExePath() + Chr$(34) + " --js-worker " + Str$((cr) As Int64) + " " + Str$((cw) As Int64)
+    ok = CreateProcess(0, StrPtr(cmd), 0, 0, 1, &H08000000, 0, 0, si, pi)      ' CREATE_NO_WINDOW
+    CloseHandle(cr)
+    CloseHandle(cw)
+    If ok = 0 Then
+        CloseHandle(pr)
+        CloseHandle(pw)
+        Exit Function
+    End If
+    If g_jwJob = 0 Then
+        g_jwJob = CreateJobObjectW(0, 0)
+        lim = calloc(144)        ' JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        lim[4] = &H2000          ' LimitFlags = KILL_ON_JOB_CLOSE
+        SetInformationJobObject(g_jwJob, 9, lim, 144)
+        free(lim)
+    End If
+    AssignProcessToJobObject(g_jwJob, pi.hProcess)
+    CloseHandle(pi.hThread)
+    g_jwProc[w] = pi.hProcess
+    g_jwRead[w] = pr
+    g_jwWrite[w] = pw
+    JwSpawn = 1
+End Function
+
+' new Worker(url)。Worker の番号（だめなら投げて 0）
+Function JsWorkerNew(url As String) As Long
+    Dim w As Long, i As Long, o As Long, p As *Byte, n As Long, full As String, here As String
+    JsWorkerNew = 0
+    For i = JW_MAX To 1 Step -1
+        If g_jwId[i] = 0 Then w = i
+    Next i
+    If w = 0 Then
+        JsThrowError("Worker が多すぎます")
+        Exit Function
+    End If
+    o = JsBlobOfUrl(url)
+    If o <> 0 Then
+        p = JsOPtr[o]
+        n = JsOLen[o]
+    Else
+        full = UrlResolve(JsPageUrl, url)
+        If UrlParse(JsPageUrl) Then here = UrlOrigin()
+        i = UrlParse(full)
+        If i Then i = -(UrlOrigin() = here)
+        If i Then i = HttpGet(UrlHost, UrlPort, UrlPathAndSearch())
+        If i Then i = -(HttpStatus = 200)
+        If i = 0 Then
+            JsThrowError("Worker のスクリプトを取れません: " + url)
+            Exit Function
+        End If
+        p = HttpBodyBytes()
+        n = HttpBodyLen()
+    End If
+    If JwSpawn(w) = 0 Then
+        JsThrowError("Worker を起こせません")
+        Exit Function
+    End If
+    g_jwSeq = g_jwSeq + 1
+    g_jwId[w] = g_jwSeq
+    g_jwInLen[w] = 0
+    g_jwOutPos[w] = 0
+    g_jwOutLen[w] = 0
+    JwQueue(w, 83, p, n)
+    JwFlush(w)
+    JsWorkerNew = g_jwSeq
+End Function
+
+' 値 v を送る形にして g_jwBuf に入れる。送れなければ投げて 0
+Function JwPack(v As Long) As Long
+    g_jwBufLen = 0
+    g_jwBad = ""
+    JwPut(v, 0)
+    JwPack = 1
+    If Len(g_jwBad) > 0 Then
+        JsThrowError("DataCloneError: " + g_jwBad)
+        JwPack = 0
+    End If
+End Function
+
+Sub JsWorkerPost(id As Long, v As Long)
+    Dim w As Long
+    w = JwFind(id)
+    If w = 0 Then Exit Sub
+    If JwPack(v) = 0 Then Exit Sub
+    JwQueue(w, 77, g_jwBuf, g_jwBufLen)
+    JwFlush(w)
+End Sub
+
+Sub JwFreeBufs(w As Long)
+    If g_jwIn[w] <> 0 Then free(g_jwIn[w])
+    If g_jwOut[w] <> 0 Then free(g_jwOut[w])
+    g_jwIn[w] = 0
+    g_jwOut[w] = 0
+    g_jwInCap[w] = 0
+    g_jwInLen[w] = 0
+    g_jwOutCap[w] = 0
+    g_jwOutLen[w] = 0
+    g_jwOutPos[w] = 0
+End Sub
+
+' 止めて片づける
+Sub JsWorkerEnd(id As Long)
+    Dim w As Long
+    w = JwFind(id)
+    If w = 0 Then Exit Sub
+    TerminateProcess(g_jwProc[w], 0)
+    CloseHandle(g_jwProc[w])
+    CloseHandle(g_jwRead[w])
+    CloseHandle(g_jwWrite[w])
+    g_jwId[w] = 0
+    JwFreeBufs(w)
+End Sub
+
+Sub JsWorkerEndAll()
+    Dim w As Long
+    For w = 1 To JW_MAX
+        If g_jwId[w] <> 0 Then JsWorkerEnd(g_jwId[w])
+    Next w
+End Sub
+
+' 届いた 1 つ（種類 kind、中身 p[0..n-1]）を、ページの Worker のオブジェクトに渡す
+Sub JwDeliver(id As Long, kind As Long, p As *Byte, n As Long)
+    Dim args As Long, v As Long
+    If kind = 67 Then
+        JsConsole = JsConsole + JsBytesToStr(p, n)
+        Exit Sub
+    End If
+    JsEnter()
+    args = JsNewArray(0)
+    v = JsMakeNum(id)
+    JsArrayPush(args, v)
+    If kind = 77 Then
+        v = JsMakeStr("message")
+        JsArrayPush(args, v)
+        g_jwGet = p
+        g_jwGetPos = 0
+        g_jwGetLen = n
+        v = JwGet(0)
+    Else
+        v = JsMakeStr("error")
+        JsArrayPush(args, v)
+        v = JsMakeStr(JsBytesToStr(p, n))
+        JsConsole = JsConsole + "エラー（Worker）: " + JsSS[v] + Chr$(10)
+    End If
+    JsArrayPush(args, v)
+    JsCallGlobal("__workerEvent", args)
+    JsLeave()
+End Sub
+
+Function JsWorkerPump() As Long
+    Dim w As Long, id As Long, alive As Long, at As Long, n As Long, closed As Long, p As *Byte, total As Long
+    JsWorkerPump = 0
+    For w = 1 To JW_MAX
+        id = g_jwId[w]
+        If id <> 0 Then
+            JwFlush(w)
+            alive = JwRead(w, 0)
+            closed = 0
+            ' 渡している間に terminate() や新しい Worker で表が変わるので、読んだものは手元に持つ
+            p = g_jwIn[w]
+            total = g_jwInLen[w]
+            at = 0
+            g_jwIn[w] = 0
+            g_jwInCap[w] = 0
+            While g_jwId[w] = id And closed = 0
+                g_jwIn[w] = p
+                n = JwReady(w, at)
+                g_jwIn[w] = 0
+                If n < 0 Then Exit While
+                at = at + n + 5
+                If p[at - n - 1] = 88 Then
+                    closed = 1
+                Else
+                    JwDeliver(id, p[at - n - 1], p + at - n, n)
+                End If
+                JsWorkerPump = 1
+            Wend
+            If g_jwId[w] = id Then
+                g_jwIn[w] = p
+                g_jwInCap[w] = total
+                JwDrop(w, at)
+                If closed <> 0 Or alive = 0 Then
+                    If closed = 0 Then
+                        JwDeliver(id, 69, StrPtr("Worker が落ちました"), Len("Worker が落ちました"))
+                        JsWorkerPump = 1
+                    End If
+                    JsWorkerEnd(id)
+                End If
+            ElseIf p <> 0 Then
+                free(p)
+            End If
+        End If
+    Next w
+End Function
+
+' --- 子 ---
+
+Sub JwChildSend(kind As Long, p As *Byte, n As Long)
+    JwQueue(0, kind, p, n)
+    If JwFlush(0) = 0 Then ExitProcess(0)        ' 親がいない
+End Sub
+
+' postMessage(v)
+Sub JsChildPost(v As Long)
+    If JwPack(v) Then JwChildSend(77, g_jwBuf, g_jwBufLen)
+End Sub
+
+' console の文字と、外まで来た誤りを親に送る
+Sub JwChildConsole()
+    Dim s As String
+    If Len(JsConsole) = 0 Then Exit Sub
+    s = JsConsole
+    JsConsole = ""
+    JwChildSend(67, StrPtr(s), Len(s))
+End Sub
+
+' 外まで来た誤り（JsReportUncaught が呼ぶ）
+Sub JsChildError(s As String)
+    JwChildSend(69, StrPtr(s), Len(s))
+End Sub
+
+' CmdLine の "--js-worker A B" の A（k=1）か B（k=2）。なければ 0
+Function JwArg(k As Long) As Int64
+    Dim s As String, i As Long
+    JwArg = 0
+    s = MakeStr(GetCommandLineA())
+    i = InStr(1, s, " --js-worker ")
+    If i = 0 Then Exit Function
+    s = Mid$(s, i + 13)
+    i = InStr(1, s, " ")
+    If i = 0 Then Exit Function
+    If k = 1 Then s = Left$(s, i - 1)
+    If k = 2 Then s = Mid$(s, i + 1)
+    JwArg = Val(s)
+End Function
+
+Function JsWorkerMain() As Long
+    Dim n As Long, kind As Long, args As Long, v As Long, f As Long, ev As Long, t As Long, wait As Long, code As String, p As *Byte
+    JsWorkerMain = 0
+    If JwArg(1) = 0 Or JwArg(2) = 0 Then Exit Function
+    JsWorkerMain = 1
+    g_jwIsChild = 1
+    g_jwRead[0] = JwArg(1)
+    g_jwWrite[0] = JwArg(2)
+    g_jsMaxSteps = -1
+    JsReset()
+    While g_jwClosing = 0
+        JwChildConsole()
+        ' 届いたものを 1 つ。タイマーが待っていれば、待ちすぎないように見て回る
+        n = JwReady(0, 0)
+        If n < 0 Then
+            t = JsNextTimer()
+            wait = -(t = 0)
+            If JwRead(0, wait) = 0 Then Exit While
+            n = JwReady(0, 0)
+            If n < 0 And t <> 0 Then
+                If JsTickTimers() = 0 Then Sleep(2)
+            End If
+        End If
+        If n >= 0 Then
+            p = g_jwIn[0]
+            kind = p[4]
+            If kind = 83 Then
+                code = JsBytesToStr(p + 5, n)
+                JwDrop(0, n + 5)
+                JsRunScript(code)
+                code = ""
+            Else
+                JsEnter()
+                g_jwGet = p + 5
+                g_jwGetPos = 0
+                g_jwGetLen = n
+                v = JwGet(0)
+                JwDrop(0, n + 5)
+                f = JsFindVar("onmessage")
+                If f <> 0 Then
+                    args = JsNewArray(0)
+                    ev = JsMakeObjVal(JsNewObject(g_jsObjectProto))
+                    JsSetPropStr(JsSR[ev], "type", "message")
+                    JsSetProp(JsSR[ev], "data", v)
+                    JsArrayPush(args, ev)
+                    If JsIsCallable(JsVarSlot[f]) Then JsCallValue(JsVarSlot[f], 0, args)
+                End If
+                JsLeave()
+            End If
+            JsTickTimers()
+        End If
+    Wend
+    JwChildConsole()
+    If g_jwClosing Then JwChildSend(88, 0, 0)
+End Function

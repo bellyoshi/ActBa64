@@ -1,0 +1,632 @@
+' PageHost.sbp - ページの JavaScript と、窓の部品をつなぐ（browser.abp が #include する）
+'
+'   HostBegin()              JavaScript を動かす前に。文字の欄などの今の値を読む
+'   HostEnd()                動かした後に。値を画面の部品に戻し、変わっていれば並べ直して描く
+'   HostFire(type, n)        要素 n のイベントを知らせる。preventDefault されたら 1
+'   HostTick()               WM_TIMER で。時間の来た setTimeout と、Worker から届いたものを動かす
+'   HostKey(msg)             キーのメッセージを keydown / keyup にする。既定の動きを止めるなら 1
+'   HostControl(i, code)     部品 i からの知らせ（EN_CHANGE など）
+'   HostWheel(x, y, d)       overflow: auto の箱をホイールで動かす。動けば 1
+'
+' 部品の知らせは、部品の処理の途中で来るので、JavaScript は WM_HOST_EVENT を送り直して後で動かす。
+
+Const WM_HOST_EVENT = &H8001        ' wParam = 部品の番号、lParam = HE_*
+Const HE_INPUT = 1
+Const HE_CHANGE = 2
+Const HE_SELECT = 3
+
+Dim g_ctlShown[FORM_MAX] As String      ' 画面の部品に出ている文字（select は選択肢をつないだもの）
+Dim g_ctlAtFocus[FORM_MAX] As String    ' 最後に change を知らせたときの文字
+Dim g_ctlDirty[FORM_MAX] As Long        ' 打って変わったが、まだ読んでいなければ 1
+Dim g_ctlX[FORM_MAX] As Long
+Dim g_ctlY[FORM_MAX] As Long
+Dim g_ctlW[FORM_MAX] As Long
+Dim g_ctlH[FORM_MAX] As Long
+Dim g_ctlSetting As Long                ' こちらから文字を入れている間は 1
+Dim g_layGen As Long                    ' 並べたときの DomGen
+Dim g_focusNode As Long                 ' 部品でない要素のフォーカス（なければ 0）
+Dim g_shownConsole As Long              ' 下の帯に出した console の長さ
+Dim g_shownTitle As String
+Dim g_hostBusyShown As Long
+
+Declare Function HostToUnicode Lib "user32.dll" Alias "ToUnicode" (vk As DWord, scan As DWord, state As *Byte, buf As *Word, n As Long, flags As DWord) As Long
+Declare Function HostWideLen Lib "kernel32.dll" Alias "lstrlenW" (s As *Word) As Long
+Declare Function HostKeyboardState Lib "user32.dll" Alias "GetKeyboardState" (state As *Byte) As Long
+
+' EDIT の改行（CR LF）を、JavaScript と同じ LF にする
+Function ToLf(s As String) As String
+    Dim p As *Byte, q As *Byte, i As Long, k As Long, n As Long
+    n = Len(s)
+    p = StrPtr(s)
+    q = malloc(n + 1)
+    k = 0
+    For i = 0 To n - 1
+        If p[i] <> 13 Then
+            q[k] = p[i]
+            k = k + 1
+        End If
+    Next i
+    q[k] = 0
+    ToLf = MakeStr(q)
+    free(q)
+End Function
+
+' 画面の部品から値を読む（打って変わったものだけ）
+Sub FormReadControls()
+    Dim i As Long, h As HWND
+    For i = 1 To FormCtlCount
+        h = FormCtlHwnd[i]
+        If h <> 0 Then
+            If FormCtlKind[i] = FORM_K_SELECT Then
+                If g_ctlDirty[i] Then FormCtlSelected[i] = FormOptionAt(FormCtlNode[i], SendMessageW(h, CB_GETCURSEL, 0, 0))
+            ElseIf g_ctlDirty[i] Then
+                FormCtlText[i] = ToLf(WindowTextUtf8(h))
+                g_ctlShown[i] = FormCtlText[i]
+            End If
+            g_ctlDirty[i] = 0
+        End If
+    Next i
+End Sub
+
+' select の選択肢をつないだもの（変わったか調べる）
+Function HostOptions(n As Long) As String
+    Dim k As Long, o As Long
+    HostOptions = "*"
+    o = FormOptionAt(n, 0)
+    While o <> 0
+        HostOptions = HostOptions + DomTextContent(o) + Chr$(1)
+        k = k + 1
+        o = FormOptionAt(n, k)
+    Wend
+End Function
+
+Sub HostSyncSelect(i As Long)
+    Dim h As HWND, n As Long, s As String, k As Long, o As Long, w As *Word, at As Long
+    h = FormCtlHwnd[i]
+    n = FormCtlNode[i]
+    s = HostOptions(n)
+    If s <> g_ctlShown[i] Then
+        g_ctlShown[i] = s
+        SendMessageW(h, CB_RESETCONTENT, 0, 0)
+        o = FormOptionAt(n, 0)
+        k = 0
+        While o <> 0
+            w = ToWide(DomTextContent(o))
+            SendMessageW(h, CB_ADDSTRING, 0, w)
+            free(w)
+            k = k + 1
+            o = FormOptionAt(n, k)
+        Wend
+    End If
+    at = -1
+    k = 0
+    o = FormOptionAt(n, 0)
+    JsSelectedOption(i)
+    While o <> 0
+        If o = FormCtlSelected[i] Then at = k
+        k = k + 1
+        o = FormOptionAt(n, k)
+    Wend
+    If SendMessageW(h, CB_GETCURSEL, 0, 0) As Long <> at Then SendMessageW(h, CB_SETCURSEL, at, 0)
+End Sub
+
+' 値を画面の部品に書く。変わっていないものには触らない（キャレットが動かないように）
+Sub HostSyncControls()
+    Dim i As Long, h As HWND, want As Long
+    g_ctlSetting = 1
+    For i = 1 To FormCtlCount
+        h = FormCtlHwnd[i]
+        If h <> 0 Then
+            If FormCtlKind[i] = FORM_K_SELECT Then
+                HostSyncSelect(i)
+            ElseIf FormCtlText[i] <> g_ctlShown[i] Then
+                g_ctlShown[i] = FormCtlText[i]
+                g_ctlAtFocus[i] = FormCtlText[i]
+                SetWindowTextUtf8(h, ToCrLf(FormCtlText[i]))
+            End If
+            want = 1 - DomHasAttr(FormCtlNode[i], "disabled")
+            If (IsWindowEnabled(h) <> 0) <> (want <> 0) Then EnableWindow(h, want)
+        End If
+    Next i
+    g_ctlSetting = 0
+End Sub
+
+' --- JavaScript を動かす前と後 ---
+
+Sub HostBegin()
+    FormReadControls()
+    JsBusyBegin()
+End Sub
+
+Sub HostEnd()
+    Dim t As String
+    JsBusyEnd()
+    If g_jsBusy > 0 Then Exit Sub
+    g_lastRun = GetTickCount()
+    ClearNewNodes()
+    HostSyncControls()
+    If DomGen <> g_layGen Then
+        StyCompute(g_doc)
+        DoLayout()
+        t = PageTitle()
+        If Len(t) > 0 And t <> g_shownTitle Then
+            g_shownTitle = t
+            SetWindowText(g_main, StrPtr(t + " - " + APP_TITLE))
+        End If
+    ElseIf g_layoutPending Then
+        DoLayout()
+    End If
+    InvalidateRect(g_view, 0, 0)
+    HostFocus()
+    If Len(JsConsole) <> g_shownConsole Then ShowConsole()
+    g_shownConsole = Len(JsConsole)
+    DoPendingDownload()
+    If JsFilePickNode <> 0 Then HostPickFiles()
+    ScheduleTimers()
+End Sub
+
+' focus() と execCommand("insertText") の続き
+Sub HostFocus()
+    Dim i As Long, w As *Word
+    If JsFocusNode <> 0 Then
+        i = FormCtlOfNode[JsFocusNode]
+        If i <> 0 Then
+            If FormCtlHwnd[i] <> 0 Then SetFocus(FormCtlHwnd[i])
+        Else
+            SetFocus(g_view)
+        End If
+        g_focusNode = JsFocusNode
+        JsFocusNode = 0
+    End If
+    If Len(JsInsertText) > 0 Then
+        i = FormCtlByHwnd(GetFocus())
+        If i <> 0 Then
+            If FormIsTextKind(FormCtlKind[i]) Then
+                w = ToWide(ToCrLf(JsInsertText))
+                SendMessageW(FormCtlHwnd[i], EM_REPLACESEL, 1, w)
+                free(w)
+            End If
+        End If
+        JsInsertText = ""
+    End If
+End Sub
+
+Function HostFire(evType As String, n As Long) As Long
+    HostFire = 0
+    If n = 0 Or g_jsBusy > 0 Then Exit Function
+    HostBegin()
+    JsFireEvent(evType, n)
+    HostFire = g_jsEvPrevented
+    HostEnd()
+End Function
+
+Sub HostTick()
+    Dim ran As Long
+    If g_jsBusy > 0 Then Exit Sub       ' alert などの窓を出している間
+    HostBegin()
+    ran = JsTickTimers()
+    If JsWorkerPump() Then ran = 1
+    If ran Then
+        HostEnd()
+    Else
+        JsBusyEnd()
+        ScheduleTimers()
+        HostCollect()
+    End If
+End Sub
+
+' 使い終わった文字列を回収する。窓のループは Sub の中で回るので、自分で呼ばないと溜まっていく。
+' StrCollect() は 240 万個ほど溜まるまで待つので、そのとき 2 秒ほど窓が止まる。1 回に 0.6 秒は
+' かかるので細かく分けても得はなく、ページが 1 秒静かなときに早めに回収する（中身は StrCollect と同じ）
+Const HOST_COLLECT = 200000
+Dim g_lastRun As DWord          ' 最後に JavaScript が動いたとき
+Dim g_collectBase As Long       ' 前の回収で残った数
+Sub HostCollect()
+    If GetTickCount() - g_lastRun < 1000 Or StrGcGetCount() - g_collectBase < HOST_COLLECT Then
+        StrCollect()
+        Exit Sub
+    End If
+    StrGcSortBlocks()
+    StrGcMarkPrecRoots()
+    GcMarkUserBss()
+    GcMarkStack()
+    StrGcMarkHeap()
+    StrGcSweep()
+    g_collectBase = StrGcGetCount()
+End Sub
+
+' --- 部品からの知らせ ---
+
+Sub HostControl(i As Long, code As Long)
+    If i = 0 Or g_ctlSetting <> 0 Then Exit Sub
+    If FormCtlKind[i] = FORM_K_SELECT Then
+        If code = CBN_SELCHANGE Then
+            g_ctlDirty[i] = 1
+            PostMessageA(g_main, WM_HOST_EVENT, i, HE_SELECT)
+        End If
+    ElseIf code = EN_CHANGE Then
+        g_ctlDirty[i] = 1
+        PostMessageA(g_main, WM_HOST_EVENT, i, HE_INPUT)
+    ElseIf code = EN_KILLFOCUS Then
+        PostMessageA(g_main, WM_HOST_EVENT, i, HE_CHANGE)
+    End If
+End Sub
+
+' 送り直したものを受けて、input / change を知らせる
+Sub HostControlEvent(i As Long, what As Long)
+    Dim n As Long
+    If i < 1 Or i > FormCtlCount Or g_jsBusy > 0 Then Exit Sub
+    n = FormCtlNode[i]
+    Select Case what
+    Case HE_INPUT
+        If g_ctlDirty[i] Then HostFire("input", n)
+    Case HE_SELECT
+        HostFire("input", n)
+        If i <= FormCtlCount Then HostFire("change", n)
+    Case HE_CHANGE
+        FormReadControls()
+        If FormCtlText[i] <> g_ctlAtFocus[i] Then
+            g_ctlAtFocus[i] = FormCtlText[i]
+            HostFire("change", n)
+        End If
+    End Select
+End Sub
+
+' --- キー ---
+
+' キーの名前（KeyboardEvent の key）
+Function HostKeyName(vk As Long, scan As Long) As String
+    Dim state[256] As Byte, buf[8] As Word, n As Long
+    Select Case vk
+    Case VK_RETURN: HostKeyName = "Enter"
+    Case VK_ESCAPE: HostKeyName = "Escape"
+    Case VK_BACK: HostKeyName = "Backspace"
+    Case VK_TAB: HostKeyName = "Tab"
+    Case VK_DELETE: HostKeyName = "Delete"
+    Case VK_INSERT: HostKeyName = "Insert"
+    Case VK_HOME: HostKeyName = "Home"
+    Case VK_END: HostKeyName = "End"
+    Case VK_PRIOR: HostKeyName = "PageUp"
+    Case VK_NEXT: HostKeyName = "PageDown"
+    Case VK_LEFT: HostKeyName = "ArrowLeft"
+    Case VK_RIGHT: HostKeyName = "ArrowRight"
+    Case VK_UP: HostKeyName = "ArrowUp"
+    Case VK_DOWN: HostKeyName = "ArrowDown"
+    Case VK_SHIFT: HostKeyName = "Shift"
+    Case VK_CONTROL: HostKeyName = "Control"
+    Case VK_MENU: HostKeyName = "Alt"
+    Case 229: HostKeyName = "Process"           ' 日本語入力の途中
+    Case Else
+        If vk >= &H70 And vk <= &H7B Then
+            HostKeyName = "F" + StyNum$(vk - &H6F)
+        Else
+            HostKeyboardState(VarPtr(state[0]))
+            state[VK_CONTROL] = 0               ' Ctrl+S でも key は "s"
+            state[VK_MENU] = 0
+            n = HostToUnicode(vk, scan, VarPtr(state[0]), VarPtr(buf[0]), 8, 4)
+            HostKeyName = "Unidentified"
+            If n > 0 Then HostKeyName = FromWide(VarPtr(buf[0]), n)
+        End If
+    End Select
+End Function
+
+Function HostKey(ByRef msg As MSG) As Long
+    Dim n As Long, i As Long, evType As String
+    HostKey = 0
+    If g_doc = 0 Or g_jsBusy > 0 Or JsLisCount = 0 Then Exit Function
+    i = FormCtlByHwnd(msg.hwnd)
+    If i <> 0 Then
+        n = FormCtlNode[i]
+    ElseIf msg.hwnd = g_view Then
+        n = g_focusNode
+        If n = 0 Then n = HostBody()
+    Else
+        Exit Function
+    End If
+    evType = "keydown"
+    If msg.message = WM_KEYUP Then evType = "keyup"
+    If HostListens(evType) = 0 Then Exit Function
+    g_jsEvKey = HostKeyName(msg.wParam As Long, (msg.lParam >> 16) And &HFF)
+    g_jsEvMods = 0
+    If GetKeyState(VK_CONTROL) < 0 Then g_jsEvMods = g_jsEvMods Or 1
+    If GetKeyState(VK_SHIFT) < 0 Then g_jsEvMods = g_jsEvMods Or 2
+    If GetKeyState(VK_MENU) < 0 Then g_jsEvMods = g_jsEvMods Or 4
+    HostKey = HostFire(evType, n)
+End Function
+
+' ページのだれかが evType を聞いているか
+Function HostListens(evType As String) As Long
+    Dim i As Long
+    HostListens = 0
+    For i = 1 To JsLisCount
+        If JsLisType[i] = evType Then
+            HostListens = 1
+            Exit Function
+        End If
+    Next i
+End Function
+
+Function HostBody() As Long
+    Dim n As Long
+    HostBody = g_doc
+    For n = 1 To DomCount
+        If DomKind[n] = DOM_ELEMENT Then
+            If DomTag[n] = "body" Then
+                HostBody = n
+                Exit Function
+            End If
+        End If
+    Next n
+End Function
+
+' --- 大きさを聞かれたとき ---
+
+' 書きかえたあとなら、並べ直してから答える（CSS の px）
+Function HostMetric(n As Long, what As Long) As Double
+    Dim b As Long, w As Double, h As Double, k As Long, z As Double
+    HostMetric = 0
+    If g_doc = 0 Or n = 0 Then Exit Function
+    z = StyZoomOf()
+    If DomGen <> g_layGen Then
+        ClearNewNodes()
+        StyCompute(g_doc)
+        DoLayout()
+    End If
+    If what = JM_FONT_SIZE Then
+        HostMetric = StyFontSize[n] / z
+        Exit Function
+    End If
+    If what = JM_SCROLL_TOP Then
+        If ScrIsBox(n) Then ScrPos(n)
+        HostMetric = DomScrollY[n]
+        Exit Function
+    End If
+    If DomTag[n] = "html" Then
+        w = g_viewW
+        h = g_viewH
+        If what = JM_SCROLL_H And LayPageHeight > h Then h = LayPageHeight
+    Else
+        b = 0
+        For k = 1 To LayBoxCount
+            If LayBoxNode[k] = n Then
+                b = k
+                Exit For
+            End If
+        Next k
+        If b <> 0 Then
+            w = LayBoxW[b]
+            h = LayBoxH[b]
+            If what <> JM_OFFSET_W And what <> JM_OFFSET_H Then
+                w = w - StyBorderL(n) - StyBorderR(n)
+                h = h - StyBorderT(n) - StyBorderB(n)
+            End If
+            If what = JM_SCROLL_W And HostContentW(b) > w Then w = HostContentW(b)
+            If what = JM_SCROLL_H And ScrIsBox(n) <> 0 Then h = ScrContentH(n)
+        Else
+            For k = 1 To LayFragCount
+                If LayFragNode[k] = n Then
+                    w = LayFragW[k]
+                    h = LayFragH[k]
+                    Exit For
+                End If
+            Next k
+        End If
+    End If
+    Select Case what
+    Case JM_CLIENT_W, JM_SCROLL_W, JM_OFFSET_W: HostMetric = StyRound(w / z)
+    Case Else: HostMetric = StyRound(h / z)
+    End Select
+End Function
+
+' 箱 b の中身の右の端まで（padding も入れる）
+Function HostContentW(b As Long) As Long
+    Dim k As Long, n As Long, r As Long
+    n = LayBoxNode[b]
+    r = 0
+    For k = 1 To LayFragCount
+        If LayFragX[k] + LayFragW[k] > r Then
+            If DomIsInside(LayFragNode[k], n) Then r = LayFragX[k] + LayFragW[k]
+        End If
+    Next k
+    HostContentW = r - LayBoxX[b] - StyBorderL(n) + StyPR[n]
+End Function
+
+' (x, y)（ページの px）の下の、スクロールする箱を d px 動かす。どれも動かなければ 0
+Function HostWheel(x As Long, y As Long, d As Long) As Long
+    Dim n As Long
+    HostWheel = 0
+    If ScrCount = 0 Then Exit Function
+    n = LayHitBox(x, y)
+    While n <> 0
+        If ScrIsBox(n) Then
+            If ScrBy(n, d) Then
+                HostWheel = 1
+                FormPlaceControls()
+                InvalidateRect(g_view, 0, 0)
+                Exit Function
+            End If
+        End If
+        n = DomParent[n]
+    Wend
+End Function
+
+' --- confirm と prompt ---
+
+Function HostConfirm(msg As *Byte, ByRef text As String) As Long
+    Dim wt As *Word, wc As *Word
+    wt = ToWide(MakeStr(msg))
+    wc = ToWide(APP_TITLE)
+    HostConfirm = -(MessageBoxW(g_main, wt, wc, &H21) = 1)      ' MB_OKCANCEL | MB_ICONQUESTION、IDOK
+    free(wt)
+    free(wc)
+End Function
+
+Dim g_askDone As Long       ' 0 なら聞いている途中、1 なら OK、2 ならキャンセル
+
+Function AskWndProc(hWnd As HWND, message As DWord, wParam As WPARAM, lParam As LPARAM) As LRESULT
+    AskWndProc = 0
+    Select Case message
+    Case WM_COMMAND
+        If LOWORD(wParam) = 1 Then g_askDone = 1
+        If LOWORD(wParam) = 2 Then g_askDone = 2
+    Case WM_CLOSE
+        g_askDone = 2
+    Case Else
+        AskWndProc = DefWindowProcA(hWnd, message, wParam, lParam)
+    End Select
+End Function
+
+' 文字を 1 行聞く窓。text は初めの文字で、OK なら打った文字が入る
+Function HostPrompt(msg As *Byte, ByRef text As String) As Long
+    Dim wc As WNDCLASSEX, askClass As String, h As HWND, e As HWND, b As HWND, lab As HWND, old As HWND, m As MSG, rc As RECT, w As Long
+    Dim k As Long, kind As String
+    askClass = "ActBa64BrowserAsk"
+    FillMemory(VarPtr(wc), SizeOf(WNDCLASSEX), 0)
+    wc.cbSize = SizeOf(WNDCLASSEX)
+    wc.lpfnWndProc = AddressOf(AskWndProc)
+    wc.hInstance = GetModuleHandleA(0)
+    wc.hCursor = LoadCursorA(0, MAKEINTRESOURCE(IDC_ARROW))
+    wc.hbrBackground = (COLOR_BTNFACE + 1) As HBRUSH
+    wc.lpszClassName = StrPtr(askClass)
+    RegisterClassExA(VarPtr(wc))        ' 2 回目からは失敗するが、もうあるのでよい
+    GetWindowRect(g_main, rc)
+    w = Ui(440)
+    old = GetFocus()
+    h = CreateWindowExA(WS_EX_DLGMODALFRAME, StrPtr(askClass), 0, WS_POPUP Or WS_CAPTION Or WS_SYSMENU, rc.left + (rc.right - rc.left - w) \ 2, rc.top + Ui(120), w, Ui(150), g_main, 0, GetModuleHandleA(0), 0)
+    SetWindowText(h, StrPtr(APP_TITLE))
+    kind = "STATIC"
+    lab = CreateWindowExA(0, StrPtr(kind), 0, WS_CHILD Or WS_VISIBLE Or SS_NOPREFIX, Ui(12), Ui(10), w - Ui(40), Ui(22), h, 0, GetModuleHandleA(0), 0)
+    SetWindowTextUtf8(lab, MakeStr(msg))
+    kind = "EDIT"
+    e = CreateWindowExA(WS_EX_CLIENTEDGE, StrPtr(kind), 0, WS_CHILD Or WS_VISIBLE Or ES_AUTOHSCROLL, Ui(12), Ui(36), w - Ui(40), Ui(24), h, 0, GetModuleHandleA(0), 0)
+    SetWindowTextUtf8(e, text)
+    SendMessageA(lab, WM_SETFONT, g_uiFont, 1)
+    SendMessageA(e, WM_SETFONT, g_uiFont, 1)
+    kind = "BUTTON"
+    For k = 1 To 2
+        b = CreateWindowExA(0, StrPtr(kind), 0, WS_CHILD Or WS_VISIBLE, w - Ui(28) - Ui(96) * (3 - k), Ui(74), Ui(88), Ui(26), h, k, GetModuleHandleA(0), 0)
+        If k = 1 Then SetWindowTextUtf8(b, "OK") Else SetWindowTextUtf8(b, "キャンセル")
+        SendMessageA(b, WM_SETFONT, g_uiFont, 1)
+    Next k
+    EnableWindow(g_main, 0)
+    ShowWindow(h, SW_SHOW)
+    SetFocus(e)
+    SendMessageA(e, EM_SETSEL, 0, -1)
+    g_askDone = 0
+    While g_askDone = 0
+        k = GetMessageA(VarPtr(m), 0, 0, 0)
+        If k = 0 Or k = -1 Then
+            PostQuitMessage(0)
+            g_askDone = 2
+        ElseIf m.message = WM_KEYDOWN And m.wParam = VK_RETURN Then
+            g_askDone = 1
+        ElseIf m.message = WM_KEYDOWN And m.wParam = VK_ESCAPE Then
+            g_askDone = 2
+        Else
+            TranslateMessage(VarPtr(m))
+            DispatchMessageA(VarPtr(m))
+        End If
+    Wend
+    If g_askDone = 1 Then text = WindowTextUtf8(e)
+    HostPrompt = -(g_askDone = 1)
+    EnableWindow(g_main, 1)
+    DestroyWindow(h)
+    SetFocus(old)
+End Function
+
+' --- ファイルを選ぶ（<input type=file> の click()） ---
+
+Const HOST_PATH_MAX = 32768
+Declare Function HostGetFileSizeEx Lib "kernel32.dll" Alias "GetFileSizeEx" (h As VoidPtr, ByRef size As Int64) As Long
+Declare Function HostReadFile Lib "kernel32.dll" Alias "ReadFile" (h As VoidPtr, buf As VoidPtr, n As DWord, ByRef done As DWord, ov As VoidPtr) As Long
+
+' path のファイルを読んで、要素 n の files に足す
+Sub HostAddFile(n As Long, path As String, name As String)
+    Dim w As *Word, h As VoidPtr, size As Int64, p As *Byte, done As DWord
+    w = ToWide(path)
+    h = CreateFileW(w, &H80000000, 1, 0, 3, 128, 0)     ' GENERIC_READ、FILE_SHARE_READ、OPEN_EXISTING
+    free(w)
+    If h = -1 As VoidPtr Then Exit Sub
+    HostGetFileSizeEx(h, size)
+    If size < 100000000 Then
+        p = malloc(size + 1)
+        HostReadFile(h, p, size As DWord, done, 0)
+        JsFilesAdd(n, name, p, done As Long)
+        free(p)
+    End If
+    CloseHandle(h)
+End Sub
+
+' accept=".abp,.sbp" を、窓の「種類」にする（"|" は後で NUL に変える）
+Function HostFileFilter(accept As String) As String
+    Dim s As String, i As Long, c As String
+    HostFileFilter = "すべてのファイル|*.*|"
+    If Left$(accept, 1) <> "." Then Exit Function
+    s = "*"
+    For i = 1 To Len(accept)
+        c = Mid$(accept, i, 1)
+        If c = "," Then
+            s = s + ";*"
+        ElseIf c <> " " Then
+            s = s + c
+        End If
+    Next i
+    HostFileFilter = s + "|" + s + "|" + HostFileFilter
+End Function
+
+Sub HostPickFiles()
+    Dim n As Long, ofn As OPENFILENAME, buf As *Word, filt As *Word, i As Long, k As Long, dir As String, name As String, count As Long
+    n = JsFilePickNode
+    JsFilePickNode = 0
+    buf = calloc(HOST_PATH_MAX * 2)
+    filt = ToWide(HostFileFilter(DomGetAttr(n, "accept")))
+    i = 0
+    While filt[i] <> 0
+        If filt[i] = &H7C Then filt[i] = 0
+        i = i + 1
+    Wend
+    FillMemory(VarPtr(ofn), SizeOf(OPENFILENAME), 0)
+    ofn.lStructSize = SizeOf(OPENFILENAME)
+    ofn.hwndOwner = g_main
+    ofn.lpstrFilter = filt
+    ofn.nFilterIndex = 1
+    ofn.lpstrFile = buf
+    ofn.nMaxFile = HOST_PATH_MAX
+    ofn.Flags = OFN_FILEMUSTEXIST Or OFN_PATHMUSTEXIST Or OFN_HIDEREADONLY Or OFN_EXPLORER
+    If DomHasAttr(n, "multiple") Then ofn.Flags = ofn.Flags Or &H200      ' OFN_ALLOWMULTISELECT
+    JsBusyBegin()
+    i = GetOpenFileNameW(ofn)
+    JsBusyEnd()
+    If i = 0 Then
+        free(buf)
+        free(filt)
+        Exit Sub
+    End If
+    JsEnter()
+    JsFilesClear(n)
+    ' 1 つなら "パス"、2 つ以上なら "フォルダー NUL 名前 NUL 名前 NUL NUL"
+    k = HostWideLen(buf)
+    dir = FromWide(buf, k)
+    count = 0
+    i = k + 1
+    While buf[i] <> 0
+        k = HostWideLen(VarPtr(buf[i]))
+        name = FromWide(VarPtr(buf[i]), k)
+        HostAddFile(n, dir + "\" + name, name)
+        count = count + 1
+        i = i + k + 1
+    Wend
+    If count = 0 Then
+        i = Len(dir)
+        While i > 0
+            If Mid$(dir, i, 1) = "\" Then Exit While
+            i = i - 1
+        Wend
+        HostAddFile(n, dir, Mid$(dir, i + 1))
+    End If
+    JsLeave()
+    free(buf)
+    free(filt)
+    HostFire("input", n)
+    HostFire("change", n)
+End Sub

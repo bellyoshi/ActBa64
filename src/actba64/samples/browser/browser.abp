@@ -31,7 +31,12 @@
 ' var()・calc()・::before などが使える（Style.sbp と Layout.sbp）。描くのは Paint.sbp。
 ' 画面の拡大率（125% など）に合わせて、文字も画像もその大きさで描く（ぼやけない）。
 '
-' まだしないこと: CSS の background-image: url()、表、float、<label> のクリック、ファイルの送信。
+' プレイグラウンド（playground/）のページも動く: Promise・Map・fetch・Worker など（JsWeb.sbp と
+' JsPrelude.sbp）。Worker は、この exe をもう 1 つ裏で動かしたもの（JsWorker.sbp）。キー・入力・タイマーと
+' JavaScript のつなぎは PageHost.sbp。overflow: auto の箱は、中をホイールでスクロールできる（Scroll.sbp）。
+'
+' まだしないこと: <iframe> と <canvas>（プレイグラウンドの窓のプログラム）、SharedArrayBuffer
+' （実行中の Input。代わりに、実行の前に書いておく）、CSS の background-image: url()、表、float、<label> のクリック、ファイルの送信。
 
 #USEWINDOW=1
 
@@ -51,6 +56,7 @@
 #include "Image.sbp"
 #include "Sheet.sbp"
 #include "Paint.sbp"
+#include "PageHost.sbp"
 
 Const START_URL = "http://localhost:8000/"
 Const APP_TITLE = "ActBa64 ブラウザ"
@@ -130,6 +136,7 @@ Sub DoLayout()
     LayLayout(g_doc, w)
     LayMeasureDC = 0
     ReleaseDC(g_view, hdc)
+    g_layGen = DomGen
     UpdateScroll()
     FormPlaceControls()
     g_layoutPending = 0
@@ -181,9 +188,13 @@ Sub NavigateEx(target As String, push As Long, method As String, body As String)
     ' #id はページを読んだあとでそこへ動く
     url = target
     frag = ""
+    JsPageHash = ""
+    g_focusNode = 0
+    g_shownTitle = ""
     hash = InStr(1, url, "#")
     If hash > 0 Then
         frag = Mid$(url, hash + 1)
+        JsPageHash = "#" + frag
         url = Left$(url, hash - 1)
     End If
     If push And Len(g_curUrl) > 0 Then
@@ -241,9 +252,12 @@ Sub NavigateEx(target As String, push As Long, method As String, body As String)
     ' 文字の欄などの画面の部品を作る
     FormCreateControls()
     ShowConsole()
+    g_shownConsole = Len(JsConsole)
     ScheduleTimers()
     g_scrollY = 0
     DoLayout()
+    HostFocus()
+    DoPendingDownload()
     If Len(frag) > 0 Then ScrollToId(frag)
     t = PageTitle()
     If Len(t) = 0 Then t = url
@@ -388,43 +402,9 @@ Sub ToggleDetailsAt(mx As Long, my As Long)
     InvalidateRect(g_view, 0, 0)
 End Sub
 
-' 要素 target のクリックを JavaScript に渡す。何か呼べば、ページを並べ直して描き直す
+' 要素 target のクリックを JavaScript に渡す。既定の動き（リンクなど）を止められたら 1
 Function RunClickHandlers(target As Long) As Long
-    Dim i As Long, t As String
-    RunClickHandlers = 0
-    If target = 0 Then Exit Function
-    FormReadControls()
-    JsBusyBegin()
-    i = JsDispatchClick(target)
-    JsBusyEnd()
-    If i = 0 Then
-        If g_layoutPending Then
-            DoLayout()
-            InvalidateRect(g_view, 0, 0)
-        End If
-        Exit Function
-    End If
-    RunClickHandlers = 1
-    ' JavaScript が入れた値を画面の部品に戻す
-    For i = 1 To FormCtlCount
-        If FormCtlHwnd[i] <> 0 Then
-            If FormCtlKind[i] = FORM_K_SELECT Then
-                FormWriteControls(FormCtlForm[i])
-            Else
-                SetWindowTextUtf8(FormCtlHwnd[i], ToCrLf(FormCtlText[i]))
-            End If
-        End If
-    Next i
-    ClearNewNodes()
-    StyCompute(g_doc)
-    DoLayout()
-    t = PageTitle()
-    If Len(t) > 0 Then SetWindowText(g_main, StrPtr(t + " - " + APP_TITLE))
-    InvalidateRect(g_view, 0, 0)
-    ShowConsole()
-    UpdateWindow(g_view)
-    DoPendingDownload()
-    ScheduleTimers()
+    RunClickHandlers = HostFire("click", target)
 End Function
 
 ' --- 描く ---
@@ -474,22 +454,32 @@ End Sub
 
 ' 改行を CRLF にそろえる（EDIT は CRLF で行を変える）
 Function ToCrLf(s As String) As String
-    Dim r As String, i As Long, c As String
-    r = ""
-    For i = 1 To Len(s)
-        c = Mid$(s, i, 1)
-        If c = Chr$(10) Then
-            If Right$(r, 1) <> Chr$(13) Then r = r + Chr$(13)
+    Dim p As *Byte, q As *Byte, i As Long, k As Long, n As Long
+    n = Len(s)
+    p = StrPtr(s)
+    q = malloc(n * 2 + 1)
+    k = 0
+    For i = 0 To n - 1
+        If p[i] = 10 Then
+            If k = 0 Then
+                q[k] = 13
+                k = k + 1
+            ElseIf q[k - 1] <> 13 Then
+                q[k] = 13
+                k = k + 1
+            End If
         End If
-        r = r + c
+        q[k] = p[i]
+        k = k + 1
     Next i
-    ToCrLf = r
+    q[k] = 0
+    ToCrLf = MakeStr(q)
+    free(q)
 End Function
 
 ' 文字の欄と select の画面の部品を作る（まだ見せない。FormPlaceControls で置く）
 Sub FormCreateControls()
     Dim i As Long, k As Long, n As Long, style As DWord, ctlClass As String, h As HWND, w As *Word
-    Dim opt As Long, j As Long, sel As Long
     For i = 1 To FormCtlCount
         k = FormCtlKind[i]
         n = FormCtlNode[i]
@@ -512,24 +502,14 @@ Sub FormCreateControls()
             free(w)
             FormCtlHwnd[i] = h
             SendMessageA(h, WM_SETFONT, FontGet(StyFontSize[n], StyFontFlags(n), 0), 1)
-            If k = FORM_K_SELECT Then
-                j = 0
-                sel = 0
-                opt = FormOptionAt(n, 0)
-                While opt <> 0
-                    w = ToWide(DomTextContent(opt))
-                    SendMessageW(h, CB_ADDSTRING, 0, w)
-                    free(w)
-                    If opt = FormCtlSelected[i] Then sel = j
-                    j = j + 1
-                    opt = FormOptionAt(n, j)
-                Wend
-                SendMessageW(h, CB_SETCURSEL, sel, 0)
-            Else
-                SetWindowTextUtf8(h, ToCrLf(FormCtlText[i]))
-            End If
+            SendMessageA(h, EM_SETLIMITTEXT, 0, 0)      ' 大きなソースも入るように（select では何もしない）
+            g_ctlShown[i] = ""
+            g_ctlAtFocus[i] = FormCtlText[i]
+            g_ctlDirty[i] = 0
+            g_ctlW[i] = -1
         End If
     Next i
+    HostSyncControls()
 End Sub
 
 Sub FormDestroyControls()
@@ -544,7 +524,7 @@ End Sub
 ' 画面の部品を、レイアウトで決まった場所に動かす（スクロールしたときも）
 Dim g_formFrag[FORM_MAX] As Long
 Sub FormPlaceControls()
-    Dim i As Long, f As Long, n As Long, h As HWND, extra As Long
+    Dim i As Long, f As Long, n As Long, h As HWND, extra As Long, y As Long
     For i = 1 To FormCtlCount
         g_formFrag[i] = 0
     Next i
@@ -563,44 +543,15 @@ Sub FormPlaceControls()
             Else
                 extra = 0
                 If FormCtlKind[i] = FORM_K_SELECT Then extra = 200     ' 開いたときの一覧の高さ
-                MoveWindow(h, LayFragX[f] + PAGE_PAD, LayFragY[f] + PAGE_PAD - g_scrollY, LayFragW[f], LayFragH[f] + extra, 1)
+                y = LayFragY[f] + PAGE_PAD - g_scrollY - ScrOffset(LayFragNode[f])
+                If g_ctlX[i] <> LayFragX[f] Or g_ctlY[i] <> y Or g_ctlW[i] <> LayFragW[f] Or g_ctlH[i] <> LayFragH[f] Then
+                    g_ctlX[i] = LayFragX[f]
+                    g_ctlY[i] = y
+                    g_ctlW[i] = LayFragW[f]
+                    g_ctlH[i] = LayFragH[f]
+                    MoveWindow(h, LayFragX[f] + PAGE_PAD, y, LayFragW[f], LayFragH[f] + extra, 1)
+                End If
                 ShowWindow(h, SW_SHOWNA)
-            End If
-        End If
-    Next i
-End Sub
-
-' 画面の部品から値を読む（送る前に）
-Sub FormReadControls()
-    Dim i As Long, h As HWND
-    For i = 1 To FormCtlCount
-        h = FormCtlHwnd[i]
-        If h <> 0 Then
-            If FormCtlKind[i] = FORM_K_SELECT Then
-                FormCtlSelected[i] = FormOptionAt(FormCtlNode[i], SendMessageW(h, CB_GETCURSEL, 0, 0))
-            Else
-                FormCtlText[i] = WindowTextUtf8(h)
-            End If
-        End If
-    Next i
-End Sub
-
-' 値を画面の部品に書く（リセットのあと）
-Sub FormWriteControls(form As Long)
-    Dim i As Long, h As HWND, j As Long, opt As Long
-    For i = 1 To FormCtlCount
-        h = FormCtlHwnd[i]
-        If h <> 0 And FormCtlForm[i] = form Then
-            If FormCtlKind[i] = FORM_K_SELECT Then
-                j = 0
-                opt = FormOptionAt(FormCtlNode[i], 0)
-                While opt <> 0
-                    If opt = FormCtlSelected[i] Then SendMessageW(h, CB_SETCURSEL, j, 0)
-                    j = j + 1
-                    opt = FormOptionAt(FormCtlNode[i], j)
-                Wend
-            Else
-                SetWindowTextUtf8(h, ToCrLf(FormCtlText[i]))
             End If
         End If
     Next i
@@ -623,6 +574,7 @@ End Function
 Sub FormSubmit(form As Long, submitter As Long)
     If form = 0 Then Exit Sub
     FormReadControls()
+    If HostFire("submit", form) Then Exit Sub
     FormPrepare(form, submitter, g_curUrl)
     NavigateEx(FormUrl, 1, FormMethod, FormBody)
 End Sub
@@ -643,10 +595,9 @@ Sub FormFocusNext(cur As Long, back As Long)
     Next k
 End Sub
 
-' 部品のかたまり f のクリック
-Sub FormClick(f As Long)
-    Dim n As Long, i As Long
-    n = LayFragNode[f]
+' 部品の要素 n のクリック
+Sub FormClick(n As Long)
+    Dim i As Long
     i = FormCtlOfNode[n]
     If i = 0 Then Exit Sub
     If DomHasAttr(n, "disabled") Then Exit Sub
@@ -660,7 +611,7 @@ Sub FormClick(f As Long)
         Exit Sub
     Case FORM_K_RESET
         FormReset(FormCtlForm[i])
-        FormWriteControls(FormCtlForm[i])
+        HostSyncControls()
     End Select
     InvalidateRect(g_view, 0, 0)
 End Sub
@@ -873,7 +824,6 @@ Const ID_JS_TIMER = 7
 Sub JsBusyBegin()
     If g_jsBusy = 0 Then
         g_jsPollTick = GetTickCount()
-        SetWindowText(g_status, StrPtr("JavaScript を実行しています…"))
     End If
     g_jsBusy = g_jsBusy + 1
 End Sub
@@ -881,7 +831,8 @@ End Sub
 Sub JsBusyEnd()
     g_jsBusy = g_jsBusy - 1
     If g_jsBusy > 0 Then Exit Sub
-    SetWindowText(g_status, StrPtr(""))
+    If g_hostBusyShown Then SetWindowText(g_status, StrPtr(""))
+    g_hostBusyShown = 0
     If g_closeAfterJs Then PostMessageA(g_main, WM_CLOSE, 0, 0)
 End Sub
 
@@ -893,6 +844,8 @@ Function BrowserPoll() As Long
     now = GetTickCount()
     If now - g_jsPollTick < JS_POLL_MS Then Exit Function
     g_jsPollTick = now
+    If g_hostBusyShown = 0 Then SetWindowText(g_status, StrPtr("JavaScript を実行しています…"))
+    g_hostBusyShown = 1
     While PeekMessageA(VarPtr(msg), 0, 0, 0, PM_REMOVE) <> 0
         m = msg.message
         If m = WM_QUIT Then
@@ -921,15 +874,23 @@ Sub KeepViewCache(bmp As HBITMAP)
     g_cacheH = g_viewH
 End Sub
 
+' 待っている setTimeout か Worker があれば、窓のタイマーを動かす
+Dim g_timerOn As Long
 Sub ScheduleTimers()
-    If JsTimersPending() Then SetTimer(g_main, ID_JS_TIMER, 30, 0)
+    If JsWebIdle() Then
+        If g_timerOn Then KillTimer(g_main, ID_JS_TIMER)
+        g_timerOn = 0
+    ElseIf g_timerOn = 0 Then
+        SetTimer(g_main, ID_JS_TIMER, 10, 0)
+        g_timerOn = 1
+    End If
 End Sub
 
 ' --- ウィンドウ ---
 
 Function ViewWndProc(hWnd As HWND, message As DWord, wParam As WPARAM, lParam As LPARAM) As LRESULT
     Dim ps As PAINTSTRUCT, hdc As HDC, mem As HDC, bmp As HBITMAP, oldBmp As Long
-    Dim si As SCROLLINFO, d As Long
+    Dim si As SCROLLINFO, d As Long, target As Long, pt As POINTAPI
 
     ViewWndProc = 0
     Select Case message
@@ -995,7 +956,16 @@ Function ViewWndProc(hWnd As HWND, message As DWord, wParam As WPARAM, lParam As
     Case WM_MOUSEWHEEL
         d = HIWORD(wParam)
         If d >= 32768 Then d = d - 65536
-        ScrollTo(g_scrollY - (d \ 120) * Ui(WHEEL_STEP))
+        If g_jsBusy > 0 Then Exit Function
+        pt.x = LOWORD(lParam)
+        pt.y = HIWORD(lParam)
+        If pt.x >= 32768 Then pt.x = pt.x - 65536
+        If pt.y >= 32768 Then pt.y = pt.y - 65536
+        ScreenToClient(hWnd, pt)
+        d = (d \ 120) * Ui(WHEEL_STEP)
+        If HostWheel(pt.x - PAGE_PAD, pt.y - PAGE_PAD + g_scrollY, -d) = 0 Then ScrollTo(g_scrollY - d)
+    Case WM_COMMAND
+        HostControl(FormCtlByHwnd(lParam As HWND), HIWORD(wParam))
     Case WM_MOUSEMOVE
         d = LinkAt(LOWORD(lParam), HIWORD(lParam))
         If d <> g_hoverLink Then
@@ -1019,29 +989,36 @@ Function ViewWndProc(hWnd As HWND, message As DWord, wParam As WPARAM, lParam As
     Case WM_LBUTTONDOWN
         SetFocus(hWnd)
         If g_doc <> 0 Then
-            ' JavaScript のクリック（文字ならその要素、なければいちばん内側のブロック）
+            ' 押した要素（文字ならその親、なければいちばん内側のブロック）
             d = LayHitFrag(LOWORD(lParam) - PAGE_PAD, HIWORD(lParam) - PAGE_PAD + g_scrollY)
             If d <> 0 Then
-                If DomKind[LayFragNode[d]] = DOM_ELEMENT Then
-                    RunClickHandlers(LayFragNode[d])
-                Else
-                    RunClickHandlers(DomParent[LayFragNode[d]])
-                End If
+                target = LayFragNode[d]
+                If DomKind[target] <> DOM_ELEMENT Then target = DomParent[target]
             Else
-                RunClickHandlers(LayHitBox(LOWORD(lParam) - PAGE_PAD, HIWORD(lParam) - PAGE_PAD + g_scrollY))
+                target = LayHitBox(LOWORD(lParam) - PAGE_PAD, HIWORD(lParam) - PAGE_PAD + g_scrollY)
+            End If
+            g_focusNode = target
+            d = 0
+            If target <> 0 Then d = FormCtlOfNode[target]
+            If d <> 0 Then
+                If DomHasAttr(target, "disabled") Then Exit Function
+                ' チェックは、click を知らせる前に変わる
+                If FormCtlKind[d] = FORM_K_CHECKBOX Or FormCtlKind[d] = FORM_K_RADIO Then FormClick(target)
+            End If
+            If RunClickHandlers(target) Then Exit Function
+            If d <> 0 And d <= FormCtlCount Then
+                If FormCtlNode[d] = target Then
+                    If FormCtlKind[d] = FORM_K_CHECKBOX Or FormCtlKind[d] = FORM_K_RADIO Then
+                        HostFire("input", target)
+                        HostFire("change", target)
+                    Else
+                        FormClick(target)
+                    End If
+                    Exit Function
+                End If
             End If
             ' <summary> を押したら <details> を開け閉めする
             ToggleDetailsAt(LOWORD(lParam), HIWORD(lParam))
-            ' フォームのボタンなど（並べ直したかもしれないので、もう一度探す）
-            d = LayHitFrag(LOWORD(lParam) - PAGE_PAD, HIWORD(lParam) - PAGE_PAD + g_scrollY)
-            If d <> 0 Then
-                If DomKind[LayFragNode[d]] = DOM_ELEMENT Then
-                    If FormCtlOfNode[LayFragNode[d]] <> 0 Then
-                        FormClick(d)
-                        Exit Function
-                    End If
-                End If
-            End If
         End If
         d = LinkAt(LOWORD(lParam), HIWORD(lParam))
         If d <> 0 Then FollowLink(d)
@@ -1064,20 +1041,12 @@ Function MainWndProc(hWnd As HWND, message As DWord, wParam As WPARAM, lParam As
         MoveWindow(g_status, Ui(4), h - Ui(STATUS_H) + Ui(3), w - Ui(8), Ui(STATUS_H - 4), 1)
     Case WM_TIMER
         If wParam = ID_JS_TIMER Then
-            KillTimer(hWnd, ID_JS_TIMER)
-            FormReadControls()
-            JsBusyBegin()
-            JsRunTimers()
-            JsBusyEnd()
-            ClearNewNodes()
-            StyCompute(g_doc)
-            DoLayout()
-            InvalidateRect(g_view, 0, 0)
-            ShowConsole()
-            DoPendingDownload()
-            ScheduleTimers()
+            HostTick()
         End If
+    Case WM_HOST_EVENT
+        HostControlEvent(wParam As Long, lParam As Long)
     Case WM_COMMAND
+        If g_jsBusy > 0 Then Exit Function
         If LOWORD(wParam) = ID_GO Then Navigate(EditText(), 1)
         If LOWORD(wParam) = ID_BACK Then GoBack()
     Case WM_CLOSE
@@ -1123,6 +1092,8 @@ Sub BrowserMain()
     Dim viewCls As String, startUrl As String, staticCls As String, backText As String
 
     Dim dc As HDC, ww As Long, wh As Long
+    ' ページの Worker は、この exe をもう 1 つ動かしたもの
+    If JsWorkerMain() Then ExitProcess(0)
     hInst = GetModuleHandleA(0)
     ' 画面の拡大率を自分で扱う（Windows に引き伸ばされると、文字がぼやける）
     SetProcessDPIAware()
@@ -1137,6 +1108,9 @@ Sub BrowserMain()
     ' 長い計算の間も窓が止まらないように、ときどき BrowserPoll を呼んでもらう
     g_jsPollFn = AddressOf(BrowserPoll)
     g_jsPollSteps = JS_POLL_STEPS
+    g_jsMetricFn = AddressOf(HostMetric)
+    g_jsConfirmFn = AddressOf(HostConfirm)
+    g_jsPromptFn = AddressOf(HostPrompt)
     RegisterClasses(hInst)
     mainCls = "ActBa64Browser"
     viewCls = "ActBa64BrowserView"
@@ -1183,6 +1157,10 @@ Sub BrowserMain()
         If r = 0 Or r = -1 Then Exit Do
         fi = 0
         If msg.message = WM_KEYDOWN Then fi = FormCtlByHwnd(msg.hwnd)
+        If msg.message = WM_KEYDOWN Or msg.message = WM_KEYUP Then
+            ' ページが preventDefault したら、このキーは使わない
+            If HostKey(msg) Then Continue Do
+        End If
         If fi <> 0 And msg.wParam = VK_RETURN And (FormCtlKind[fi] = FORM_K_TEXT Or FormCtlKind[fi] = FORM_K_PASSWORD) Then
             ' 文字の欄で Enter: そのフォームを既定のボタンで送る
             FormSubmit(FormCtlForm[fi], FormDefaultButton(FormCtlForm[fi]))
@@ -1200,6 +1178,7 @@ Sub BrowserMain()
             DispatchMessageA(VarPtr(msg))
         End If
     Loop
+    JsWorkerEndAll()
     FontFreeAll()
     ImgShutdown()
 End Sub
