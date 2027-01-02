@@ -1,0 +1,1237 @@
+' JsWeb.sbp - ページが使う API: イベント・タイマー・マイクロタスク・TextDecoder・URL・fetch など
+'   JsRun.sbp の終わりで #include する（組み込みの番号は 300 から）。
+'
+'   JsFireEvent(type, target)   要素 target で起きたイベントを、親・document・window の順に知らせる
+'                               （addEventListener と、onclick などのプロパティ・属性）。
+'                               何か呼べば 1。preventDefault されたら g_jsEvPrevented が 1
+'     キーの情報は、呼ぶ前に g_jsEvKey（"Enter" など）と g_jsEvMods（1=Ctrl 2=Shift 4=Alt）に入れる
+'   JsTickTimers()              時間の来た setTimeout を呼ぶ。何か呼べば 1
+'   JsRunMicrotasks()           queueMicrotask（Promise の続き）を、なくなるまで呼ぶ
+'   JsWebIdle()                 待っているタイマーも Worker もなければ 1
+'   JsPageUrl / JsPageHash      ページの URL（# より前）と、# から後ろ
+'   g_jsMetricFn                要素の大きさなどを答える関数（画面のない jsrun では 0）
+'   JsFocusNode                 focus() された要素（ホストが使ったら 0 に戻す）
+
+' g_jsMetricFn の what
+Const JM_CLIENT_W = 1
+Const JM_CLIENT_H = 2
+Const JM_SCROLL_W = 3
+Const JM_SCROLL_H = 4
+Const JM_SCROLL_TOP = 5
+Const JM_FONT_SIZE = 6
+Const JM_OFFSET_W = 7
+Const JM_OFFSET_H = 8
+Typedef JsMetricFn = *Function(n As Long, what As Long) As Double
+Dim g_jsMetricFn As JsMetricFn
+' 画面に聞く: confirm / prompt。0 なら、はい・初めの値のまま
+Typedef JsPromptFn = *Function(msg As *Byte, ByRef text As String) As Long
+Dim g_jsPromptFn As JsPromptFn
+Dim g_jsConfirmFn As JsPromptFn
+
+Dim JsPageUrl As String
+Dim JsPageHash As String
+Dim JsFocusNode As Long
+Dim g_jsEvKey As String
+Dim g_jsEvMods As Long
+Dim g_jsEvPrevented As Long
+
+' イベントを聞いている先（要素でないもの）
+Const JS_EV_WINDOW = -1
+
+' マイクロタスク
+Const JS_MAX_MICRO = 20000
+Dim g_jsMicroSlot[JS_MAX_MICRO] As Long    ' 関数の入ったスロット（0 ならまだ取っていない）
+Dim g_jsMicroHead As Long
+Dim g_jsMicroTail As Long
+Dim g_jsMicroBusy As Long
+
+Const JF_F_APPLY = 300
+Const JF_F_BIND = 301
+Const JF_O_ASSIGN = 302
+Const JF_O_VALUES = 303
+Const JF_O_ENTRIES = 304
+Const JF_O_CREATE = 305
+Const JF_O_FREEZE = 306
+Const JF_ENC_URI = 307
+Const JF_DEC_URI = 308
+Const JF_MICROTASK = 309
+Const JF_DECODE = 310
+Const JF_UTF8_TAIL = 311
+Const JF_CONFIRM = 312
+Const JF_PROMPT = 313
+Const JF_WORKER_NEW = 314
+Const JF_WORKER_POST = 315
+Const JF_WORKER_END = 316
+Const JF_POST = 317
+Const JF_CLOSE = 318
+Const JF_FETCH = 319
+Const JF_S_MATCHALL = 320
+Const JF_OFF_LISTENER = 321
+Const JF_SELECT_ADD = 322
+Const JF_BEFORE = 323
+Const JF_AFTER = 324
+Const JF_INSERT_BEFORE = 325
+Const JF_REPLACE_KIDS = 326
+Const JF_PREPEND = 327
+Const JF_CLOSEST = 328
+Const JF_MATCHES = 329
+Const JF_GETSTYLE = 330
+Const JF_UNCAUGHT = 331
+Const JF_URL = 332
+Const JF_CL_ADD = 333
+Const JF_CL_REMOVE = 334
+Const JF_CL_TOGGLE = 335
+Const JF_CL_HAS = 336
+Const JF_EXEC_COMMAND = 337
+Const JF_BLOB_BYTES = 338
+
+' --- 名前 ---
+
+' 大域の名前。なければ 0
+Function JsWebBuiltin(name As String) As Long
+    JsWebBuiltin = 0
+    Select Case name
+    Case "queueMicrotask": JsWebBuiltin = JsMakeNative(JF_MICROTASK, 0)
+    Case "encodeURIComponent": JsWebBuiltin = JsMakeNative(JF_ENC_URI, 0)
+    Case "decodeURIComponent": JsWebBuiltin = JsMakeNative(JF_DEC_URI, 0)
+    Case "addEventListener": JsWebBuiltin = JsMakeNative(JF_ADD_LISTENER, 0)
+    Case "removeEventListener": JsWebBuiltin = JsMakeNative(JF_OFF_LISTENER, 0)
+    Case "confirm": JsWebBuiltin = JsMakeNative(JF_CONFIRM, 0)
+    Case "prompt": JsWebBuiltin = JsMakeNative(JF_PROMPT, 0)
+    Case "getComputedStyle": JsWebBuiltin = JsMakeNative(JF_GETSTYLE, 0)
+    Case "__decode": JsWebBuiltin = JsMakeNative(JF_DECODE, 0)
+    Case "__utf8Tail": JsWebBuiltin = JsMakeNative(JF_UTF8_TAIL, 0)
+    Case "__workerNew": JsWebBuiltin = JsMakeNative(JF_WORKER_NEW, 0)
+    Case "__workerPost": JsWebBuiltin = JsMakeNative(JF_WORKER_POST, 0)
+    Case "__workerEnd": JsWebBuiltin = JsMakeNative(JF_WORKER_END, 0)
+    Case "__blobBytes": JsWebBuiltin = JsMakeNative(JF_BLOB_BYTES, 0)
+    Case "__fetch": JsWebBuiltin = JsMakeNative(JF_FETCH, 0)
+    Case "__url": JsWebBuiltin = JsMakeNative(JF_URL, 0)
+    Case "__uncaught": JsWebBuiltin = JsMakeNative(JF_UNCAUGHT, 0)
+    Case "postMessage"
+        If g_jwIsChild Then JsWebBuiltin = JsMakeNative(JF_POST, 0)
+    Case "close"
+        JsWebBuiltin = JsMakeNative(JF_CLOSE, 0)      ' ページでは何も起きない（jsrun では、待たずに終わる）
+    End Select
+End Function
+
+' 大域の関数 name（JsPrelude.sbp など）を、引数の配列 args で呼ぶ
+Function JsCallGlobal(name As String, args As Long) As Long
+    JsCallGlobal = JsCallValue(JsGetName(name), 0, args)
+End Function
+
+' --- イベント ---
+
+' 聞いている先 node の type を足す。isOn が 1 なら onclick = f の形（1 つだけ。書きかえる）
+Sub JsListen(node As Long, evType As String, f As Long, isOn As Long)
+    Dim i As Long, hit As Long
+    For i = 1 To JsLisCount
+        If JsLisNode[i] = node And JsLisOn[i] = isOn Then
+            If JsLisType[i] = evType Then
+                If isOn Then
+                    hit = i
+                ElseIf JsStrictEq(JsLisSlot[i], f) Then
+                    Exit Sub                       ' 同じ関数は 1 回だけ
+                End If
+            End If
+        End If
+    Next i
+    If hit = 0 Then
+        If JsLisCount >= JS_MAX_LISTENERS Then Exit Sub
+        JsLisCount = JsLisCount + 1
+        hit = JsLisCount
+        JsLisNode[hit] = node
+        JsLisType[hit] = evType
+        JsLisOn[hit] = isOn
+        JsLisSlot[hit] = JsHeapAlloc(1)
+        JsDirtyAll()
+    End If
+    JsCopy(JsLisSlot[hit], f)
+End Sub
+
+Sub JsUnlisten(node As Long, evType As String, f As Long)
+    Dim i As Long
+    For i = 1 To JsLisCount
+        If JsLisNode[i] = node And JsLisOn[i] = 0 And JsLisType[i] = evType Then
+            If JsStrictEq(JsLisSlot[i], f) Then JsSK[JsLisSlot[i]] = JV_UNDEF
+        End If
+    Next i
+End Sub
+
+' 聞いている先の値（this と currentTarget）
+Function JsListenerThis(node As Long) As Long
+    If node = JS_EV_WINDOW Then
+        JsListenerThis = JsMakeHost(JH_WINDOW, 0)
+    ElseIf DomKind[node] = DOM_DOCUMENT Then
+        JsListenerThis = JsMakeHost(JH_DOCUMENT, 0)
+    Else
+        JsListenerThis = JsMakeNode(node)
+    End If
+End Function
+
+' node で聞いている関数を呼ぶ。呼べば 1
+Function JsFireAt(node As Long, evType As String, ev As Long) As Long
+    Dim i As Long, last As Long, args As Long, tv As Long, r As Long
+    JsFireAt = 0
+    last = JsLisCount
+    For i = 1 To last
+        If JsLisNode[i] = node Then
+            If JsLisType[i] = evType And JsIsCallable(JsLisSlot[i]) <> 0 Then
+                tv = JsListenerThis(node)
+                JsSetProp(JsSR[ev], "currentTarget", tv)
+                args = JsNewArray(0)
+                JsArrayPush(args, ev)
+                r = JsCallValue(JsLisSlot[i], tv, args)
+                If JsSK[r] = JV_BOOL And JsLisOn[i] <> 0 Then
+                    ' onclick で false を返したら preventDefault と同じ
+                    If JsSN[r] = 0 Then JsSetProp(JsSR[ev], "defaultPrevented", JsMakeBool(1))
+                End If
+                If g_jsAbort Or g_jsThrowing Then JsReportUncaught()
+                JsFireAt = 1
+            End If
+        End If
+    Next i
+End Function
+
+Function JsPropTrue(o As Long, name As String) As Long
+    Dim sl As Long
+    JsPropTrue = 0
+    sl = JsFindPropSlot(o, name)
+    If sl <> 0 Then JsPropTrue = JsTruthy(sl)
+End Function
+
+' JavaScript の中からも呼べる形（新しく始めない）
+Function JsFireInner(evType As String, target As Long) As Long
+    Dim n As Long, ev As Long, args As Long, v As Long, o As Long, bubbles As Long, top As Long
+    JsFireInner = 0
+    g_jsEvPrevented = 0
+    args = JsNewArray(0)
+    v = JsMakeStr(evType)
+    JsArrayPush(args, v)
+    v = JsListenerThis(target)
+    JsArrayPush(args, v)
+    ev = JsCallGlobal("__event", args)
+    If JsStop() Then Exit Function
+    o = JsSR[ev]
+    JsSetPropStr(o, "key", g_jsEvKey)
+    JsSetProp(o, "ctrlKey", JsMakeBool(g_jsEvMods And 1))
+    JsSetProp(o, "shiftKey", JsMakeBool(g_jsEvMods And 2))
+    JsSetProp(o, "altKey", JsMakeBool(g_jsEvMods And 4))
+    bubbles = 1
+    If evType = "load" Or evType = "focus" Or evType = "blur" Or evType = "error" Then bubbles = 0
+    n = target
+    top = g_jsTop
+    While n > 0
+        g_jsTop = top
+        If JsFireAt(n, evType, ev) Then JsFireInner = 1
+        If DomKind[n] = DOM_ELEMENT Then
+            If DomHasAttr(n, "on" + evType) Then
+                JsRunHandlerAttr(DomGetAttr(n, "on" + evType), n, ev)
+                JsFireInner = 1
+            End If
+        End If
+        If bubbles = 0 Or JsPropTrue(o, "_stop") <> 0 Then Exit While
+        n = DomParent[n]
+        If n = 0 Then n = JS_EV_WINDOW
+    Wend
+    If n = JS_EV_WINDOW Then
+        If JsFireAt(n, evType, ev) Then JsFireInner = 1
+    End If
+    g_jsEvPrevented = JsPropTrue(o, "defaultPrevented")
+End Function
+
+' onclick="..." の中身を動かす。this はその要素、event はイベント
+Sub JsRunHandlerAttr(code As String, n As Long, ev As Long)
+    Dim prog As Long, sc As Long, tv As Long, saveScope As Long
+    prog = JsParseAppend(code)
+    If prog = 0 Then
+        JsConsole = JsConsole + "エラー: " + JsError + Chr$(10)
+        Exit Sub
+    End If
+    saveScope = g_jsScope
+    sc = JsNewScope(1)
+    JsScThis[sc] = JsHeapAlloc(1)
+    tv = JsMakeNode(n)
+    JsCopy(JsScThis[sc], tv)
+    JsDeclare("event", sc, ev)
+    JsExecList(JsNA[prog], sc)
+    g_jsScope = saveScope
+    If g_jsAbort Or g_jsThrowing Then JsReportUncaught()
+End Sub
+
+' 外（画面やタイマー）から JavaScript に入るとき
+Sub JsEnter()
+    g_jsAbort = 0
+    g_jsThrowing = 0
+    JsStepReset()
+    g_jsTop = 0
+    g_jsCallDepth = 0
+    g_fmDepth = 0
+    g_fmCallBase = 0
+    g_jsScope = 1
+    JsFramePush()
+End Sub
+
+' 出るとき。Promise の続きも動かす
+Sub JsLeave()
+    If g_jsAbort Or g_jsThrowing Then JsReportUncaught()
+    JsFramePop()
+    g_jsTop = 0
+    JsRunMicrotasks()
+End Sub
+
+Function JsFireEvent(evType As String, target As Long) As Long
+    Dim prevented As Long
+    JsEnter()
+    JsFireEvent = JsFireInner(evType, target)
+    prevented = g_jsEvPrevented
+    JsLeave()
+    g_jsEvPrevented = prevented         ' Promise の続きが click() などを呼んでも変わらないように
+    g_jsEvKey = ""
+    g_jsEvMods = 0
+End Function
+
+' --- タイマーとマイクロタスク ---
+
+Declare Sub GetSystemTimeAsFileTime Lib "kernel32.dll" (ft As VoidPtr)
+
+' 1970 年からのミリ秒
+Function JsNowMs() As Double
+    Dim ft As Int64
+    GetSystemTimeAsFileTime(VarPtr(ft))
+    JsNowMs = JsFloor(ft / 10000.0) - 11644473600000.0
+End Function
+
+Function JsAddTimer(f As Long, delay As Double) As Long
+    Dim i As Long, k As Long
+    JsAddTimer = 0
+    If delay < 0 Or JsIsNaN(delay) <> 0 Then delay = 0
+    k = 0
+    For i = 1 To JsTimerCount
+        If JsSK[JsTimerSlot[i]] = JV_UNDEF Then
+            k = i
+            Exit For
+        End If
+    Next i
+    If k = 0 Then
+        If JsTimerCount >= JS_MAX_TIMERS Then
+            JsThrowError("タイマーが多すぎます")
+            Exit Function
+        End If
+        JsTimerCount = JsTimerCount + 1
+        k = JsTimerCount
+        JsTimerSlot[k] = JsHeapAlloc(1)
+        JsDirtyAll()
+    End If
+    If JsIsCallable(f) = 0 Then Exit Function
+    JsCopy(JsTimerSlot[k], f)
+    g_jsTimerSeq = g_jsTimerSeq + 1
+    JsTimerId[k] = g_jsTimerSeq
+    JsTimerDue[k] = JsNowMs() + delay
+    JsAddTimer = g_jsTimerSeq
+End Function
+
+Sub JsClearTimer(id As Long)
+    Dim i As Long
+    For i = 1 To JsTimerCount
+        If JsTimerId[i] = id Then JsSK[JsTimerSlot[i]] = JV_UNDEF
+    Next i
+End Sub
+
+' 次に呼ぶタイマー（時間の早い順、同じなら足した順）。なければ 0
+Function JsNextTimer() As Long
+    Dim i As Long, best As Long
+    best = 0
+    For i = 1 To JsTimerCount
+        If JsSK[JsTimerSlot[i]] <> JV_UNDEF Then
+            If best = 0 Then
+                best = i
+            ElseIf JsTimerDue[i] < JsTimerDue[best] Or (JsTimerDue[i] = JsTimerDue[best] And JsTimerId[i] < JsTimerId[best]) Then
+                best = i
+            End If
+        End If
+    Next i
+    JsNextTimer = best
+End Function
+
+Sub JsCallTimer(i As Long)
+    Dim f As Long
+    JsEnter()
+    f = JsNewVal()
+    JsCopy(f, JsTimerSlot[i])
+    JsSK[JsTimerSlot[i]] = JV_UNDEF
+    JsCallValue(f, 0, JsNewArray(0))
+    JsLeave()
+End Sub
+
+Function JsTickTimers() As Long
+    Dim i As Long, now As Double, limit As Long
+    JsTickTimers = 0
+    now = JsNowMs()
+    limit = g_jsTimerSeq           ' 呼んでいる間に足されたものは、次のとき
+    Do
+        i = JsNextTimer()
+        If i = 0 Then Exit Do
+        If JsTimerDue[i] > now Or JsTimerId[i] > limit Then Exit Do
+        JsCallTimer(i)
+        JsTickTimers = 1
+    Loop
+End Function
+
+' setTimeout で待っている関数を、時間を待たずに順に全部呼ぶ（呼んでいるあいだに足されたものも）
+Sub JsRunTimers()
+    Dim i As Long, guard As Long
+    For guard = 1 To 1000
+        i = JsNextTimer()
+        If i = 0 Then Exit For
+        JsCallTimer(i)
+    Next guard
+End Sub
+
+' 待っているタイマーがあれば 1
+Function JsTimersPending() As Long
+    JsTimersPending = -(JsNextTimer() <> 0)
+End Function
+
+Function JsWebIdle() As Long
+    JsWebIdle = 0
+    If JsNextTimer() = 0 And JsWorkerCount() = 0 Then JsWebIdle = 1
+End Function
+
+Sub JsAddMicrotask(f As Long)
+    If g_jsMicroTail >= JS_MAX_MICRO Then
+        JsThrowError("Promise の続きが多すぎます")
+        Exit Sub
+    End If
+    g_jsMicroTail = g_jsMicroTail + 1
+    If g_jsMicroSlot[g_jsMicroTail] = 0 Then
+        g_jsMicroSlot[g_jsMicroTail] = JsHeapAlloc(1)
+        JsDirtyAll()
+    End If
+    JsCopy(g_jsMicroSlot[g_jsMicroTail], f)
+End Sub
+
+Sub JsRunMicrotasks()
+    Dim f As Long, n As Long
+    If g_jsMicroBusy Then Exit Sub
+    g_jsMicroBusy = 1
+    n = 0
+    While g_jsMicroHead < g_jsMicroTail
+        g_jsMicroHead = g_jsMicroHead + 1
+        JsEnter()
+        f = JsNewVal()
+        JsCopy(f, g_jsMicroSlot[g_jsMicroHead])
+        JsSK[g_jsMicroSlot[g_jsMicroHead]] = JV_UNDEF
+        If g_jsMicroHead = g_jsMicroTail Then
+            g_jsMicroHead = 0
+            g_jsMicroTail = 0
+        End If
+        JsCallValue(f, 0, JsNewArray(0))
+        If g_jsAbort Or g_jsThrowing Then JsReportUncaught()
+        JsFramePop()
+        g_jsTop = 0
+    Wend
+    g_jsMicroBusy = 0
+End Sub
+
+' --- 文字 ---
+
+Function JsEncodeUri(s As String) As String
+    Dim p As *Byte, q As *Byte, i As Long, k As Long, c As Long, h As String
+    JsEncodeUri = ""
+    If Len(s) = 0 Then Exit Function
+    h = "0123456789ABCDEF"
+    p = StrPtr(s)
+    q = malloc(Len(s) * 3 + 1)
+    For i = 0 To Len(s) - 1
+        c = p[i]
+        If (c >= 48 And c <= 57) Or (c >= 65 And c <= 90) Or (c >= 97 And c <= 122) Or InStr(1, "-_.!~*'()", Chr$(c)) > 0 Then
+            q[k] = c
+            k = k + 1
+        Else
+            q[k] = 37
+            q[k + 1] = Asc(Mid$(h, (c >> 4) + 1, 1))
+            q[k + 2] = Asc(Mid$(h, (c And 15) + 1, 1))
+            k = k + 3
+        End If
+    Next i
+    JsEncodeUri = JsBytesToStr(q, k)
+    free(q)
+End Function
+
+Function JsDecodeUri(s As String) As String
+    Dim p As *Byte, q As *Byte, i As Long, k As Long, a As Long, b As Long, n As Long
+    JsDecodeUri = ""
+    n = Len(s)
+    If n = 0 Then Exit Function
+    p = StrPtr(s)
+    q = malloc(n + 1)
+    While i < n
+        If p[i] = 37 Then
+            a = -1
+            b = -1
+            If i + 2 < n Then
+                a = JsHexValue(p[i + 1])
+                b = JsHexValue(p[i + 2])
+            End If
+            If a < 0 Or b < 0 Then
+                free(q)
+                JsThrowError("URIError: % のあとが正しくありません")
+                Exit Function
+            End If
+            q[k] = a * 16 + b
+            i = i + 3
+        Else
+            q[k] = p[i]
+            i = i + 1
+        End If
+        k = k + 1
+    Wend
+    If JsUtf8Bad(q, k) < k Then
+        JsThrowError("URIError: UTF-8 になっていません")
+    Else
+        JsDecodeUri = JsBytesToStr(q, k)
+    End If
+    free(q)
+End Function
+
+' p[i] から始まる UTF-8 の 1 文字の長さ。正しくなければ 0、途中で終わっていれば -1
+Function JsUtf8Len(p As *Byte, i As Long, n As Long) As Long
+    Dim c As Long, k As Long, j As Long, c2 As Long
+    c = p[i]
+    JsUtf8Len = 0
+    If c < &H80 Then
+        JsUtf8Len = 1
+        Exit Function
+    End If
+    If c >= &HC2 And c <= &HDF Then k = 2
+    If c >= &HE0 And c <= &HEF Then k = 3
+    If c >= &HF0 And c <= &HF4 Then k = 4
+    If k = 0 Then Exit Function
+    For j = 1 To k - 1
+        If i + j >= n Then
+            JsUtf8Len = -1
+            Exit Function
+        End If
+        c2 = p[i + j]
+        If c2 < &H80 Or c2 > &HBF Then Exit Function
+        If j = 1 Then
+            If (c = &HE0 And c2 < &HA0) Or (c = &HED And c2 > &H9F) Or (c = &HF0 And c2 < &H90) Or (c = &HF4 And c2 > &H8F) Then Exit Function
+        End If
+    Next j
+    JsUtf8Len = k
+End Function
+
+' UTF-8 として正しくない最初の場所（全部正しければ n）
+Function JsUtf8Bad(p As *Byte, n As Long) As Long
+    Dim i As Long, k As Long
+    While i < n
+        If p[i] < &H80 Then
+            i = i + 1
+        Else
+            k = JsUtf8Len(p, i, n)
+            If k <= 0 Then Exit While
+            i = i + k
+        End If
+    Wend
+    JsUtf8Bad = i
+End Function
+
+' 正しくないところを U+FFFD にしながら String にする
+Function JsUtf8Fix(p As *Byte, n As Long) As String
+    Dim q As *Byte, i As Long, k As Long, j As Long, m As Long
+    If JsUtf8Bad(p, n) = n Then
+        JsUtf8Fix = JsBytesToStr(p, n)
+        Exit Function
+    End If
+    q = malloc(n * 3 + 1)
+    While i < n
+        m = JsUtf8Len(p, i, n)
+        If m > 0 Then
+            For j = 0 To m - 1
+                q[k + j] = p[i + j]
+            Next j
+            i = i + m
+            k = k + m
+        Else
+            q[k] = &HEF
+            q[k + 1] = &HBF
+            q[k + 2] = &HBD
+            k = k + 3
+            i = i + 1
+            If m < 0 Then i = n
+        End If
+    Wend
+    JsUtf8Fix = JsBytesToStr(q, k)
+    free(q)
+End Function
+
+' Shift_JIS など Windows の文字コード cp のバイト列を String にする
+Function JsDecodeCp(p As *Byte, n As Long, cp As Long, fatal As Long) As String
+    Dim w As *Word, m As Long, q As *Byte, k As Long, flags As DWord
+    JsDecodeCp = ""
+    If n = 0 Then Exit Function
+    If fatal Then flags = 8
+    m = MultiByteToWideChar(cp, flags, p, n, 0, 0)
+    If m <= 0 Then
+        JsThrowError("TypeError: この文字コードとして正しくありません")
+        Exit Function
+    End If
+    w = malloc(m * 2 + 2)
+    MultiByteToWideChar(cp, flags, p, n, w, m)
+    ' Windows は、知らない字を「・」にする。ブラウザーと同じ U+FFFD にする
+    If fatal = 0 Then
+        If MultiByteToWideChar(cp, 8, p, n, 0, 0) = 0 And n <= 2 Then
+            w[0] = &HFFFD
+            m = 1
+        End If
+    End If
+    k = WideCharToMultiByte(65001, 0, w, m, 0, 0, 0, 0)
+    q = malloc(k + 1)
+    WideCharToMultiByte(65001, 0, w, m, q, k, 0, 0)
+    JsDecodeCp = JsBytesToStr(q, k)
+    free(w)
+    free(q)
+End Function
+
+' --- 正規表現の結果 ---
+
+' ( ) の i 番目の文字。なければ undefined の値
+Function JsRxCapVal(s As String, i As Long) As Long
+    If i > JsRxCapCount Then
+        JsRxCapVal = JsNewVal()
+    ElseIf JsRxCapS[i] < 0 Then
+        JsRxCapVal = JsNewVal()
+    Else
+        JsRxCapVal = JsMakeStr(JsSubstr(s, JsRxCapS[i], JsRxCapE[i]))
+    End If
+End Function
+
+' exec の結果の配列（一致の始まり at。終わりは g_jsRxEnd）
+Function JsRxResult(s As String, at As Long) As Long
+    Dim a As Long, v As Long, i As Long
+    a = JsNewArray(0)
+    v = JsMakeStr(JsSubstr(s, at, g_jsRxEnd))
+    JsArrayPush(a, v)
+    For i = 1 To JsRxCapCount
+        v = JsRxCapVal(s, i)
+        JsArrayPush(a, v)
+    Next i
+    JsSetPropNum(a, "index", at)
+    JsSetPropStr(a, "input", s)
+    JsRxResult = a
+End Function
+
+' 一致を全部: full が 1 なら exec の結果の配列（matchAll）、0 なら文字だけ（match の g）
+Function JsRxAll(o As Long, s As String, full As Long) As Long
+    Dim a As Long, v As Long, i As Long, n As Long, r As Long
+    a = JsNewArray(0)
+    n = JsStrLen(s)
+    While i <= n
+        r = JsRegexMatchAt(o, s, i)
+        If r < 0 Then Exit While
+        i = g_jsRxEnd
+        If i = r Then i = i + 1
+        If full Then
+            v = JsMakeObjVal(JsRxResult(s, r))
+        Else
+            v = JsMakeStr(JsSubstr(s, r, g_jsRxEnd))
+        End If
+        JsArrayPush(a, v)
+    Wend
+    JsRxAll = a
+End Function
+
+' 置きかえの文字の $1・$&・$$ を広げる（from..g_jsRxEnd が一致したところ）
+Function JsRxExpand(rep As String, s As String, from As Long, last As Long) As String
+    Dim r As String, i As Long, c As String, k As Long, d As Long
+    If InStr(1, rep, "$") = 0 Then
+        JsRxExpand = rep
+        Exit Function
+    End If
+    i = 1
+    While i <= Len(rep)
+        c = Mid$(rep, i, 1)
+        k = 0
+        If c = "$" And i < Len(rep) Then
+            c = Mid$(rep, i + 1, 1)
+            d = Asc(c) - 48
+            If c = "$" Then
+                r = r + "$"
+                k = 2
+            ElseIf c = "&" Then
+                r = r + JsSubstr(s, from, last)
+                k = 2
+            ElseIf d >= 1 And d <= 9 And d <= JsRxCapCount Then
+                If JsRxCapS[d] >= 0 Then r = r + JsSubstr(s, JsRxCapS[d], JsRxCapE[d])
+                k = 2
+            End If
+            c = "$"
+        End If
+        If k = 0 Then
+            r = r + c
+            k = 1
+        End If
+        i = i + k
+    Wend
+    JsRxExpand = r
+End Function
+
+' --- 要素 ---
+
+' class の並びに name があるか
+Function JsClassHas(n As Long, name As String) As Long
+    JsClassHas = -(InStr(1, " " + DomGetAttr(n, "class") + " ", " " + name + " ") > 0)
+End Function
+
+Sub JsClassSet(n As Long, name As String, want As Long)
+    Dim s As String, i As Long
+    If JsClassHas(n, name) = want Or Len(name) = 0 Then Exit Sub
+    s = DomGetAttr(n, "class")
+    If want Then
+        If Len(s) > 0 Then s = s + " "
+        s = s + name
+    Else
+        s = " " + s + " "
+        i = InStr(1, s, " " + name + " ")
+        s = JsTrim(Left$(s, i) + Mid$(s, i + Len(name) + 2), 1, 1)
+    End If
+    DomSetAttr(n, "class", s)
+End Sub
+
+' <select> で今選んでいる <option>（消えていれば最初のもの）
+Function JsSelectedOption(i As Long) As Long
+    Dim o As Long
+    o = FormCtlSelected[i]
+    If o <> 0 Then
+        If DomIsInside(o, FormCtlNode[i]) = 0 Then o = 0
+    End If
+    If o = 0 Then o = FormOptionAt(FormCtlNode[i], 0)
+    FormCtlSelected[i] = o
+    JsSelectedOption = o
+End Function
+
+' <select> の値を value の <option> にする（なければ何も選ばないが、ここでは変えない）
+Sub JsSelectValue(i As Long, value As String)
+    Dim k As Long, o As Long
+    o = FormOptionAt(FormCtlNode[i], 0)
+    While o <> 0
+        If FormOptionValue(o) = value Then
+            FormCtlSelected[i] = o
+            Exit Sub
+        End If
+        k = k + 1
+        o = FormOptionAt(FormCtlNode[i], k)
+    Wend
+End Sub
+
+Function JsMetric(n As Long, what As Long) As Double
+    JsMetric = 0
+    If g_jsMetricFn <> 0 Then
+        JsMetric = g_jsMetricFn(n, what)
+    ElseIf what = JM_SCROLL_TOP Then
+        JsMetric = DomScrollY[n]
+    End If
+End Function
+
+' 要素のプロパティ。ここで扱わないものは 0
+Function JsWebNodeGet(n As Long, obj As Long, name As String) As Long
+    Dim i As Long, k As Long, a As Long, v As Long
+    JsWebNodeGet = 0
+    i = FormCtlOfNode[n]
+    Select Case name
+    Case "value"
+        If i <> 0 Then
+            If FormCtlKind[i] = FORM_K_SELECT Then
+                v = JsSelectedOption(i)
+                If v = 0 Then
+                    JsWebNodeGet = JsMakeStr("")
+                Else
+                    JsWebNodeGet = JsMakeStr(FormOptionValue(v))
+                End If
+            End If
+        ElseIf DomTag[n] = "option" Then
+            JsWebNodeGet = JsMakeStr(FormOptionValue(n))
+        End If
+    Case "selectedIndex"
+        v = 0
+        If i <> 0 Then v = JsSelectedOption(i)
+        a = -1
+        If v <> 0 Then
+            k = 0
+            While FormOptionAt(n, k) <> v And FormOptionAt(n, k) <> 0
+                k = k + 1
+            Wend
+            a = k
+        End If
+        JsWebNodeGet = JsMakeNum(a)
+    Case "options"
+        a = JsNewArray(0)
+        k = 0
+        While FormOptionAt(n, k) <> 0
+            v = JsMakeNode(FormOptionAt(n, k))
+            JsArrayPush(a, v)
+            k = k + 1
+        Wend
+        JsWebNodeGet = JsMakeObjVal(a)
+    Case "hidden": JsWebNodeGet = JsMakeBool(DomHasAttr(n, "hidden"))
+    Case "classList": JsWebNodeGet = JsMakeHost(JH_CLASSLIST, n)
+    Case "add"
+        If DomTag[n] = "select" Then JsWebNodeGet = JsMakeNative(JF_SELECT_ADD, obj)
+    Case "removeEventListener": JsWebNodeGet = JsMakeNative(JF_OFF_LISTENER, obj)
+    Case "before": JsWebNodeGet = JsMakeNative(JF_BEFORE, obj)
+    Case "after": JsWebNodeGet = JsMakeNative(JF_AFTER, obj)
+    Case "insertBefore": JsWebNodeGet = JsMakeNative(JF_INSERT_BEFORE, obj)
+    Case "replaceChildren": JsWebNodeGet = JsMakeNative(JF_REPLACE_KIDS, obj)
+    Case "prepend": JsWebNodeGet = JsMakeNative(JF_PREPEND, obj)
+    Case "closest": JsWebNodeGet = JsMakeNative(JF_CLOSEST, obj)
+    Case "matches": JsWebNodeGet = JsMakeNative(JF_MATCHES, obj)
+    Case "clientWidth": JsWebNodeGet = JsMakeNum(JsMetric(n, JM_CLIENT_W))
+    Case "clientHeight": JsWebNodeGet = JsMakeNum(JsMetric(n, JM_CLIENT_H))
+    Case "scrollWidth": JsWebNodeGet = JsMakeNum(JsMetric(n, JM_SCROLL_W))
+    Case "scrollHeight": JsWebNodeGet = JsMakeNum(JsMetric(n, JM_SCROLL_H))
+    Case "scrollTop": JsWebNodeGet = JsMakeNum(JsMetric(n, JM_SCROLL_TOP))
+    Case "offsetWidth": JsWebNodeGet = JsMakeNum(JsMetric(n, JM_OFFSET_W))
+    Case "offsetHeight": JsWebNodeGet = JsMakeNum(JsMetric(n, JM_OFFSET_H))
+    Case "files"
+        JsWebNodeGet = JsFilesOf(n)
+    End Select
+End Function
+
+' 要素のプロパティに書く。扱えば 1
+Function JsWebNodeSet(n As Long, name As String, val As Long) As Long
+    Dim i As Long, x As Double
+    JsWebNodeSet = 1
+    i = FormCtlOfNode[n]
+    Select Case name
+    Case "value"
+        If i <> 0 Then
+            If FormCtlKind[i] = FORM_K_SELECT Then
+                JsSelectValue(i, JsToString(val))
+                Exit Function
+            End If
+            If DomTag[n] = "input" And LCaseType(n) = "file" Then JsFilesClear(n)
+        End If
+        JsWebNodeSet = 0
+    Case "selectedIndex"
+        If i <> 0 Then FormCtlSelected[i] = FormOptionAt(n, JsToNumber(val))
+    Case "hidden"
+        If JsTruthy(val) Then
+            DomSetAttr(n, "hidden", "")
+        Else
+            DomRemoveAttr(n, "hidden")
+        End If
+    Case "scrollTop"
+        x = JsToNumber(val)
+        If JsIsNaN(x) Or x < 0 Then x = 0
+        If x > 1000000000 Then x = 1000000000
+        DomScrollY[n] = x
+    Case Else
+        If Len(name) > 2 And Left$(name, 2) = "on" Then
+            JsListen(n, Mid$(name, 3), val, 1)
+        Else
+            JsWebNodeSet = 0
+        End If
+    End Select
+End Function
+
+Function LCaseType(n As Long) As String
+    LCaseType = Lower$(DomGetAttr(n, "type"))
+End Function
+
+' 引数の要素か文字を、ノードにする。だめなら 0
+Function JsNodeArg(v As Long) As Long
+    If JsSK[v] = JV_NODE Then
+        JsNodeArg = JsSR[v]
+    Else
+        JsNodeArg = DomCreateText(JsToString(v))
+    End If
+End Function
+
+' --- ファイルの欄（<input type=file>） ---
+' 選んだファイルは File（Blob に name などを足したもの）の配列にして、要素ごとに 1 つ覚える
+
+Const JS_MAX_FILEBOX = 16
+Dim g_jsFileNode[JS_MAX_FILEBOX] As Long
+Dim g_jsFileSlot[JS_MAX_FILEBOX] As Long
+Dim g_jsFileCount As Long
+
+Function JsFileBox(n As Long) As Long
+    Dim i As Long
+    JsFileBox = 0
+    For i = 1 To g_jsFileCount
+        If g_jsFileNode[i] = n Then
+            JsFileBox = g_jsFileSlot[i]
+            Exit Function
+        End If
+    Next i
+    If g_jsFileCount >= JS_MAX_FILEBOX Then Exit Function
+    g_jsFileCount = g_jsFileCount + 1
+    g_jsFileNode[g_jsFileCount] = n
+    g_jsFileSlot[g_jsFileCount] = JsHeapAlloc(1)
+    JsDirtyAll()
+    JsFileBox = g_jsFileSlot[g_jsFileCount]
+    JsFilesClear(n)
+End Function
+
+Sub JsFilesClear(n As Long)
+    Dim v As Long, sl As Long
+    sl = JsFileBox(n)
+    If sl = 0 Then Exit Sub
+    v = JsMakeObjVal(JsNewArray(0))
+    JsCopy(sl, v)
+End Sub
+
+Function JsFilesOf(n As Long) As Long
+    Dim sl As Long
+    JsFilesOf = 0
+    If DomTag[n] <> "input" Or LCaseType(n) <> "file" Then Exit Function
+    sl = JsFileBox(n)
+    JsFilesOf = JsNewVal()
+    If sl <> 0 Then JsCopy(JsFilesOf, sl)
+End Function
+
+' ホストが、選ばれたファイルを 1 つ足す（JsEnter のあとで呼ぶ）
+Sub JsFilesAdd(n As Long, name As String, p As *Byte, size As Long)
+    Dim o As Long, v As Long, sl As Long
+    sl = JsFileBox(n)
+    If sl = 0 Then Exit Sub
+    o = JsNewObjOfKind(JO_BLOB, g_jsObjectProto)
+    JsOPtr[o] = calloc(size + 1)
+    If size > 0 Then memcpy(JsOPtr[o], p, size)
+    JsOLen[o] = size
+    JsSetPropStr(o, "name", name)
+    v = JsMakeObjVal(o)
+    JsArrayPush(JsSR[sl], v)
+End Sub
+
+' --- URL と fetch ---
+
+' { href, origin, pathname, ... } を作る。読めなければ投げる
+Function JsUrlObject(url As String, hash As String) As Long
+    Dim o As Long, host As String
+    JsUrlObject = 0
+    If UrlParse(url) = 0 Then
+        If Left$(url, 4) = "http" Or Len(JsPageUrl) > 0 Then
+            JsThrowError("TypeError: URL が正しくありません: " + url)
+            Exit Function
+        End If
+        ' jsrun のように、ページのないとき
+        UrlScheme = "about"
+        UrlHost = ""
+        UrlPort = ""
+        UrlPath = ""
+        UrlSearch = ""
+    End If
+    o = JsNewObject(g_jsObjectProto)
+    host = Mid$(UrlOrigin(), Len(UrlScheme) + 4)
+    JsSetPropStr(o, "origin", UrlOrigin())
+    JsSetPropStr(o, "protocol", UrlScheme + ":")
+    JsSetPropStr(o, "host", host)
+    JsSetPropStr(o, "hostname", UrlHost)
+    JsSetPropStr(o, "pathname", "/" + UrlPath)
+    If Len(UrlSearch) > 0 Then
+        JsSetPropStr(o, "search", "?" + UrlSearch)
+    Else
+        JsSetPropStr(o, "search", "")
+    End If
+    JsSetPropStr(o, "hash", hash)
+    JsSetPropStr(o, "href", UrlOrigin() + "/" + UrlPathAndSearch() + hash)
+    JsUrlObject = JsMakeObjVal(o)
+End Function
+
+' 取ってくる。同じサイトだけ。うまくいけば { status, url, body }、だめなら理由の文字列
+Function JsFetch(ref As String) As Long
+    Dim url As String, here As String, o As Long, buf As Long, v As Long
+    url = UrlResolve(JsPageUrl, ref)
+    UrlParse(JsPageUrl)
+    here = UrlOrigin()
+    If UrlParse(url) = 0 Then
+        JsFetch = JsMakeStr("URL が正しくありません: " + url)
+        Exit Function
+    End If
+    If UrlOrigin() <> here Then
+        JsFetch = JsMakeStr("別のサイトからは取れません: " + url)
+        Exit Function
+    End If
+    If HttpGet(UrlHost, UrlPort, UrlPathAndSearch()) = 0 Then
+        JsFetch = JsMakeStr("取れません: " + url + "（" + HttpError + "）")
+        Exit Function
+    End If
+    o = JsNewObject(g_jsObjectProto)
+    JsSetPropNum(o, "status", HttpStatus)
+    JsSetPropStr(o, "url", url)
+    buf = JsNewArrayBuffer(HttpBodyLen())
+    If HttpBodyLen() > 0 Then memcpy(JsOPtr[buf], HttpBodyBytes(), HttpBodyLen())
+    JsSetPropObj(o, "body", JsNewBytesView(buf, 0, HttpBodyLen()))
+    JsFetch = JsMakeObjVal(o)
+End Function
+
+' --- 組み込みの関数（id は 300 から） ---
+
+' 組み込みの関数 f の this を t にしたもの（ふつうの関数ならそのまま）
+Function JsRebind(f As Long, t As Long) As Long
+    JsRebind = f
+    If JsSK[f] = JV_NATIVE Then JsRebind = JsMakeNative(JsSR[f], t)
+End Function
+
+Function JsWebNative(id As Long, thisVal As Long, args As Long) As Long
+    Dim a As Long, b As Long, o As Long, r As Long, v As Long, k As Long, i As Long, n As Long, p As *Byte, s As String, hash As String
+    JsWebNative = 0
+    a = JsArg(args, 1)
+    b = JsArg(args, 2)
+    n = 0
+    If JsSK[thisVal] = JV_NODE Then n = JsSR[thisVal]
+    Select Case id
+    Case JF_F_APPLY
+        If JsSK[b] = JV_UNDEF Or JsSK[b] = JV_NULL Then
+            r = JsNewArray(0)
+        Else
+            r = JsToList(b)
+        End If
+        If r <> 0 Then JsWebNative = JsCallValue(JsRebind(thisVal, a), a, r)
+    Case JF_F_BIND
+        r = JsNewArray(0)
+        JsArrayPush(r, thisVal)
+        JsArrayPush(r, a)
+        o = JsNewArray(0)
+        For i = 2 To JsArgc(args)
+            JsArrayPush(o, JsArg(args, i))
+        Next i
+        v = JsMakeObjVal(o)
+        JsArrayPush(r, v)
+        JsWebNative = JsCallGlobal("__bind", r)
+    Case JF_O_ASSIGN
+        For i = 2 To JsArgc(args)
+            v = JsArg(args, i)
+            If JsSK[v] = JV_OBJ Then
+                k = JsOProps[JsSR[v]]
+                While k <> 0
+                    JsSetMember(a, JsPName[k], JsPSlot[k])
+                    k = JsPNext[k]
+                Wend
+            End If
+        Next i
+        JsWebNative = a
+    Case JF_O_VALUES, JF_O_ENTRIES
+        r = JsNewArray(0)
+        If JsSK[a] = JV_OBJ Then
+            k = JsOProps[JsSR[a]]
+            While k <> 0
+                If id = JF_O_VALUES Then
+                    JsArrayPush(r, JsPSlot[k])
+                Else
+                    o = JsNewArray(0)
+                    v = JsMakeStr(JsPName[k])
+                    JsArrayPush(o, v)
+                    JsArrayPush(o, JsPSlot[k])
+                    v = JsMakeObjVal(o)
+                    JsArrayPush(r, v)
+                End If
+                k = JsPNext[k]
+            Wend
+        End If
+        JsWebNative = JsMakeObjVal(r)
+    Case JF_O_CREATE
+        o = 0
+        If JsSK[a] = JV_OBJ Then o = JsSR[a]
+        JsWebNative = JsMakeObjVal(JsNewObject(o))
+    Case JF_O_FREEZE
+        JsWebNative = a
+    Case JF_ENC_URI
+        JsWebNative = JsMakeStr(JsEncodeUri(JsToString(a)))
+    Case JF_DEC_URI
+        JsWebNative = JsMakeStr(JsDecodeUri(JsToString(a)))
+    Case JF_MICROTASK
+        JsAddMicrotask(a)
+    Case JF_DECODE
+        p = WasmBytesArg(a)
+        If JsStop() Then Exit Function
+        k = g_wArgLen
+        s = JsArgStr(args, 2)
+        i = JsTruthy(JsArg(args, 3))
+        If s = "shift_jis" Or s = "shift-jis" Or s = "sjis" Or s = "windows-31j" Then
+            JsWebNative = JsMakeStr(JsDecodeCp(p, k, 932, i))
+        ElseIf s = "utf-8" Or s = "utf8" Then
+            If k >= 3 Then
+                If p[0] = &HEF And p[1] = &HBB And p[2] = &HBF Then
+                    p = p + 3
+                    k = k - 3
+                End If
+            End If
+            If i <> 0 And JsUtf8Bad(p, k) < k Then
+                JsThrowError("TypeError: UTF-8 として正しくありません")
+            Else
+                JsWebNative = JsMakeStr(JsUtf8Fix(p, k))
+            End If
+        Else
+            JsThrowError("RangeError: 文字コード " + s + " は使えません")
+        End If
+    Case JF_UTF8_TAIL
+        ' 終わりに、途中までの文字が何バイトあるか
+        p = WasmBytesArg(a)
+        If JsStop() Then Exit Function
+        r = 0
+        For i = 1 To 3
+            k = g_wArgLen - i
+            If k < 0 Then Exit For
+            If p[k] >= &HC0 Then
+                If JsUtf8Len(p, k, g_wArgLen) < 0 Then r = i
+                Exit For
+            End If
+            If p[k] < &H80 Then Exit For
+        Next i
+        JsWebNative = JsMakeNum(r)
+    Case JF_CONFIRM
+        i = 1
+        s = JsToString(a)
+        If g_jsConfirmFn <> 0 Then i = g_jsConfirmFn(StrPtr(s), hash)
+        JsWebNative = JsMakeBool(i)
+    Case JF_PROMPT
+        i = 1
+        s = JsToString(a)
+        hash = ""
+        If JsSK[b] <> JV_UNDEF Then hash = JsToString(b)
+        If g_jsPromptFn <> 0 Then i = g_jsPromptFn(StrPtr(s), hash)
+        If i Then
+            JsWebNative = JsMakeStr(hash)
+        Else
+            JsWebNative = JsMakeNull()
+        End If
+    Case JF_WORKER_NEW
+        JsWebNative = JsMakeNum(JsWorkerNew(JsToString(a)))
+    Case JF_WORKER_POST
+        JsWorkerPost(JsToNumber(a), b)
+    Case JF_WORKER_END
+        JsWorkerEnd(JsToNumber(a))
+    Case JF_POST
+        JsChildPost(a)
+    Case JF_CLOSE
+        g_jwClosing = 1
+    Case JF_FETCH
+        JsWebNative = JsFetch(JsToString(a))
+    Case JF_URL
+        s = JsPageUrl
+        hash = JsPageHash
+        If Len(JsToString(a)) > 0 Then
+            s = JsToString(a)
+            i = InStr(1, s, "#")
+            hash = ""
+            If i > 0 Then hash = Mid$(s, i)
+            If JsSK[b] <> JV_UNDEF Then
+                s = UrlResolve(JsToString(b), s)
+            ElseIf i > 0 Then
+                s = Left$(s, i - 1)
+            End If
+        End If
+        JsWebNative = JsUrlObject(s, hash)
+    Case JF_UNCAUGHT
+        JsConsole = JsConsole + "エラー（Promise）: " + JsErrorText(a) + Chr$(10)
+    Case JF_S_MATCHALL
+        If JsSK[a] = JV_OBJ Then
+            If JsOKind[JsSR[a]] = JO_REGEX Then JsWebNative = JsMakeObjVal(JsRxAll(JsSR[a], JsSS[thisVal], 1))
+        End If
+        If JsWebNative = 0 Then JsThrowError("matchAll には正規表現を渡してください")
+    Case JF_OFF_LISTENER
+        If n = 0 Then n = JS_EV_WINDOW
+        JsUnlisten(n, JsToString(a), b)
+    Case JF_SELECT_ADD
+        If JsSK[a] = JV_NODE Then DomAppend(n, JsSR[a])
+    Case JF_BEFORE, JF_AFTER
+        k = n
+        If id = JF_AFTER Then k = DomNext[n]
+        If DomParent[n] <> 0 Then
+            For i = 1 To JsArgc(args)
+                DomInsertBefore(DomParent[n], JsNodeArg(JsArg(args, i)), k)
+            Next i
+        End If
+    Case JF_INSERT_BEFORE
+        k = 0
+        If JsSK[b] = JV_NODE Then k = JsSR[b]
+        If JsSK[a] = JV_NODE Then DomInsertBefore(n, JsSR[a], k)
+        JsWebNative = a
+    Case JF_REPLACE_KIDS, JF_PREPEND
+        If id = JF_REPLACE_KIDS Then DomRemoveChildren(n)
+        k = DomFirstChild[n]
+        For i = 1 To JsArgc(args)
+            DomInsertBefore(n, JsNodeArg(JsArg(args, i)), k)
+        Next i
+    Case JF_CLOSEST
+        While n <> 0
+            If JsSelMatch(n, JsToString(a)) Then Exit While
+            n = DomParent[n]
+        Wend
+        JsWebNative = JsMakeNode(n)
+    Case JF_MATCHES
+        JsWebNative = JsMakeBool(JsSelMatch(n, JsToString(a)))
+    Case JF_GETSTYLE
+        o = JsNewObject(g_jsObjectProto)
+        If JsSK[a] = JV_NODE Then JsSetPropStr(o, "fontSize", JsNumToText(JsMetric(JsSR[a], JM_FONT_SIZE)) + "px")
+        JsWebNative = JsMakeObjVal(o)
+    Case JF_CL_ADD, JF_CL_REMOVE
+        For i = 1 To JsArgc(args)
+            JsClassSet(n, JsArgStr(args, i), -(id = JF_CL_ADD))
+        Next i
+    Case JF_CL_TOGGLE
+        If JsSK[b] = JV_UNDEF Then
+            k = 1 - JsClassHas(n, JsToString(a))
+        Else
+            k = JsTruthy(b)
+        End If
+        JsClassSet(n, JsToString(a), k)
+        JsWebNative = JsMakeBool(k)
+    Case JF_CL_HAS
+        JsWebNative = JsMakeBool(JsClassHas(n, JsToString(a)))
+    Case JF_BLOB_BYTES
+        o = JsNewArrayBuffer(JsBlobPartLen(a))
+        If JsOLen[o] > 0 Then JsBlobPartCopy(a, JsOPtr[o])
+        JsWebNative = JsMakeObjVal(JsNewBytesView(o, 0, JsOLen[o]))
+    Case JF_EXEC_COMMAND
+        ' document.execCommand("insertText", false, 文字): ホストが今の欄に入れる
+        If JsToString(a) = "insertText" Then JsInsertText = JsInsertText + JsArgStr(args, 3)
+        JsWebNative = JsMakeBool(1)
+    Case Else
+        JsThrowError("この関数はまだ使えません")
+    End Select
+End Function
+
+' 投げられた値 v を読める文字にする
+Function JsErrorText(v As Long) As String
+    Dim s As String
+    s = JsToString(v)
+    If JsSK[v] = JV_OBJ Then
+        If JsIsError(JsSR[v]) Then
+            s = JsGetPropStr(JsSR[v], "message")
+            If JsGetPropStr(JsSR[v], "name") <> "Error" Then s = JsGetPropStr(JsSR[v], "name") + ": " + s
+        End If
+    End If
+    JsErrorText = s
+End Function
+
+Dim JsInsertText As String        ' 今の欄に入れる文字（ホストが使ったら "" に戻す）
+
+' JsReset から呼ぶ
+Sub JsWebReset()
+    Dim i As Long
+    JsWorkerEndAll()
+    For i = 1 To JS_MAX_MICRO
+        If g_jsMicroSlot[i] = 0 Then Exit For
+        g_jsMicroSlot[i] = 0
+    Next i
+    g_jsMicroHead = 0
+    g_jsMicroTail = 0
+    g_jsMicroBusy = 0
+    g_jsFileCount = 0
+    JsFocusNode = 0
+    JsInsertText = ""
+    g_jsEvKey = ""
+    g_jsEvMods = 0
+    For i = 1 To DomCount
+        DomScrollY[i] = 0
+    Next i
+    JsRunScript(JsPreludeCore())
+    If g_jwIsChild = 0 Then JsRunScript(JsPreludePage())
+End Sub
+
+#include "JsPrelude.sbp"
+#include "JsWorker.sbp"
