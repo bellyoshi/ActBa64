@@ -33,18 +33,30 @@ function post(msg, wp, lp) {
   try { send(msg, wp, lp); } catch (e) { stop(e); }
 }
 
-W.RegisterClassExW = function () { classes[wstr(ld32(cx + 64)).toLowerCase()] = ld32(cx + 8); ret32(1); };
-W.CreateWindowExW = function () {
-  var p = classes[wstr(dx).toLowerCase()];
-  if (!p || proc) throw new Error(p ? '窓は 1 つしか作れません' : '窓のクラスがありません: ' + wstr(dx));
+function astr(p) { return latin1ToStr(cstr(p)); }   // A 版の字（UTF-8）
+function register(name) { classes[name.toLowerCase()] = ld32(cx + 8); ret32(1); }
+W.RegisterClassExW = function () { register(wstr(ld32(cx + 64))); };
+W.RegisterClassExA = function () { register(astr(ld32(cx + 64))); };
+W.CreateWindowExW = function () { create(wstr(dx), wstr(r8)); };
+W.CreateWindowExA = function () { create(astr(dx), astr(r8)); };
+function create(name, title) {
+  var p = classes[name.toLowerCase()];
+  if (!p || proc) throw new Error(p ? '窓は 1 つしか作れません' : '窓のクラスがありません: ' + name);
   proc = p; width = argL(6); height = argL(7);
-  document.title = wstr(r8);
+  document.title = title;
   dc = GUI.screenDC(canvas, width, height);
   layout();
   send(1, 0, 0);   // WM_CREATE（CREATESTRUCT は渡さない）
   ret32(HWND);
+}
+W.DestroyWindow = function () { send(2, 0, 0); ret32(1); };   // WM_DESTROY
+W.SetWindowTextW = function () { document.title = wstr(dx); ret32(1); };
+// 知らせるだけのもの（OK のボタン 1 つ）。閉じるのを待てないので、帯に出してすぐ戻る
+W.MessageBoxW = function () {
+  if ((r9 & 15) !== 0) throw new Error('MessageBox は OK だけのものしか使えません');
+  GUI.notice(wstr(dx)); ret32(1);
 };
-W.DefWindowProcW = W.TranslateMessage = W.DispatchMessageW = function () { ret32(0); };
+W.DefWindowProcW = W.DefWindowProcA = W.TranslateMessage = W.DispatchMessageW = W.DispatchMessageA = function () { ret32(0); };
 W.AdjustWindowRect = function () { ret32(1); };   // 枠は無い
 W.LoadCursorA = function () { ret32(1); };
 // 次に描けるときに WM_PAINT を送る
@@ -75,7 +87,7 @@ W.SetTimer = function () {
 };
 W.KillTimer = function () { clearInterval(timers[dx]); delete timers[dx]; ret32(1); };
 W.PostQuitMessage = function () { stopped = true; GUI.quit(cx); ret32(0); };
-W.GetMessageW = function () { baseSp = sp; throw PUMP; };
+W.GetMessageW = W.GetMessageA = function () { baseSp = sp; throw PUMP; };
 
 // ---- 音 ----
 var audio = null, playing = null;
