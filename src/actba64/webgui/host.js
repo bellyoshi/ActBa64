@@ -5,6 +5,7 @@ var JSRT_NORUN = true, JSRT_MEM = 256 * 1048576, JSRT_STACK = 16 * 1048576;
 // 使うページが替えられるもの（playground は、自分のページの側でファイルを預かり、終わりとエラーを受け取る）
 var GUI = {
   name: 'app',
+  files: {},   // プログラムに付いてくるファイル（画像など）。exe のフォルダーからの名前 → base64。読むだけ
   notice: function (s) { console.warn(s); },
   store: {
     get: function (k) { return localStorage.getItem(k); },
@@ -24,11 +25,17 @@ var HOST_OVERRIDE = (function () {
     s.split('/').forEach(function (p) { if (p === '..') out.pop(); else if (p !== '.' && p !== '') out.push(p); });
     return 'actba64/' + GUI.name + '/' + out.join('/');
   }
+  function bundled(k) {
+    var dir = 'actba64/' + GUI.name + '/c:/app/';
+    var f = Object.keys(GUI.files).find(function (n) { return dir + n.toLowerCase() === k; });
+    return f === undefined ? null : memory[k] = { time: 0, data: atob(GUI.files[f]) };
+  }
   // { time: 書いた日時, data: 1 文字 1 バイトの文字列 } か null
   function load(name) {
     var k = norm(name), s = null;
     if (memory[k]) return memory[k];
-    try { s = GUI.store.get(k); return s === null ? null : JSON.parse(s); } catch (e) { return null; }
+    try { s = GUI.store.get(k); } catch (e) { /* 記録は無いものとする */ }
+    try { return s === null ? bundled(k) : JSON.parse(s); } catch (e) { return null; }
   }
   function save(name, data) {
     var k = norm(name), f = { time: Date.now(), data: data };
