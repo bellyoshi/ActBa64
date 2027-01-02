@@ -39,6 +39,31 @@ GUI.screenDC = function (canvas, w, h) { return newDC(add(newBitmap(w, h, canvas
 
 W.CreateCompatibleDC = function () { ret32(newDC(add(newBitmap(1, 1)))); };
 W.CreateCompatibleBitmap = function () { ret32(add(newBitmap(dx, r8))); };
+// BMP ファイル（圧縮の無い 8・24・32 ビット）を、そのままの大きさで読む
+W.LoadImageW = function () {
+  if (r8 !== 0 || (argL(5) & 0x10) === 0) throw new Error('LoadImage は BMP ファイルだけです');
+  var H = HOST_OVERRIDE, fd = H.open(wstr(dx), false), b, v;
+  if (fd < 0) { ret32(0); return; }
+  b = new Uint8Array(H.size(fd)); v = new DataView(b.buffer);
+  H.read(fd, b, b.length); H.close(fd);
+  if (b.length < 54 || v.getUint16(0, true) !== 0x4d42) { ret32(0); return; }
+  var w = v.getInt32(18, true), rows = v.getInt32(22, true), h = Math.abs(rows), bytes = v.getUint16(28, true) / 8;
+  var from = v.getUint32(10, true), line = (w * bytes + 3) & ~3, pal = 14 + v.getUint32(14, true);
+  if ((bytes !== 1 && bytes !== 3 && bytes !== 4) || v.getUint32(30, true) !== 0) throw new Error('LoadImage は圧縮の無い 8・24・32 ビットの BMP だけです');
+  if (w <= 0 || h === 0 || from + line * h > b.length) { ret32(0); return; }
+  var c = document.createElement('canvas'), ctx, img, bmp, at, to = 0;
+  c.width = w; c.height = h; ctx = c.getContext('2d'); img = ctx.createImageData(w, h);
+  for (var y = 0; y < h; y++) for (var x = 0; x < w; x++, to += 4) {
+    at = from + (rows > 0 ? h - 1 - y : y) * line + x * bytes;
+    if (bytes === 1) at = pal + 4 * b[at];
+    img.data[to] = b[at + 2]; img.data[to + 1] = b[at + 1]; img.data[to + 2] = b[at]; img.data[to + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  bmp = newBitmap(w, h);
+  bmp.ctx.imageSmoothingEnabled = false;   // 混ざると、TransparentBlt で抜く色のふちが残る
+  bmp.ctx.drawImage(c, 0, 0);
+  ret32(add(bmp));
+};
 W.CreateSolidBrush = function () { ret32(add({ type: 'brush', color: cx & 0xffffff })); };
 W.CreatePen = function () { ret32(add({ type: 'pen', color: cx === 5 ? -1 : r8 & 0xffffff, width: Math.max(1, dx) })); };
 W.CreateRectRgn = function () { ret32(add({ type: 'region', x: cx, y: dx, w: r8 - cx, h: r9 - dx })); };
