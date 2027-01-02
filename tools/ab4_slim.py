@@ -1,20 +1,23 @@
 # -*- coding: utf-8 -*-
-r"""ab4_slim.py - コンパイラー本体を ActiveBasic 4.20 / 4.24 でビルドするための、行を減らした写しを作る
+r"""ab4_slim.py - コンパイラー本体が AB4 の行数の上限に収まるかを調べる。行を減らした写しも作れる
 
-    python tools/ab4_slim.py                # bin\ab4src\src に写しを作る
-    python tools/ab4_slim.py --check        # 写しは作らず、減らした後の行数だけを調べる
+    python tools/ab4_slim.py --check        # 元のソースの行数を調べる
+    python tools/ab4_slim.py                # bin\ab4src\src に、行を減らした写しを作る
 
-AB4 は、標準ヘッダーを含めて約 65,536 行を超えるソースで落ちる（空行とコメントも数える）。
+AB4 は、標準ヘッダーを含めて約 65,536 行を超えるソースで落ちる（空行とコメントも数える。
+無効な #ifdef の中の #include は数えない）。元のソースは AB4 でそのままビルドできる状態を保つ。
+写しは、途中で上限を超えたときのためのもの。
 src\actba64 と src\common の .abp から、空行とコメントだけの行を除いて写す。元のソースは変えない。
 AB4 には bin\ab4src\src\actba64\actba64.abp を絶対パスで渡す。エラーの行番号は写しのもの。
 
-減らした後も上限を超えていれば終了コード 1。上限に近ければ警告を出す（終了コードは 0）。
+上限を超えていれば終了コード 1。上限に近ければ警告を出す（終了コードは 0）。
 """
 import argparse
 import os
-import re
 import shutil
 import sys
+
+from ab4_source import Source, read_bytes
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, 'src')
@@ -25,8 +28,6 @@ MAIN = os.path.join('actba64', 'actba64.abp')
 # 標準ヘッダーを除いた行数の上限。2026-12-30 に実機で測った（4.24 は 59,354 行まで、4.20 は 59,612 行まで通った）
 LIMIT = 59300
 NEAR = 2000         # 残りがこれより少なければ知らせる
-
-INCLUDE = re.compile(rb'^\s*#include\s+"([^"]+)"', re.M | re.I)
 
 
 def slim(data):
@@ -41,29 +42,15 @@ def slim(data):
 
 
 def read(path):
-    with open(path, 'rb') as f:
-        data = f.read()
+    data = read_bytes(path)
     return slim(data) if path.lower().endswith('.abp') else data
 
 
-def program(main):
-    """main から #include "..." でたどれるファイル（main も含む）。同じファイルは 1 度だけ"""
-    todo, seen = [os.path.abspath(main)], {}
-    while todo:
-        path = todo.pop()
-        if os.path.normcase(path) in seen:
-            continue
-        data = read(path)
-        seen[os.path.normcase(path)] = data
-        for m in INCLUDE.finditer(data):
-            name = m.group(1).decode('cp932').replace('\\', os.sep)
-            todo.append(os.path.normpath(os.path.join(os.path.dirname(path), name)))
-    return seen
-
-
-def count(main):
-    """減らした後に AB4 が読む行数（標準ヘッダーは除く）"""
-    return sum(data.count(b'\n') for data in program(main).values())
+def count(main, load=read_bytes):
+    """AB4 が読む行数（標準ヘッダーは除く）。load に read を渡すと、行を減らした後の数"""
+    src = Source(ROOT)
+    src.read(main)
+    return sum(load(path).count(b'\n') for path in src.files)
 
 
 def write_copy(src=SRC, out=OUT):
@@ -89,11 +76,11 @@ def judge(n, limit=LIMIT):
 
 
 def main():
-    ap = argparse.ArgumentParser(description='AB4 でビルドするための、行を減らした写しを作る')
-    ap.add_argument('--check', action='store_true', help='写しは作らず、行数だけを調べる')
+    ap = argparse.ArgumentParser(description='AB4 の行数の上限に収まるかを調べる。行を減らした写しも作る')
+    ap.add_argument('--check', action='store_true', help='写しは作らず、元のソースの行数を調べる')
     a = ap.parse_args()
     sys.stdout.reconfigure(errors='replace')
-    code, text = judge(count(os.path.join(SRC, MAIN)))
+    code, text = judge(count(os.path.join(SRC, MAIN), read_bytes if a.check else read))
     print(text)
     if not a.check:
         write_copy()
