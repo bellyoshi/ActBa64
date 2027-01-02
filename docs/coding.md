@@ -18,7 +18,7 @@ ActBa64 のソース（主に `.abp` / `.sbp` / `.wbp`）向け。言語仕様�
 - **関数 / Sub の境界で切る**。`End Function` / `End Sub` の途中や、`If` ブロックの途中で切らない
 - 各分割ファイルは `Function` / `Sub` / `Type` / `Const` / `Dim` などトップレベルで始め、`End Function` / `End Sub`（または `End Type`）で終わる
 - 共有の `Type` / `Dim Shared` / モジュール `Dim` は、結合順で先に来る先頭ファイルに置く
-- コンパイラ本体は `actba64.pj` の `#SOURCE`（および `actba64.idx` の `#include`）に **結合順どおり** 追加する
+- コンパイラ本体は `actba64.pj` の `#SOURCE`（および `actba64.idx` の `#include`）に **結合順どおり** 追加する。`-mac` / `-js` / `-wasm` の出力のファイルは、代わりに `OtherOut.abp` に足す（[build.md](./build.md#ab4-の行数の上限)）
 
 現行の Parser / AstLower / Preproc 分割一覧は [build.md §コンパイラソースの分割](./build.md#コンパイラソースの分割)。
 

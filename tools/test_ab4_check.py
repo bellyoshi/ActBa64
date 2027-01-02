@@ -224,7 +224,16 @@ class TestSlim(Case):
     def test_count_follows_includes_once(self):
         self.write('b.abp', "' b\nPrint 1\n")
         self.write('a.idx', '#include "b.abp"\n#include "B.abp"\n')
-        self.assertEqual(ab4_slim.count(self.write('a.abp', '#console\n\n#include "a.idx"\n')), 5)
+        self.assertEqual(ab4_slim.count(self.write('a.abp', '#console\n\n#include "a.idx"\n')), 7)
+
+    def test_count_skips_inactive_includes(self):
+        self.write('big.abp', 'Print 1\n' * 100)
+        self.write('small.abp', 'Print 2\n')
+        main = self.write('a.abp', '#ifdef _ACTBA64\n#include "big.abp"\n#else\n#include "small.abp"\n#endif\n')
+        self.assertEqual(ab4_slim.count(main), 6)
+
+    def test_count_of_the_copy(self):
+        self.assertEqual(ab4_slim.count(self.write('a.abp', "' a\n\nPrint 1\n"), ab4_slim.read), 1)
 
     def test_judge(self):
         self.assertEqual(ab4_slim.judge(50000, 60000)[0], 0)
