@@ -16,6 +16,7 @@ Dim g_nwNUser As Long
 Dim g_nwNArgs As Long
 Dim g_nwCallBytes As Long
 Dim g_nwPs As Long
+Dim g_nwWide As Long	'-actba32 で 8 バイトの枠を取る引数（LowArgBit。Double・Int64・QWord）
 
 Function LowNodeKind(ctx As *LowerCtx, idx As Long) As Long
     Dim ast As *Ast
@@ -127,16 +128,21 @@ Function LowNewArgLeft(ctx As *LowerCtx, arg As Long) As Long
     LowNewArgLeft = e
 End Function
 
-' 実引数を Ctor の仮引数 argIdx（This が 0）の型へ変換して off へ退避する
+' 実引数を Ctor の仮引数 argIdx（This が 0）へ渡す形（ByRef なら番地）にして off へ退避する
 Function LowNewSaveOneArg(ctx As *LowerCtx, arg As Long, off As Long, sig As *Byte, argIdx As Long) As Long
-    Dim e As Long
-    e = LowNewArgLeft(ctx, arg)
+    Dim useAddr As Long
     LowNewSaveOneArg = 0
-    If e < 0 Then Exit Function
-    If LowExprArg(ctx, e) = 0 Then Exit Function
-    LowEmitMethodArgCvt(ctx, e, sig, argIdx)
+    If LowNewArgLeft(ctx, arg) < 0 Then Exit Function
+    If Not LowEmitMethodArgVal(ctx, arg, sig, argIdx, useAddr) Then Exit Function
     IrEmit(ctx->list, OP_STORE_LOCAL, off, 0)
+    If LowNewSlotIs8(ctx, sig, argIdx, useAddr) Then IrEmit(ctx->list, OP_STORE_LOCAL_EDX, off + 4, 0)
     LowNewSaveOneArg = 1
+End Function
+
+' -actba32 で edx:eax の 8 バイトを渡す引数なら true
+Function LowNewSlotIs8(ctx As *LowerCtx, sig As *Byte, argIdx As Long, useAddr As Long) As boolean
+    LowNewSlotIs8 = false
+    If TyIs32() <> 0 Then LowNewSlotIs8 = (LowNextArgBytes(ctx, sig, argIdx, useAddr, 0) = 8)
 End Function
 
 Function LowNewSaveFrom(ctx As *LowerCtx, arg As Long, off As Long, sig As *Byte, argIdx As Long) As Long
@@ -186,6 +192,7 @@ Function LowNewMeta(ctx As *LowerCtx, idx As Long, sig As *Byte) As Long
     If g_nwLab < 0 Then LowNewMissing(ctx) : Exit Function
     If Not LowCtorCountOk(ctx, idx, LowNodeExtra(ctx, idx), sig, g_nwNArgs) Then Exit Function
     LowNewPadCount(ctx, sig)
+    LowNewWideArgs(ctx, sig)
     LowNewMeta = 1
 End Function
 
@@ -197,6 +204,26 @@ Sub LowNewPadCount(ctx As *LowerCtx, sig As *Byte)
     g_nwNArgs = nAll
     g_nwCallBytes = LowCallBytes(g_nwNArgs)
 End Sub
+
+' -actba32: 8 バイトの枠を取る引数（省いたものも）を調べ、積む大きさに足す
+Sub LowNewWideArgs(ctx As *LowerCtx, sig As *Byte)
+    Dim k As Long, byBits As Long
+    g_nwWide = 0
+    If TyIs32() = 0 Then Exit Sub
+    byBits = LowFindFuncByRefs(ctx, sig)
+    For k = 1 To g_nwNArgs - 1
+        If LowPadSlot(ctx, sig, k, byBits) = 8 Then
+            g_nwWide = g_nwWide Or LowArgBit(k)
+            g_nwCallBytes = g_nwCallBytes + 4
+        End If
+    Next
+End Sub
+
+' 引数 argIdx の枠の大きさ
+Function LowNewSlot(argIdx As Long) As Long
+    LowNewSlot = g_nwPs
+    If (g_nwWide And LowArgBit(argIdx)) <> 0 Then LowNewSlot = 8
+End Function
 
 ' 引数の中の New が g_nw* を書き換えるので、Ctor の名前はこのフレームに持つ
 Function LowNewPrep(ctx As *LowerCtx, idx As Long) As Long
@@ -276,19 +303,30 @@ Sub LowNewOpenCall(ctx As *LowerCtx)
     IrEmit(ctx->list, OP_STORE_RSP_RAX, 0, 0)
 End Sub
 
-Function LowNewReloadFrom(ctx As *LowerCtx, off As Long, slot As Long, nLeft As Long, ps As Long) As Long
-    LowNewReloadFrom = 1
-    If nLeft <= 0 Then Exit Function
-    IrEmit(ctx->list, OP_LOAD_LOCAL, off, 0)
-    IrEmit(ctx->list, OP_STORE_RSP_RAX, slot, 0)
-    LowNewReloadFrom = LowNewReloadFrom(ctx, off - 8, slot + ps, nLeft - 1, ps)
+' 退避した引数を、This の次の枠から並べる。次の枠の位置を返す
+Function LowNewReload(ctx As *LowerCtx) As Long
+    Dim k As Long, off As Long, home As Long
+    home = g_nwPs
+    off = g_nwArg
+    For k = 1 To g_nwNUser
+        IrEmit(ctx->list, OP_LOAD_LOCAL, off, 0)
+        IrEmit(ctx->list, OP_STORE_RSP_RAX, home, 0)
+        If (g_nwWide And LowArgBit(k)) <> 0 Then
+            IrEmit(ctx->list, OP_LOAD_LOCAL, off + 4, 0)
+            IrEmit(ctx->list, OP_STORE_RSP_RAX, home + 4, 0)
+        End If
+        off = off - 8
+        home = home + LowNewSlot(k)
+    Next
+    LowNewReload = home
 End Function
 
-' 省いた仮引数の場所に 0
-Sub LowNewPadArgs(ctx As *LowerCtx)
+' 省いた仮引数の場所（枠 home から後ろ）に 0
+Sub LowNewPadArgs(ctx As *LowerCtx, home As Long)
     Dim k As Long
     For k = g_nwNUser + 1 To g_nwNArgs - 1
-        LowEmitPadZero(ctx->list, k * g_nwPs, g_nwPs)
+        LowEmitPadZero(ctx->list, home, LowNewSlot(k))
+        home = home + LowNewSlot(k)
     Next
 End Sub
 
@@ -305,15 +343,13 @@ Sub LowNewVt(ctx As *LowerCtx)
     LowEmitVtCallRax(ctx, g_nwVtLab)
 End Sub
 
-Function LowNewOneCtor(ctx As *LowerCtx) As Long
+Sub LowNewOneCtor(ctx As *LowerCtx)
     LowNewVt(ctx)
     LowNewMe(ctx)
     LowNewOpenCall(ctx)
-    LowNewOneCtor = LowNewReloadFrom(ctx, g_nwArg, g_nwPs, g_nwNUser, g_nwPs)
-    If LowNewOneCtor = 0 Then Exit Function
-    LowNewPadArgs(ctx)
+    LowNewPadArgs(ctx, LowNewReload(ctx))
     LowNewCallCtor(ctx)
-End Function
+End Sub
 
 Sub LowNewCmpIdx(ctx As *LowerCtx, labDone As Long)
     IrEmit(ctx->list, OP_LOAD_LOCAL, g_nwIdx, 0)
@@ -335,8 +371,8 @@ Sub LowNewLoopHead(ctx As *LowerCtx, labTop As Long, labDone As Long)
 End Sub
 
 Function LowNewLoopTail(ctx As *LowerCtx, labTop As Long, labDone As Long) As Long
-    LowNewLoopTail = LowNewOneCtor(ctx)
-    If LowNewLoopTail = 0 Then Exit Function
+    LowNewLoopTail = 1
+    LowNewOneCtor(ctx)
     LowNewIncIdx(ctx)
     IrEmit(ctx->list, OP_JMP, labTop, 0)
     IrEmit(ctx->list, OP_LABEL, labDone, 0)
