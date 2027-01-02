@@ -18,6 +18,7 @@
 - `src/actba64/webgui`: BMP ファイルの `LoadImage`、OK だけの `MessageBox`、`DestroyWindow`、`SetWindowText`、窓を作る API の A 版を使えるようにしました。画像などのファイルも HTML に入れられます。
 - `samples/rpg`: 会話を左クリックでも先へ進められるようにしました。会話でないときにクリックすると、右上に「矢印キーで操作」と出ます。
 - `samples/badon`: 第10戦の族長アエレに、まわり 6 マスをまとめて攻める「大旋風」を足しました（「ふつう」と「むずかしい」だけ）。兵力が 50 以下になると使います。「倒れた」を「退いた」にするなど、言葉もやわらげました。AB4.20 版（`basonForAb4.20.abp`）も同じです。
+- `samples/browser`（v0.1.0）: ActBa64 のプレイグラウンドのページを開いて、プログラムをコンパイルし、実行できるようにしました。Promise・Map・Set・fetch・Worker などを足し、`overflow: auto` の箱の中をスクロールできます。iframe と canvas はまだ無いので、窓のプログラムと、実行中の `Input` は使えません。`samples/browserBy2nd` も合わせて直しました。
 - ProjectEditor のバージョンを 0.4.3 にしました。
 
 ## v0.4.2（v0.4.1 からの変更点）
